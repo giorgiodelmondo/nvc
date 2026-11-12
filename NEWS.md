@@ -19,8 +19,9 @@
   support for deprecated procedural `assign` and `deassign` (#1676).
 - Fixed a crash when a Verilog user function call or cast is used as a
   system task argument.
+- Various fixes and improvements to Cobertura coverage export (#1684).
 - Several other minor bugs were resolved (#1678, #1718, #1685, #1726,
-  #1730).
+  #1730, #1722).
 
 ## Version 1.23.1 - 2026-10-28
 - Fixed a crash after a severity `failure` assertion failure during
