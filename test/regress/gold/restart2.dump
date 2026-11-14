@@ -1,0 +1,4 @@
+#0 restart2.r 0.5
+#0 restart2.x 0
+#10000000 restart2.x 1
+#10000000 restart2.r 1.5

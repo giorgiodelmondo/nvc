@@ -19,6 +19,7 @@
 #define _SDF_UTIL_H
 
 #include "prim.h"
+#include "array.h"
 
 //
 // SDF standard revisions
@@ -120,6 +121,55 @@ typedef enum {
    S_BINARY_EXPR_NONE
 } sdf_binary_expr_kind_t;
 
+typedef enum {
+   S_DELAY_IOPATH,
+   S_DELAY_PORT,
+   S_DELAY_INTERCONNECT,
+   S_DELAY_NETDELAY,
+   S_DELAY_DEVICE
+} sdf_delay_kind_t;
+
+typedef enum {
+   S_EDGE_NONE,
+   S_EDGE_POSEDGE,
+   S_EDGE_NEGEDGE
+} sdf_edge_t;
+
+#define SDF_MAX_VALUES 12
+
+// Port of a delay or timing check
+typedef struct {
+   ident_t     name;       // Hierarchical name with '.' separators
+   int         left;       // Bit index or left bound, -1 if none
+   int         right;      // Right bound of a bus, -1 if none
+   sdf_edge_t  edge;
+   bool        cond;       // Under a COND condition
+} sdf_port_t;
+
+// Value selected from a triple, in femtoseconds
+typedef struct {
+   int64_t     value;
+   bool        present;
+} sdf_value_t;
+
+// Delay definition or timing check of a cell
+typedef struct {
+   unsigned     kind;      // sdf_delay_kind_t or sdf_tcheck_kind_t
+   bool         increment;
+   bool         cond;      // COND or CONDELSE delay
+   sdf_port_t   ports[2];
+   unsigned     nvalues;
+   sdf_value_t  values[SDF_MAX_VALUES];
+} sdf_entry_t;
+
+typedef struct {
+   ident_t         celltype;
+   ident_t         instance;   // '.' separators, NULL for the top, "*" all
+   A(sdf_entry_t)  delays;
+   A(sdf_entry_t)  tchecks;
+   unsigned        uses;       // Instances annotated from this cell
+} sdf_cell_t;
+
 struct _sdf_file {
    // SDF standard
    sdf_std_t   std;
@@ -152,9 +202,23 @@ struct _sdf_file {
    // Mask of delays that are parsed:
    //    S_F_MIN_DELAYS, S_F_TYP_DELAYS, S_F_MAX_DELAYS
    sdf_flags_t min_max_spec;
+
+   // Every cell in the order of the file
+   A(sdf_cell_t *) cells;
+
+   // Instance the cell instances are relative to, '.' separators and no
+   // top-level name, NULL for the top level
+   ident_t     scope;
+
+   // Next file annotating another region
+   sdf_file_t *next;
 };
 
 sdf_file_t *sdf_file_new(int exp_hier_cells, int exp_wild_cells);
 void sdf_file_free(sdf_file_t *sdf);
+sdf_cell_t *sdf_add_cell(sdf_file_t *sdf, ident_t celltype, ident_t instance);
+ident_t sdf_normalise_path(const char *path);
+sdf_cell_t *sdf_find_cell(sdf_file_t *sdf, ident_t path);
+sdf_cell_t *sdf_find_celltype(sdf_file_t *sdf, ident_t celltype);
 
 #endif  // _SDF_UTIL_H

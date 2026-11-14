@@ -236,15 +236,23 @@ printer_t *printer_new(void)
 
 void printer_free(printer_t *p)
 {
+   // A base type and its subtypes share the same function
+   hset_t *freed = hset_new(128);
+
    hash_iter_t it = HASH_BEGIN;
    const void *key;
    void *value;
    while (hash_iter(p->typemap, &it, &key, &value)) {
       print_func_t *f = value;
+      if (hset_contains(freed, f))
+         continue;
+
+      hset_insert(freed, f);
       free(f->map);
       free(f);
    }
 
+   hset_free(freed);
    hash_free(p->typemap);
    tb_free(p->buf);
    free(p);

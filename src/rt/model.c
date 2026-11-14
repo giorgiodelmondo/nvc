@@ -39,6 +39,7 @@
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -111,10 +112,14 @@ typedef struct _rt_model {
    delta_cycle_t      stop_delta;
    int                iteration;
    uint64_t           now;
+   uint64_t           stop_time;
+   uint64_t           run_limit;
    uint64_t           trigger_epoch;
    bool               can_create_delta;
    bool               next_is_delta;
    bool               force_stop;
+   bool               break_request;
+   bool               interrupted;
    bool               blocking_update;
    unsigned           n_signals;
    heap_t            *eventq_heap;
@@ -130,9 +135,12 @@ typedef struct _rt_model {
    deferq_t           next_inactiveq;
    deferq_t           nonblockq;
    deferq_t           reschedq;
+   deferq_t           zeroq;
    heap_t            *driving_heap;
    heap_t            *effective_heap;
    rt_callback_t     *phase_cbs[END_OF_SIMULATION + 1];
+   rt_pause_fn_t      pause_fn;
+   void              *pause_user;
    cover_data_t      *cover;
    nvc_rusage_t       ready_rusage;
    nvc_lock_t         memlock;
@@ -171,6 +179,7 @@ static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value);
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value);
 static bool run_trigger(rt_model_t *m, rt_trigger_t *t);
 static void wakeup_all(rt_model_t *m, void **pending);
+static void notify_event(rt_model_t *m, rt_nexus_t *n);
 static void reset_scope(rt_model_t *m, rt_scope_t *s);
 static void async_run_process(rt_model_t *m, void *arg);
 static void async_update_property(rt_model_t *m, void *arg);
@@ -635,6 +644,7 @@ void model_free(rt_model_t *m)
    free(m->next_inactiveq.tasks);
    free(m->nonblockq.tasks);
    free(m->reschedq.tasks);
+   free(m->zeroq.tasks);
    free(m->driverq.tasks);
    free(m->next_driverq.tasks);
 
@@ -1197,6 +1207,13 @@ static void check_multiple_sources(rt_nexus_t *n, source_kind_t kind)
                 "unresolved type %pT", tree_ident(root->where),
                 tree_type(root->where));
    }
+   else if (tree_kind(n->signal->where) == T_VERILOG) {
+      d = diag_new(DIAG_FATAL, tree_loc(n->signal->where));
+      diag_printf(d, "variable %pI has multiple sources",
+                  tree_ident(n->signal->where));
+      diag_hint(d, tree_loc(n->signal->where), "variable %pI declared here",
+                tree_ident(n->signal->where));
+   }
    else {
       d = diag_new(DIAG_FATAL, tree_loc(n->signal->where));
       diag_printf(d, "unresolved signal %pI has multiple sources",
@@ -1463,6 +1480,7 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
                          rt_source_t *old, int offset)
 {
    rt_source_t *new = add_source(m, nexus, old->tag);
+   new->disconnected = old->disconnected;
 
    switch (old->tag) {
    case SOURCE_PORT:
@@ -2323,6 +2341,33 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
    }
 }
 
+static bool is_driven_vlog_net(rt_nexus_t *n)
+{
+   // True for a Verilog net that is no longer Z after initialisation
+   if (n->size != 1 || n->signal->resolution == NULL)
+      return false;
+   else if (tree_kind(n->signal->where) != T_VERILOG)
+      return false;
+
+   const uint8_t *value = nexus_effective(n);
+   for (int i = 0; i < n->width; i++) {
+      if (value[i] != LOGIC_Z)
+         return true;
+   }
+
+   return false;
+}
+
+static void async_zero_event(rt_model_t *m, void *arg)
+{
+   rt_nexus_t *n = arg;
+
+   // The continuous assignments that drive the net ran before the
+   // procedures waiting for a change of the net: this is not an edge
+   memcpy(nexus_last_value(n), nexus_effective(n), n->width);
+   notify_event(m, n);
+}
+
 void model_reset(rt_model_t *m)
 {
    MODEL_ENTRY(m);
@@ -2394,6 +2439,11 @@ void model_reset(rt_model_t *m)
    for (int i = 0; i < m->reschedq.count; i++)
       (*m->reschedq.tasks[i].fn)(m, m->reschedq.tasks[i].arg);
    m->reschedq.count = 0;
+
+   for (rt_nexus_t *n = m->nexuses; n != NULL; n = n->chain) {
+      if (is_driven_vlog_net(n))
+         deferq_do(&m->zeroq, async_zero_event, n);
+   }
 
    tlab_reset(thread->tlab);   // No allocations can be live past here
 
@@ -3332,6 +3382,10 @@ static void model_cycle(rt_model_t *m)
    deferq_swap(&m->next_procq, &m->procq);
    deferq_run(m, &m->next_procq);
 
+   // Verilog nets given a value during initialisation change from Z
+   // at time zero once the initial and always procedures have started
+   deferq_run(m, &m->zeroq);
+
    run_callbacks(m, END_OF_PROCESSES);
 
    // Verilog scheduling regions
@@ -3425,8 +3479,26 @@ void model_run(rt_model_t *m, uint64_t stop_time)
 
    run_callbacks(m, START_OF_SIMULATION);
 
-   while (!should_stop_now(m, stop_time))
+   m->run_limit = stop_time;
+   m->interrupted = false;
+
+   while (!should_stop_now(m, m->run_limit)) {
+      if (!m->next_is_delta && atomic_xchg(&m->break_request, false)) {
+         m->interrupted = true;   // Between two time steps
+         break;
+      }
+
       model_cycle(m);
+   }
+
+   atomic_store(&m->break_request, false);
+
+   stop_time = m->interrupted ? m->now : m->run_limit;
+
+   // Every event up to the stop time has now been processed even if
+   // nothing happened at that time
+   if (!m->force_stop && stop_time < TIME_HIGH)
+      m->stop_time = MAX(m->stop_time, stop_time);
 
    run_callbacks(m, END_OF_SIMULATION);
 
@@ -3715,6 +3787,13 @@ int64_t model_now(rt_model_t *m, unsigned *deltas)
    return m->now;
 }
 
+int64_t model_stop_time(rt_model_t *m)
+{
+   // Simulation has been completed up to this time, which is later than
+   // the current time if a run ended at a time with no events
+   return MAX(m->now, m->stop_time);
+}
+
 int64_t model_next_time(rt_model_t *m)
 {
    if (heap_size(m->eventq_heap) == 0)
@@ -3726,6 +3805,42 @@ int64_t model_next_time(rt_model_t *m)
 void model_stop(rt_model_t *m)
 {
    relaxed_store(&m->force_stop, true);
+}
+
+void model_set_run_limit(rt_model_t *m, uint64_t stop_time)
+{
+   // Moves the end of the run in progress, for example when a breakpoint
+   // is set while a process is suspended in the middle of the run
+   m->run_limit = stop_time;
+}
+
+void model_break(rt_model_t *m)
+{
+   // Ends the run in progress before the next time step, for example on
+   // Ctrl-C in the shell: safe to call from a signal handler
+   atomic_store(&m->break_request, true);
+}
+
+bool model_interrupted(rt_model_t *m)
+{
+   // True if the last call to model_run returned because of model_break
+   return m->interrupted;
+}
+
+bool model_pause(rt_model_t *m)
+{
+   // Returns false if no callback suspends the running process in which
+   // case the caller should end the simulation
+   if (m->pause_fn == NULL)
+      return false;
+
+   return (*m->pause_fn)(m, m->pause_user);
+}
+
+void model_set_pause_cb(rt_model_t *m, rt_pause_fn_t fn, void *user)
+{
+   m->pause_fn   = fn;
+   m->pause_user = user;
 }
 
 void model_set_phase_cb(rt_model_t *m, model_phase_t phase, rt_event_fn_t fn,
@@ -3898,7 +4013,14 @@ void get_forcing_value(rt_signal_t *s, uint8_t *value)
 {
    uint8_t *p = value;
    rt_nexus_t *n = &(s->nexus);
-   for (int i = 0; i < s->n_nexus; i++) {
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      if (!(n->flags & NET_F_FORCED)) {
+         // Only part of the signal is forced
+         memcpy(p, nexus_effective(n), n->width * n->size);
+         p += n->width * n->size;
+         continue;
+      }
+
       assert(n->n_sources > 0);
       rt_source_t *s = NULL;
       for (s = &(n->sources); s; s = s->chain_input) {

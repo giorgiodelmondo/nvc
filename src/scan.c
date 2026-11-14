@@ -131,7 +131,8 @@ void input_from_file(const char *file)
       kind = SOURCE_VERILOG;
       set_default_keywords(VLOG_1800_2023);
    }
-   else if (len > 4 && !strcmp(&(file[len - 4]), ".sdf")) {
+   else if (len > 4 && (!strcmp(&(file[len - 4]), ".sdf")
+                        || !strcmp(&(file[len - 4]), ".sdo"))) {
       kind = SOURCE_SDF;
    }
 

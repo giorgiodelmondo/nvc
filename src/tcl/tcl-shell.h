@@ -24,6 +24,9 @@ typedef struct {
    void (*stdout_write)(const char *buf, size_t nchars, void *ctx);
    void (*stderr_write)(const char *buf, size_t nchars, void *ctx);
    void (*exit)(int status, void *ctx);
+   void (*stopped)(void *ctx);
+   rt_model_t *(*restart)(void *ctx);
+   const char *(*save_coverage)(const char *file, void *ctx);
    void *context;
 } shell_handler_t;
 

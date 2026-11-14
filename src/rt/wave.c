@@ -86,6 +86,7 @@ typedef struct _fst_data {
    rt_watch_t    *watch;
    tree_t         decl;
    rt_signal_t   *signal;
+   uint8_t       *last;
    unsigned       size;
    unsigned       count;
    fstHandle      handle[];
@@ -120,6 +121,8 @@ typedef struct _wave_dumper {
    hash_t        *typecache;
    fst_type_t    *datatypes[DT_STRING + 1];
    data_array_t   dumped;
+   char          *file;
+   wave_format_t  format;
 } wave_dumper_t;
 
 // Calls an fstWriter function or its lvw_ equivalent depending on the
@@ -147,6 +150,14 @@ static bool should_dump_array(tree_t where, unsigned length)
    if (warned || limit > 0)
       return false;
 
+   if (tree_kind(where) == T_VERILOG) {
+      notef("Verilog memories such as %s are not dumped by default, pass "
+            "$bold$--dump-arrays$$ to include these in the waveform dump",
+            istr(vlog_ident(tree_vlog(where))));
+      warned = true;
+      return false;
+   }
+
    notef("arrays of composite types such as %pT are not dumped by default, "
          "pass $bold$--dump-arrays$$ to include these in the waveform dump",
          tree_type(where));
@@ -159,8 +170,10 @@ static void fst_close(rt_model_t *m, void *arg)
 {
    wave_dumper_t *wd = arg;
 
-   if (wd->live == NULL || model_now(m, NULL) != wd->last_time)
-      WV(wd, EmitTimeChange, model_now(m, NULL));
+   if (wd->live == NULL)
+      fstWriterEmitTimeChange(wd->fst_ctx, model_now(m, NULL));
+   else if (model_stop_time(m) != wd->last_time)
+      lvw_EmitTimeChange(wd->live, model_stop_time(m));
 
    if (wd->live != NULL) {
       lvw_close(wd->live);
@@ -212,7 +225,7 @@ static void live_flush(rt_model_t *m, void *arg)
 
    // Tell the reader how far simulation time has advanced even if no
    // signal changed, then make everything so far visible
-   const uint64_t now = model_now(m, NULL);
+   const uint64_t now = model_stop_time(m);
    if (now != wd->last_time) {
       lvw_EmitTimeChange(wd->live, now);
       wd->last_time = now;
@@ -230,14 +243,45 @@ static inline void fst_write_binary(uint64_t val, size_t size, char *buf)
    buf[size] = '\0';
 }
 
+static bool fst_changed(fst_data_t *data, size_t offset, size_t size)
+{
+   // Arrays with one FST variable per element only write the elements
+   // that differ from the values written last time
+   if (data->last == NULL)
+      return true;
+
+   const uint8_t *value = signal_value(data->signal);
+   if (memcmp(data->last + offset, value + offset, size) == 0)
+      return false;
+
+   memcpy(data->last + offset, value + offset, size);
+   return true;
+}
+
+static uint64_t fst_get_scalar(fst_data_t *data, int index)
+{
+   const void *p = signal_value(data->signal);
+   uint64_t val = 0;
+
+#define FST_GET_SCALAR(type) val = ((const type *)p)[index]
+   FOR_ALL_SIZES(signal_size(data->signal), FST_GET_SCALAR);
+#undef FST_GET_SCALAR
+
+   return val;
+}
+
 static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
 {
-   uint64_t val[data->count];
-   signal_expand(data->signal, val, data->count);
+   const size_t size = signal_size(data->signal);
 
    for (int i = 0; i < data->count; i++) {
+      if (!fst_changed(data, i * size, size))
+         continue;
+
+      const uint64_t val = fst_get_scalar(data, i);
+
       char buf[data->type->size + 1];
-      fst_write_binary(val[i], data->type->size, buf);
+      fst_write_binary(val, data->type->size, buf);
 
       WV(data->dumper, EmitValueChange, data->handle[i], buf);
    }
@@ -270,7 +314,9 @@ static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 {
    const uint8_t *p = signal_value(data->signal);
    for (int i = 0; i < data->count; i++, p += data->size) {
-      if (likely(data->type->u.map != NULL)) {
+      if (!fst_changed(data, i * data->size, data->size))
+         continue;
+      else if (likely(data->type->u.map != NULL)) {
          char buf[data->size];
          for (int j = 0; j < data->size; j++)
             buf[j] = data->type->u.map[p[j]];
@@ -285,14 +331,18 @@ static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 #if !USE_FST_ENUMS
 static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
 {
-   uint64_t val[data->count];
-   signal_expand(data->signal, val, data->count);
+   const size_t size = signal_size(data->signal);
 
    for (int i = 0; i < data->count; i++) {
-      fst_enum_t *e = &(data->type->u.literals);
-      assert(val[i] < e->count);
+      if (!fst_changed(data, i * size, size))
+         continue;
 
-      const char *literal = e->strings + val[i] * e->size;
+      const uint64_t val = fst_get_scalar(data, i);
+
+      fst_enum_t *e = &(data->type->u.literals);
+      assert(val < e->count);
+
+      const char *literal = e->strings + val * e->size;
       WV(data->dumper, EmitVariableLengthValueChange, data->handle[i],
                                              literal,
                                              strnlen(literal, e->size));
@@ -304,6 +354,9 @@ static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
 {
    const uint8_t *p = signal_value(data->signal);
    for (int i = 0; i < data->count; i++, p += data->size) {
+      if (!fst_changed(data, i * data->size, data->size))
+         continue;
+
       char buf[data->size];
       for (int j = 0; j < data->size; j++)
          buf[j] = data->type->u.map[p[j] & 3];
@@ -323,6 +376,14 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
 
    if (likely(data != NULL))
       (*data->type->fn)(w, data);
+
+   if (data->count > 1 && data->last == NULL) {
+      // Every element was written: from now on compare with this copy
+      const size_t nbytes =
+         signal_width(data->signal) * signal_size(data->signal);
+      data->last = xmalloc(nbytes);
+      memcpy(data->last, signal_value(data->signal), nbytes);
+   }
 }
 
 static fst_unit_t *fst_make_unit_map(type_t type)
@@ -615,6 +676,25 @@ static void fst_get_array_range(wave_dumper_t *wd, type_t type,
    assert(*length >= 0 && *length < UINT32_MAX);
 }
 
+static enum fstVarDir fst_get_dir(rt_scope_t *scope, tree_t d)
+{
+   // Elements of a composite port have the mode of the port
+   for (; scope != NULL && is_signal_scope(scope); scope = scope->parent)
+      d = scope->where;
+
+   if (tree_kind(d) != T_PORT_DECL)
+      return FST_VD_IMPLICIT;
+
+   switch (tree_subkind(d)) {
+   case PORT_IN:      return FST_VD_INPUT;
+   case PORT_OUT:     return FST_VD_OUTPUT;
+   case PORT_INOUT:   return FST_VD_INOUT;
+   case PORT_BUFFER:  return FST_VD_BUFFER;
+   case PORT_LINKAGE: return FST_VD_LINKAGE;
+   default:           return FST_VD_IMPLICIT;
+   }
+}
+
 static fstHandle fst_create_handle(wave_dumper_t *wd, fst_data_t *data,
                                    const char *name, enum fstVarDir dir,
                                    type_t type, fstHandle alias)
@@ -660,15 +740,7 @@ static void fst_create_memory(wave_dumper_t *wd, fst_data_t *data, int *pos,
 static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
                                  type_t type, text_buf_t *tb)
 {
-   enum fstVarDir vd = FST_VD_IMPLICIT;
-   if (tree_kind(d) == T_PORT_DECL) {
-      switch (tree_subkind(d)) {
-      case PORT_IN:     vd = FST_VD_INPUT; break;
-      case PORT_OUT:    vd = FST_VD_OUTPUT; break;
-      case PORT_INOUT:  vd = FST_VD_INOUT; break;
-      case PORT_BUFFER: vd = FST_VD_BUFFER; break;
-      }
-   }
+   const enum fstVarDir vd = fst_get_dir(s->parent, d);
 
    int64_t left, right, length;
    range_kind_t dir;
@@ -789,16 +861,7 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    data->size   = ft->size;
    data->dumper = wd;
 
-   enum fstVarDir dir = FST_VD_IMPLICIT;
-
-   if (tree_kind(d) == T_PORT_DECL) {
-      switch (tree_subkind(d)) {
-      case PORT_IN:     dir = FST_VD_INPUT; break;
-      case PORT_OUT:    dir = FST_VD_OUTPUT; break;
-      case PORT_INOUT:  dir = FST_VD_INOUT; break;
-      case PORT_BUFFER: dir = FST_VD_BUFFER; break;
-      }
-   }
+   const enum fstVarDir dir = fst_get_dir(s->parent, d);
 
    tb_rewind(tb);
    tb_istr(tb, tree_ident(d));
@@ -964,7 +1027,8 @@ static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
    }
    tb_downcase(tb);
 
-   fst_create_handle(wd, data, tb_get(tb), FST_VD_INPUT, type, data->handle[0]);
+   fst_create_handle(wd, data, tb_get(tb), fst_get_dir(scope, d), type,
+                     data->handle[0]);
 
    gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
@@ -1035,6 +1099,39 @@ static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
    return NULL;
 }
 
+static void fst_create_verilog_words(wave_dumper_t *wd, fst_data_t *data,
+                                     int *pos, vlog_node_t v, int dim,
+                                     enum fstVarDir dir, const char *packed,
+                                     text_buf_t *tb)
+{
+   if (dim == vlog_ranges(v)) {
+      tb_cat(tb, packed);
+
+      data->handle[(*pos)++] = WV(wd, CreateVar2, data->type->vartype,
+         dir,
+         data->size,
+         tb_get(tb),
+         0,
+         NULL,
+         FST_SVT_NONE,
+         data->type->sdt);
+   }
+   else {
+      // Words are stored in index order starting from the left bound
+      vlog_node_t r = vlog_range(v, dim);
+      int64_t left, right;
+      vlog_bounds(r, &left, &right);
+
+      const size_t pfxlen = tb_len(tb);
+      const unsigned length = vlog_size(r);
+      for (unsigned i = 0; i < length; i++) {
+         tb_trim(tb, pfxlen);
+         tb_printf(tb, "[%"PRIi64"]", left < right ? left + i : left - i);
+         fst_create_verilog_words(wd, data, pos, v, dim + 1, dir, packed, tb);
+      }
+   }
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t wrap, vlog_node_t v, text_buf_t *tb)
 {
@@ -1083,23 +1180,37 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       break;
    }
 
+   // Memories have one variable per word named like m[3][7:0]
+   const int nunpacked = vlog_ranges(v);
+   const unsigned words = vlog_size(v);
+   if (nunpacked > 0 && !should_dump_array(wrap, words))
+      return;
 
-   fst_data_t *data = xcalloc(sizeof(fst_data_t) + sizeof(fstHandle));
+   char *packed LOCAL = xstrdup(tb_get(tb) + ident_len(vlog_ident(v)));
+   tb_trim(tb, ident_len(vlog_ident(v)));
+
+   fst_data_t *data = xcalloc_flex(sizeof(fst_data_t), words,
+                                   sizeof(fstHandle));
    data->type   = ft;
-   data->count  = 1;
+   data->count  = words;
    data->size   = ft->size * vlog_size(type);
    data->dumper = wd;
 
+   // Ports of a Verilog module are translated to VHDL port declarations
+   // with the same name as the net or variable
    enum fstVarDir dir = FST_VD_IMPLICIT;
+   const int nports = tree_ports(scope->where);
+   for (int i = 0; i < nports; i++) {
+      tree_t p = tree_port(scope->where, i);
+      if (tree_ident(p) == vlog_ident(v)) {
+         dir = fst_get_dir(scope, p);
+         break;
+      }
+   }
 
-   data->handle[0] = WV(wd, CreateVar2, data->type->vartype,
-      dir,
-      data->size,
-      tb_get(tb),
-      0,
-      NULL,
-      FST_SVT_NONE,
-      data->type->sdt);
+   int pos = 0;
+   fst_create_verilog_words(wd, data, &pos, v, 0, dir, packed, tb);
+   assert(pos == words);
 
    assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
 
@@ -1112,7 +1223,8 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    APUSH(wd->dumped, data);
 
-   gtkw_end_of_signal(wd->gtkw, tb_get(tb));
+   if (nunpacked == 0)
+      gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
 
 static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, rt_scope_t *scope,
@@ -1315,20 +1427,31 @@ void wave_dumper_start_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       model_set_phase_cb(m, END_OF_SIMULATION, live_flush, wd);
 }
 
+void wave_dumper_flush(wave_dumper_t *wd)
+{
+   if (wd->live == NULL || wd->model == NULL)
+      return;
+
+   // Every time step before the current one is complete: tell the reader
+   // that time has advanced to it and make all data so far visible.
+   // Values for the current time step can still follow this record.
+   const uint64_t now = model_stop_time(wd->model);
+   if (now != wd->last_time) {
+      lvw_EmitTimeChange(wd->live, now);
+      wd->last_time = now;
+   }
+   lvw_flush(wd->live);
+}
+
 void wave_dumper_finish(wave_dumper_t *wd)
 {
    if ((wd->fst_ctx != NULL || wd->live != NULL) && wd->model != NULL)
       fst_close(wd->model, wd);
 }
 
-wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
-                               tree_t top, wave_format_t format)
+static void wave_dumper_open(wave_dumper_t *wd, const char *file,
+                             wave_format_t format)
 {
-   wave_dumper_t *wd = xcalloc(sizeof(wave_dumper_t));
-   wd->top       = top;
-   wd->last_time = UINT64_MAX;
-   wd->typecache = hash_new(128);
-
    if (format == WAVE_FORMAT_LIVE) {
       wd->vcdfile = NULL;
       wd->tmpfst  = NULL;
@@ -1370,6 +1493,19 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
       fstWriterSetRepackOnClose(wd->fst_ctx, 1);
       fstWriterSetParallelMode(wd->fst_ctx, 0);
    }
+}
+
+wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
+                               tree_t top, wave_format_t format)
+{
+   wave_dumper_t *wd = xcalloc(sizeof(wave_dumper_t));
+   wd->top       = top;
+   wd->last_time = UINT64_MAX;
+   wd->typecache = hash_new(128);
+   wd->file      = xstrdup(file);
+   wd->format    = format;
+
+   wave_dumper_open(wd, file, format);
 
    if (gtkw_file != NULL) {
       wd->gtkw = xcalloc(sizeof(gtkw_writer_t));
@@ -1385,12 +1521,39 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
 
 void wave_dumper_free(wave_dumper_t *wd)
 {
-   for (int i = 0; i < wd->dumped.count; i++)
+   for (int i = 0; i < wd->dumped.count; i++) {
+      free(wd->dumped.items[i]->last);
       free(wd->dumped.items[i]);
+   }
    ACLEAR(wd->dumped);
 
    hash_free(wd->typecache);
+   free(wd->file);
    free(wd);
+}
+
+void wave_dumper_restart_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
+{
+   // The shell replaced the model with a new one at time zero: the old
+   // model is still valid here but freed afterwards
+   if (wd->live == NULL && wd->fst_ctx == NULL)
+      return;   // Already closed
+
+   for (int i = 0; i < wd->dumped.count; i++) {
+      free(wd->dumped.items[i]->last);
+      free(wd->dumped.items[i]);
+   }
+   ACLEAR(wd->dumped);
+
+   if (wd->live != NULL)
+      lvw_restart(wd->live);
+   else {
+      // An FST or VCD file cannot go back in time so a new one is written
+      fst_close(wd->model, wd);
+      wave_dumper_open(wd, wd->file, wd->format);
+   }
+
+   wave_dumper_start_shell(wd, m, jit);
 }
 
 void wave_include_glob(const char *glob)

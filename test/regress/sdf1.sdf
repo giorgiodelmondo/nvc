@@ -1,0 +1,22 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "sdf1_net")
+  (DIVIDER /)
+  (TIMESCALE 1 ns)
+  (CELL
+    (CELLTYPE "sdf1_net")
+    (INSTANCE)
+    (DELAY (ABSOLUTE (INTERCONNECT u1/y u2/a (0.25:0.5:0.75)))))
+  (CELL
+    (CELLTYPE "sdf1_inv")
+    (INSTANCE *)
+    (DELAY (ABSOLUTE (IOPATH a y (1:2:3) (2:3:4)))))
+  (CELL
+    (CELLTYPE "sdf1_dff")
+    (INSTANCE r1)
+    (DELAY (ABSOLUTE (IOPATH (posedge clk) q (0.5))))
+    (TIMINGCHECK
+      (SETUPHOLD d (posedge clk) (0.5:1.5:2.5) (0.1))
+      (WIDTH (posedge clk) (2.5))
+      (PERIOD (posedge clk) (12))))
+)

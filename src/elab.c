@@ -32,22 +32,46 @@
 #include "psl/psl-phase.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "sdf/sdf-util.h"
 #include "thread.h"
 #include "type.h"
 #include "vhdl/vhdl-phase.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <inttypes.h>
 
 #define MAX_DEPTH 127    // Limited by vcode type indexes
 
 typedef A(tree_t) tree_list_t;
+
+typedef struct {
+   vlog_node_t  body;
+   rt_scope_t  *scope;
+} elab_href_t;
+
+typedef A(elab_href_t) href_list_t;
+
+typedef struct {
+   vlog_node_t  node;
+   ident_t     *path;
+   unsigned     npath;
+   unsigned     uses;
+} elab_defparam_t;
+
+typedef struct {
+   elab_defparam_t *defparam;
+   unsigned         depth;
+} defparam_entry_t;
+
+typedef A(defparam_entry_t) defparam_list_t;
 
 typedef struct _elab_ctx elab_ctx_t;
 typedef struct _generic_list generic_list_t;
@@ -75,6 +99,9 @@ typedef struct _elab_ctx {
    cover_obj_t       cscope;
    unsigned          depth;
    unsigned          errors;
+   href_list_t      *hrefs;
+   const defparam_list_t *defparams;
+   hash_t           *sdfmap;
 } elab_ctx_t;
 
 typedef struct {
@@ -98,6 +125,9 @@ typedef struct _generic_list {
    generic_list_t *next;
    ident_t         name;
    char           *value;
+   bool            pattern;
+   bool            soft;
+   unsigned        uses;
 } generic_list_t;
 
 typedef struct {
@@ -1171,7 +1201,7 @@ static tree_t elab_parse_generic_string(tree_t generic, const char *str)
       tree_set_type(result, type);
       tree_set_ival(result, value.integer);
       tree_set_loc(result, tree_loc(generic));
-      tree_set_ident(result, tree_ident(type_unit(type, 0)));
+      tree_set_ident(result, tree_ident(type_unit(type_base_recur(type), 0)));
 
       return result;
    }
@@ -1198,6 +1228,48 @@ static tree_t elab_parse_generic_string(tree_t generic, const char *str)
             type);
 }
 
+static bool elab_override_matches(generic_list_t *it, ident_t path,
+                                  ident_t legacy)
+{
+   if (!it->pattern)
+      return ident_casecmp(it->name, path)
+         || (legacy != NULL && ident_casecmp(it->name, legacy));
+
+   LOCAL_TEXT_BUF glob = tb_new();
+   tb_istr(glob, it->name);
+   tb_upcase(glob);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, path);
+   tb_upcase(tb);
+
+   // A pattern starting with "*." also matches a top-level generic
+   ident_t upath = ident_new(tb_get(tb));
+   const char *str = tb_get(glob);
+   return ident_glob(upath, str, -1)
+      || (str[0] == '*' && str[1] == '.' && ident_glob(upath, str + 2, -1));
+}
+
+static generic_list_t *elab_find_override(ident_t path, ident_t legacy,
+                                          bool soft)
+{
+   // A full name is preferred to a pattern, otherwise the override given
+   // last on the command line wins
+   for (generic_list_t *it = generic_override; it; it = it->next) {
+      if (it->soft == soft && !it->pattern
+          && elab_override_matches(it, path, legacy))
+         return it;
+   }
+
+   for (generic_list_t *it = generic_override; it; it = it->next) {
+      if (it->soft == soft && it->pattern
+          && elab_override_matches(it, path, legacy))
+         return it;
+   }
+
+   return NULL;
+}
+
 static tree_t elab_find_generic_override(tree_t g, const elab_ctx_t *ctx)
 {
    if (generic_override == NULL)
@@ -1205,22 +1277,54 @@ static tree_t elab_find_generic_override(tree_t g, const elab_ctx_t *ctx)
 
    ident_t name = tree_ident(g);
 
-   generic_list_t **it, *tmp;
-   for (it = &generic_override;
-        *it && !ident_casecmp((*it)->name, name);
-        it = &((*it)->next))
-      ;
+   generic_list_t *it = elab_find_override(name, NULL, false);
+   if (it == NULL)
+      it = elab_find_override(name, NULL, true);
 
-   if (*it == NULL)
+   if (it == NULL)
       return NULL;
 
-   tree_t value = elab_parse_generic_string(g, (*it)->value);
+   it->uses++;
+   return elab_parse_generic_string(g, it->value);
+}
 
-   *it = (tmp = (*it))->next;
-   free(tmp->value);
-   free(tmp);
+static bool elab_is_component_scope(const elab_ctx_t *ctx)
+{
+   return ctx->inst != NULL && tree_kind(tree_ref(ctx->inst)) == T_COMPONENT;
+}
 
-   return value;
+static void elab_override_path(const elab_ctx_t *ctx, bool legacy,
+                               text_buf_t *tb)
+{
+   // Labels of the instances, blocks and generate statements between the
+   // top level and the context, or only the instance labels for the
+   // older form of name
+   const elab_ctx_t *parent = ctx->parent;
+   if (parent == NULL || parent->parent == NULL)
+      return;
+
+   elab_override_path(parent, legacy, tb);
+
+   const char *dotted = istr(ctx->dotted);
+   const size_t plen = ident_len(parent->dotted);
+
+   if (ctx->dotted == parent->dotted || dotted[plen] != '.')
+      return;
+   else if (elab_is_component_scope(parent))
+      return;   // Implicit block of a component instance
+   else if (legacy && ctx->inst == parent->inst)
+      return;   // Block or generate statement
+
+   tb_cat(tb, dotted + plen + 1);
+   tb_append(tb, '.');
+}
+
+static bool elab_generic_is_open(tree_t g, tree_t m)
+{
+   // True if the generic map has no actual for the generic
+   tree_t value = tree_value(m);
+   return tree_kind(value) == T_OPEN
+      || (tree_has_value(g) && value == tree_value(g));
 }
 
 static tree_t elab_override_instance_generics(tree_t t, const elab_ctx_t *ctx)
@@ -1228,9 +1332,18 @@ static tree_t elab_override_instance_generics(tree_t t, const elab_ctx_t *ctx)
    if (generic_override == NULL)
       return t;
 
-   ident_t prefix = tree_ident(t);
-   for (const elab_ctx_t *e = ctx; e->inst; e = e->parent)
-      prefix = ident_prefix(tree_ident(e->inst), prefix, '.');
+   LOCAL_TEXT_BUF tb = tb_new();
+   LOCAL_TEXT_BUF legacy = tb_new();
+   elab_override_path(ctx, false, tb);
+   elab_override_path(ctx, true, legacy);
+
+   // The instance inside a component instance has the same name
+   if (!elab_is_component_scope(ctx)) {
+      tb_printf(tb, "%s.", istr(tree_ident(t)));
+      tb_printf(legacy, "%s.", istr(tree_ident(t)));
+   }
+
+   const size_t tblen = tb_len(tb), legacylen = tb_len(legacy);
 
    tree_t unit = tree_ref(t), entity = primary_unit_of(unit);
 
@@ -1250,27 +1363,29 @@ static tree_t elab_override_instance_generics(tree_t t, const elab_ctx_t *ctx)
       assert(tree_subkind(m) == P_POS);
       assert(tree_pos(m) == i);
 
-      ident_t qual = ident_prefix(prefix, tree_ident(g), '.');
+      tb_trim(tb, tblen);
+      tb_istr(tb, tree_ident(g));
+      ident_t qual = ident_new(tb_get(tb));
 
-      generic_list_t **it, *tmp;
-      for (it = &generic_override;
-           *it && !ident_casecmp((*it)->name, qual);
-           it = &((*it)->next))
-         ;
+      tb_trim(legacy, legacylen);
+      tb_istr(legacy, tree_ident(g));
+      ident_t lqual = ident_new(tb_get(legacy));
 
-      if (*it == NULL)
+      generic_list_t *it = elab_find_override(qual, lqual, false);
+      if (it == NULL && elab_generic_is_open(g, m))
+         it = elab_find_override(qual, lqual, true);
+
+      if (it == NULL)
          tree_add_genmap(new, m);
       else {
          tree_t m2 = tree_new(T_PARAM);
          tree_set_subkind(m2, P_POS);
          tree_set_pos(m2, i);
-         tree_set_value(m2, elab_parse_generic_string(g, (*it)->value));
+         tree_set_value(m2, elab_parse_generic_string(g, it->value));
 
          tree_add_genmap(new, m2);
 
-         *it = (tmp = (*it))->next;
-         free(tmp->value);
-         free(tmp);
+         it->uses++;
       }
    }
 
@@ -1278,6 +1393,624 @@ static tree_t elab_override_instance_generics(tree_t t, const elab_ctx_t *ctx)
    for (int i = 0; i < nparams; i++)
       tree_add_param(new, tree_param(t, i));
 
+   return new;
+}
+
+typedef struct {
+   hash_t      *generics;
+   hash_t      *values;
+   ident_t      path;
+   const loc_t *loc;
+} sdf_annotate_t;
+
+static const char *elab_sdf_edge(sdf_edge_t edge)
+{
+   switch (edge) {
+   case S_EDGE_POSEDGE: return "POSEDGE";
+   case S_EDGE_NEGEDGE: return "NEGEDGE";
+   default:             return "NOEDGE";
+   }
+}
+
+static ident_t elab_sdf_port_name(const sdf_port_t *port)
+{
+   return sdf_normalise_path(istr(ident_rfrom(port->name, '.')));
+}
+
+static bool elab_sdf_expand(const sdf_entry_t *e, unsigned first,
+                            unsigned count, int64_t *out, unsigned nout)
+{
+   // Expands the values of an SDF delay to the transitions of a VITAL
+   // delay type, IEEE 1497 section 5.4.1 and IEEE 1076.4 section 9.3.2
+   int64_t v[SDF_MAX_VALUES];
+   for (unsigned i = 0; i < count; i++) {
+      if (!e->values[first + i].present)
+         return false;
+      v[i] = e->values[first + i].value;
+   }
+
+   int64_t t[12];
+   switch (count) {
+   case 1:
+      for (int i = 0; i < 6; i++)
+         t[i] = v[0];
+      break;
+   case 2:
+      t[0] = t[2] = t[3] = v[0];
+      t[1] = t[4] = t[5] = v[1];
+      break;
+   case 3:
+      t[0] = t[3] = v[0];
+      t[1] = t[5] = v[1];
+      t[2] = t[4] = v[2];
+      break;
+   case 6:
+   case 12:
+      for (unsigned i = 0; i < count; i++)
+         t[i] = v[i];
+      break;
+   default:
+      return false;
+   }
+
+   if (count != 12) {
+      t[6]  = MIN(t[0], t[2]);    // 0 -> X
+      t[7]  = MAX(t[0], t[3]);    // X -> 1
+      t[8]  = MIN(t[1], t[4]);    // 1 -> X
+      t[9]  = MAX(t[1], t[5]);    // X -> 0
+      t[10] = MAX(t[2], t[4]);    // X -> Z
+      t[11] = MIN(t[3], t[5]);    // Z -> X
+   }
+
+   for (unsigned i = 0; i < nout; i++)
+      out[i] = t[i];
+
+   return true;
+}
+
+static tree_t elab_sdf_time(type_t type, int64_t value, const loc_t *loc)
+{
+   tree_t lit = tree_new(T_LITERAL);
+   tree_set_subkind(lit, L_PHYSICAL);
+   tree_set_type(lit, type);
+   tree_set_ival(lit, value);
+   tree_set_loc(lit, loc);
+   tree_set_ident(lit, tree_ident(type_unit(type_base_recur(type), 0)));
+   return lit;
+}
+
+static bool elab_sdf_put(sdf_annotate_t *sa, const char *name,
+                         const sdf_entry_t *e, unsigned first, unsigned count)
+{
+   // Sets the value of the VITAL timing generic with this name, returns
+   // false if there is no such generic
+   tree_t g = hash_get(sa->generics, ident_new(name));
+   if (g == NULL)
+      return false;
+
+   if (e->increment) {
+      warnf("SDF: INCREMENT delays are not supported, ignored for generic "
+            "%s of %s", name, istr(sa->path));
+      return true;
+   }
+
+   type_t type = tree_type(g);
+   tree_t value = NULL;
+   if (type_is_physical(type)) {
+      int64_t t[12];
+      if (elab_sdf_expand(e, first, count, t, 1))
+         value = elab_sdf_time(type, t[0], sa->loc);
+   }
+   else if (type_is_array(type) && type_is_physical(type_elem(type))
+            && type_const_bounds(type)) {
+      int64_t length;
+      if (!folded_length(range_of(type, 0), &length))
+         length = 0;
+
+      int64_t t[12];
+      if ((length == 2 || length == 6 || length == 12)
+          && elab_sdf_expand(e, first, count, t, length)) {
+         value = tree_new(T_AGGREGATE);
+         tree_set_type(value, type);
+         tree_set_loc(value, sa->loc);
+
+         type_t elem = type_elem(type);
+         for (int i = 0; i < length; i++) {
+            tree_t a = tree_new(T_ASSOC);
+            tree_set_loc(a, sa->loc);
+            tree_set_subkind(a, A_POS);
+            tree_set_pos(a, i);
+            tree_set_value(a, elab_sdf_time(elem, t[i], sa->loc));
+
+            tree_add_assoc(value, a);
+         }
+      }
+   }
+
+   if (value == NULL)
+      warnf("SDF: cannot annotate generic %s of %s with type %s", name,
+            istr(sa->path), type_pp(type));
+   else
+      hash_put(sa->values, g, value);
+
+   return true;
+}
+
+static void elab_sdf_missing(sdf_annotate_t *sa, const char *what,
+                             const char *name)
+{
+   warnf("SDF: %s does not match a generic of %s (expected %s)", what,
+         istr(sa->path), name);
+}
+
+static void elab_sdf_tcheck(sdf_annotate_t *sa, const char *prefix,
+                            const sdf_entry_t *e, unsigned value)
+{
+   // Names such as tsetup_D_CLK_noedge_posedge or tsetup_D_CLK
+   ident_t test = elab_sdf_port_name(&(e->ports[0]));
+   ident_t ref = elab_sdf_port_name(&(e->ports[1]));
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s_%s_%s", prefix, istr(test), istr(ref));
+   const size_t base = tb_len(tb);
+   tb_printf(tb, "_%s_%s", elab_sdf_edge(e->ports[0].edge),
+             elab_sdf_edge(e->ports[1].edge));
+
+   if (elab_sdf_put(sa, tb_get(tb), e, value, 1))
+      return;
+
+   tb_trim(tb, base);
+   if (!elab_sdf_put(sa, tb_get(tb), e, value, 1))
+      elab_sdf_missing(sa, "timing check", tb_get(tb));
+}
+
+static void elab_sdf_pulse(sdf_annotate_t *sa, const char *prefix,
+                           const sdf_entry_t *e)
+{
+   // Names such as tpw_CLK_posedge or tperiod_CLK
+   ident_t port = elab_sdf_port_name(&(e->ports[0]));
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s_%s", prefix, istr(port));
+   const size_t base = tb_len(tb);
+
+   bool found = false;
+   if (e->ports[0].edge != S_EDGE_NONE) {
+      tb_printf(tb, "_%s", elab_sdf_edge(e->ports[0].edge));
+      found = elab_sdf_put(sa, tb_get(tb), e, 0, 1);
+   }
+   else {
+      tb_cat(tb, "_POSEDGE");
+      found = elab_sdf_put(sa, tb_get(tb), e, 0, 1);
+      tb_trim(tb, base);
+      tb_cat(tb, "_NEGEDGE");
+      found |= elab_sdf_put(sa, tb_get(tb), e, 0, 1);
+   }
+
+   tb_trim(tb, base);
+   if (!found && !elab_sdf_put(sa, tb_get(tb), e, 0, 1))
+      elab_sdf_missing(sa, "timing check", tb_get(tb));
+}
+
+static void elab_sdf_cell(sdf_annotate_t *sa, const sdf_cell_t *cell)
+{
+   for (int i = 0; i < cell->delays.count; i++) {
+      const sdf_entry_t *e = &(cell->delays.items[i]);
+      LOCAL_TEXT_BUF tb = tb_new();
+
+      switch (e->kind) {
+      case S_DELAY_IOPATH:
+         if (e->cond || e->ports[0].left != -1 || e->ports[1].left != -1)
+            warnf("SDF: conditional or bit-select IOPATH %s %s of %s is "
+                  "not supported", istr(e->ports[0].name),
+                  istr(e->ports[1].name), istr(sa->path));
+         else {
+            tb_printf(tb, "TPD_%s_%s",
+                      istr(elab_sdf_port_name(&(e->ports[0]))),
+                      istr(elab_sdf_port_name(&(e->ports[1]))));
+            if (!elab_sdf_put(sa, tb_get(tb), e, 0, e->nvalues))
+               elab_sdf_missing(sa, "IOPATH", tb_get(tb));
+         }
+         break;
+      case S_DELAY_PORT:
+         if (e->ports[0].left != -1)
+            warnf("SDF: bit-select PORT %s of %s is not supported",
+                  istr(e->ports[0].name), istr(sa->path));
+         else {
+            tb_printf(tb, "TIPD_%s",
+                      istr(elab_sdf_port_name(&(e->ports[0]))));
+            if (!elab_sdf_put(sa, tb_get(tb), e, 0, e->nvalues))
+               elab_sdf_missing(sa, "PORT or INTERCONNECT", tb_get(tb));
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   for (int i = 0; i < cell->tchecks.count; i++) {
+      const sdf_entry_t *e = &(cell->tchecks.items[i]);
+      switch (e->kind) {
+      case S_TCHECK_SETUP:
+         elab_sdf_tcheck(sa, "TSETUP", e, 0);
+         break;
+      case S_TCHECK_HOLD:
+         elab_sdf_tcheck(sa, "THOLD", e, 0);
+         break;
+      case S_TCHECK_SETUPHOLD:
+         elab_sdf_tcheck(sa, "TSETUP", e, 0);
+         elab_sdf_tcheck(sa, "THOLD", e, 1);
+         break;
+      case S_TCHECK_RECOVERY:
+         elab_sdf_tcheck(sa, "TRECOVERY", e, 0);
+         break;
+      case S_TCHECK_REMOVAL:
+         elab_sdf_tcheck(sa, "TREMOVAL", e, 0);
+         break;
+      case S_TCHECK_RECREM:
+         elab_sdf_tcheck(sa, "TRECOVERY", e, 0);
+         elab_sdf_tcheck(sa, "TREMOVAL", e, 1);
+         break;
+      case S_TCHECK_WIDTH:
+         elab_sdf_pulse(sa, "TPW", e);
+         break;
+      case S_TCHECK_PERIOD:
+         elab_sdf_pulse(sa, "TPERIOD", e);
+         break;
+      default:
+         warnf("SDF: timing check kind %d of %s is not supported", e->kind,
+               istr(sa->path));
+         break;
+      }
+   }
+}
+
+static bool elab_sdf_relative(const sdf_file_t *sdf, ident_t path,
+                              ident_t *rel)
+{
+   // Path of the instance relative to the region of the SDF file, NULL
+   // for the region itself, false if the instance is outside it
+   if (sdf->scope == NULL) {
+      *rel = path;
+      return true;
+   }
+
+   const char *str = path ? istr(path) : "";
+   for (const char *scope = istr(sdf->scope); scope; ) {
+      const size_t len = strlen(scope);
+      if (strncmp(str, scope, len) == 0) {
+         if (str[len] == '\0') {
+            *rel = NULL;
+            return true;
+         }
+         else if (str[len] == '.') {
+            *rel = ident_new(str + len + 1);
+            return true;
+         }
+      }
+
+      // The first name may be the top level
+      scope = strchr(scope, '.');
+      if (scope != NULL)
+         scope++;
+   }
+
+   return false;
+}
+
+static int elab_sdf_cells(const elab_ctx_t *ctx, ident_t path,
+                          ident_t celltype, sdf_cell_t **cells, int max)
+{
+   // Cells of the SDF files for an instance with this path and cell type
+   int ncells = 0;
+   for (const sdf_file_t *sdf = ctx->sdf; sdf; sdf = sdf->next) {
+      ident_t rel;
+      if (!elab_sdf_relative(sdf, path, &rel))
+         continue;
+
+      sdf_cell_t *c1 = sdf_find_celltype((sdf_file_t *)sdf, celltype);
+      sdf_cell_t *c2 = sdf_find_cell((sdf_file_t *)sdf, rel);
+
+      if (c1 != NULL && ncells < max) {
+         cells[ncells++] = c1;
+         c1->uses++;
+      }
+      if (c2 != NULL && ncells < max) {
+         cells[ncells++] = c2;
+         c2->uses++;
+      }
+   }
+
+   return ncells;
+}
+
+static ident_t elab_sdf_instance_path(const elab_ctx_t *ctx)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   elab_override_path(ctx, false, tb);
+   if (tb_len(tb) == 0)
+      return NULL;
+
+   tb_trim(tb, tb_len(tb) - 1);
+   return sdf_normalise_path(tb_get(tb));
+}
+
+static ident_t elab_sdf_event_name(vlog_node_t v)
+{
+   assert(vlog_kind(v) == V_TCHECK_EVENT);
+
+   vlog_node_t sig = vlog_param(v, 0);
+   if (vlog_kind(sig) == V_EVENT)
+      sig = vlog_value(sig);
+
+   while (vlog_kind(sig) == V_BIT_SELECT || vlog_kind(sig) == V_PART_SELECT)
+      sig = vlog_value(sig);
+
+   if (vlog_kind(sig) != V_REF)
+      return NULL;
+
+   return sdf_normalise_path(istr(vlog_ident(sig)));
+}
+
+static bool elab_sdf_event_matches(vlog_node_t v, const sdf_port_t *port)
+{
+   ident_t name = elab_sdf_event_name(v);
+   if (name == NULL || name != sdf_normalise_path(istr(port->name)))
+      return false;
+   else if (port->edge == S_EDGE_NONE)
+      return true;
+
+   vlog_node_t sig = vlog_param(v, 0);
+   if (vlog_kind(sig) != V_EVENT)
+      return true;
+
+   switch (vlog_subkind(sig)) {
+   case V_EVENT_POSEDGE: return port->edge == S_EDGE_POSEDGE;
+   case V_EVENT_NEGEDGE: return port->edge == S_EDGE_NEGEDGE;
+   default: return true;
+   }
+}
+
+static bool elab_sdf_tcheck_matches(vlog_node_t t, const sdf_entry_t *e)
+{
+   // The two events of the timing check are the two ports in any order
+   vlog_node_t a = vlog_param(t, 0), b = vlog_param(t, 1);
+   return (elab_sdf_event_matches(a, &(e->ports[0]))
+           && elab_sdf_event_matches(b, &(e->ports[1])))
+      || (elab_sdf_event_matches(a, &(e->ports[1]))
+          && elab_sdf_event_matches(b, &(e->ports[0])));
+}
+
+static vlog_node_t elab_sdf_new_limit(vlog_node_t t, int64_t value)
+{
+   vlog_node_t n = vlog_new(V_NUMBER);
+   vlog_set_number(n, number_from_int(value));
+   vlog_set_loc(n, vlog_loc(t));
+
+   vlog_node_t new = vlog_new(V_TCHECK);
+   vlog_set_subkind(new, vlog_subkind(t));
+   vlog_set_loc(new, vlog_loc(t));
+   vlog_add_param(new, vlog_param(t, 0));
+   vlog_add_param(new, vlog_param(t, 1));
+   vlog_add_param(new, n);
+
+   const int nparams = vlog_params(t);
+   for (int i = 3; i < nparams; i++)
+      vlog_add_param(new, vlog_param(t, i));
+
+   return new;
+}
+
+static hash_t *elab_sdf_verilog(vlog_node_t body, ident_t path,
+                                sdf_cell_t **cells, int ncells)
+{
+   // Replacements with the limits from the SDF files for the timing
+   // checks of a Verilog instance
+   hash_t *map = hash_new(16);
+   const char *where = path ? istr(path) : "the top level";
+
+   for (int i = 0; i < ncells; i++) {
+      const sdf_cell_t *cell = cells[i];
+
+      int niopath = 0;
+      for (int j = 0; j < cell->delays.count; j++) {
+         if (cell->delays.items[j].kind == S_DELAY_IOPATH)
+            niopath++;
+      }
+
+      if (niopath > 0 || cell->delays.count > 0)
+         warnf("SDF: %d delay%s of Verilog instance %s not annotated: module "
+               "path and port delays are not supported", cell->delays.count,
+               cell->delays.count == 1 ? "" : "s", where);
+
+      for (int j = 0; j < cell->tchecks.count; j++) {
+         const sdf_entry_t *e = &(cell->tchecks.items[j]);
+
+         // Kind of Verilog check for each value of the SDF check
+         vlog_tcheck_kind_t kinds[2];
+         int nkinds = 0;
+         switch (e->kind) {
+         case S_TCHECK_SETUP:
+            kinds[nkinds++] = V_TCHECK_SETUP;
+            break;
+         case S_TCHECK_HOLD:
+            kinds[nkinds++] = V_TCHECK_HOLD;
+            break;
+         case S_TCHECK_SETUPHOLD:
+            kinds[nkinds++] = V_TCHECK_SETUP;
+            kinds[nkinds++] = V_TCHECK_HOLD;
+            break;
+         case S_TCHECK_RECOVERY:
+            kinds[nkinds++] = V_TCHECK_RECOVERY;
+            break;
+         case S_TCHECK_REMOVAL:
+            kinds[nkinds++] = V_TCHECK_REMOVAL;
+            break;
+         case S_TCHECK_RECREM:
+            kinds[nkinds++] = V_TCHECK_RECOVERY;
+            kinds[nkinds++] = V_TCHECK_REMOVAL;
+            break;
+         default:
+            warnf("SDF: timing check kind %d of Verilog instance %s is not "
+                  "supported", e->kind, where);
+            continue;
+         }
+
+         if (e->ports[0].cond || e->ports[1].cond) {
+            warnf("SDF: conditional timing check of Verilog instance %s is "
+                  "not supported", where);
+            continue;
+         }
+
+         bool found = false;
+         const int nstmts = vlog_stmts(body);
+         for (int k = 0; k < nstmts; k++) {
+            vlog_node_t s = vlog_stmt(body, k);
+            if (vlog_kind(s) != V_SPECIFY)
+               continue;
+
+            const int nchecks = vlog_stmts(s);
+            for (int m = 0; m < nchecks; m++) {
+               vlog_node_t t = vlog_stmt(s, m);
+               if (vlog_kind(t) != V_TCHECK)
+                  continue;
+
+               for (int n = 0; n < nkinds; n++) {
+                  if (vlog_subkind(t) != kinds[n]
+                      || !elab_sdf_tcheck_matches(t, e))
+                     continue;
+
+                  found = true;
+
+                  if (e->increment)
+                     warnf("SDF: INCREMENT timing checks are not supported, "
+                           "ignored for Verilog instance %s", where);
+                  else if (e->values[n].present) {
+                     const int64_t value = e->values[n].value;
+                     hash_put(map, t, elab_sdf_new_limit(t, value));
+                  }
+               }
+            }
+         }
+
+         if (!found)
+            warnf("SDF: timing check %s %s does not match a timing check of "
+                  "Verilog instance %s", istr(e->ports[0].name),
+                  istr(e->ports[1].name), where);
+      }
+   }
+
+   return map;
+}
+
+static void elab_sdf_replace_tchecks(tree_t b, hash_t *map)
+{
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t w = tree_stmt(b, i);
+      if (tree_kind(w) != T_VERILOG)
+         continue;
+
+      vlog_node_t new = hash_get(map, tree_vlog(w));
+      if (new != NULL)
+         tree_set_vlog(w, new);
+   }
+}
+
+static hash_t *elab_sdf_annotations(tree_t entity, ident_t path,
+                                    const elab_ctx_t *ctx)
+{
+   // Values of VITAL timing generics from the SDF files for an instance
+   const int ngenerics = tree_generics(entity);
+
+   sdf_annotate_t sa = {
+      .path   = path ?: ident_new("the top level"),
+      .loc    = tree_loc(entity),
+   };
+
+   sdf_cell_t *cells[16];
+   const int ncells = elab_sdf_cells(ctx, path,
+                                     ident_rfrom(tree_ident(entity), '.'),
+                                     cells, ARRAY_LEN(cells));
+
+   for (int i = 0; i < ncells; i++) {
+      if (sa.generics == NULL) {
+         sa.generics = hash_new(ngenerics * 2);
+         sa.values = hash_new(16);
+         for (int j = 0; j < ngenerics; j++) {
+            tree_t g = tree_generic(entity, j);
+            hash_put(sa.generics, tree_ident(g), g);
+         }
+      }
+
+      elab_sdf_cell(&sa, cells[i]);
+   }
+
+   if (sa.generics != NULL)
+      hash_free(sa.generics);
+
+   return sa.values;
+}
+
+static tree_t elab_sdf_instance_generics(tree_t t, const elab_ctx_t *ctx)
+{
+   // Like a generic override, the instance is replaced by one with the
+   // values from the SDF files as actuals of the timing generics
+   if (ctx->sdf == NULL)
+      return t;
+
+   tree_t unit = tree_ref(t), entity = primary_unit_of(unit);
+
+   const int ngenerics = tree_generics(entity);
+   if (ngenerics == 0)
+      return t;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   elab_override_path(ctx, false, tb);
+
+   // The instance inside a component instance has the same name
+   if (!elab_is_component_scope(ctx))
+      tb_istr(tb, tree_ident(t));
+   else if (tb_len(tb) > 0)
+      tb_trim(tb, tb_len(tb) - 1);
+
+   ident_t path = tb_len(tb) > 0 ? sdf_normalise_path(tb_get(tb)) : NULL;
+
+   hash_t *values = elab_sdf_annotations(entity, path, ctx);
+   if (values == NULL)
+      return t;
+
+   assert(tree_genmaps(t) == ngenerics);
+
+   tree_t new = tree_new(T_INSTANCE);
+   tree_set_loc(new, tree_loc(t));
+   tree_set_ref(new, unit);
+   tree_set_class(new, tree_class(t));
+   tree_set_ident(new, tree_ident(t));
+   tree_set_ident2(new, tree_ident2(t));
+
+   for (int i = 0; i < ngenerics; i++) {
+      tree_t g = tree_generic(entity, i);
+      tree_t m = tree_genmap(t, i), value = hash_get(values, g);
+
+      if (value == NULL)
+         tree_add_genmap(new, m);
+      else {
+         tree_t m2 = tree_new(T_PARAM);
+         tree_set_loc(m2, tree_loc(m));
+         tree_set_subkind(m2, P_POS);
+         tree_set_pos(m2, i);
+         tree_set_value(m2, value);
+
+         tree_add_genmap(new, m2);
+      }
+   }
+
+   const int nparams = tree_params(t);
+   for (int i = 0; i < nparams; i++)
+      tree_add_param(new, tree_param(t, i));
+
+   hash_free(values);
    return new;
 }
 
@@ -1492,6 +2225,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->errors   = error_count();
    ctx->pool     = parent->pool;
    ctx->cscope   = parent->cscope;
+   ctx->hrefs    = parent->hrefs;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -1635,6 +2369,65 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
    }
 }
 
+static void elab_match_defparams(ident_t name, const elab_ctx_t *ctx,
+                                 defparam_list_t *out)
+{
+   // Parameter overrides from enclosing scopes that refer to the
+   // instance or generate block NAME or something inside it
+   if (ctx->defparams == NULL)
+      return;
+
+   for (int i = 0; i < ctx->defparams->count; i++) {
+      defparam_entry_t e = ctx->defparams->items[i];
+      if (e.defparam->path[e.depth] == name) {
+         e.depth++;
+         APUSH(*out, e);
+      }
+   }
+}
+
+static void elab_apply_defparams(vlog_node_t mod, vlog_node_t body,
+                                 const defparam_list_t *list)
+{
+   for (int i = 0; i < list->count; i++) {
+      defparam_entry_t e = list->items[i];
+      if (e.depth != e.defparam->npath)
+         continue;
+
+      vlog_node_t target = vlog_target(e.defparam->node);
+      ident_t name = vlog_ident(target);
+
+      vlog_node_t decl = NULL;
+      const int ndecls = vlog_decls(mod);
+      for (int j = 0; j < ndecls && decl == NULL; j++) {
+         vlog_node_t d = vlog_decl(mod, j);
+         if (vlog_kind(d) == V_PARAM_DECL && vlog_ident(d) == name)
+            decl = d;
+      }
+
+      e.defparam->uses++;
+
+      if (decl == NULL) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(target));
+         diag_printf(d, "module %pQ has no parameter %pQ",
+                     vlog_ident2(mod), name);
+         diag_hint(d, vlog_loc(mod), "module %pQ declared here",
+                   vlog_ident2(mod));
+         diag_emit(d);
+         continue;
+      }
+
+      const int nbody = vlog_decls(body);
+      for (int j = 0; j < nbody; j++) {
+         vlog_node_t d = vlog_decl(body, j);
+         if (vlog_kind(d) == V_LOCALPARAM && vlog_ident(d) == name) {
+            vlog_set_value(d, vlog_value(e.defparam->node));
+            break;
+         }
+      }
+   }
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 const elab_ctx_t *ctx)
@@ -1647,9 +2440,14 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    };
    elab_inherit_context(&new_ctx, ctx);
 
+   // The block has the location of the instance as for VHDL
+   const loc_t *loc = inst != NULL ? vlog_loc(inst) : NULL;
+   if (loc == NULL || loc_invalid_p(loc))
+      loc = tree_loc(ctx->out);
+
    tree_t b = tree_new(T_BLOCK);
    tree_set_ident(b, label);
-   tree_set_loc(b, tree_loc(ctx->out));
+   tree_set_loc(b, loc);
 
    tree_add_stmt(ctx->out, b);
    new_ctx.out = b;
@@ -1657,13 +2455,36 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    mod_cache_t *mc = elab_cached_module(vlog_to_object(mod), &new_ctx);
    mc->count++;
 
-   elab_instance_t *ei = ghash_get(mc->instances, list);
+   defparam_list_t defparams = AINIT;
+   elab_match_defparams(label, ctx, &defparams);
+
+   if (defparams.count > 0)
+      new_ctx.defparams = &defparams;
+
+   // An instance annotated by an SDF file has its own timing checks
+   sdf_cell_t *cells[16];
+   int ncells = 0;
+   if (ctx->sdf != NULL)
+      ncells = elab_sdf_cells(ctx, elab_sdf_instance_path(&new_ctx),
+                              ident_rfrom(vlog_ident(mod), '.'), cells,
+                              ARRAY_LEN(cells));
+
+   bool fresh = false;
+   elab_instance_t *ei = NULL;
+   if (defparams.count == 0 && ncells == 0)
+      ei = ghash_get(mc->instances, list);
+
    if (!elab_can_clone_instance(ei, &new_ctx)) {
+      fresh = true;
+
       ident_t id = ident_sprintf("%s#%d", istr(vlog_ident(mod)), mc->unique);
 
       ei = pool_calloc(ctx->pool, sizeof(elab_instance_t));
       ei->body = vlog_new_instance(mod, list, id);
       ei->first = b;
+
+      if (defparams.count > 0)
+         elab_apply_defparams(mod, ei->body, &defparams);
 
       vlog_fold(ei->body, ctx->mir, ctx->jit);
 
@@ -1677,9 +2498,19 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       tree_set_ident(ei->block, ndotted);
 
       vlog_trans(ei->body, ei->block);
+
+      if (ncells > 0) {
+         new_ctx.sdfmap = elab_sdf_verilog(ei->body,
+                                           elab_sdf_instance_path(&new_ctx),
+                                           cells, ncells);
+         elab_sdf_replace_tchecks(ei->block, new_ctx.sdfmap);
+      }
+
       vlog_lower_instance(ctx->mir, ei->body, NULL, ei->block);
 
-      ghash_put(mc->instances, list, ei);
+      if (defparams.count == 0 && ncells == 0)
+         ghash_put(mc->instances, list, ei);   // Shared with other instances
+
       mc->unique++;
    }
 
@@ -1703,10 +2534,21 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    if (elab_new_errors(&new_ctx) == 0)
       elab_lower(b, &new_ctx);
 
+   if (fresh && new_ctx.scope != NULL
+       && (vlog_global_flags(mod) & VLOG_GF_HIER_REF)) {
+      const elab_href_t href = { ei->body, new_ctx.scope };
+      APUSH(*ctx->hrefs, href);
+   }
+
    if (elab_new_errors(&new_ctx) == 0)
       elab_verilog_sub_blocks(ei->body, &new_ctx);
 
    elab_pop_scope(&new_ctx);
+
+   if (new_ctx.sdfmap != NULL)
+      hash_free(new_ctx.sdfmap);
+
+   ACLEAR(defparams);
 }
 
 static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
@@ -1782,6 +2624,12 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    };
    elab_inherit_context(&new_ctx, ctx);
 
+   defparam_list_t defparams = AINIT;
+   elab_match_defparams(id, ctx, &defparams);
+
+   if (defparams.count > 0)
+      new_ctx.defparams = &defparams;
+
    // TODO: use elab_instance_t to cache this
 
    ident_t id2 = ident_prefix(ctx->dotted, vlog_ident(v), '%');
@@ -1809,10 +2657,15 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
 
    elab_lower(b, &new_ctx);
 
+   const elab_href_t href = { body, new_ctx.scope };
+   APUSH(*ctx->hrefs, href);
+
    if (elab_new_errors(&new_ctx) == 0)
       elab_verilog_sub_blocks(v, &new_ctx);
 
    elab_pop_scope(&new_ctx);
+
+   ACLEAR(defparams);
 }
 
 static void *elab_verilog_for_generate_test_cb(jit_scalar_t *args, void *ctx)
@@ -1937,6 +2790,10 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
                   tree_set_loc(wrap, vlog_loc(stmt));
                   tree_set_vlog(wrap, stmt);
                   tree_add_stmt(ctx->out, wrap);
+
+                  vlog_node_t new;
+                  if (ctx->sdfmap && (new = hash_get(ctx->sdfmap, stmt)))
+                     tree_set_vlog(wrap, new);
                }
             }
          }
@@ -1945,6 +2802,7 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_GEN_BLOCK:
       case V_IF_GENERATE:
       case V_FOR_GENERATE:
+      case V_DEFPARAM:
          break;
       default:
          fatal_at(vlog_loc(s), "sorry, this Verilog statement is not "
@@ -1953,9 +2811,70 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
    }
 }
 
+static elab_defparam_t *elab_new_defparam(vlog_node_t v,
+                                          const elab_ctx_t *ctx)
+{
+   vlog_node_t target = vlog_target(v);
+   assert(vlog_kind(target) == V_HIER_REF);
+
+   unsigned npath = 1;
+   for (vlog_node_t mr = vlog_value(target); vlog_has_value(mr);
+        mr = vlog_value(mr))
+      npath++;
+
+   ident_t *path = pool_calloc(ctx->pool, npath * sizeof(ident_t));
+
+   vlog_node_t mr = vlog_value(target);
+   for (int pos = npath - 1; pos >= 0; pos--) {
+      if ((path[pos] = vlog_mod_ref_name(mr)) == NULL)
+         return NULL;
+      else if (pos > 0)
+         mr = vlog_value(mr);
+   }
+
+   elab_defparam_t *dp = pool_calloc(ctx->pool, sizeof(elab_defparam_t));
+   dp->node  = v;
+   dp->path  = path;
+   dp->npath = npath;
+
+   // A name starting with the enclosing scope refers to the same place
+   if (npath > 1 && path[0] == tree_ident(ctx->out)) {
+      dp->path++;
+      dp->npath--;
+   }
+
+   return dp;
+}
+
 static void elab_verilog_sub_blocks(vlog_node_t v, const elab_ctx_t *ctx)
 {
+   defparam_list_t defparams = AINIT;
+   elab_ctx_t sub_ctx;
+
    const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      if (vlog_kind(s) != V_DEFPARAM)
+         continue;
+      else if (defparams.count == 0 && ctx->defparams != NULL) {
+         for (int j = 0; j < ctx->defparams->count; j++)
+            APUSH(defparams, ctx->defparams->items[j]);
+      }
+
+      elab_defparam_t *dp = elab_new_defparam(s, ctx);
+      if (dp != NULL) {
+         const defparam_entry_t e = { dp, 0 };
+         APUSH(defparams, e);
+      }
+   }
+
+   if (defparams.count > 0) {
+      // Parameter overrides declared in this scope
+      sub_ctx = *ctx;
+      sub_ctx.defparams = &defparams;
+      ctx = &sub_ctx;
+   }
+
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(v, i);
 
@@ -1977,6 +2896,17 @@ static void elab_verilog_sub_blocks(vlog_node_t v, const elab_ctx_t *ctx)
          break;
       }
    }
+
+   for (int i = 0; i < defparams.count; i++) {
+      const defparam_entry_t e = defparams.items[i];
+      if (e.depth == 0 && e.defparam->uses == 0) {
+         vlog_node_t target = vlog_target(e.defparam->node);
+         error_at(vlog_loc(target), "cannot find instance for parameter "
+                  "override of %pQ", vlog_ident(target));
+      }
+   }
+
+   ACLEAR(defparams);
 }
 
 static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
@@ -2419,6 +3349,7 @@ static void elab_instance(tree_t t, const elab_ctx_t *ctx)
    }
 
    tree_t new = elab_override_instance_generics(t, ctx);
+   new = elab_sdf_instance_generics(new, ctx);
 
    tree_t ref = tree_ref(t);
    switch (tree_kind(ref)) {
@@ -2857,21 +3788,33 @@ static tree_t elab_top_level_binding(tree_t arch, const elab_ctx_t *ctx)
    return inst;
 }
 
-void elab_set_generic(const char *name, const char *value)
+static void elab_add_generic(const char *name, const char *value, bool soft)
 {
    ident_t id = ident_new(name);
 
    for (generic_list_t *it = generic_override; it != NULL; it = it->next) {
-      if (it->name == id)
+      if (it->name == id && it->soft == soft)
          fatal("generic %s already has value '%s'", name, it->value);
    }
 
-   generic_list_t *new = xmalloc(sizeof(generic_list_t));
-   new->name  = id;
-   new->value = xstrdup(value);
-   new->next  = generic_override;
+   generic_list_t *new = xcalloc(sizeof(generic_list_t));
+   new->name    = id;
+   new->value   = xstrdup(value);
+   new->pattern = (strchr(name, '*') != NULL);
+   new->soft    = soft;
+   new->next    = generic_override;
 
    generic_override = new;
+}
+
+void elab_set_generic(const char *name, const char *value)
+{
+   elab_add_generic(name, value, false);
+}
+
+void elab_set_generic_default(const char *name, const char *value)
+{
+   elab_add_generic(name, value, true);
 }
 
 static void elab_vhdl_root(tree_t t, const elab_ctx_t *ctx)
@@ -2920,13 +3863,89 @@ static void elab_verilog_root(vlog_node_t v, const elab_ctx_t *ctx)
    elab_verilog_module(NULL, label, v, list, stmt, ctx);
 }
 
+static void elab_bind_hier_call(vlog_node_t v)
+{
+   // The hierarchical name of the task or function was resolved by
+   // elab_rewrite_hier_ref_cb: check the arguments and fill in default
+   // values
+   vlog_node_t href = vlog_value(v);
+   if (!vlog_has_ref(href))
+      return;   // Error reported earlier
+
+   vlog_node_t decl = vlog_ref(href);
+
+   const bool is_func = vlog_kind(v) == V_USER_FCALL;
+   if (vlog_kind(decl) != (is_func ? V_FUNC_DECL : V_TASK_DECL)) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "%pQ is not a %s", vlog_ident(decl),
+                  is_func ? "function" : "task");
+      diag_hint(d, vlog_loc(decl), "%pQ declared here", vlog_ident(decl));
+      diag_emit(d);
+      return;
+   }
+
+   const int nparams = vlog_params(v);
+   const int nports = vlog_ports(decl);
+
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_port(decl, i);
+      if (i < nparams && vlog_kind(vlog_param(v, i)) != V_EMPTY)
+         continue;
+      else if (!vlog_has_value(port)) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(d, "missing %pQ argument %pQ without a default value",
+                     vlog_ident(decl), vlog_ident(port));
+         diag_hint(d, vlog_loc(port), "%pQ declared here", vlog_ident(port));
+         diag_emit(d);
+         return;
+      }
+      else if (i < nparams)
+         vlog_set_param(v, i, vlog_value(port));
+      else
+         vlog_add_param(v, vlog_value(port));
+   }
+
+   if (nparams > nports) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "expected at most %d argument%s for %pQ but have %d",
+                  nports, nports != 1 ? "s" : "", vlog_ident(decl), nparams);
+      diag_hint(d, vlog_loc(decl), "%pQ declared here", vlog_ident(decl));
+      diag_emit(d);
+      return;
+   }
+
+   vlog_set_ref(v, decl);
+}
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 {
+   switch (vlog_kind(v)) {
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      if (vlog_has_value(v) && !vlog_has_ref(v))
+         elab_bind_hier_call(v);
+      return v;
+   default:
+      break;
+   }
+
    if (vlog_kind(v) != V_HIER_REF)
       return v;
 
+   // Search upwards from the scope containing the reference for the
+   // first component of the name
+   rt_scope_t *scope = arg;
    vlog_node_t prefix = vlog_value(v);
-   tree_t b = vlog_walk_mod_refs(prefix, arg);
+   tree_t where = scope->where;
+   for (rt_scope_t *s = scope; s != NULL; s = s->parent) {
+      if (s->where != NULL && tree_kind(s->where) == T_BLOCK
+          && vlog_scope_has_mod_ref(prefix, s->where)) {
+         where = s->where;
+         break;
+      }
+   }
+
+   tree_t b = vlog_walk_mod_refs(prefix, where);
    if (b == NULL)
       return v;
 
@@ -2943,10 +3962,16 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          continue;
 
       switch (vlog_kind(vd)) {
+      case V_FUNC_DECL:   // Name of hierarchical task or function call
+      case V_TASK_DECL:
+         vlog_set_ref(v, vd);
+         return v;
       case V_NET_DECL:
       case V_VAR_DECL:
          vlog_set_ref(v, vd);
          return v;
+      case V_LOCALPARAM:
+         return vlog_value(vd);   // Parameter value of that instance
       case V_PORT_MAP:
          continue;
       default:
@@ -2972,22 +3997,31 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    return v;
 }
 
-static void elab_fold_hrefs(mod_cache_t *mc, const elab_ctx_t *ctx)
+static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
 {
-   vlog_node_t v = vlog_from_object(mc->object);
-   if (v == NULL)
-      return;
-   else if (!(vlog_global_flags(v) & VLOG_GF_HIER_REF))
-      return;
-
-   const void *key;
-   void *value;
-   for (hash_iter_t it = HASH_BEGIN;
-        ghash_iter(mc->instances, &it, &key, &value); ) {
-      elab_instance_t *ei = value;
-      vlog_rewrite(ei->body, NULL, elab_rewrite_hier_ref_cb, ei->first);
-      vlog_fold(ei->body, ctx->mir, ctx->jit);
+   // Generate blocks were copied for elaboration and are resolved
+   // separately
+   const int nstmts = vlog_stmts(href->body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(href->body, i);
+      switch (vlog_kind(s)) {
+      case V_GEN_BLOCK:
+      case V_IF_GENERATE:
+      case V_FOR_GENERATE:
+      case V_DEFPARAM:
+         break;
+      default:
+         vlog_rewrite(s, NULL, elab_rewrite_hier_ref_cb, href->scope);
+         break;
+      }
    }
+
+   const int ndecls = vlog_decls(href->body);
+   for (int i = 0; i < ndecls; i++)
+      vlog_rewrite(vlog_decl(href->body, i), NULL, elab_rewrite_hier_ref_cb,
+                   href->scope);
+
+   vlog_fold(href->body, ctx->mir, ctx->jit);
 }
 
 static void elab_root_cb(void *arg)
@@ -3004,11 +4038,10 @@ static void elab_root_cb(void *arg)
          elab_verilog_root(vlog, ctx);
    }
 
-   const void *key;
-   void *value;
-   for (hash_iter_t it = HASH_BEGIN;
-        hash_iter(ctx->modcache, &it, &key, &value); )
-      elab_fold_hrefs(value, ctx);
+   for (int i = 0; i < ctx->hrefs->count; i++)
+      elab_fold_hrefs(&(ctx->hrefs->items[i]), ctx);
+
+   ACLEAR(*ctx->hrefs);
 }
 
 static int elab_compar_modcache(const void *a, const void *b)
@@ -3086,6 +4119,8 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    lib_t work = lib_work();
 
+   href_list_t hrefs = AINIT;
+
    elab_ctx_t ctx = {
       .out       = e,
       .roots     = top,
@@ -3098,6 +4133,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .mir       = mc,
       .modcache  = hash_new(16),
       .mracache  = hash_new(16),
+      .hrefs     = &hrefs,
       .dotted    = lib_name(work),
       .model     = m,
       .scope     = create_scope(m, e, NULL),
@@ -3105,6 +4141,18 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    };
 
    call_with_model(m, elab_root_cb, &ctx);
+
+   for (const sdf_file_t *s = sdf; s != NULL; s = s->next) {
+      for (int i = 0; i < s->cells.count; i++) {
+         const sdf_cell_t *cell = s->cells.items[i];
+         if (cell->uses == 0 && cell->delays.count + cell->tchecks.count > 0
+             && !icmp(cell->instance, "*"))
+            warnf("SDF: instance %s%s%s was not found in the design",
+                  s->scope ? istr(s->scope) : "",
+                  s->scope && cell->instance ? "." : "",
+                  cell->instance ? istr(cell->instance) : "");
+      }
+   }
 
    if (opt_get_int(OPT_ELAB_STATS))
       elab_print_stats(&ctx);
@@ -3125,8 +4173,16 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (opt_get_verbose(OPT_ELAB_VERBOSE, NULL))
       dump(e);
 
-   for (generic_list_t *it = generic_override; it != NULL; it = it->next)
-      warnf("generic value for %pI not used", it->name);
+   for (generic_list_t *it = generic_override, *tmp; it != NULL; it = tmp) {
+      if (it->uses == 0)
+         warnf("generic value for %pI not used", it->name);
+
+      tmp = it->next;
+      free(it->value);
+      free(it);
+   }
+
+   generic_override = NULL;
 
    ident_t b0_name = tree_ident(tree_stmt(e, 0));
    ident_t vu_name = ident_prefix(lib_name(ctx.library), b0_name, '.');

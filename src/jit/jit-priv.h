@@ -331,6 +331,11 @@ typedef struct {
    ptrdiff_t offset;
 } link_tab_t;
 
+typedef struct {
+   unsigned  irpos;
+   loc_t     loc;
+} jit_line_t;
+
 typedef struct _jit_func {
    jit_entry_fn_t  entry;    // Must be first
    func_state_t    state;
@@ -350,6 +355,12 @@ typedef struct _jit_func {
    jit_tier_t     *next_tier;
    ffi_spec_t      spec;
    object_t       *object;
+   jit_reg_t       statereg;      // Holds the context pointer or invalid
+   jit_entry_fn_t  saved_entry;   // Compiled code while debugging
+   jit_line_t     *lines;         // First instruction of each source line
+   unsigned        nlines;
+   jit_ir_t       *saved_irbuf;   // Code without line markers
+   unsigned        saved_nirs;
 } jit_func_t;
 
 // The code generator knows the layout of this struct
@@ -413,6 +424,10 @@ jit_thread_local_t *jit_attach_thread(jit_anchor_t *anchor);
 
 bool jit_trampoline(jit_thread_local_t *thread, jit_func_t *f,
                     jit_scalar_t *args, tlab_t *tlab);
+
+extern int jit_debug_hooks;
+void jit_debug_line(jit_t *j, jit_anchor_t *anchor, const loc_t *loc);
+void *jit_interp_frame_context(jit_anchor_t *anchor);
 
 __attribute__((noreturn))
 void jit_unwind(jit_thread_local_t *thread);

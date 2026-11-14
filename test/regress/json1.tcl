@@ -25,7 +25,7 @@ expect {find regions -json -r /*} {{"v":1,"kind":"regions","names":["/uut/"]}}
 expect {find signals -json /nothing*} {{"v":1,"kind":"signals","names":[]}}
 
 expect {describe -json /s /uut/} \
-    {{"v":1,"objects":[{"name":"s","path":"/s","kind":"signal","type":"STRING"},{"name":"uut","path":"/uut/","kind":"region"}]}}
+    {{"v":1,"objects":[{"name":"s","path":"/s","kind":"signal","type":"STRING","mode":"internal"},{"name":"uut","path":"/uut/","kind":"region"}]}}
 
 # The plain text replies are unchanged
 expect {examine /cnt} {1}

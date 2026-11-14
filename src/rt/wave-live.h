@@ -33,16 +33,31 @@
 //   V <handle> <var type> <width> <kind> <name>
 //                                      kind is L (logic), R (real), S (string);
 //                                      a handle seen twice is an alias
+//   D <dir>                            port mode of the variable of the
+//                                      preceding V record: in, out, inout,
+//                                      buffer, linkage or internal
 //   E                                  end of definitions
 //   #<time>                            following values happen at this time
 //   <handle> L <bits>                  also: <handle> R <double>
 //                                      and <handle> S <text>
+//   R <base>                           restart: time goes back to zero and
+//                                      the values so far belong to an
+//                                      earlier run; the definitions stay
+//                                      and from here on a value record
+//                                      gives handle h as h + base
+//
+// Each run ends with a time record for the time the simulation has
+// reached, which can be later than the last value change.
+//
+// A reader that does not know the R record skips it and then also skips
+// the value records of the new run as their handles are not defined.
 
 typedef struct _lvw lvw_t;
 
 lvw_t *lvw_create(const char *path);
 void lvw_flush(lvw_t *lw);
 void lvw_close(lvw_t *lw);
+void lvw_restart(lvw_t *lw);
 
 void lvw_SetTimescale(lvw_t *lw, int exponent);
 void lvw_SetScope(lvw_t *lw, enum fstScopeType type, const char *name,

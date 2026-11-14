@@ -57,6 +57,7 @@ agg4            normal
 ieee3           normal
 default1        normal
 generic1        normal
+genphys1        normal,gD=3ns
 signal7         normal
 synopsys1       normal
 block1          normal
@@ -285,6 +286,8 @@ case6           normal
 issue183        normal
 issue185        normal,gold
 toplevel2       normal,gI=2,gS=2
+genpath1        normal,gm.gen(1).g.W=9,gm.blk.b.W=8,gm.comp.W=7,gx.W=6,g*.TAG=x
+genpath2        shell
 issue186        normal
 issue194        normal
 issue196        normal
@@ -396,6 +399,7 @@ vests6          normal
 vests7          normal
 vests8          normal
 signal17        normal
+vsetuphold1     verilog,fail,gold
 assign5         normal
 bounds20        fail,gold
 vests9          normal
@@ -496,6 +500,7 @@ genpack2        normal,2008
 genpack3        normal,2008
 genpack4        normal,2008
 genpack5        normal,2008
+sdf1            shell
 genpack6        normal,2008
 genpack7        normal,2008
 ieee8           normal,2008
@@ -596,6 +601,7 @@ concat7         normal,2008
 func20          normal
 array8          normal,2008
 array9          normal,2008
+vsdf1           shell
 signal22        normal
 genpack9        normal,2008
 file9           normal
@@ -700,6 +706,9 @@ case15          normal,2008
 driver16        normal
 issue589        normal,2000
 issue590        normal
+descloc1        tcl
+descloc2        shell,tcl
+descloc3        shell,tcl
 issue595        normal,2008
 cover9          cover,shell
 issue592        fail,gold
@@ -821,6 +830,8 @@ psl2            fail,gold,psl
 signal33        normal
 cmdline8        shell
 tcl2            normal,tcl
+restart1        tcl
+restart2        shell
 psl3            fail,gold,2008
 issue731        normal,2008
 psl4            fail,psl,gold,2008
@@ -1013,6 +1024,7 @@ bounds45        fail,gold,2008
 synopsys2       normal,2008,gold
 synopsys3       fail,gold
 cover23         shell
+covshell1       shell
 issue941        cover
 mixed2          mixed
 issue943        normal,2008
@@ -1052,6 +1064,7 @@ issue988        normal,vhpi
 psl11           fail,gold,2008
 cover24         cover,per-file
 vlog12          verilog
+vstop1          verilog
 conv15          normal
 cover25         cover=functional
 issue1035       normal,vhpi,2008
@@ -1078,6 +1091,7 @@ vlog13          verilog
 issue1094       normal,2008
 issue1060       fail,gold,vhpi
 ivtest5         verilog
+visunknown1     verilog
 guard5          normal
 driver23        normal,2008
 conv16          normal,2008
@@ -1089,6 +1103,7 @@ issue1117       normal,psl,2008
 issue1125       normal,2008
 issue1137       normal
 tcl3            tcl,fail,gold
+vdescribe1      shell,tcl
 psl18           fail,gold,2008
 psl19           gold,psl
 psl20           gold,psl
@@ -1119,6 +1134,7 @@ cover27         shell
 issue1143       normal,2008
 real7           fail,gold,2008
 vlog14          verilog
+vzeroev1        verilog
 issue1208       normal,2019
 ieee18          fail,gold,2008
 issue1213       normal,vhpi,2008
@@ -1133,6 +1149,10 @@ mixed4          mixed
 vlog16          verilog
 select3         verilog
 vlog17          verilog
+vstop2          shell,tcl
+vstop3          shell,tcl
+tclbreak1       tcl,!windows
+shellbreak1     shell,tcl
 issue1229       normal
 vlog18          verilog
 select4         verilog
@@ -1149,6 +1169,8 @@ signed1         mixed
 issue1240       normal,vhpi,2008
 array20         normal,2008
 wave13          wave,verilog
+vwavemem1       wave,verilog,dump-arrays
+vwavemem2       wave,verilog,gold
 issue1175       normal,relaxed
 vhpi16          normal,vhpi
 vlog21          verilog
@@ -1163,6 +1185,7 @@ issue1260       normal,2008
 mixed5          mixed
 vlog22          verilog
 ivtest12        verilog
+vportdrv1       verilog
 vlog23          verilog
 vlog24          verilog
 tfcall2         verilog
@@ -1183,6 +1206,7 @@ ivtest14        verilog
 issue1269       normal,2008
 ivtest15        verilog
 tfcall4         verilog
+vtaskout1       verilog
 cmdline17       shell
 issue1282       verilog
 ivtest16        verilog
@@ -1194,6 +1218,7 @@ vlog25          verilog
 binary2         verilog
 enum1           verilog
 cover28         cover=statement
+covjson1        shell
 issue1274       normal,2019
 ivtest18        verilog
 wait29          normal
@@ -1216,6 +1241,7 @@ issue1313       normal,2008
 string1         verilog
 issue1317       normal,2008
 tfcall5         verilog
+vhiercall1      verilog
 signed2         verilog
 wide2           verilog
 rand3           verilog
@@ -1231,6 +1257,7 @@ issue1348       normal
 select8         verilog
 issue1351       normal,2008
 ivtest21        verilog
+vassigndel1     verilog
 libdir5         shell
 elab41          normal,2008
 cmdline18       shell
@@ -1252,6 +1279,7 @@ issue1381       normal,2019
 issue1386       cover
 issue1388       normal,gold,2019
 binary5         verilog
+vxdelay1        verilog
 issue1393       normal,gold,2019
 issue1396       normal
 issue1389       cover
@@ -1268,6 +1296,7 @@ vhpi19          vhpi
 issue1433       shell
 reflect6        normal,2019
 vlog32          verilog
+vlparray1       verilog
 vlog33          verilog
 vlog35          verilog,gold
 issue1427       normal,2008
@@ -1284,6 +1313,7 @@ ivtest24        verilog
 signed3         verilog
 vlog36          verilog
 issue1469       verilog
+vgenitem1       verilog
 issue1473       vhpi,mixed
 issue1394       fail,gold
 ieee20          fail,gold,2008
@@ -1306,6 +1336,8 @@ ivtest29        verilog
 issue1505       vhpi,2008
 issue1512       cover=toggle,2008
 tcl4            tcl
+tclmem1         tcl
+tclmem2         shell,tcl
 issue1480       verilog
 display2        verilog,gold
 xprop1          verilog
@@ -1315,6 +1347,7 @@ xprop3          verilog
 xprop4          verilog
 binary6         verilog
 binary7         verilog
+vfunctime1      verilog
 ivtest30        verilog,gold
 ivtest31        verilog,gold
 issue1516       mixed,2008
@@ -1323,6 +1356,7 @@ tfcall6         verilog
 display3        verilog,gold
 ivtest32        verilog
 ivtest33        verilog
+vspecparam1     verilog,fail,gold
 ivtest34        verilog
 ivtest35        verilog
 ivtest36        verilog
@@ -1335,6 +1369,7 @@ select10        verilog
 select11        verilog
 select12        verilog
 select13        verilog
+vrealbits1      verilog,gold
 select14        verilog
 select15        verilog
 select16        verilog
@@ -1350,6 +1385,7 @@ select18        verilog
 select19        verilog
 select20        verilog
 ivtest41        verilog
+vtripull1       verilog
 ivtest42        verilog,gold
 display4        verilog,gold
 struct1         verilog
@@ -1364,6 +1400,7 @@ array21         verilog
 ivtest44        verilog
 ivtest45        verilog
 gate1           verilog
+vdefparam1      verilog
 real11          verilog
 select22        verilog
 file16          verilog
@@ -1377,6 +1414,7 @@ ivtest50        verilog,gold
 struct3         verilog
 ivtest51        verilog
 gate2           verilog
+vgatearr1       verilog
 issue1541       normal
 issue1539       normal,2008
 issue1534       normal,2008
@@ -1394,6 +1432,7 @@ issue1517       cover=statement
 issue1518       verilog
 ivtest55        verilog,gold
 real13          verilog
+vportrange1     verilog
 concat8         verilog
 case16          verilog
 case17          verilog
@@ -1416,6 +1455,7 @@ vlog41          verilog,gold,fail
 string4         verilog
 conf6           normal,2008
 vlog42          verilog
+vemptyarg1      verilog,gold
 issue1587       normal,2008
 cmdline21       shell
 ivtest58        verilog
@@ -1424,6 +1464,7 @@ href1           verilog
 vlog43          verilog
 force4          normal,2008
 vlog44          verilog
+vgenhref1       verilog
 vlog45          verilog
 ivtest60        verilog
 tfcall10        verilog
@@ -1435,6 +1476,11 @@ ename18         normal,2008
 vlog46          verilog
 href2           verilog
 tcl5            fail,gold,tcl
+tcldbg1         tcl,gold
+tcldbg2         shell,gold
+tcldbg3         tcl
+tcldbg4         tcl
+livedbg1        shell,tcl
 issue1609       normal,2008
 vhpi20          tcl,2008
 issue1606       normal,2008
@@ -1446,6 +1492,8 @@ issue1595       tcl,2008
 tfcall11        verilog
 pattern1        verilog
 wave14          shell
+wavemem1        wave,dump-arrays
+livemem1        shell,tcl
 issue1621       vhpi,2008
 issue1624       tcl,vhpi,2019
 ivtest61        verilog
@@ -1485,6 +1533,7 @@ issue1668       normal,2008
 issue1670       normal,2008
 issue1681       mixed,2008
 vlog48          verilog
+vspecmtm1       verilog
 issue1687       normal
 specify1        verilog,fail,gold
 specify2        verilog,fail,gold
@@ -1495,6 +1544,8 @@ issue1693       normal,psl,2008
 issue1695       normal,2008
 signal38        normal,2008
 tcl6            tcl
+json2           tcl
+live1           shell,tcl
 issue1700       normal,2019
 vhpi23          vhpi
 vhpi24          vhpi
@@ -1523,3 +1574,5 @@ issue1726       normal,2008
 vlog52          verilog,gold
 udp3            verilog
 issue1730       verilog
+tcl7            tcl
+live2           shell,tcl

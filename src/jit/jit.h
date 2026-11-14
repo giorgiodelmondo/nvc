@@ -50,9 +50,11 @@ typedef struct {
 } jit_plugin_t;
 
 typedef struct {
-   loc_t     loc;
-   object_t *object;
-   ident_t   symbol;
+   loc_t         loc;
+   object_t     *object;
+   ident_t       symbol;
+   jit_handle_t  handle;
+   void         *context;
 } jit_frame_t;
 
 typedef struct {
@@ -61,6 +63,7 @@ typedef struct {
 } jit_stack_trace_t;
 
 typedef void (*jit_irq_fn_t)(jit_t *, void *);
+typedef void (*jit_debug_fn_t)(jit_t *, const loc_t *, int, void *);
 
 jit_t *jit_new(unit_registry_t *ur, mir_context_t *mc);
 void jit_free(jit_t *j);
@@ -69,6 +72,9 @@ jit_handle_t jit_lazy_compile(jit_t *j, ident_t name);
 jit_handle_t jit_assemble(jit_t *j, ident_t name, const char *text);
 void *jit_link(jit_t *j, jit_handle_t handle);
 void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name);
+bool jit_get_frame_var_info(jit_t *j, jit_handle_t handle, int nth,
+                            ident_t *name, ptrdiff_t *offset);
+void jit_set_debug_hook(jit_t *j, jit_debug_fn_t fn, void *ctx);
 void jit_set_silent(jit_t *j, bool silent);
 mspace_t *jit_get_mspace(jit_t *j);
 bool jit_exit_status(jit_t *j, int *status);

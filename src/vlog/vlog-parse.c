@@ -291,7 +291,7 @@ static bool scan_block_item_declaration(void)
    if (scan_type_declaration())
       return true;
 
-   return scan(tLOCALPARAM, tPARAMETER);
+   return scan(tLOCALPARAM, tPARAMETER, tCONST);
 }
 
 static bool scan_tf_item_declaration(void)
@@ -299,7 +299,7 @@ static bool scan_tf_item_declaration(void)
    if (scan_type_declaration())
       return true;
 
-   return scan(tINPUT, tOUTPUT, tINOUT, tLOCALPARAM, tPARAMETER);
+   return scan(tINPUT, tOUTPUT, tINOUT, tLOCALPARAM, tPARAMETER, tCONST);
 }
 
 static ident_t p_identifier(void)
@@ -599,7 +599,14 @@ static vlog_node_t p_constant_range_expression(void)
 
    BEGIN("constant range expression");
 
-   return p_constant_expression();
+   vlog_node_t v = p_constant_expression();
+
+   if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
+      one_of(tCOLON, tINDEXPOS, tINDEXNEG);
+      (void)p_constant_expression();   // Range is currently ignored
+   }
+
+   return v;
 }
 
 static vlog_node_t p_constant_mintypmax_expression(void)
@@ -1247,6 +1254,32 @@ static void p_part_select_range(vlog_node_t ps)
    vlog_set_right(ps, p_constant_expression());
 }
 
+static bool scan_hier_select(void)
+{
+   // True if the next tokens are a constant bit select followed by a
+   // dot as in "gen[2].x": only looks within the token lookahead
+   assert(peek() == tLSQUARE);
+
+   for (int n = 2, depth = 1; n < TOKENQ_SIZE - 1; n++) {
+      switch (peek_nth(n)) {
+      case tLSQUARE:
+         depth++;
+         break;
+      case tRSQUARE:
+         if (--depth == 0)
+            return peek_nth(n + 1) == tDOT;
+         break;
+      case tSEMI:
+      case tEOF:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static vlog_node_t p_hierarchical_identifier(ident_t id)
 {
    // [ $root . ] { identifier constant_bit_select . } identifier
@@ -1261,19 +1294,31 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
    vlog_set_loc(mr, CURRENT_LOC);
    vlog_symtab_lookup(symtab, mr);
 
+   if (optional(tLSQUARE)) {
+      vlog_add_param(mr, p_constant_expression());
+      consume(tRSQUARE);
+   }
+
    ident_t suffix;
    for (;;) {
       consume(tDOT);
 
       suffix = p_identifier();
 
-      if (peek() != tDOT)
+      if (peek() != tDOT && peek() != tLSQUARE)
+         break;
+      else if (peek() == tLSQUARE && !scan_hier_select())
          break;
 
       vlog_node_t next = vlog_new(V_MOD_REF);
       vlog_set_ident(next, suffix);
       vlog_set_loc(next, &state.last_loc);
       vlog_set_value(next, mr);
+
+      if (optional(tLSQUARE)) {
+         vlog_add_param(next, p_constant_expression());
+         consume(tRSQUARE);
+      }
 
       mr = next;
    };
@@ -1299,6 +1344,10 @@ static vlog_node_t p_select(ident_t id)
       prefix = p_hierarchical_identifier(id);
    else if (d == NULL && peek() == tDOT) {
       // Assume this is a hierarchical reference to a later instance
+      prefix = p_hierarchical_identifier(id);
+   }
+   else if (d == NULL && peek() == tLSQUARE && scan_hier_select()) {
+      // Reference into a loop generate block
       prefix = p_hierarchical_identifier(id);
    }
    else {
@@ -1376,7 +1425,7 @@ static void p_list_of_arguments(vlog_node_t call)
       return;
 
    do {
-      if (peek() == tCOMMA) {
+      if (peek() == tCOMMA || peek() == tRPAREN) {
          vlog_node_t v = vlog_new(V_EMPTY);
          vlog_set_loc(v, &state.last_loc);
          vlog_add_param(call, v);
@@ -1404,6 +1453,7 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    case W_DLR_RTOI:     subk = V_SYSTF_RTOI; break;
    case W_DLR_CEIL:     subk = V_SYSTF_CEIL; break;
    case W_DLR_FLOOR:    subk = V_SYSTF_FLOOR; break;
+   case W_DLR_ISUNKNOWN: subk = V_SYSTF_ISUNKNOWN; break;
    default:             subk = V_SYSTF_NONE; break;
    }
 
@@ -1423,6 +1473,29 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    return v;
 }
 
+static bool scan_hier_tf_name(void)
+{
+   // True if the next tokens may start a hierarchical task or function
+   // name: the first component is an instance or not declared yet
+   if (peek() != tID || peek_nth(2) != tDOT)
+      return false;
+
+   vlog_node_t d = peek_reference();
+   return d == NULL || vlog_kind(d) == V_MOD_INST;
+}
+
+static token_t peek_after_hier_name(void)
+{
+   // Token after identifier { . identifier }: only looks within the
+   // token lookahead
+   int n = 2;
+   while (n + 2 < TOKENQ_SIZE && peek_nth(n) == tDOT
+          && peek_nth(n + 1) == tID)
+      n += 2;
+
+   return peek_nth(n);
+}
+
 static vlog_node_t p_tf_call(vlog_kind_t kind)
 {
    // ps_or_hierarchical_tf_identifier { attribute_instance }
@@ -1431,7 +1504,16 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
    BEGIN("task or function call");
 
    vlog_node_t v = vlog_new(kind);
-   vlog_set_ident(v, p_identifier());
+
+   ident_t id = p_identifier();
+   if (peek() == tDOT) {
+      // Hierarchical task or function name resolved during elaboration
+      vlog_node_t href = p_hierarchical_identifier(id);
+      vlog_set_ident(v, vlog_ident(href));
+      vlog_set_value(v, href);
+   }
+   else
+      vlog_set_ident(v, id);
 
    optional_attributes();
 
@@ -1441,7 +1523,10 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
    }
 
    vlog_set_loc(v, CURRENT_LOC);
-   vlog_symtab_lookup(symtab, v);
+
+   if (!vlog_has_value(v))
+      vlog_symtab_lookup(symtab, v);
+
    return v;
 }
 
@@ -1547,7 +1632,7 @@ static vlog_node_t p_subroutine_call(vlog_kind_t kind)
 
    if (peek() == tSYSTASK)
       return p_system_tf_call(kind);
-   else if (peek_nth(2) == tDOT)
+   else if (peek_nth(2) == tDOT && !scan_hier_tf_name())
       return p_method_call();
    else
       return p_tf_call(kind);
@@ -1820,8 +1905,8 @@ static vlog_node_t p_primary(void)
          head = p_subroutine_call(V_USER_FCALL);
          break;
       case tDOT:
-         if (peek_nth(4) == tLPAREN)
-            head = p_subroutine_call(V_METHOD_CALL);
+         if (peek_after_hier_name() == tLPAREN)
+            head = p_subroutine_call(V_USER_FCALL);
          else
             head = p_select(p_identifier());
          break;
@@ -2525,7 +2610,7 @@ static vlog_node_t p_delay_control(void)
    return v;
 }
 
-static void p_delay3(void)
+static vlog_node_t p_delay3(void)
 {
    // # delay_value | # ( mintypmax_expression [ , mintypmax_expression
    //   [ , mintypmax_expression ] ] )
@@ -2534,19 +2619,25 @@ static void p_delay3(void)
 
    consume(tHASH);
 
+   vlog_node_t v = vlog_new(V_DELAY_CONTROL);
+
    if (peek() != tLPAREN)
-      p_delay_value();
+      vlog_set_value(v, p_delay_value());
    else {
       consume(tLPAREN);
 
-      int expr_cnt = 0;
-      do {
-         (void)p_mintypmax_expression();
-         expr_cnt++;
-      } while (optional(tCOMMA) && (expr_cnt < 3));
+      // The rise delay is the value and the fall and turn-off delays
+      // are parameters
+      vlog_set_value(v, scale_delay(p_mintypmax_expression()));
+
+      for (int i = 0; i < 2 && optional(tCOMMA); i++)
+         vlog_add_param(v, scale_delay(p_mintypmax_expression()));
 
       consume(tRPAREN);
    }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 static void p_delay2(void)
@@ -3548,6 +3639,17 @@ static vlog_node_t p_statement_item(ident_t id)
       case tSEMI:
       case tATTRBEGIN:
          return p_subroutine_call_statement();
+      case tDOT:
+         if (scan_hier_tf_name()) {
+            switch (peek_after_hier_name()) {
+            case tLPAREN:
+            case tSEMI:
+               return p_subroutine_call_statement();
+            default:
+               break;
+            }
+         }
+         // Fall-through
       default:
          {
             vlog_node_t lhs = p_variable_lvalue(), v;
@@ -3765,12 +3867,11 @@ static void p_continuous_assign(vlog_node_t mod)
 
    vlog_node_t delay = NULL;
    vlog_node_t strength = NULL;
-   if (peek() == tLPAREN) {
+   if (peek() == tLPAREN)
       strength = p_drive_strength();
-      if (peek() == tHASH)
-         p_delay3();
-   } else if (peek() == tHASH)
-      delay = p_delay_control();
+
+   if (peek() == tHASH)
+      delay = p_delay3();
 
    p_list_of_net_assignments(mod, delay, strength);
 
@@ -4185,6 +4286,7 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
       break;
    default:
       {
+         optional(tCONST);
          optional(tVAR);
 
          vlog_node_t dt = p_data_type_or_implicit();
@@ -4322,8 +4424,13 @@ static void p_tf_item_declaration(vlog_node_t tf)
    case tINPUT:
    case tOUTPUT:
    case tINOUT:
-   case tCONST:
       p_tf_port_declaration(tf);
+      break;
+   case tCONST:
+      if (peek_nth(2) == tREF)
+         p_tf_port_declaration(tf);
+      else
+         p_block_item_declaration(tf);
       break;
    default:
       p_block_item_declaration(tf);
@@ -4443,7 +4550,10 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tREALTIME:
    case tLOGIC:
    case tBIT:
+   case tBYTE:
    case tSHORTINT:
+   case tLONGINT:
+   case tTIME:
    case tSTRINGK:
    case tEVENT:
    case tVOID:
@@ -4570,6 +4680,15 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
    vlog_node_t v = vlog_new(kind);
    vlog_set_ident(v, p_identifier());
    vlog_set_type(v, datatype);
+
+   while (peek() == tLSQUARE) {
+      vlog_node_t dim = p_unpacked_dimension();
+      if (kind == V_LOCALPARAM)
+         vlog_add_range(v, dim);
+      else
+         parse_error(vlog_loc(dim), "sorry, unpacked array parameters are "
+                     "not yet supported");
+   }
 
    if (optional(tEQ))
       vlog_set_value(v, p_constant_param_expression());
@@ -4865,6 +4984,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tLOGIC:
    case tSHORTINT:
    case tTIME:
+   case tCONST:
    case tID:
       p_data_declaration(parent, V_LOCAL_DECL);
       break;
@@ -5033,7 +5153,7 @@ static vlog_node_t p_generate_block(void)
 
    vlog_node_t b = vlog_new(V_GEN_BLOCK);
 
-   if (scan(tID, tBEGIN)) {
+   if (peek() == tBEGIN || (peek() == tID && peek_nth(2) == tCOLON)) {
       ident_t label = NULL;
       if (peek() == tID) {
          vlog_set_ident(b, (label = p_identifier()));
@@ -5074,7 +5194,10 @@ static vlog_node_t p_generate_block(void)
    }
    else {
       vlog_set_ident(b, default_label("genblk"));
+
+      vlog_symtab_push(symtab, b);
       p_generate_item(b);
+      vlog_symtab_pop(symtab);
    }
 
    vlog_set_loc(b, CURRENT_LOC);
@@ -5716,6 +5839,9 @@ static vlog_node_t p_pull_gate_instance(vlog_gate_kind_t kind, vlog_node_t st)
       vlog_set_ident(v, p_identifier());
       vlog_set_loc(v, &state.last_loc);
       vlog_symtab_put(symtab, v);
+
+      if (peek() == tLSQUARE)
+         vlog_add_range(v, p_unpacked_dimension());
    }
    else
       vlog_set_ident(v, default_label("gate"));
@@ -5749,6 +5875,9 @@ static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
       vlog_set_ident(v, p_identifier());
       vlog_set_loc(v, &state.last_loc);
       vlog_symtab_put(symtab, v);
+
+      if (peek() == tLSQUARE)
+         vlog_add_range(v, p_unpacked_dimension());
    }
    else
       vlog_set_ident(v, default_label("gate"));
@@ -5789,6 +5918,9 @@ static vlog_node_t p_enable_gate_instance(vlog_gate_kind_t kind,
       vlog_set_ident(v, p_identifier());
       vlog_set_loc(v, &state.last_loc);
       vlog_symtab_put(symtab, v);
+
+      if (peek() == tLSQUARE)
+         vlog_add_range(v, p_unpacked_dimension());
    }
    else
       vlog_set_ident(v, default_label("gate"));
@@ -6460,6 +6592,17 @@ static vlog_node_t p_controlled_timing_check_event(void)
    return NULL;
 }
 
+static vlog_node_t p_timing_check_limit(void)
+{
+   // expression
+
+   BEGIN("timing check limit");
+
+   // A min:typ:max triple is not in the grammar but is common in
+   // vendor simulation models and accepted by other simulators
+   return scale_delay(p_mintypmax_expression());
+}
+
 static vlog_node_t p_setup_or_hold_timing_check(void)
 {
    // $setup ( data_event , reference_event , timing_check_limit
@@ -6488,7 +6631,7 @@ static vlog_node_t p_setup_or_hold_timing_check(void)
    consume(tCOMMA);
    vlog_add_param(v, p_timing_check_event());
    consume(tCOMMA);
-   vlog_add_param(v, p_expression());
+   vlog_add_param(v, p_timing_check_limit());
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -6535,7 +6678,7 @@ static vlog_node_t p_recovery_or_removal_timing_check(void)
 
    consume(tCOMMA);
 
-   vlog_add_param(v, p_expression());
+   vlog_add_param(v, p_timing_check_limit());
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -6564,11 +6707,11 @@ static vlog_node_t p_width_timing_check(void)
 
    consume(tCOMMA);
 
-   (void)p_expression();
+   (void)p_timing_check_limit();
 
    consume(tCOMMA);
 
-   (void)p_constant_expression();
+   (void)p_constant_mintypmax_expression();
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -6607,7 +6750,7 @@ static vlog_node_t p_period_timing_check(void)
 
    consume(tCOMMA);
 
-   (void)p_expression();
+   (void)p_timing_check_limit();
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -6620,7 +6763,7 @@ static vlog_node_t p_period_timing_check(void)
    return NULL;
 }
 
-static vlog_node_t p_setuphold_or_recrem_timing_check(void)
+static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 {
    // $setuphold ( reference_event , data_event , timing_check_limit ,
    //    timing_check_limit [ , [ notifier ] [ , [ timestamp_condition ]
@@ -6629,22 +6772,22 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
 
    BEGIN("setuphold/recrem timing check");
 
-   one_of(tDLRSETUPHOLD, tDLRRECREM);
+   const bool setuphold = (one_of(tDLRSETUPHOLD, tDLRRECREM) == tDLRSETUPHOLD);
    consume(tLPAREN);
 
-   (void)p_timing_check_event();
+   vlog_node_t ref = p_timing_check_event();
 
    consume(tCOMMA);
 
-   (void)p_timing_check_event();
+   vlog_node_t data = p_timing_check_event();
 
    consume(tCOMMA);
 
-   (void)p_expression();
+   vlog_node_t limit1 = p_timing_check_limit();
 
    consume(tCOMMA);
 
-   (void)p_expression();
+   vlog_node_t limit2 = p_timing_check_limit();
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -6674,10 +6817,41 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
    consume(tRPAREN);
    consume(tSEMI);
 
-   return NULL;
+   // Checked as $setup and $hold, or $recovery and $removal, with the
+   // same events, see IEEE 1800-2023 section 31.3.3
+   vlog_node_t first = vlog_new(V_TCHECK);
+   vlog_node_t second = vlog_new(V_TCHECK);
+
+   if (setuphold) {
+      vlog_set_subkind(first, V_TCHECK_SETUP);
+      vlog_add_param(first, data);
+      vlog_add_param(first, ref);
+
+      vlog_set_subkind(second, V_TCHECK_HOLD);
+      vlog_add_param(second, ref);
+      vlog_add_param(second, data);
+   }
+   else {
+      vlog_set_subkind(first, V_TCHECK_RECOVERY);
+      vlog_add_param(first, ref);
+      vlog_add_param(first, data);
+
+      vlog_set_subkind(second, V_TCHECK_REMOVAL);
+      vlog_add_param(second, ref);
+      vlog_add_param(second, data);
+   }
+
+   vlog_add_param(first, limit1);
+   vlog_add_param(second, limit2);
+
+   vlog_set_loc(first, CURRENT_LOC);
+   vlog_set_loc(second, CURRENT_LOC);
+
+   vlog_add_stmt(parent, first);
+   return second;
 }
 
-static vlog_node_t p_system_timing_check(void)
+static vlog_node_t p_system_timing_check(vlog_node_t parent)
 {
    // $setup_timing_check | $hold_timing_check | $setuphold_timing_check
    //   | $recovery_timing_check | $removal_timing_check | $recrem_timing_check
@@ -6699,7 +6873,7 @@ static vlog_node_t p_system_timing_check(void)
       return p_period_timing_check();
    case tDLRSETUPHOLD:
    case tDLRRECREM:
-      return p_setuphold_or_recrem_timing_check();
+      return p_setuphold_or_recrem_timing_check(parent);
    default:
       should_not_reach_here();
    }
@@ -6811,7 +6985,7 @@ static void p_specify_item(vlog_node_t parent)
    case tDLRWIDTH:
    case tDLRPERIOD:
       {
-         vlog_node_t tcheck = p_system_timing_check();
+         vlog_node_t tcheck = p_system_timing_check(parent);
          // TODO: Remove once all timing checks are supported.
          if (tcheck != NULL)
             vlog_add_stmt(parent, tcheck);

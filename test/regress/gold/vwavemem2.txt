@@ -1,0 +1,2 @@
+** Note: Verilog memories such as m are not dumped by default, pass --dump-arrays to include these in the waveform dump
+PASSED

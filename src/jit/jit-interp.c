@@ -45,7 +45,15 @@ typedef struct _jit_interp {
    mspace_t      *mspace;
    jit_anchor_t  *anchor;
    tlab_t        *tlab;
+   unsigned       line;
+   unsigned       file_ref;
 } jit_interp_t;
+
+// Lets a debugger find the registers of an interpreted frame
+typedef struct {
+   jit_anchor_t  anchor;
+   jit_interp_t *state;
+} interp_anchor_t;
 
 #ifdef DEBUG
 #define JIT_ASSERT(expr) do {                                      \
@@ -650,6 +658,27 @@ static void interp_jump(jit_interp_t *state, jit_ir_t *ir)
    }
 }
 
+__attribute__((cold, noinline))
+static void interp_debug(jit_interp_t *state, jit_ir_t *ir)
+{
+   // Report each source line once when execution enters it
+   const loc_t *loc = &(ir->arg1.loc);
+   if (loc->first_line == LINE_INVALID)
+      return;
+   else if (loc->first_line == state->line
+            && loc->file_ref == state->file_ref)
+      return;
+
+   state->line = loc->first_line;
+   state->file_ref = loc->file_ref;
+
+   state->anchor->irpos = ir - state->func->irbuf;
+
+   jit_thread_local_t *thread = jit_attach_thread(state->anchor);
+   jit_debug_line(state->func->jit, state->anchor, loc);
+   thread->anchor = NULL;
+}
+
 static void interp_trap(jit_interp_t *state, jit_ir_t *ir)
 {
    interp_dump(state);
@@ -1060,6 +1089,9 @@ static void interp_loop(jit_interp_t *state)
          interp_clamp(state, ir);
          break;
       case J_DEBUG:
+         if (unlikely(jit_debug_hooks > 0))
+            interp_debug(state, ir);
+         break;
       case J_NOP:
          break;
       case MACRO_COPY:
@@ -1138,13 +1170,15 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
 
    jit_fill_irbuf(f);
 
-   if (f->next_tier && --(f->hotness) <= 0)
+   if (f->next_tier && jit_debug_hooks == 0 && --(f->hotness) <= 0)
       jit_tier_up(f);
 
-   jit_anchor_t anchor = {
-      .caller    = caller,
-      .func      = f,
-      .watermark = tlab->alloc,
+   interp_anchor_t anchor = {
+      .anchor = {
+         .caller    = caller,
+         .func      = f,
+         .watermark = tlab->alloc,
+      },
    };
 
    // Using VLAs here as we need these allocated on the stack so the
@@ -1165,9 +1199,23 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       .func     = f,
       .frame    = frame,
       .mspace   = jit_get_mspace(f->jit),
-      .anchor   = &anchor,
+      .anchor   = &anchor.anchor,
       .tlab     = tlab,
    };
 
+   anchor.state = &state;
+
    interp_loop(&state);
+}
+
+void *jit_interp_frame_context(jit_anchor_t *anchor)
+{
+   // The anchor must belong to an interpreted frame
+   interp_anchor_t *ia = container_of(anchor, interp_anchor_t, anchor);
+   jit_interp_t *state = ia->state;
+
+   if (state->func->statereg == JIT_REG_INVALID)
+      return NULL;
+
+   return state->regs[state->func->statereg].pointer;
 }

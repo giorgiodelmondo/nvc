@@ -326,6 +326,87 @@ START_TEST(test_parse24)
 }
 END_TEST
 
+START_TEST(test_values1)
+{
+   input_from_file(TESTDIR "/sdf/values1.sdf");
+
+   sdf_file_t *file = sdf_parse("dummy.sdf", S_F_MAX_VALUES);
+   ck_assert_ptr_nonnull(file);
+
+   fail_if_errors();
+
+   // The interconnect is a delay of the input port of the instance u2
+   ck_assert_int_eq(file->cells.count, 4);
+
+   sdf_cell_t *u2 = sdf_find_cell(file, ident_new("TOP.U2"));
+   ck_assert_ptr_nonnull(u2);
+   ck_assert_int_eq(u2->delays.count, 1);
+   ck_assert_int_eq(u2->delays.items[0].kind, S_DELAY_PORT);
+   ck_assert(icmp(u2->delays.items[0].ports[0].name, "a"));
+   ck_assert_int_eq(u2->delays.items[0].nvalues, 2);
+   ck_assert_int_eq(u2->delays.items[0].values[0].value, 3000);
+   ck_assert_int_eq(u2->delays.items[0].values[1].value, 6000);
+
+   sdf_cell_t *u1 = sdf_find_cell(file, ident_new("top.u1"));
+   ck_assert_ptr_nonnull(u1);
+   ck_assert(icmp(u1->celltype, "dff"));
+   ck_assert_int_eq(u1->delays.count, 2);
+
+   const sdf_entry_t *iopath = &(u1->delays.items[0]);
+   ck_assert_int_eq(iopath->kind, S_DELAY_IOPATH);
+   ck_assert_int_eq(iopath->ports[0].edge, S_EDGE_POSEDGE);
+   ck_assert(icmp(iopath->ports[0].name, "clk"));
+   ck_assert(icmp(iopath->ports[1].name, "q"));
+   ck_assert_int_eq(iopath->nvalues, 2);
+   ck_assert_int_eq(iopath->values[0].value, 30000);
+   ck_assert(iopath->values[1].present);
+   ck_assert_int_eq(iopath->values[1].value, 40000);
+
+   ck_assert_int_eq(u1->delays.items[1].kind, S_DELAY_PORT);
+   ck_assert_int_eq(u1->delays.items[1].values[0].value, 7000);
+
+   ck_assert_int_eq(u1->tchecks.count, 2);
+   const sdf_entry_t *sh = &(u1->tchecks.items[0]);
+   ck_assert_int_eq(sh->kind, S_TCHECK_SETUPHOLD);
+   ck_assert_int_eq(sh->ports[0].edge, S_EDGE_NONE);
+   ck_assert_int_eq(sh->ports[1].edge, S_EDGE_POSEDGE);
+   ck_assert_int_eq(sh->values[0].value, 3000);
+   ck_assert_int_eq(sh->values[1].value, -3000);
+
+   const sdf_entry_t *width = &(u1->tchecks.items[1]);
+   ck_assert_int_eq(width->kind, S_TCHECK_WIDTH);
+   ck_assert_int_eq(width->ports[0].edge, S_EDGE_NEGEDGE);
+   ck_assert_int_eq(width->values[0].value, 100000);
+
+   sdf_cell_t *inv = sdf_find_celltype(file, ident_new("INV"));
+   ck_assert_ptr_nonnull(inv);
+   ck_assert(inv->delays.items[0].increment);
+
+   sdf_file_free(file);
+}
+END_TEST
+
+START_TEST(test_values2)
+{
+   input_from_file(TESTDIR "/sdf/values1.sdf");
+
+   // The typical value unless only one of the three is selected
+   sdf_file_t *file = sdf_parse("dummy.sdf", S_F_MIN_MAX_SPEC_ALL);
+   ck_assert_ptr_nonnull(file);
+
+   fail_if_errors();
+
+   sdf_cell_t *u1 = sdf_find_cell(file, ident_new("TOP.U1"));
+   ck_assert_ptr_nonnull(u1);
+
+   const sdf_entry_t *iopath = &(u1->delays.items[0]);
+   ck_assert_int_eq(iopath->values[0].value, 20000);
+   ck_assert(!iopath->values[1].present);
+
+   sdf_file_free(file);
+}
+END_TEST
+
 Suite *get_sdf_tests(void)
 {
    Suite *s = suite_create("sdf");
@@ -355,6 +436,8 @@ Suite *get_sdf_tests(void)
    tcase_add_test(tc_core, test_parse22);
    tcase_add_test(tc_core, test_parse23);
    tcase_add_test(tc_core, test_parse24);
+   tcase_add_test(tc_core, test_values1);
+   tcase_add_test(tc_core, test_values2);
    suite_add_tcase(s, tc_core);
 
    return s;

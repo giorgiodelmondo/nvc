@@ -1158,6 +1158,11 @@ void jit_do_dce(jit_func_t *f)
 
    f->nregs = state.next;
 
+   if (f->statereg != JIT_REG_INVALID && state.count[f->statereg] > 0)
+      f->statereg = state.renumber[f->statereg];
+   else
+      f->statereg = JIT_REG_INVALID;
+
    free(state.count);
    free(state.renumber);
 }
@@ -1189,6 +1194,13 @@ void jit_delete_nops(jit_func_t *f)
          ir->arg2.label = map[ir->arg2.label];
          f->irbuf[ir->arg2.label].target = 1;
       }
+   }
+
+   for (int i = 0; i < f->nlines; i++) {
+      if (f->lines[i].irpos < f->nirs)
+         f->lines[i].irpos = map[f->lines[i].irpos];
+      else
+         f->lines[i].irpos = wptr;
    }
 
    f->nirs = wptr;

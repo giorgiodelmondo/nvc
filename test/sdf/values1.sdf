@@ -1,0 +1,25 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DIVIDER /)
+  (TIMESCALE 1 ps)
+  (CELL
+    (CELLTYPE "top")
+    (INSTANCE top)
+    (DELAY
+      (ABSOLUTE
+        (INTERCONNECT u1/y u2/a (1:2:3) (4:5:6)))))
+  (CELL
+    (CELLTYPE "dff")
+    (INSTANCE top/u1)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH (posedge clk) q (10:20:30) (::40))
+        (PORT d (7))))
+    (TIMINGCHECK
+      (SETUPHOLD d (posedge clk) (1:2:3) (-1:-2:-3))
+      (WIDTH (negedge clk) (100))))
+  (CELL
+    (CELLTYPE "inv")
+    (INSTANCE *)
+    (DELAY (INCREMENT (IOPATH a y (1)))))
+)

@@ -266,7 +266,7 @@ bool parse_value(type_t type, const char *str, parsed_value_t *value)
       for (int i = 0; i < ARRAY_LEN(map); i++)
          map[i] = INT_MAX;
 
-      type_t elem = type_elem(base);
+      type_t elem = type_base_recur(type_elem(base));
 
       const int nlits = type_enum_literals(elem);
       for (int i = 0; i < nlits; i++) {
@@ -1150,6 +1150,7 @@ void intern_strings(void)
       [W_DLR_RTOI]        = "$rtoi",
       [W_DLR_CEIL]        = "$ceil",
       [W_DLR_FLOOR]        = "$floor",
+      [W_DLR_ISUNKNOWN]   = "$isunknown",
       [W_COUNTERS]        = "#counters",
 
       [W_IEEE_LOGIC_VECTOR]      = "IEEE.STD_LOGIC_1164.STD_LOGIC_VECTOR",

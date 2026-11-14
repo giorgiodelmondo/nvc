@@ -82,7 +82,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_TYPE | I_RANGES | I_VALUE),
 
    // V_DELAY_CONTROL
-   (I_VALUE),
+   (I_VALUE | I_PARAMS),
 
    // V_BINARY
    (I_LEFT | I_RIGHT | I_SUBKIND),
@@ -94,7 +94,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_SUBKIND),
 
    // V_GATE_INST
-   (I_SUBKIND | I_PARAMS | I_IDENT | I_REF | I_TARGET),
+   (I_SUBKIND | I_PARAMS | I_IDENT | I_REF | I_TARGET | I_RANGES),
 
    // V_STRENGTH
    (I_SUBKIND),
@@ -193,7 +193,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_TARGET | I_SUBKIND),
 
    // V_LOCALPARAM
-   (I_IDENT | I_VALUE | I_TYPE),
+   (I_IDENT | I_VALUE | I_TYPE | I_RANGES),
 
    // V_CASE
    (I_SUBKIND | I_VALUE | I_STMTS),
@@ -223,7 +223,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT),
 
    // V_USER_FCALL
-   (I_IDENT | I_REF | I_PARAMS),
+   (I_IDENT | I_REF | I_PARAMS | I_VALUE),
 
    // V_UDP_LEVEL
    (I_SUBKIND | I_IVAL),
@@ -241,7 +241,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (0),
 
    // V_USER_TCALL
-   (I_IDENT | I_REF | I_PARAMS),
+   (I_IDENT | I_REF | I_PARAMS | I_VALUE),
 
    // V_VOID_CALL
    (I_VALUE),

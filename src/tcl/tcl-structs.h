@@ -18,6 +18,7 @@
 #ifndef _TCL_STRUCTS_H
 #define _TCL_STRUCTS_H
 
+#include "jit/jit.h"
 #include "rt/printer.h"
 #include "tcl/tcl-priv.h"
 #include "tcl/tcl-shell.h"
@@ -42,6 +43,7 @@ typedef struct {
 typedef struct {
    shell_object_t  obj;
    rt_signal_t    *signal;
+   tree_t          port;
    print_func_t   *printer;
    rt_watch_t     *watch;
    tcl_shell_t    *owner;
@@ -56,6 +58,42 @@ typedef struct {
    unsigned  id;
    uint64_t  when;
 } shell_break_t;
+
+typedef struct {
+   unsigned  id;
+   char     *file;
+   unsigned  line;
+   unsigned  hits;
+   Tcl_Obj  *command;
+} shell_line_break_t;
+
+typedef enum {
+   STEP_NONE,
+   STEP_INTO,
+   STEP_OVER,
+   STEP_OUT,
+} shell_step_t;
+
+typedef struct {
+   jit_stack_trace_t *stack;
+   rt_proc_t         *proc;
+   unsigned           id;
+   int                depth;
+   bool               systask;
+} shell_stop_t;
+
+typedef struct {
+   unsigned  signal;   // Index into the signals array
+   unsigned  offset;
+   unsigned  width;
+   uint8_t  *value;
+} shell_force_t;
+
+typedef enum {
+   RESTART_PENDING = (1 << 0),
+   RESTART_NOFORCE = (1 << 1),
+   RESTART_NOBREAK = (1 << 2),
+} shell_restart_t;
 
 typedef char *(*get_line_fn_t)(tcl_shell_t *);
 
@@ -86,6 +124,25 @@ typedef struct _tcl_shell {
    unsigned         breakalloc;
    unsigned         nextbreak;
    char            *datadir;
+   shell_line_break_t *lbreaks;
+   unsigned            nlbreaks;
+   unsigned            lbreakalloc;
+   shell_stop_t       *stopped;
+   bool                resume;
+   bool                json_result;
+   shell_step_t        step;
+   rt_proc_t          *step_proc;
+   int                 step_depth;
+   Tcl_Obj            *step_command;
+   ihash_t            *prochandles;
+   shell_force_t      *forces;
+   unsigned            nforces;
+   unsigned            forcealloc;
+   unsigned            restart;
+   uint64_t            run_stop;
+   bool                debugging;
+   bool                breakable;
+   unsigned            break_requests;
 } tcl_shell_t;
 
 #endif  // _TCL_STRUCTS_H

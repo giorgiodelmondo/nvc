@@ -572,7 +572,19 @@ static void vlog_dump_user_fcall(vlog_node_t v)
 static void vlog_dump_delay_control(vlog_node_t v, int indent)
 {
    print_syntax("##");
-   vlog_dump(vlog_value(v), 0);
+
+   const int nparams = vlog_params(v);
+   if (nparams == 0)
+      vlog_dump(vlog_value(v), 0);
+   else {
+      print_syntax("(");
+      vlog_dump(vlog_value(v), 0);
+      for (int i = 0; i < nparams; i++) {
+         print_syntax(", ");
+         vlog_dump(vlog_param(v, i), 0);
+      }
+      print_syntax(")");
+   }
 }
 
 static void vlog_dump_gate_inst(vlog_node_t v, int indent)

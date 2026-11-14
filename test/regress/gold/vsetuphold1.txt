@@ -1,0 +1,4 @@
+** Error: 11ns+0: timing check violation: $setup(10ns, 11ns, 1500ps)
+** Error: 17200ps+0: timing check violation: $hold(17ns, 17200ps, 500ps)
+** Error: 20800ps+0: timing check violation: $recovery(20ns, 20800ps, 1ns)
+** Note: 30800ps+0: $finish called

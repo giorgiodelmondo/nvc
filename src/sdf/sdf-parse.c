@@ -36,6 +36,9 @@ extern loc_t yylloc;
 // Global state, currently parsed file
 static sdf_file_t *sdf_file = NULL;
 
+// Cell whose timing specifications are being parsed
+static sdf_cell_t *sdf_cell = NULL;
+
 static parse_state_t state;
 
 #define BEGIN(s)                                         \
@@ -58,6 +61,55 @@ static bool doubles_equal(double a, double b)
    if (fabs(a - b) < EPSILON)
       return true;
    return false;
+}
+
+static sdf_value_t sdf_select_value(const double *values, const bool *present)
+{
+   // Picks the minimum, typical or maximum value of a triple, the typical
+   // value unless only one of the three was requested
+   int which = 1;
+   if (sdf_file->min_max_spec == S_F_MIN_VALUES)
+      which = 0;
+   else if (sdf_file->min_max_spec == S_F_MAX_VALUES)
+      which = 2;
+
+   sdf_value_t result = { .present = present[which] };
+   if (result.present)
+      result.value = llround(values[which] * sdf_file->unit_mult);
+
+   return result;
+}
+
+static void sdf_add_entry(sdf_entry_t *e, bool tcheck)
+{
+   if (sdf_cell == NULL)
+      return;
+   else if (tcheck)
+      APUSH(sdf_cell->tchecks, *e);
+   else if (e->kind == S_DELAY_PORT || e->kind == S_DELAY_INTERCONNECT) {
+      // Kept as a delay of the input port in the cell of the instance
+      // that has the port
+      sdf_port_t port = e->ports[e->kind == S_DELAY_PORT ? 0 : 1];
+      ident_t inst = sdf_cell->instance;
+      ident_t prefix = ident_runtil(port.name, '.');
+      if (prefix != port.name) {
+         inst = inst ? ident_prefix(inst, prefix, '.') : prefix;
+         port.name = ident_rfrom(port.name, '.');
+      }
+
+      sdf_entry_t pe = *e;
+      pe.kind = S_DELAY_PORT;
+      pe.ports[0] = port;
+      pe.ports[1] = (sdf_port_t){ .left = -1, .right = -1 };
+
+      sdf_cell_t *cell = sdf_cell;
+      if (inst != sdf_cell->instance)
+         cell = sdf_add_cell(sdf_file, NULL, inst);
+
+      APUSH(cell->delays, pe);
+   }
+   else
+      APUSH(sdf_cell->delays, *e);
 }
 
 static ident_t p_identifier(void)
@@ -233,7 +285,7 @@ static void p_scalar_node(void)
    }
 }
 
-static void p_port_instance(void)
+static sdf_port_t p_port_instance(void)
 {
    // port_instance ::=
    //       port
@@ -260,27 +312,33 @@ static void p_port_instance(void)
 
    BEGIN("port instance");
 
-   p_hierarchical_identifier();
+   sdf_port_t port = {
+      .name  = p_hierarchical_identifier(),
+      .left  = -1,
+      .right = -1,
+   };
 
    if (optional(tLSQUARE)) {
-      p_integer();
+      port.left = p_integer();
 
       if (optional(tCOLON))
-         p_integer();
+         port.right = p_integer();
 
       consume(tRSQUARE);
    }
+
+   return port;
 }
 
 static void p_port_or_scalar_constant(void)
 {
    if (scan(tINT, tSCALARONE, tSCALARZERO))
-      return p_scalar_constant();
-
-   return p_port_instance();
+      p_scalar_constant();
+   else
+      (void)p_port_instance();
 }
 
-static void p_port_edge(void)
+static sdf_port_t p_port_edge(void)
 {
    // port_edge ::=
    //       ( edge_identifier port_instance )
@@ -290,14 +348,18 @@ static void p_port_edge(void)
    consume(tLPAREN);
 
    // TODO: Implement other edge identifier types!
-   one_of(tPOSEDGE, tNEGEDGE);
+   const sdf_edge_t edge = one_of(tPOSEDGE, tNEGEDGE) == tPOSEDGE
+      ? S_EDGE_POSEDGE : S_EDGE_NEGEDGE;
 
-   p_port_instance();
+   sdf_port_t port = p_port_instance();
+   port.edge = edge;
 
    consume(tRPAREN);
+
+   return port;
 }
 
-static void p_port_spec(void)
+static sdf_port_t p_port_spec(void)
 {
    // port_spec ::=
    //          port_instance
@@ -698,7 +760,7 @@ static ident_t p_cell_instance(void)
    return hier;
 }
 
-static void p_real_number_or_tripple(void)
+static sdf_value_t p_real_number_or_tripple(void)
 {
    // real_number ::=
    //       integer
@@ -719,39 +781,45 @@ static void p_real_number_or_tripple(void)
    if (scan(tCOLON) || peek_nth(2) == tCOLON)
       is_tripple = true;
 
+   double values[3] = {};
+   bool present[3] = {};
+
    if (is_tripple) {
       bool number_present = false;
 
       if (not_at_token(tCOLON)) {
-         p_real_number();
-         number_present = true;
+         values[0] = p_real_number();
+         number_present = present[0] = true;
       }
 
       consume(tCOLON);
 
       if (not_at_token(tCOLON)) {
-         p_real_number();
-         number_present = true;
+         values[1] = p_real_number();
+         number_present = present[1] = true;
       }
 
       consume(tCOLON);
 
       if (not_at_token(tRPAREN)) {
-         p_real_number();
-         number_present = true;
+         values[2] = p_real_number();
+         number_present = present[2] = true;
       }
 
       if (!number_present)
          parse_error(&state.last_loc,
                      "'tripple' shall have at least one number specified");
 
-      return;
+      return sdf_select_value(values, present);
    }
 
-   p_real_number();
+   values[0] = values[1] = values[2] = p_real_number();
+   present[0] = present[1] = present[2] = true;
+
+   return sdf_select_value(values, present);
 }
 
-static void p_value(void)
+static sdf_value_t p_value(void)
 {
    // value ::=
    //       ( [ real_number ] )
@@ -761,13 +829,16 @@ static void p_value(void)
 
    consume(tLPAREN);
 
+   sdf_value_t value = {};
    if (not_at_token(tRPAREN))
-      p_real_number_or_tripple();
+      value = p_real_number_or_tripple();
 
    consume(tRPAREN);
+
+   return value;
 }
 
-static void p_signed_real_number_or_rtripple(void)
+static sdf_value_t p_signed_real_number_or_rtripple(void)
 {
    // signed_real_number ::=
    //       [ sign ] real_number
@@ -787,39 +858,45 @@ static void p_signed_real_number_or_rtripple(void)
    if (scan(tCOLON) || peek_nth(2) == tCOLON || peek_nth(3) == tCOLON)
       is_rtripple = true;
 
+   double values[3] = {};
+   bool present[3] = {};
+
    if (is_rtripple) {
       bool number_present = false;
 
       if (not_at_token(tCOLON)) {
-         p_signed_real_number();
-         number_present = true;
+         values[0] = p_signed_real_number();
+         number_present = present[0] = true;
       }
 
       consume(tCOLON);
 
       if (not_at_token(tCOLON)) {
-         p_signed_real_number();
-         number_present = true;
+         values[1] = p_signed_real_number();
+         number_present = present[1] = true;
       }
 
       consume(tCOLON);
 
       if (not_at_token(tRPAREN)) {
-         p_signed_real_number();
-         number_present = true;
+         values[2] = p_signed_real_number();
+         number_present = present[2] = true;
       }
 
       if (!number_present)
          parse_error(&state.last_loc,
                      "'rtripple' shall have at least one number specified");
 
-      return;
+      return sdf_select_value(values, present);
    }
 
-   p_signed_real_number();
+   values[0] = values[1] = values[2] = p_signed_real_number();
+   present[0] = present[1] = present[2] = true;
+
+   return sdf_select_value(values, present);
 }
 
-static void p_rvalue(void)
+static sdf_value_t p_rvalue(void)
 {
    // rvalue ::=
    //       ( [ signed_real_number ] )
@@ -829,10 +906,13 @@ static void p_rvalue(void)
 
    consume(tLPAREN);
 
+   sdf_value_t value = {};
    if (not_at_token(tRPAREN))
-      p_signed_real_number_or_rtripple();
+      value = p_signed_real_number_or_rtripple();
 
    consume(tRPAREN);
+
+   return value;
 }
 
 static void p_name(void)
@@ -1123,7 +1203,7 @@ static void p_te_spec(void)
    consume(tRPAREN);
 }
 
-static void p_delval(void)
+static sdf_value_t p_delval(void)
 {
    // delval ::=
    //       rvalue
@@ -1132,25 +1212,28 @@ static void p_delval(void)
 
    BEGIN("delval");
 
-   // Multiple rvalues in delval
+   // Multiple rvalues in delval: the pulse rejection and error limits
+   // after the delay are not used
    if (peek_nth(2) == tLPAREN) {
       consume(tLPAREN);
 
+      sdf_value_t value = {};
       if (scan(tLPAREN))
-         p_rvalue();
+         value = p_rvalue();
       if (scan(tLPAREN))
          p_rvalue();
       if (scan(tLPAREN))
          p_rvalue();
 
       consume(tRPAREN);
+      return value;
    }
    // Single rvalue in delval
    else
-      p_rvalue();
+      return p_rvalue();
 }
 
-static void p_delval_list(void)
+static void p_delval_list(sdf_entry_t *e)
 {
    // delval_list ::=
    //          delval
@@ -1162,8 +1245,11 @@ static void p_delval_list(void)
 
    BEGIN("delval list");
 
-   while (scan(tLPAREN))
-      p_delval();
+   while (scan(tLPAREN)) {
+      sdf_value_t value = p_delval();
+      if (e->nvalues < SDF_MAX_VALUES)
+         e->values[e->nvalues++] = value;
+   }
 
    //   if (sdf_values(delay) > 12)
    //   parse_error(&state.last_loc,
@@ -1182,7 +1268,8 @@ static void p_lbl_def(sdf_flags_t flag)
    p_identifier();
 
    // Reuse delay for current label. Delvals are both "value" for these
-   p_delval_list();
+   sdf_entry_t e = {};
+   p_delval_list(&e);
 
    consume(tRPAREN);
 }
@@ -1226,7 +1313,7 @@ static void p_lbl_spec(void)
    consume(tRPAREN);
 }
 
-static void p_port_tchk(void)
+static sdf_port_t p_port_tchk(void)
 {
    // port_tchk ::=
    //          port_spec
@@ -1242,11 +1329,12 @@ static void p_port_tchk(void)
          p_qstring();
 
       p_timing_check_condition();
-      p_port_spec();
+      sdf_port_t port = p_port_spec();
+      port.cond = true;
 
       consume(tRPAREN);
 
-      return;
+      return port;
    }
 
    return p_port_spec();
@@ -1318,8 +1406,10 @@ static void p_skew_timing_check(void)
          consume(tLPAREN);                                                    \
          consume(tok);                                                        \
                                                                               \
-         p_port_tchk();                                                       \
-         p_value();                                                           \
+         sdf_entry_t e = { .kind = subkind, .nvalues = 1 };                   \
+         e.ports[0] = p_port_tchk();                                          \
+         e.values[0] = p_value();                                             \
+         sdf_add_entry(&e, true);                                             \
                                                                               \
          consume(tRPAREN);                                                    \
       }
@@ -1365,22 +1455,30 @@ static void p_scond_or_ccond(sdf_cond_kind_t kind)
          consume(tLPAREN);                                                    \
          consume(tok);                                                        \
                                                                               \
+         sdf_entry_t e = { .kind = subkind, .nvalues = 2 };                   \
+                                                                              \
          bool cond_seen = false;                                              \
          if (peek_nth(2) == tSDFCOND)                                         \
             cond_seen = true;                                                 \
-         p_port_tchk();                                                       \
+         e.ports[0] = p_port_tchk();                                          \
                                                                               \
          if (peek_nth(2) == tSDFCOND)                                         \
             cond_seen = true;                                                 \
-         p_port_tchk();                                                       \
+         e.ports[1] = p_port_tchk();                                          \
                                                                               \
-         p_rvalue();                                                          \
-         p_rvalue();                                                          \
+         e.values[0] = p_rvalue();                                            \
+         e.values[1] = p_rvalue();                                            \
                                                                               \
-         if (!cond_seen && (peek_nth(2) == tSCOND))                           \
+         if (!cond_seen && (peek_nth(2) == tSCOND)) {                         \
             p_scond_or_ccond(S_COND_SCOND);                                   \
-         if (!cond_seen && (peek_nth(2) == tCCOND))                           \
+            e.ports[0].cond = true;                                           \
+         }                                                                    \
+         if (!cond_seen && (peek_nth(2) == tCCOND)) {                         \
             p_scond_or_ccond(S_COND_CCOND);                                   \
+            e.ports[1].cond = true;                                           \
+         }                                                                    \
+                                                                              \
+         sdf_add_entry(&e, true);                                             \
                                                                               \
          consume(tRPAREN);                                                    \
       }
@@ -1405,9 +1503,11 @@ DEFINE_2P2RV_TCHK(p_recrem_timing_check,    "recrem timing check",    tRECREM,  
          consume(tLPAREN);                                                    \
          consume(tok);                                                        \
                                                                               \
-         p_port_tchk();                                                       \
-         p_port_tchk();                                                       \
-         p_value();                                                           \
+         sdf_entry_t e = { .kind = subkind, .nvalues = 1 };                   \
+         e.ports[0] = p_port_tchk();                                          \
+         e.ports[1] = p_port_tchk();                                          \
+         e.values[0] = p_value();                                             \
+         sdf_add_entry(&e, true);                                             \
                                                                               \
          consume(tRPAREN);                                                    \
       }
@@ -1483,8 +1583,8 @@ static void p_pathpulsepercent_deltype(void)
    consume(tPATHPULSEP);
 
    if (scan(tID)) {
-      p_port_instance();
-      p_port_instance();
+      (void)p_port_instance();
+      (void)p_port_instance();
    }
 
    p_value();
@@ -1505,8 +1605,8 @@ static void p_pathpulse_deltype(void)
    consume(tPATHPULSE);
 
    if (scan(tID)) {
-      p_port_instance();
-      p_port_instance();
+      (void)p_port_instance();
+      (void)p_port_instance();
    }
 
    p_value();
@@ -1531,7 +1631,7 @@ static void p_retain_def(void)
    consume(tRETAIN);
 
    while (scan(tLPAREN))
-      p_delval();
+      (void)p_delval();
 
    //   if (sdf_values(retain) > 3)
    //   parse_error(&state.last_loc,
@@ -1542,7 +1642,7 @@ static void p_retain_def(void)
    return;
 }
 
-static void p_iopath_def(void)
+static void p_iopath_def(sdf_flags_t flag, bool cond)
 {
    // iopath_def ::=
    //       ( IOPATH port_spec port_instance { retain_def } delval_list )
@@ -1552,18 +1652,25 @@ static void p_iopath_def(void)
    consume(tLPAREN);
    consume(tIOPATH);
 
-   p_port_spec();
-   p_port_instance();
+   sdf_entry_t e = {
+      .kind      = S_DELAY_IOPATH,
+      .increment = (flag == S_F_VALUE_INCREMENT),
+      .cond      = cond,
+   };
+
+   e.ports[0] = p_port_spec();
+   e.ports[1] = p_port_instance();
 
    if (peek_nth(2) == tRETAIN)
       p_retain_def();
 
-   p_delval_list();
+   p_delval_list(&e);
+   sdf_add_entry(&e, false);
 
    consume(tRPAREN);
 }
 
-static void p_condelse_def(void)
+static void p_condelse_def(sdf_flags_t flag)
 {
    // condelse_def ::=
    //       ( CONDELSE iopath_def )
@@ -1573,12 +1680,12 @@ static void p_condelse_def(void)
    consume(tLPAREN);
    consume(tSDFCONDELSE);
 
-   p_iopath_def();
+   p_iopath_def(flag, true);
 
    consume(tRPAREN);
 }
 
-static void p_cond_def(void)
+static void p_cond_def(sdf_flags_t flag)
 {
    // cond_def ::=
    //       ( COND [ qstring ] conditional_port_expr iopath_def )
@@ -1593,12 +1700,12 @@ static void p_cond_def(void)
 
    p_conditional_port_expr();
 
-   p_iopath_def();
+   p_iopath_def(flag, true);
 
    consume(tRPAREN);
 }
 
-static void p_port_def(void)
+static void p_port_def(sdf_flags_t flag)
 {
    // port_def ::=
    //       ( PORT port_instance delval_list )
@@ -1608,14 +1715,20 @@ static void p_port_def(void)
    consume(tLPAREN);
    consume(tPORT);
 
-   p_port_instance();
+   sdf_entry_t e = {
+      .kind      = S_DELAY_PORT,
+      .increment = (flag == S_F_VALUE_INCREMENT),
+   };
 
-   p_delval_list();
+   e.ports[0] = p_port_instance();
+
+   p_delval_list(&e);
+   sdf_add_entry(&e, false);
 
    consume(tRPAREN);
 }
 
-static void p_interconnect_def(void)
+static void p_interconnect_def(sdf_flags_t flag)
 {
    // interconnect_def ::=
    //       ( INTERCONNECT port_instance port_instance delval_list )
@@ -1625,15 +1738,21 @@ static void p_interconnect_def(void)
    consume(tLPAREN);
    consume(tINTERCONNECT);
 
-   p_port_instance();
-   p_port_instance();
+   sdf_entry_t e = {
+      .kind      = S_DELAY_INTERCONNECT,
+      .increment = (flag == S_F_VALUE_INCREMENT),
+   };
 
-   p_delval_list();
+   e.ports[0] = p_port_instance();
+   e.ports[1] = p_port_instance();
+
+   p_delval_list(&e);
+   sdf_add_entry(&e, false);
 
    consume(tRPAREN);
 }
 
-static void p_netdelay_def(void)
+static void p_netdelay_def(sdf_flags_t flag)
 {
    // netdelay_def ::=
    //       ( NETDELAY net_spec delval_list )
@@ -1643,14 +1762,20 @@ static void p_netdelay_def(void)
    consume(tLPAREN);
    consume(tNETDELAY);
 
-   p_port_spec();
+   sdf_entry_t e = {
+      .kind      = S_DELAY_NETDELAY,
+      .increment = (flag == S_F_VALUE_INCREMENT),
+   };
 
-   p_delval_list();
+   e.ports[0] = p_port_spec();
+
+   p_delval_list(&e);
+   sdf_add_entry(&e, false);
 
    consume(tRPAREN);
 }
 
-static void p_device_def(void)
+static void p_device_def(sdf_flags_t flag)
 {
    // device_def ::=
    //       ( DEVICE [ port_instance ] delval_list )
@@ -1660,10 +1785,16 @@ static void p_device_def(void)
    consume(tLPAREN);
    consume(tDEVICE);
 
-   if (scan(tID))
-      p_port_instance();
+   sdf_entry_t e = {
+      .kind      = S_DELAY_DEVICE,
+      .increment = (flag == S_F_VALUE_INCREMENT),
+   };
 
-   p_delval_list();
+   if (scan(tID))
+      e.ports[0] = p_port_instance();
+
+   p_delval_list(&e);
+   sdf_add_entry(&e, false);
 
    consume(tRPAREN);
 }
@@ -1681,25 +1812,25 @@ static void p_deldef_list(sdf_flags_t flag)
 
       switch (tok) {
       case tIOPATH:
-         p_iopath_def();
+         p_iopath_def(flag, false);
          break;
       case tSDFCOND:
-         p_cond_def();
+         p_cond_def(flag);
          break;
       case tSDFCONDELSE:
-         p_condelse_def();
+         p_condelse_def(flag);
          break;
       case tPORT:
-         p_port_def();
+         p_port_def(flag);
          break;
       case tINTERCONNECT:
-         p_interconnect_def();
+         p_interconnect_def(flag);
          break;
       case tNETDELAY:
-         p_netdelay_def();
+         p_netdelay_def(flag);
          break;
       default: // tDEVICE
-         p_device_def();
+         p_device_def(flag);
       }
 
       tok = peek_nth(2);
@@ -1788,12 +1919,15 @@ static void p_cell(void)
    consume(tLPAREN);
    consume(tCELLTYPE);
 
-   p_qstring();
+   // Without the quotes
+   consume(tSTRING);
+   ident_t celltype = ident_new(tb_get(state.last_lval.text));
+   tb_free(state.last_lval.text);
 
    consume(tRPAREN);
 
    // cell_instance
-   p_cell_instance();
+   sdf_cell = sdf_add_cell(sdf_file, celltype, p_cell_instance());
 
    // { timing_spec }
    int tok = peek_nth(2);
@@ -1816,6 +1950,8 @@ static void p_cell(void)
 
       tok = peek_nth(2);
    }
+
+   sdf_cell = NULL;
 
    consume(tRPAREN);
 }

@@ -1,0 +1,1 @@
+{"v":1,"now":20000000,"delta":0,"status":"stopped","stop":{"reason":"breakpoint","id":3,"process":"/counter","frame":{"level":0,"kind":"process","name":"/counter","symbol":"WORK.TCLDBG1.COUNTER","file":"

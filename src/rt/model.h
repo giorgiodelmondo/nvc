@@ -39,6 +39,8 @@ typedef enum {
    END_OF_SIMULATION,
 } model_phase_t;
 
+typedef bool (*rt_pause_fn_t)(rt_model_t *, void *);
+
 rt_model_t *model_new(jit_t *jit, cover_data_t *cover);
 void model_free(rt_model_t *m);
 void model_reset(rt_model_t *m);
@@ -47,8 +49,13 @@ bool model_step(rt_model_t *m);
 bool model_step_cycle(rt_model_t *m, bool finish_time_step);
 bool model_can_create_delta(rt_model_t *m);
 int64_t model_now(rt_model_t *m, unsigned *deltas);
+int64_t model_stop_time(rt_model_t *m);
 int64_t model_next_time(rt_model_t *m);
 void model_stop(rt_model_t *m);
+void model_set_run_limit(rt_model_t *m, uint64_t stop_time);
+void model_break(rt_model_t *m);
+bool model_interrupted(rt_model_t *m);
+bool model_pause(rt_model_t *m);
 void model_interrupt(rt_model_t *m);
 int model_exit_status(rt_model_t *m);
 
@@ -62,6 +69,7 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset, int count,
                         rt_watch_t *w);
 void model_set_timeout_cb(rt_model_t *m, uint64_t when, rt_event_fn_t fn,
                           void *user);
+void model_set_pause_cb(rt_model_t *m, rt_pause_fn_t fn, void *user);
 
 void call_with_model(rt_model_t *m, void (*cb)(void *), void *arg);
 

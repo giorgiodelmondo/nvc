@@ -2176,6 +2176,95 @@ START_TEST(test_lvn12)
 }
 END_TEST
 
+typedef struct {
+   unsigned     lines[16];
+   int          depths[16];
+   int          count;
+   jit_handle_t handle;
+} debug1_log_t;
+
+static void debug1_hook(jit_t *j, const loc_t *loc, int depth, void *ctx)
+{
+   debug1_log_t *log = ctx;
+
+   jit_stack_trace_t *stack = jit_stack_trace();
+   ck_assert_int_eq(stack->count, depth);
+   ck_assert_int_eq(stack->frames[0].handle, log->handle);
+   ck_assert_int_eq(stack->frames[0].loc.first_line, loc->first_line);
+   ck_assert_ptr_null(stack->frames[0].context);
+   free(stack);
+
+   ck_assert_int_lt(log->count, ARRAY_LEN(log->lines));
+   log->lines[log->count] = loc->first_line;
+   log->depths[log->count++] = depth;
+}
+
+START_TEST(test_debug1)
+{
+   input_from_file(TESTDIR "/jit/fact.vhd");
+
+   parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+
+   debug1_log_t log = {};
+   log.handle = compile_for_test(j, "WORK.PACK.FACT_RECUR(I)I");
+
+   jit_set_debug_hook(j, debug1_hook, &log);
+   ck_assert_int_eq(jit_call(j, log.handle, NULL, 2).integer, 2);
+   jit_set_debug_hook(j, NULL, NULL);
+
+   // Each source line is reported once when a frame enters it
+   static const unsigned lines[] = { 17, 20, 17, 18 };
+   static const int depths[] = { 1, 1, 2, 2 };
+   ck_assert_int_eq(log.count, ARRAY_LEN(lines));
+   for (int i = 0; i < ARRAY_LEN(lines); i++) {
+      ck_assert_int_eq(log.lines[i], lines[i]);
+      ck_assert_int_eq(log.depths[i], depths[i]);
+   }
+
+   // Nothing is reported after the hook is removed
+   ck_assert_int_eq(jit_call(j, log.handle, NULL, 3).integer, 6);
+   ck_assert_int_eq(log.count, ARRAY_LEN(lines));
+
+   jit_free(j);
+   fail_if_errors();
+}
+END_TEST
+
+START_TEST(test_debug2)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/jit/issue496.vhd");
+
+   parse_check_and_simplify(T_PACKAGE, T_PACKAGE);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+
+   jit_handle_t handle = compile_for_test(j, "WORK.ISSUE496");
+   void *pkg = jit_link(j, handle);
+   fail_if(pkg == NULL);
+
+   // The variable table gives the same address as the lookup by name
+   ident_t name, c = ident_new("C");
+   ptrdiff_t offset;
+   bool found = false;
+   for (int nth = 0; jit_get_frame_var_info(j, handle, nth, &name, &offset);
+        nth++) {
+      if (name == c) {
+         ck_assert_ptr_eq(pkg + offset, jit_get_frame_var(j, handle, pkg, c));
+         found = true;
+      }
+   }
+
+   fail_unless(found);
+
+   jit_free(j);
+   fail_if_errors();
+}
+END_TEST
+
 Suite *get_jit_tests(void)
 {
    Suite *s = suite_create("jit");
@@ -2234,6 +2323,8 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_trim1);
    tcase_add_test(tc, test_lvn11);
    tcase_add_test(tc, test_lvn12);
+   tcase_add_test(tc, test_debug1);
+   tcase_add_test(tc, test_debug2);
    suite_add_tcase(s, tc);
 
    return s;

@@ -761,6 +761,7 @@ static BOOL win32_ctrl_c_handler(DWORD fdwCtrlType)
 {
    switch (fdwCtrlType) {
    case CTRL_C_EVENT:
+   case CTRL_BREAK_EVENT:
       {
          void (*fn)(void *) = atomic_load(&ctrl_c_fn);
          if (fn != NULL)

@@ -86,11 +86,16 @@ typedef struct _jit {
    mir_context_t    *mir;
    linked_tlab_t    *live_tlabs;
    linked_tlab_t    *free_tlabs;
+   jit_debug_fn_t    debug_fn;
+   void             *debug_ctx;
 } jit_t;
+
+int jit_debug_hooks = 0;
 
 static void jit_transition(jit_thread_local_t *thread, jit_t *j,
                            jit_state_t from, jit_state_t to);
 static void jit_diag_cb(diag_t *d, void *arg);
+static void jit_add_line_markers(jit_func_t *f);
 
 static void jit_oom_cb(mspace_t *m, size_t size, void *ctx)
 {
@@ -173,6 +178,8 @@ static void jit_free_func(jit_func_t *f)
    free(f->irbuf);
    free(f->linktab);
    free(f->cpool);
+   free(f->lines);
+   free(f->saved_irbuf);
    free(f);
 }
 
@@ -180,6 +187,9 @@ void jit_free(jit_t *j)
 {
    store_release(&j->shutdown, true);
    async_barrier();
+
+   if (j->debug_fn != NULL)
+      jit_debug_hooks--;
 
    for (int i = 0; i < j->next_handle; i++)
       jit_free_func(j->funcs->items[i]);
@@ -358,6 +368,9 @@ void jit_fill_irbuf(jit_func_t *f)
 
    jit_irgen(f, mu);
 
+   if (jit_debug_hooks > 0 && f->nlines > 0)
+      jit_add_line_markers(f);
+
    jit_transition(thread, f->jit, JIT_COMPILING, oldstate);
 }
 
@@ -422,6 +435,132 @@ void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name)
    }
 
    fatal_trace("%s has no variable %s", istr(f->name), istr(name));
+}
+
+bool jit_get_frame_var_info(jit_t *j, jit_handle_t handle, int nth,
+                            ident_t *name, ptrdiff_t *offset)
+{
+   jit_func_t *f = jit_get_func(j, handle);
+   jit_fill_irbuf(f);
+
+   if (f->linktab == NULL || nth >= f->nvars)
+      return false;
+
+   *name = f->linktab[nth].name;
+   *offset = f->linktab[nth].offset;
+   return true;
+}
+
+static void jit_add_line_markers(jit_func_t *f)
+{
+   // While debugging the interpreter runs a copy of the code with a
+   // J_DEBUG instruction at the start of each source line
+   assert(f->saved_irbuf == NULL);
+
+   jit_ir_t *buf = xcalloc_array(f->nirs + f->nlines, sizeof(jit_ir_t));
+   jit_label_t *map LOCAL = xmalloc_array(f->nirs, sizeof(jit_label_t));
+
+   int wptr = 0;
+   for (int i = 0, nth = 0; i < f->nirs; i++) {
+      map[i] = wptr;
+
+      // Only the last line that starts here has instructions
+      for (; nth < f->nlines && f->lines[nth].irpos <= i; nth++) {
+         if (f->lines[nth].irpos < i)
+            continue;
+         else if (nth + 1 < f->nlines && f->lines[nth + 1].irpos == i)
+            continue;
+
+         jit_ir_t *debug = &(buf[wptr++]);
+         debug->op     = J_DEBUG;
+         debug->size   = JIT_SZ_UNSPEC;
+         debug->cc     = JIT_CC_NONE;
+         debug->target = f->irbuf[i].target;
+         debug->result = JIT_REG_INVALID;
+         debug->arg1   = (jit_value_t){
+            .kind = JIT_VALUE_LOC,
+            .loc  = f->lines[nth].loc
+         };
+         debug->arg2.kind = JIT_VALUE_INVALID;
+      }
+
+      buf[wptr] = f->irbuf[i];
+      if (map[i] != wptr)
+         buf[wptr].target = 0;   // Jumps go to the line marker
+      wptr++;
+   }
+
+   for (jit_ir_t *ir = buf; ir < buf + wptr; ir++) {
+      if (ir->arg1.kind == JIT_VALUE_LABEL)
+         ir->arg1.label = map[ir->arg1.label];
+      if (ir->arg2.kind == JIT_VALUE_LABEL)
+         ir->arg2.label = map[ir->arg2.label];
+   }
+
+   f->saved_irbuf = f->irbuf;
+   f->saved_nirs  = f->nirs;
+   f->irbuf       = buf;
+   f->nirs        = wptr;
+}
+
+static void jit_remove_line_markers(jit_func_t *f)
+{
+   free(f->irbuf);
+   f->irbuf       = f->saved_irbuf;
+   f->nirs        = f->saved_nirs;
+   f->saved_irbuf = NULL;
+}
+
+void jit_set_debug_hook(jit_t *j, jit_debug_fn_t fn, void *ctx)
+{
+   // Compiled code does not call the hook so every function runs in
+   // the interpreter while a hook is installed
+   if (fn != NULL && j->debug_fn == NULL) {
+      async_barrier();   // Wait for code generation in progress
+
+      for (int i = 0; i < j->next_handle; i++) {
+         jit_func_t *f = j->funcs->items[i];
+         jit_entry_fn_t entry = load_acquire(&f->entry);
+         if (j->tiers != NULL && f->next_tier == NULL && entry != jit_interp) {
+            f->saved_entry = entry;
+            store_release(&f->entry, jit_interp);
+         }
+
+         if (f->irbuf != NULL && f->nlines > 0)
+            jit_add_line_markers(f);
+      }
+
+      jit_debug_hooks++;
+   }
+   else if (fn == NULL && j->debug_fn != NULL) {
+      for (int i = 0; i < j->next_handle; i++) {
+         jit_func_t *f = j->funcs->items[i];
+         if (f->saved_entry != NULL) {
+            store_release(&f->entry, f->saved_entry);
+            f->saved_entry = NULL;
+         }
+
+         if (f->saved_irbuf != NULL)
+            jit_remove_line_markers(f);
+      }
+
+      jit_debug_hooks--;
+   }
+
+   j->debug_fn  = fn;
+   j->debug_ctx = ctx;
+}
+
+void jit_debug_line(jit_t *j, jit_anchor_t *anchor, const loc_t *loc)
+{
+   if (j->debug_fn == NULL)
+      return;
+
+   int depth = 0;
+   for (jit_anchor_t *a = anchor; a; a = a->caller)
+      depth++;
+
+   (*j->debug_fn)(j, loc, depth, j->debug_ctx);
 }
 
 static void jit_emit_trace(diag_t *d, const loc_t *loc, object_t *enclosing,
@@ -524,9 +663,15 @@ jit_stack_trace_t *jit_stack_trace(void)
 
    jit_frame_t *frame = stack->frames;
    for (jit_anchor_t *a = thread->anchor; a; a = a->caller, frame++) {
-      frame->loc    = LOC_INVALID;
-      frame->symbol = a->func->name;
-      frame->object = NULL;
+      frame->loc     = LOC_INVALID;
+      frame->symbol  = a->func->name;
+      frame->object  = NULL;
+      frame->handle  = a->func->handle;
+      frame->context = NULL;
+
+      // Every frame is interpreted while a debug hook is installed
+      if (jit_debug_hooks > 0 && load_acquire(&a->func->entry) == jit_interp)
+         frame->context = jit_interp_frame_context(a);
 
       jit_fill_irbuf(a->func);
 
@@ -544,6 +689,7 @@ jit_stack_trace_t *jit_stack_trace(void)
          else if (ir->target)
             break;
       }
+
    }
 
    return stack;
@@ -949,6 +1095,7 @@ jit_handle_t jit_assemble(jit_t *j, ident_t name, const char *text)
       f->next_tier = j->tiers;
       f->hotness   = f->next_tier ? f->next_tier->threshold : 0;
       f->entry     = jit_interp;
+      f->statereg  = JIT_REG_INVALID;
 
       jit_install(j, f);
    }

@@ -34,6 +34,9 @@ typedef struct _lvw {
    unsigned      nhandles;
    unsigned      maxhandles;
    bool          defs_ended;
+   unsigned      base;       // Added to handles in value records
+   unsigned      replayed;   // Variables created again after a restart
+   bool          replay;
 } lvw_t;
 
 lvw_t *lvw_create(const char *path)
@@ -61,10 +64,31 @@ void lvw_close(lvw_t *lw)
 
 static void lvw_end_defs(lvw_t *lw)
 {
+   if (lw->replay) {
+      if (lw->replayed != lw->nhandles)
+         fatal_trace("restart created %u variables instead of %u",
+                     lw->replayed, lw->nhandles);
+
+      lw->replay = false;
+   }
+
    if (!lw->defs_ended) {
       fputs("E\n", lw->file);
       lw->defs_ended = true;
    }
+}
+
+void lvw_restart(lvw_t *lw)
+{
+   // The values written so far belong to an earlier run.  The variables
+   // are not defined again but value records give them new handle
+   // numbers so that a reader which does not know this record skips the
+   // new values instead of adding them to the old ones.
+   lw->base += lw->nhandles;
+   lw->replayed = 0;
+   lw->replay = true;
+
+   fprintf(lw->file, "R %u\n", lw->base);
 }
 
 void lvw_SetTimescale(lvw_t *lw, int exponent)
@@ -75,11 +99,17 @@ void lvw_SetTimescale(lvw_t *lw, int exponent)
 void lvw_SetScope(lvw_t *lw, enum fstScopeType type, const char *name,
                   const char *component)
 {
+   if (lw->replay)
+      return;
+
    fprintf(lw->file, "S %d %s\n", (int)type, name);
 }
 
 void lvw_SetUpscope(lvw_t *lw)
 {
+   if (lw->replay)
+      return;
+
    fputs("U\n", lw->file);
 }
 
@@ -113,6 +143,18 @@ fstHandle lvw_CreateVar2(lvw_t *lw, enum fstVarType vt, enum fstVarDir vd,
       break;
    }
 
+   if (lw->replay) {
+      // The same variables are created again in the same order
+      if (alias != 0)
+         return alias;
+      else if (lw->replayed == lw->nhandles
+               || lw->handles[lw->replayed].kind != kind
+               || lw->handles[lw->replayed].width != len)
+         fatal_trace("variable %s differs after restart", name);
+
+      return ++lw->replayed;
+   }
+
    fstHandle h = alias;
    if (h == 0) {
       if (lw->nhandles == lw->maxhandles) {
@@ -127,6 +169,18 @@ fstHandle lvw_CreateVar2(lvw_t *lw, enum fstVarType vt, enum fstVarDir vd,
 
    fprintf(lw->file, "V %u %d %u %c %s\n", (unsigned)h, (int)vt,
            (unsigned)len, kind, name);
+
+   static const char *const dirs[] = {
+      [FST_VD_IMPLICIT] = "internal",
+      [FST_VD_INPUT]    = "in",
+      [FST_VD_OUTPUT]   = "out",
+      [FST_VD_INOUT]    = "inout",
+      [FST_VD_BUFFER]   = "buffer",
+      [FST_VD_LINKAGE]  = "linkage",
+   };
+   assert(vd < ARRAY_LEN(dirs));
+   fprintf(lw->file, "D %s\n", dirs[vd]);
+
    return h;
 }
 
@@ -157,12 +211,12 @@ void lvw_EmitValueChange(lvw_t *lw, fstHandle handle, const void *val)
    if (h->kind == 'R') {
       double d;
       memcpy(&d, val, sizeof(d));
-      fprintf(lw->file, "%u R %.17g\n", (unsigned)handle, d);
+      fprintf(lw->file, "%u R %.17g\n", (unsigned)handle + lw->base, d);
    }
    else {
       // The value is exactly 'width' characters and is not always
       // NUL terminated
-      fprintf(lw->file, "%u L ", (unsigned)handle);
+      fprintf(lw->file, "%u L ", (unsigned)handle + lw->base);
       fwrite(val, 1, h->width, lw->file);
       fputc('\n', lw->file);
    }
@@ -174,7 +228,7 @@ void lvw_EmitVariableLengthValueChange(lvw_t *lw, fstHandle handle,
    lvw_end_defs(lw);
    assert(handle >= 1 && handle <= lw->nhandles);
 
-   fprintf(lw->file, "%u S ", (unsigned)handle);
+   fprintf(lw->file, "%u S ", (unsigned)handle + lw->base);
    const char *p = val;
    for (uint32_t i = 0; i < len; i++) {
       switch (p[i]) {

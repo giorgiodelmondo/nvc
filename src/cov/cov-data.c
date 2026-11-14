@@ -333,6 +333,16 @@ static void cover_update_counts(cover_data_t *db, cover_scope_t *s)
    }
 }
 
+static void cover_clear_counts(cover_data_t *db, cover_scope_t *s)
+{
+   if (cover_is_null(s->inst))
+      return;
+
+   cover_inst_t *id = cover_inst_data(db, s->inst);
+   if (id->data != NULL)
+      memset(id->data, 0, id->next_tag * sizeof(int32_t));
+}
+
 LCOV_EXCL_START
 static void cover_debug_dump(const cover_data_t *db, cover_obj_t obj,
                              int indent)
@@ -405,6 +415,11 @@ void cover_write(cover_data_t *db, fbuf_t *f, cover_dump_t dt)
    if (dt == COV_DUMP_RUNTIME) {
       for (int i = 0; i < db->scopes.count; i++)
          cover_update_counts(db, &(db->scopes.items[i]));
+
+      // The counts are now in the bins: start again from zero so that
+      // the database can be written more than once in a simulation
+      for (int i = 0; i < db->scopes.count; i++)
+         cover_clear_counts(db, &(db->scopes.items[i]));
    }
 
    if (opt_get_int(OPT_COVER_VERBOSE))

@@ -391,6 +391,30 @@ dotted path to the generic.  For example
 .Fl g\ INIT='1' ,
 and
 .Fl g\ UUT.STR="hello" .
+The path contains the labels of instances, blocks and generate
+statements below the top level, with the index of a for-generate
+iteration in parentheses as in
+.Fl g\ GEN(2).UUT.WIDTH=8 ;
+a path with only the instance labels applies to the instance in every
+generate iteration.
+A name containing
+.Ql *
+is a pattern matched against these paths, and a pattern starting with
+.Ql *.
+also matches the top-level generic, so
+.Fl g\ '*.WIDTH=8'
+sets every generic named WIDTH.
+The value replaces any value from a generic map.
+.\" --generic-default
+.It Fl \-generic-default= Ns Ar name Ns = Ns Ar value
+Like
+.Fl g
+but only for generics that have no value in a generic map, as if
+.Ar value
+were the default value of the generic.
+A
+.Fl g
+override takes precedence.
 .\" --no-collapse
 .It Fl \-no-collapse
 Do not collapse ports into a single signal.  Normally if a signal at one
@@ -410,6 +434,43 @@ option.  For example:
 .Bd -literal -offset indent
 $ nvc -e --no-save tb -r
 .Ed
+.\" --sdf
+.It Fl \-sdf= Ns Oo Cm min= | typ= | max= Oc Ns Oo Ar instance Ns = Oc Ns Ar file
+Annotate the design with the timing in the Standard Delay Format
+.Ar file .
+The minimum, typical or maximum value of each delay and timing check
+limit is used, the typical value by default.  The cell instances in the
+file are relative to
+.Ar instance ,
+a path of instance labels separated by
+.Ql /
+or
+.Ql \&.
+that may start with the name of the top level, or relative to the top
+level if no instance is given.  The option can be given several times.
+For VHDL the
+.Ql IOPATH ,
+.Ql PORT ,
+.Ql INTERCONNECT ,
+.Ql SETUP ,
+.Ql HOLD ,
+.Ql SETUPHOLD ,
+.Ql RECOVERY ,
+.Ql REMOVAL ,
+.Ql RECREM ,
+.Ql WIDTH
+and
+.Ql PERIOD
+entries set the timing generics of VITAL models named as in IEEE
+1076.4.  For Verilog the timing check limits of
+.Ql $setup ,
+.Ql $hold ,
+.Ql $setuphold ,
+.Ql $recovery ,
+.Ql $removal
+and
+.Ql $recrem
+are annotated; module path delays are not yet supported.
 .\"
 .It Fl O0 , Fl O1 , Fl O2 , Fl O3
 Set LLVM optimisation level.  Default is
@@ -540,6 +601,10 @@ Cobertura XML format widely supported by CI systems.
 .It Cm xml
 Simple XML dump of the coverage database contents.  The schema is liable
 to change between releases.
+.It Cm json
+Every bin of the database with its kind, hierarchical name, source
+location, hit count, threshold and exclusion flags, as one JSON object
+with a version number, for other tools to read.
 .El
 .\" --output
 .It Fl o , Fl \-output= Ns Ar file

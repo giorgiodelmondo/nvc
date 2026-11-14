@@ -15,15 +15,13 @@ run
 
 assert {expr [exa /x] == 2}
 
-# TODO: reimplement restart command
+restart
 
-# restart
+puts [exa /x]
+assert {expr [exa /x] == -2147483648}
 
-# puts [exa /x]
-# assert {expr [exa /x] == -2147483648}
+assert {expr $now == 0}
 
-# assert {expr $now == 0}
+run
 
-# run
-
-# assert {expr [exa /x] == 2}
+assert {expr [exa /x] == 2}

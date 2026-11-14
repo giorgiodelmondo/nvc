@@ -512,3 +512,237 @@ void cover_export_xml(const cover_data_t *db, FILE *f, const char *relative)
 
    fprintf(f, "</scope>\n");
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// JSON export for tools that read the database
+
+typedef struct {
+   const cover_data_t *db;
+   const char         *relative;
+   hash_t             *filemap;
+   text_buf_t         *files;
+   text_buf_t         *scopes;
+   text_buf_t         *bins;
+   int                 nfiles;
+   int                 nscopes;
+   int                 nbins;
+} json_export_t;
+
+static void json_export_string(text_buf_t *tb, const char *str)
+{
+   // Names are ISO-8859-1: bytes above 0x7f are written as \u escapes so
+   // the output is valid UTF-8
+   tb_append(tb, '"');
+
+   for (const char *p = str; *p != '\0'; p++) {
+      const unsigned char ch = *p;
+      switch (ch) {
+      case '"':  tb_cat(tb, "\\\""); break;
+      case '\\': tb_cat(tb, "\\\\"); break;
+      case '\n': tb_cat(tb, "\\n"); break;
+      case '\r': tb_cat(tb, "\\r"); break;
+      case '\t': tb_cat(tb, "\\t"); break;
+      default:
+         if (ch < 0x20 || ch > 0x7e)
+            tb_printf(tb, "\\u%04x", ch);
+         else
+            tb_append(tb, ch);
+      }
+   }
+
+   tb_append(tb, '"');
+}
+
+static int json_export_file(json_export_t *ex, const loc_t *loc)
+{
+   if (loc->file_ref == FILE_INVALID)
+      return -1;
+
+   const char *path = loc_file_str(loc);
+   if (path == NULL)
+      return -1;
+
+   void *index = hash_get(ex->filemap, path);
+   if (index != NULL)
+      return (intptr_t)index - 1;
+
+   if (ex->nfiles > 0)
+      tb_append(ex->files, ',');
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   get_relative_path(tb, ex->relative, path);
+   json_export_string(ex->files, tb_get(tb));
+
+   hash_put(ex->filemap, path, (void *)(intptr_t)(ex->nfiles + 1));
+   return ex->nfiles++;
+}
+
+static void json_export_loc(json_export_t *ex, text_buf_t *tb,
+                            const loc_t *loc, bool column)
+{
+   const bool valid = loc->first_line != LINE_INVALID;
+   tb_printf(tb, ",\"file\":%d,\"line\":%u", json_export_file(ex, loc),
+             valid ? loc->first_line : 0);
+   if (column)
+      tb_printf(tb, ",\"column\":%u",
+                valid && loc->first_column != COLUMN_INVALID
+                ? loc->first_column + 1 : 0);
+}
+
+static int json_export_scope(json_export_t *ex, ident_t name,
+                             ident_t block_name, int parent, const loc_t *loc)
+{
+   if (ex->nscopes > 0)
+      tb_append(ex->scopes, ',');
+
+   tb_cat(ex->scopes, "{\"name\":");
+   json_export_string(ex->scopes, name ? istr(name) : "");
+   tb_printf(ex->scopes, ",\"parent\":%d", parent);
+   if (block_name != NULL) {
+      tb_cat(ex->scopes, ",\"block\":");
+      json_export_string(ex->scopes, istr(block_name));
+   }
+   json_export_loc(ex, ex->scopes, loc, false);
+   tb_append(ex->scopes, '}');
+
+   return ex->nscopes++;
+}
+
+static const char *json_export_kind(cover_item_kind_t kind)
+{
+   switch (kind) {
+   case COV_ITEM_STMT:       return "statement";
+   case COV_ITEM_BRANCH:     return "branch";
+   case COV_ITEM_TOGGLE:     return "toggle";
+   case COV_ITEM_EXPRESSION: return "expression";
+   case COV_ITEM_STATE:      return "state";
+   case COV_ITEM_FUNCTIONAL: return "functional";
+   default:                  return "unknown";
+   }
+}
+
+static void json_export_item(json_export_t *ex, cover_obj_t item, int scope)
+{
+   const cover_item_kind_t kind = cover_get_kind(ex->db, item);
+   const loc_t loc = cover_get_loc(ex->db, item, COV_ATTR_LOC);
+   const unsigned threshold = cover_get_threshold(ex->db, item);
+
+   cover_iter_t it = cover_begin(ex->db, item, COV_REL_BINS);
+   cover_obj_t bin;
+   while (cover_next(&it, &bin)) {
+      ident_t hier = cover_get_ident(ex->db, bin, COV_ATTR_HIER);
+      const uint32_t data = cover_get_u32(ex->db, bin, COV_ATTR_DATA, 0);
+      const uint32_t flags = cover_get_flags(ex->db, bin);
+
+      // Toggles of signals that cannot change have a flag in place of
+      // the count
+      const bool unreachable = (data | flags) & COV_FLAG_UNREACHABLE;
+
+      if (ex->nbins++ > 0)
+         tb_append(ex->bins, ',');
+
+      tb_printf(ex->bins, "{\"scope\":%d,\"kind\":\"%s\",\"hier\":", scope,
+                json_export_kind(kind));
+      json_export_string(ex->bins, hier ? istr(hier) : "");
+      json_export_loc(ex, ex->bins, &loc, true);
+      tb_printf(ex->bins, ",\"hits\":%u,\"threshold\":%u,\"flags\":%u",
+                data & ~COV_FLAG_UNREACHABLE, threshold, flags);
+      tb_printf(ex->bins, ",\"excluded\":%s,\"user_excluded\":%s,"
+                "\"unreachable\":%s}",
+                (flags & COV_FLAG_EXCLUDED) ? "true" : "false",
+                (flags & COV_FLAG_EXCLUDED_USER) ? "true" : "false",
+                unreachable ? "true" : "false");
+   }
+}
+
+static void json_export_scope_tree(json_export_t *ex, cover_obj_t scope,
+                                   int parent)
+{
+   ident_t name = cover_get_ident(ex->db, scope, COV_ATTR_NAME);
+   const loc_t loc = cover_get_loc(ex->db, scope, COV_ATTR_LOC);
+   const int id = json_export_scope(ex, name, NULL, parent, &loc);
+
+   cover_iter_t item_it = cover_begin(ex->db, scope, COV_REL_ITEMS);
+   cover_obj_t item;
+   while (cover_next(&item_it, &item))
+      json_export_item(ex, item, id);
+
+   cover_iter_t child_it = cover_begin(ex->db, scope, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&child_it, &child))
+      json_export_scope_tree(ex, child, id);
+}
+
+static void json_export_inst(json_export_t *ex, cover_obj_t inst, int parent)
+{
+   ident_t name = cover_get_ident(ex->db, inst, COV_ATTR_NAME);
+   ident_t block_name = cover_get_ident(ex->db, inst, COV_ATTR_BLOCK_NAME);
+   cover_obj_t root = cover_get_obj(ex->db, inst, COV_ATTR_ROOT);
+   const loc_t loc = cover_get_loc(ex->db, root, COV_ATTR_LOC);
+
+   // Instances always have a block name in the output, even if empty
+   const int id = json_export_scope(ex, name, block_name ?: ident_new(""),
+                                    parent, &loc);
+
+   cover_iter_t scope_it = cover_begin(ex->db, root, COV_REL_CHILDREN);
+   cover_obj_t scope;
+   while (cover_next(&scope_it, &scope))
+      json_export_scope_tree(ex, scope, id);
+
+   cover_iter_t child_it = cover_begin(ex->db, inst, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&child_it, &child))
+      json_export_inst(ex, child, id);
+}
+
+void cover_export_json(const cover_data_t *db, FILE *f, const char *relative)
+{
+   json_export_t ex = {
+      .db       = db,
+      .relative = relative,
+      .filemap  = hash_new(64),
+      .files    = tb_new(),
+      .scopes   = tb_new(),
+      .bins     = tb_new(),
+   };
+
+   cover_obj_t root0 = cover_at(db, COVER_NULL_OBJ, COV_REL_CHILDREN, 0);
+   ident_t work_name = cover_get_ident(db, root0, COV_ATTR_LIB_NAME);
+   const int lib = json_export_scope(&ex, work_name, NULL, -1, &LOC_INVALID);
+
+   cover_iter_t it = cover_begin(db, COVER_NULL_OBJ, COV_REL_CHILDREN);
+   cover_obj_t root;
+   while (cover_next(&it, &root))
+      json_export_inst(&ex, root, lib);
+
+   const uint32_t mask = cover_get_u32(db, COVER_NULL_OBJ, COV_ATTR_MASK, 0);
+
+   static const struct {
+      cover_mask_t  mask;
+      const char   *name;
+   } kinds[] = {
+      { COVER_MASK_STMT, "statement" },
+      { COVER_MASK_BRANCH, "branch" },
+      { COVER_MASK_EXPRESSION, "expression" },
+      { COVER_MASK_TOGGLE, "toggle" },
+      { COVER_MASK_STATE, "state" },
+      { COVER_MASK_FUNCTIONAL, "functional" },
+   };
+
+   fprintf(f, "{\"v\":1,\"mask\":%u,\"kinds\":[", mask);
+   bool first = true;
+   for (int i = 0; i < ARRAY_LEN(kinds); i++) {
+      if (mask & kinds[i].mask) {
+         fprintf(f, "%s\"%s\"", first ? "" : ",", kinds[i].name);
+         first = false;
+      }
+   }
+
+   fprintf(f, "],\"files\":[%s],\"scopes\":[%s],\"bins\":[%s]}\n",
+           tb_get(ex.files), tb_get(ex.scopes), tb_get(ex.bins));
+
+   tb_free(ex.files);
+   tb_free(ex.scopes);
+   tb_free(ex.bins);
+   hash_free(ex.filemap);
+}

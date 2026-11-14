@@ -1,0 +1,11 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "vsdf1_net")
+  (DIVIDER /)
+  (TIMESCALE 1 ns)
+  (CELL
+    (CELLTYPE "vsdf1_dff")
+    (INSTANCE r1)
+    (DELAY (ABSOLUTE (IOPATH (posedge CK) Q (0.3) (0.4))))
+    (TIMINGCHECK (SETUPHOLD D (posedge CK) (1.5:2.0:2.5) (0.2:0.6:0.8))))
+)

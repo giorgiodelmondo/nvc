@@ -475,17 +475,21 @@ static int analyse(int argc, char **argv, cmd_state_t *state)
    return argc > 1 ? process_command(argc, argv, state) : EXIT_SUCCESS;
 }
 
-static void parse_generic(const char *str)
+static void parse_generic(const char *str, bool soft)
 {
    char *copy LOCAL = xstrdup(str);
 
    char *split = strchr(copy, '=');
    if (split == NULL || *(split + 1) == '\0' || *copy == '\0')
-      fatal("invalid generic specification '%s' (use -gNAME=VALUE)", str);
+      fatal("invalid generic specification '%s' (use %sNAME=VALUE)", str,
+            soft ? "--generic-default=" : "-g");
 
    *split = '\0';
 
-   elab_set_generic(copy, split + 1);
+   if (soft)
+      elab_set_generic_default(copy, split + 1);
+   else
+      elab_set_generic(copy, split + 1);
 }
 
 static void set_top_level(char **argv, int next_cmd, cmd_state_t *state)
@@ -569,6 +573,55 @@ static int parse_optimise_level(const char *str)
    return level;
 }
 
+static sdf_file_t *parse_sdf_option(const char *arg, sdf_file_t *chain)
+{
+   // --sdf=[min=|typ=|max=][INSTANCE=]FILE
+   sdf_flags_t spec = S_F_TYP_VALUES;
+   if (strncmp(arg, "min=", 4) == 0) {
+      spec = S_F_MIN_VALUES;
+      arg += 4;
+   }
+   else if (strncmp(arg, "typ=", 4) == 0)
+      arg += 4;
+   else if (strncmp(arg, "max=", 4) == 0) {
+      spec = S_F_MAX_VALUES;
+      arg += 4;
+   }
+
+   const char *file = arg, *eq = strchr(arg, '=');
+   char *scope LOCAL = NULL;
+   if (eq != NULL) {
+      scope = xstrndup(arg, eq - arg);
+      file = eq + 1;
+   }
+
+   input_from_file(file);
+
+   if (source_kind() != SOURCE_SDF)
+      fatal("%s is not an SDF file", file);
+
+   sdf_file_t *sdf = sdf_parse(file, spec);
+   if (sdf == NULL || error_count() > 0)
+      fatal("failed to read SDF file %s", file);
+
+   progress("reading SDF file %s", file);
+
+   if (scope != NULL) {
+      // The instance is written with '/' or '.' separators, optionally
+      // with a leading separator and the name of the top level which is
+      // removed later
+      const char *start = scope;
+      while (*start == '/' || *start == '.')
+         start++;
+
+      if (*start != '\0')
+         sdf->scope = sdf_normalise_path(start);
+   }
+
+   sdf->next = chain;
+   return sdf;
+}
+
 static int elaborate(int argc, char **argv, cmd_state_t *state)
 {
    static struct option long_options[] = {
@@ -584,13 +637,15 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-collapse",     no_argument,       0, 'C' },
       { "stats",           no_argument,       0, 'S' },
       { "trace",           no_argument,       0, 't' },
+      { "generic-default", required_argument, 0, 'D' },
       { 0, 0, 0, 0 }
    };
 
    bool no_save = false;
    unit_meta_t meta = {};
    cover_mask_t cover_mask = 0;
-   const char *cover_spec_file = NULL, *sdf_args = NULL;
+   const char *cover_spec_file = NULL;
+   sdf_file_t *sdf = NULL;
    int cover_array_limit = 0;
    int threshold = 1;
    const int next_cmd = scan_cmd(2, argc, argv);
@@ -629,7 +684,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          // No effect
          break;
       case 'g':
-         parse_generic(optarg);
+         parse_generic(optarg, false);
+         break;
+      case 'D':
+         parse_generic(optarg, true);
          break;
       case 's':
          cover_spec_file = optarg;
@@ -638,7 +696,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          meta.cover_file = optarg;
          break;
       case 'f':
-         sdf_args = optarg;
+         sdf = parse_sdf_option(optarg, sdf);
          break;
       case 't':
          opt_set_int(OPT_RT_TRACE, 1);
@@ -681,7 +739,6 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    progress("loading top-level unit");
 
-   char *cover_default LOCAL = NULL;
    if (cover_mask != 0) {
       state->cover = cover_data_init(cover_mask, cover_array_limit, threshold);
 
@@ -689,14 +746,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          cover_load_spec_file(state->cover, cover_spec_file);
 
       if (meta.cover_file == NULL) {
-         cover_default = xasprintf("%s.ncdb", state->top_level_arg);
-         meta.cover_file = cover_default;
+         // Not freed: the unit keeps a pointer to the name, which is used
+         // after this function returns when a shell runs in the process
+         meta.cover_file = xasprintf("%s.ncdb", state->top_level_arg);
       }
-   }
-
-   if (sdf_args != NULL) {
-      // TODO: Pass min-max spec to underlying sdf_parse somehow
-      analyse_file(sdf_args, state);
    }
 
    if (state->model != NULL) {
@@ -733,7 +786,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    vhpi_run_callbacks(vhpiCbStartOfElaboration);
 
    tree_t e = elab(tops, ntops, state->jit, state->registry, state->mir,
-                   state->cover, NULL, state->model);
+                   state->cover, sdf, state->model);
+
+   if (sdf != NULL)
+      sdf_file_free(sdf);
 
    if (e == NULL)
       return EXIT_FAILURE;
@@ -1670,28 +1726,129 @@ static wave_dumper_t *shell_wave_new(cmd_state_t *state, tree_t top,
    return wave_dumper_new(wave_fname, gtkw_fname, top, wo->fmt);
 }
 
-static void shell_wave_exit(int status, void *ctx)
+typedef struct {
+   cmd_state_t       *state;
+   tree_t             top;
+   const unit_meta_t *meta;
+   wave_dumper_t     *dumper;
+} shell_session_t;
+
+static void shell_emit_coverage(shell_session_t *ss)
 {
-   // Tcl_Exit terminates the process so the waveform must be closed here
-   wave_dumper_finish(ctx);
+   if (ss->state->cover != NULL && ss->meta != NULL
+       && ss->meta->cover_file != NULL)
+      emit_coverage(ss->meta, ss->state->jit, ss->state->cover);
 }
 
-static wave_dumper_t *shell_wave_attach(cmd_state_t *state, tcl_shell_t *sh,
-                                        tree_t top, const shell_wave_opts_t *wo)
+static void shell_wave_exit(int status, void *ctx)
 {
-   wave_dumper_t *dumper = shell_wave_new(state, top, wo);
-   if (dumper == NULL)
+   shell_session_t *ss = ctx;
+
+   // Tcl_Exit terminates the process so the waveform and the coverage
+   // data must be written here
+   if (ss->dumper != NULL)
+      wave_dumper_finish(ss->dumper);
+
+   shell_emit_coverage(ss);
+}
+
+static const char *shell_save_coverage(const char *file, void *ctx)
+{
+   shell_session_t *ss = ctx;
+
+   if (file == NULL)
+      file = ss->meta->cover_file;
+
+   fbuf_t *f = fbuf_open(file, FBUF_OUT, FBUF_CS_NONE);
+   if (f == NULL)
       return NULL;
 
-   wave_dumper_start_shell(dumper, state->model, state->jit);
+   cover_write(ss->state->cover, f, COV_DUMP_RUNTIME);
+   fbuf_close(f, NULL);
+
+   return file;
+}
+
+static void shell_wave_stopped(void *ctx)
+{
+   shell_session_t *ss = ctx;
+
+   // A process stopped at a breakpoint in the middle of a time step
+   if (ss->dumper != NULL)
+      wave_dumper_flush(ss->dumper);
+}
+
+static void shell_create_scopes(rt_model_t *m, tree_t block,
+                                rt_scope_t *parent)
+{
+   // The same scopes in the same order as reheat() but the code for
+   // them has already been generated
+   rt_scope_t *s = create_scope(m, block, parent);
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t stmt = tree_stmt(block, i);
+      if (tree_kind(stmt) == T_BLOCK)
+         shell_create_scopes(m, stmt, s);
+   }
+}
+
+static rt_model_t *shell_restart_model(void *ctx)
+{
+   shell_session_t *ss = ctx;
+   cmd_state_t *state = ss->state;
+
+   vhpi_context_free(state->vhpi);
+   vpi_context_free(state->vpi);
+
+   // Packages are initialised again by the new model
+   jit_reset(state->jit);
+
+   clear_vhdl_assert();
+   for (vhdl_severity_t s = SEVERITY_NOTE; s <= SEVERITY_FAILURE; s++)
+      set_vhdl_assert_enable(s, true);
+
+   // Coverage counts of all runs are added up
+   rt_model_t *m = model_new(state->jit, state->cover);
+   shell_create_scopes(m, ss->top, NULL);
+
+   state->vhpi = vhpi_context_new();
+   vhpi_context_initialise(state->vhpi, ss->top, m, state->jit);
+
+   state->vpi = vpi_context_new();
+   vpi_context_initialise(state->vpi, ss->top, m, state->jit, 0, NULL);
+
+   model_reset(m);
+
+   if (ss->dumper != NULL)
+      wave_dumper_restart_shell(ss->dumper, m, state->jit);
+
+   model_free(state->model);
+   return (state->model = m);
+}
+
+static wave_dumper_t *shell_wave_attach(shell_session_t *ss, tcl_shell_t *sh,
+                                        const shell_wave_opts_t *wo)
+{
+   cmd_state_t *state = ss->state;
+
+   ss->dumper = shell_wave_new(state, ss->top, wo);
+   if (ss->dumper != NULL)
+      wave_dumper_start_shell(ss->dumper, state->model, state->jit);
+
+   // VHPI plugins are loaded once and cannot follow a new model
+   const bool restart = ss->top != NULL && tb_len(state->plugins) == 0;
 
    const shell_handler_t handler = {
       .exit    = shell_wave_exit,
-      .context = dumper,
+      .stopped = shell_wave_stopped,
+      .restart = restart ? shell_restart_model : NULL,
+      .save_coverage = shell_save_coverage,
+      .context = ss,
    };
    shell_set_handler(sh, &handler);
 
-   return dumper;
+   return ss->dumper;
 }
 
 #endif
@@ -1741,16 +1898,20 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    tree_t top = NULL;
+   const unit_meta_t *meta = NULL;
    if (state->top_level != NULL) {
       ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
-      top = lib_get(state->work, ename);
-      if (top == NULL)
+      object_t *obj = lib_get_generic(state->work, ename, &meta);
+      if (obj == NULL || (top = tree_from_object(obj)) == NULL)
          fatal("%s not elaborated", istr(state->top_level));
    }
 
    if (top != NULL && state->model == NULL) {
-      state->model = model_new(state->jit, NULL);
-      reheat(top, state->registry, state->mir, NULL, state->model);
+      if (state->cover == NULL)
+         state->cover = load_coverage(meta);
+
+      state->model = model_new(state->jit, state->cover);
+      reheat(top, state->registry, state->mir, state->cover, state->model);
    }
 
    if (state->model != NULL) {
@@ -1764,7 +1925,8 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    if (top != NULL)
       shell_reset(sh);
 
-   wave_dumper_t *dumper = shell_wave_attach(state, sh, top, &wo);
+   shell_session_t session = { .state = state, .top = top, .meta = meta };
+   wave_dumper_t *dumper = shell_wave_attach(&session, sh, &wo);
 
    if (optind == next_cmd)
       fatal("no script file specified");
@@ -1775,6 +1937,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
             wave_dumper_finish(dumper);
             wave_dumper_free(dumper);
          }
+         shell_emit_coverage(&session);
          shell_free(sh);
          return EXIT_FAILURE;
       }
@@ -1785,6 +1948,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       wave_dumper_free(dumper);
    }
 
+   shell_emit_coverage(&session);
    shell_free(sh);
 #else
    fatal("compiled without TCL support");
@@ -1844,16 +2008,20 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       set_top_level(argv, next_cmd, state);
 
    tree_t top = NULL;
+   const unit_meta_t *meta = NULL;
    if (state->top_level != NULL) {
       ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
-      top = lib_get(state->work, ename);
-      if (top == NULL)
+      object_t *obj = lib_get_generic(state->work, ename, &meta);
+      if (obj == NULL || (top = tree_from_object(obj)) == NULL)
          fatal("%s not elaborated", istr(state->top_level));
    }
 
    if (top != NULL && state->model == NULL) {
-      state->model = model_new(state->jit, NULL);
-      reheat(top, state->registry, state->mir, NULL, state->model);
+      if (state->cover == NULL)
+         state->cover = load_coverage(meta);
+
+      state->model = model_new(state->jit, state->cover);
+      reheat(top, state->registry, state->mir, state->cover, state->model);
    }
 
    if (state->model != NULL) {
@@ -1866,7 +2034,8 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
    if (top != NULL)
       shell_reset(sh);
 
-   wave_dumper_t *dumper = shell_wave_attach(state, sh, top, &wo);
+   shell_session_t session = { .state = state, .top = top, .meta = meta };
+   wave_dumper_t *dumper = shell_wave_attach(&session, sh, &wo);
 
    shell_interact(sh);
 
@@ -1875,6 +2044,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       wave_dumper_free(dumper);
    }
 
+   shell_emit_coverage(&session);
    shell_free(sh);
 #else
    fatal("compiled without TCL support");
@@ -2107,7 +2277,7 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
 
    const int next_cmd = scan_cmd(2, argc, argv);
 
-   enum { UNSET, COBERTURA, XML } format = UNSET;
+   enum { UNSET, COBERTURA, XML, JSON } format = UNSET;
    const char *output = NULL, *relative = NULL;
    int c, index;
    const char *spec = ":o:";
@@ -2118,9 +2288,11 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
             format = COBERTURA;
          else if (strcasecmp(optarg, "xml") == 0)
             format = XML;
+         else if (strcasecmp(optarg, "json") == 0)
+            format = JSON;
          else
-            fatal("unknown format '%s', valid formats are: cobertura, xml",
-                  optarg);
+            fatal("unknown format '%s', valid formats are: cobertura, xml, "
+                  "json", optarg);
          break;
       case 'o':
          output = optarg;
@@ -2185,6 +2357,9 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
       break;
    case XML:
       cover_export_xml(cover, file, relative);
+      break;
+   case JSON:
+      cover_export_json(cover, file, relative);
       break;
    case UNSET:
       should_not_reach_here();
@@ -2480,10 +2655,14 @@ static void usage(void)
              "Fine-grained coverage collection specification, see the manual "
              "for details" },
            { "-g NAME=VALUE", "Set top level generic NAME to VALUE" },
+           { "--generic-default=NAME=VALUE",
+             "Set generic NAME to VALUE where no generic map gives one" },
            { "-j, --jit", "Enable just-in-time compilation during simulation" },
            { "-O0, -O1, -O2, -O3", "Set optimisation level (default is -O2)" },
            { "--no-collapse", "Do not collapse multiple signals into one" },
            { "--no-save", "Do not save the elaborated design to disk" },
+           { "--sdf=[min=|typ=|max=][INSTANCE=]FILE",
+             "Annotate timing from an SDF file" },
            { "--stats", "Print statistics about instantiated design units" },
            { "-V, --verbose", "Print resource usage at each step" },
         }
@@ -2532,7 +2711,7 @@ static void usage(void)
       },
       { "Coverage export options",
         {
-           { "--format=FMT", "File format (must be 'cobertura')" },
+           { "--format=FMT", "File format: 'cobertura', 'xml' or 'json'" },
            { "-o, --output=FILE", "Output file name" },
            { "--relative=PATH", "Report file names relative to PATH" },
         }

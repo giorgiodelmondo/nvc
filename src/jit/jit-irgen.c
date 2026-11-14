@@ -75,6 +75,11 @@ typedef struct {
    mir_value_t     flags;
    mir_block_t     curblock;
    unsigned        bufsz;
+   unsigned        line;
+   unsigned        file_ref;
+   jit_line_t     *lines;
+   unsigned        nlines;
+   unsigned        linealloc;
    bool            used_tlab;
    bool            stateless;
    bool            needs_context;
@@ -1105,6 +1110,29 @@ static void irgen_emit_debuginfo(jit_irgen_t *g, mir_value_t n)
    else
       irgen_emit_binary(g, J_DEBUG, JIT_SZ_UNSPEC, JIT_CC_NONE,
                         JIT_REG_INVALID, arg1, arg2);
+}
+
+static void irgen_line_start(jit_irgen_t *g, mir_value_t n)
+{
+   // Record the first instruction of each source line for debuggers
+   const loc_t *loc = mir_get_loc(g->mu, n);
+   if (loc->first_line == LINE_INVALID)
+      return;
+   else if (loc->first_line == g->line && loc->file_ref == g->file_ref)
+      return;
+
+   g->line = loc->first_line;
+   g->file_ref = loc->file_ref;
+
+   const unsigned irpos = g->func->nirs;
+   if (g->nlines > 0 && g->lines[g->nlines - 1].irpos == irpos)
+      g->nlines--;   // No instructions for the previous line
+   else if (g->nlines == g->linealloc) {
+      g->linealloc = MAX(g->linealloc * 2, 16);
+      g->lines = xrealloc_array(g->lines, g->linealloc, sizeof(jit_line_t));
+   }
+
+   g->lines[g->nlines++] = (jit_line_t){ irpos, *loc };
 }
 
 static ffi_type_t irgen_ffi_type(jit_irgen_t *g, mir_type_t type)
@@ -4846,6 +4874,7 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
 
    g->flags = MIR_NULL_VALUE;
    g->curblock = block;
+   g->line = LINE_INVALID;
 
    const int nops = mir_count_nodes(g->mu, block);
    for (int i = 0; i < nops; i++, g->next_temp = 0) {
@@ -4854,6 +4883,8 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       const mir_op_t op = mir_get_op(g->mu, n);
       if (op == MIR_OP_COMMENT || op == MIR_OP_CONSUME)
          continue;
+
+      irgen_line_start(g, n);
 
 #ifdef DEBUG
       mir_set_cursor(g->mu, block, i);
@@ -5799,6 +5830,14 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
    f->nregs   = g->next_reg;
    f->cpoolsz = g->cpoolptr;
    f->object  = mir_get_object(g->mu);
+
+   if (g->statereg.kind == JIT_VALUE_REG)
+      f->statereg = g->statereg.reg;
+   else
+      f->statereg = JIT_REG_INVALID;
+
+   f->lines  = g->lines;
+   f->nlines = g->nlines;
 
    for (irgen_label_t *it = g->labels, *tmp; it; it = tmp) {
       assert(it->label < g->func->nirs);

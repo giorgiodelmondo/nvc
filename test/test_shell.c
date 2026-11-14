@@ -282,6 +282,76 @@ START_TEST(test_force1)
 }
 END_TEST
 
+static void force2_stdout_handler(const char *buf, size_t nchars, void *user)
+{
+   text_buf_t *tb = user;
+   tb_catn(tb, buf, nchars);
+}
+
+START_TEST(test_force2)
+{
+   input_from_file(TESTDIR "/shell/force2.vhd");
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+
+   tree_t arch = parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { tree_to_object(arch) };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_if(top == NULL);
+
+   tcl_shell_t *sh = shell_new(top, j, m);
+   shell_reset(sh);
+
+   text_buf_t *tb = tb_new();
+   shell_handler_t handler = {
+      .stdout_write = force2_stdout_handler,
+      .context = tb
+   };
+   shell_set_handler(sh, &handler);
+
+   const char *result = NULL;
+
+   // Arrays forced in part are listed by element
+   fail_unless(shell_eval(sh, "force /m(1) \"10\"", &result));
+   fail_unless(shell_eval(sh, "force /m(3) \"11\"", &result));
+   fail_unless(shell_eval(sh, "examine /m(1) /m(2)", &result));
+   ck_assert_str_eq(result, "{\"10\"} {\"00\"}");
+
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb), "force /m(1) \"10\"\nforce /m(3) \"11\"\n");
+
+   // Arrays of arrays cannot be printed as a whole
+   tb_rewind(tb);
+   fail_unless(shell_eval(sh, "force /m(0) \"01\"", &result));
+   fail_unless(shell_eval(sh, "force /m(2) \"01\"", &result));
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb), "force /m(0) \"01\"\nforce /m(1) \"10\"\n"
+                    "force /m(2) \"01\"\nforce /m(3) \"11\"\n");
+
+   tb_rewind(tb);
+   fail_unless(shell_eval(sh, "noforce /m(1) /m(2)", &result));
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb), "force /m(0) \"01\"\nforce /m(3) \"11\"\n");
+
+   tb_rewind(tb);
+   fail_unless(shell_eval(sh, "noforce *", &result));
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb), "");
+
+   tb_free(tb);
+   shell_free(sh);
+   model_free(m);
+   jit_free(j);
+
+   fail_if_errors();
+}
+END_TEST
+
 static void echo_stdout_handler(const char *buf, size_t nchars, void *ctx)
 {
    int *state = ctx;
@@ -373,6 +443,7 @@ Suite *get_shell_tests(void)
    tcase_add_test(tc, test_examine1);
    tcase_add_test(tc, test_redirect);
    tcase_add_test(tc, test_force1);
+   tcase_add_test(tc, test_force2);
    tcase_add_exit_test(tc, test_exit, 5);
    tcase_add_test(tc, test_echo);
    tcase_add_test(tc, test_describe1);

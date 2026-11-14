@@ -19,6 +19,8 @@
 #include "common.h"
 #include "diag.h"
 #include "hash.h"
+#include "jit/jit-ffi.h"
+#include "jit/jit-layout.h"
 #include "printf.h"
 #include "rt/assert.h"
 #include "rt/model.h"
@@ -29,6 +31,8 @@
 #include "thread.h"
 #include "tree.h"
 #include "type.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -317,10 +321,35 @@ static bool shell_check_breaks(tcl_shell_t *sh, uint64_t stop_time,
    return hit;
 }
 
-static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
-                            uint64_t stop_time)
+static uint64_t shell_run_limit(tcl_shell_t *sh)
 {
+   // A run ends at its own stop time or at the first time breakpoint
+   uint64_t stop_time = sh->run_stop;
+   for (unsigned i = 0; i < sh->nbreaks; i++)
+      stop_time = MIN(stop_time, sh->breaks[i].when);
+
+   return stop_time;
+}
+
+static void shell_breaks_changed(tcl_shell_t *sh)
+{
+   // The run suspended in a process stops at the new first breakpoint
+   if (sh->stopped != NULL)
+      model_set_run_limit(sh->model, shell_run_limit(sh));
+}
+
+static int shell_restart(tcl_shell_t *sh, bool json);
+
+static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
+                            bool interrupted, uint64_t stop_time)
+{
+   if (sh->restart & RESTART_PENDING)
+      return shell_restart(sh, json);   // Entered while stopped
+
    shell_update_now(sh);
+
+   if (interrupted)
+      stop_time = sh->now_var;   // Breakpoints after now were not reached
 
    unsigned id = 0;
    uint64_t when = 0;
@@ -332,7 +361,8 @@ static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
       tb_printf(tb, ",\"now\":%"PRIi64",\"delta\":%u", sh->now_var,
                 sh->deltas_var);
       tb_printf(tb, ",\"status\":\"%s\"",
-                hit ? "breakpoint" : finished ? "finished" : "paused");
+                hit ? "breakpoint" : finished ? "finished"
+                : interrupted ? "interrupted" : "paused");
       if (hit)
          tb_printf(tb, ",\"breakpoint\":{\"id\":%u,\"time\":%"PRIu64"}",
                    id, when);
@@ -343,18 +373,461 @@ static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
       Tcl_SetObjResult(sh->interp, Tcl_NewStringObj(msg, -1));
       free(msg);
    }
+   else if (interrupted) {
+      char *msg = nvc_asprintf("interrupted at %"PRIi64" fs", sh->now_var);
+      Tcl_SetObjResult(sh->interp, Tcl_NewStringObj(msg, -1));
+      free(msg);
+   }
 
    return TCL_OK;
 }
 
+static void shell_ctrl_c_handler(void *arg)
+{
+   // Runs in a signal handler or in the console control thread
+   tcl_shell_t *sh = arg;
+
+   if (!relaxed_load(&sh->breakable) && sh->interactive_var)
+      return;   // Idle at the prompt or stopped in a process
+   else if (!relaxed_load(&sh->breakable)
+            || atomic_fetch_add(&sh->break_requests, 1) > 0)
+      _exit(130);   // Not in a run of a script, or a second Ctrl-C
+   else
+      model_break(sh->model);
+}
+
+static bool shell_model_run(tcl_shell_t *sh, uint64_t stop_time)
+{
+   // Ctrl-C ends the run before the next time step; the interactive
+   // shell keeps the handler while it reads commands
+   if (!sh->interactive_var)
+      set_ctrl_c_handler(shell_ctrl_c_handler, sh);
+
+   atomic_store(&sh->break_requests, 0);
+   relaxed_store(&sh->breakable, true);
+   model_run(sh->model, stop_time);
+   relaxed_store(&sh->breakable, false);
+
+   if (!sh->interactive_var)
+      set_ctrl_c_handler(NULL, NULL);
+
+   return model_interrupted(sh->model);
+}
+
+static void shell_free_line_break(shell_line_break_t *b)
+{
+   if (b->command != NULL)
+      Tcl_DecrRefCount(b->command);
+
+   free(b->file);
+}
+
+static bool shell_match_file(const char *pattern, const loc_t *loc)
+{
+   // The pattern is the whole path or its last components
+   const char *path = loc_file_str(loc);
+   if (path == NULL)
+      return false;
+
+   const size_t plen = strlen(path), len = strlen(pattern);
+   if (len == 0 || len > plen)
+      return false;
+
+   const char *tail = path + plen - len;
+   for (size_t i = 0; i < len; i++) {
+      const char a = tail[i], b = pattern[i];
+      if ((a == '/' || a == '\\') && (b == '/' || b == '\\'))
+         continue;
+#ifdef __MINGW32__
+      else if (tolower_iso88591(a) != tolower_iso88591(b))
+         return false;
+#else
+      else if (a != b)
+         return false;
+#endif
+   }
+
+   return tail == path || tail[-1] == '/' || tail[-1] == '\\';
+}
+
+static rt_proc_t *shell_frame_proc(tcl_shell_t *sh, const jit_frame_t *frame)
+{
+   // Returns the running process if the frame is the body of a process
+   if (sh->prochandles == NULL) {
+      sh->prochandles = ihash_new(64);
+
+      for (int i = 0; i < sh->nregions; i++) {
+         rt_scope_t *scope = sh->regions[i].scope;
+         for (int j = 0; j < scope->procs.count; j++) {
+            rt_proc_t *proc = scope->procs.items[j];
+            ihash_put(sh->prochandles, proc->closure.handle, proc);
+         }
+      }
+   }
+
+   if (ihash_get(sh->prochandles, frame->handle) == NULL)
+      return NULL;
+
+   return get_active_proc();
+}
+
+static void shell_proc_path(tcl_shell_t *sh, rt_proc_t *proc, text_buf_t *tb)
+{
+   // Same path as the processes command
+   const char *full = istr(ident_downcase(proc->name));
+   const char *last = strrchr(full, ':');
+
+   for (int i = 0; i < sh->nregions; i++) {
+      if (sh->regions[i].scope == proc->scope) {
+         tb_istr(tb, sh->regions[i].obj.path);
+         break;
+      }
+   }
+
+   tb_cat(tb, last != NULL ? last + 1 : full);
+}
+
+static const char *shell_frame_kind(tcl_shell_t *sh, int level,
+                                    text_buf_t *name)
+{
+   const jit_stack_trace_t *stack = sh->stopped->stack;
+   const jit_frame_t *frame = &(stack->frames[level]);
+
+   if (level == stack->count - 1) {
+      shell_proc_path(sh, sh->stopped->proc, name);
+      return "process";
+   }
+
+   tree_t tree = frame->object ? tree_from_object(frame->object) : NULL;
+   if (tree != NULL) {
+      switch (tree_kind(tree)) {
+      case T_FUNC_BODY:
+      case T_FUNC_DECL:
+      case T_FUNC_INST:
+         tb_istr(name, ident_downcase(tree_ident(tree)));
+         return "function";
+      case T_PROC_BODY:
+      case T_PROC_DECL:
+      case T_PROC_INST:
+         tb_istr(name, ident_downcase(tree_ident(tree)));
+         return "procedure";
+      default:
+         break;
+      }
+   }
+
+   tb_istr(name, frame->symbol);
+   return "other";
+}
+
+static void shell_frame_json(tcl_shell_t *sh, text_buf_t *tb, int level)
+{
+   const jit_frame_t *frame = &(sh->stopped->stack->frames[level]);
+
+   LOCAL_TEXT_BUF name = tb_new();
+   const char *kind = shell_frame_kind(sh, level, name);
+   const char *file = loc_file_str(&(frame->loc));
+
+   tb_printf(tb, "{\"level\":%d,\"kind\":\"%s\",\"name\":", level, kind);
+   json_string(tb, tb_get(name), tb_len(name));
+   tb_cat(tb, ",\"symbol\":");
+   json_string(tb, istr(frame->symbol), ident_len(frame->symbol));
+   tb_cat(tb, ",\"file\":");
+   if (file != NULL)
+      json_string(tb, file, strlen(file));
+   else
+      tb_cat(tb, "null");
+   if (frame->loc.first_line != LINE_INVALID)
+      tb_printf(tb, ",\"line\":%u}", frame->loc.first_line);
+   else
+      tb_cat(tb, ",\"line\":null}");
+}
+
+static void shell_stop_reply(tcl_shell_t *sh, text_buf_t *tb)
+{
+   const shell_stop_t *stop = sh->stopped;
+   const jit_frame_t *frame = &(stop->stack->frames[0]);
+
+   LOCAL_TEXT_BUF path = tb_new();
+   shell_proc_path(sh, stop->proc, path);
+
+   if (sh->json_result) {
+      json_begin(tb);
+      tb_printf(tb, ",\"now\":%"PRIi64",\"delta\":%u", sh->now_var,
+                sh->deltas_var);
+      tb_cat(tb, ",\"status\":\"stopped\",\"stop\":{");
+      if (stop->id != 0)
+         tb_printf(tb, "\"reason\":\"breakpoint\",\"id\":%u", stop->id);
+      else if (stop->systask)
+         tb_cat(tb, "\"reason\":\"stop\"");
+      else
+         tb_cat(tb, "\"reason\":\"step\"");
+      tb_cat(tb, ",\"process\":");
+      json_string(tb, tb_get(path), tb_len(path));
+      tb_cat(tb, ",\"frame\":");
+      shell_frame_json(sh, tb, 0);
+      tb_cat(tb, "}}");
+   }
+   else {
+      if (stop->id != 0)
+         tb_printf(tb, "breakpoint %u", stop->id);
+      else if (stop->systask)
+         tb_cat(tb, "$stop");
+      else
+         tb_cat(tb, "stopped");
+      tb_printf(tb, " in %s at %s:%u", tb_get(path),
+                loc_file_str(&(frame->loc)) ?: "?", frame->loc.first_line);
+   }
+}
+
+static void shell_cancel_step(tcl_shell_t *sh);
+static void shell_stop_process(tcl_shell_t *sh, shell_stop_t *stop,
+                               Tcl_Obj *command);
+
+static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
+{
+   tcl_shell_t *sh = ctx;
+
+   if (sh->stopped != NULL || sh->quit || sh->restart)
+      return;   // Code run by commands while stopped never stops
+
+   shell_line_break_t *hit = NULL;
+   for (unsigned i = 0; i < sh->nlbreaks; i++) {
+      shell_line_break_t *b = &(sh->lbreaks[i]);
+      if (b->line == loc->first_line && shell_match_file(b->file, loc)) {
+         hit = b;
+         break;
+      }
+   }
+
+   bool step = false;
+   switch (sh->step) {
+   case STEP_INTO: step = true; break;
+   case STEP_OVER: step = (depth <= sh->step_depth); break;
+   case STEP_OUT:  step = (depth < sh->step_depth); break;
+   case STEP_NONE: break;
+   }
+
+   if (hit == NULL && !step)
+      return;
+
+   // Only stop in processes and the subprograms they call
+   jit_stack_trace_t *stack = jit_stack_trace();
+   rt_proc_t *proc = NULL;
+   if (stack->count > 0)
+      proc = shell_frame_proc(sh, &(stack->frames[stack->count - 1]));
+
+   if (proc == NULL || (hit == NULL && sh->step != STEP_INTO
+                        && proc != sh->step_proc)) {
+      free(stack);
+      return;
+   }
+
+   if (hit != NULL)
+      hit->hits++;
+
+   Tcl_Obj *command = hit != NULL ? hit->command : sh->step_command;
+   if (command != NULL)
+      Tcl_IncrRefCount(command);
+
+   if (sh->step_command != NULL) {
+      Tcl_DecrRefCount(sh->step_command);
+      sh->step_command = NULL;
+   }
+
+   shell_stop_t stop = {
+      .stack = stack,
+      .proc  = proc,
+      .id    = hit != NULL ? hit->id : 0,
+      .depth = depth,
+   };
+
+   shell_stop_process(sh, &stop, command);
+}
+
+static bool shell_pause_cb(rt_model_t *m, void *ctx)
+{
+   tcl_shell_t *sh = ctx;
+
+   if (sh->stopped != NULL || sh->quit || sh->restart)
+      return true;   // Code run by commands while stopped never stops
+
+   jit_stack_trace_t *stack = jit_stack_trace();
+   rt_proc_t *proc = NULL;
+   if (stack->count > 0)
+      proc = shell_frame_proc(sh, &(stack->frames[stack->count - 1]));
+
+   if (proc == NULL) {
+      free(stack);
+      return false;
+   }
+
+   // A process that called $stop waits at the prompt like one stopped
+   // at a breakpoint
+   shell_stop_t stop = {
+      .stack   = stack,
+      .proc    = proc,
+      .depth   = stack->count,
+      .systask = true,
+   };
+
+   shell_cancel_step(sh);
+   shell_stop_process(sh, &stop, NULL);
+   return true;
+}
+
+static void shell_stop_process(tcl_shell_t *sh, shell_stop_t *stop,
+                               Tcl_Obj *command)
+{
+   jit_stack_trace_t *stack = stop->stack;
+
+   sh->stopped = stop;
+   sh->step = STEP_NONE;
+   sh->resume = false;
+
+   const bool breakable = relaxed_load(&sh->breakable);
+   relaxed_store(&sh->breakable, false);   // Ctrl-C while stopped
+
+   shell_update_now(sh);
+
+   if (sh->handler.stopped != NULL)
+      (*sh->handler.stopped)(sh->handler.context);
+
+   if (command != NULL) {
+      // The command typed at the prompt chooses the form of the reply
+      const bool json_result = sh->json_result;
+      const char *result;
+      shell_eval(sh, Tcl_GetString(command), &result);
+      Tcl_DecrRefCount(command);
+      sh->json_result = json_result;
+   }
+
+   if (!sh->resume) {
+      // Read commands until one of them resumes the simulation
+      LOCAL_TEXT_BUF tb = tb_new();
+      shell_stop_reply(sh, tb);
+      nvc_printf("$+black$%s$$\n", tb_get(tb));
+
+      char *line;
+      while (!sh->resume && !sh->quit && (line = (*sh->getline)(sh))) {
+         const char *result = NULL;
+         if (shell_eval(sh, line, &result) && *result != '\0')
+            nvc_printf("$+black$%s$$\n", result);
+
+         free(line);
+      }
+
+      if (!sh->resume) {
+         // End of input: finish the current cycle and leave the shell
+         sh->quit = true;
+         sh->step = STEP_NONE;
+         model_stop(sh->model);
+      }
+   }
+
+   sh->stopped = NULL;
+   sh->resume = false;
+   free(stack);
+
+   atomic_store(&sh->break_requests, 0);
+   relaxed_store(&sh->breakable, breakable);
+}
+
+static void shell_update_debug_hook(tcl_shell_t *sh)
+{
+   // All code runs in the interpreter while the hook is installed
+   sh->debugging = sh->nlbreaks > 0 || sh->step != STEP_NONE;
+   if (sh->debugging)
+      jit_set_debug_hook(sh->jit, shell_debug_cb, sh);
+   else
+      jit_set_debug_hook(sh->jit, NULL, NULL);
+}
+
+static void shell_cancel_step(tcl_shell_t *sh)
+{
+   // The run may end before the step reaches a statement
+   if (sh->step_command != NULL) {
+      Tcl_DecrRefCount(sh->step_command);
+      sh->step_command = NULL;
+   }
+
+   sh->step = STEP_NONE;
+}
+
+static bool shell_not_stopped(tcl_shell_t *sh)
+{
+   if (sh->stopped != NULL) {
+      tcl_error(sh, "not allowed while the simulation is stopped in a "
+                "process, enter $bold$run$$ to resume");
+      return false;
+   }
+
+   return true;
+}
+
 static const char restart_help[] =
-   "Restart the simulation";
+   "Restart the simulation from time zero\n"
+   "\n"
+   "Syntax:\n"
+   "  restart [options]\n"
+   "\n"
+   "Options:\n"
+   "  -nobreakpoint\tDelete all breakpoints.\n"
+   "  -noforce\tDo not force again the signals forced with the force\n"
+   "\t\tcommand.\n"
+   "  -json\t\tReply with a single line JSON object.\n"
+   "\n"
+   "The design is initialised again without leaving the shell. Tcl "
+   "procedures and variables are kept, and so are time breakpoints "
+   "that have not been reached, source line breakpoints, and the "
+   "values forced with the force command that are still in effect. "
+   "Deposited values are not kept. A waveform dump starts again at "
+   "time zero.\n"
+   "\n"
+   "When a process is stopped at a source line, the current cycle is "
+   "first finished without stopping again and the run or step command "
+   "that was interrupted gives the reply of the restart.\n";
 
 static int shell_cmd_restart(ClientData cd, Tcl_Interp *interp,
                              int objc, Tcl_Obj *const objv[])
 {
    tcl_shell_t *sh = cd;
-   return tcl_error(sh, "restart command is not currently supported");
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+   else if (sh->handler.restart == NULL)
+      return tcl_error(sh, "restart command is not supported");
+
+   bool json = false;
+   unsigned flags = RESTART_PENDING;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-noforce") == 0)
+         flags |= RESTART_NOFORCE;
+      else if (strcmp(opt, "-nobreakpoint") == 0)
+         flags |= RESTART_NOBREAK;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos != objc)
+      return syntax_error(sh, objv);
+
+   sh->restart = flags;
+
+   if (sh->stopped != NULL) {
+      // The model cannot be replaced while a process is running: finish
+      // the cycle and restart when the interrupted command returns
+      sh->json_result = json;
+      sh->step = STEP_NONE;
+      sh->resume = true;
+      model_stop(sh->model);
+      return TCL_OK;
+   }
+
+   return shell_restart(sh, json);
 }
 
 static const char run_help[] =
@@ -365,6 +838,13 @@ static const char run_help[] =
    "\n"
    "Options:\n"
    "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "When a process is stopped at a source line, run without a time "
+   "resumes the simulation.\n"
+   "\n"
+   "Ctrl-C (Ctrl-Break on Windows) ends a run before the next time "
+   "step and the next run starts from there; a second one before that "
+   "ends nvc. The interactive shell ignores it at the prompt.\n"
    "\n"
    "Examples:\n"
    "  run\n"
@@ -378,8 +858,6 @@ static int shell_cmd_run(ClientData cd, Tcl_Interp *interp,
 
    if (!shell_has_model(sh))
       return TCL_ERROR;
-   else if (sim_running)
-      return tcl_error(sh, "simulation already running");
 
    bool json = false;
    int pos = 1;
@@ -390,42 +868,73 @@ static int shell_cmd_run(ClientData cd, Tcl_Interp *interp,
          return syntax_error(sh, objv);
    }
 
+   if (sh->stopped != NULL) {
+      // Resume the stopped run which then gives the reply
+      if (objc != pos)
+         return tcl_error(sh, "the simulation is stopped in a process, "
+                          "enter $bold$run$$ without a time to resume");
+
+      sh->json_result = json;
+      sh->step = STEP_NONE;
+      sh->resume = true;
+      return TCL_OK;
+   }
+   else if (sim_running)
+      return tcl_error(sh, "simulation already running");
+
    uint64_t stop_time = UINT64_MAX;
    if (objc - pos == 2) {
       uint64_t duration;
       if (!shell_parse_time(sh, objv[pos], objv[pos + 1], &duration))
          return TCL_ERROR;
 
-      stop_time = model_now(sh->model, NULL) + duration;
+      stop_time = model_stop_time(sh->model) + duration;
    }
    else if (objc != pos)
       return tcl_error(sh, "usage: $bold$run [time units]$$");
 
-   for (unsigned i = 0; i < sh->nbreaks; i++)
-      stop_time = MIN(stop_time, sh->breaks[i].when);
+   sh->run_stop = stop_time;
+   stop_time = shell_run_limit(sh);
+
+   sh->json_result = json;
+   shell_update_debug_hook(sh);
 
    sim_running = true;
-   model_run(sh->model, stop_time);
+   const bool interrupted = shell_model_run(sh, stop_time);
    sim_running = false;
 
-   return shell_run_result(sh, json,
-                           model_next_time(sh->model) == TIME_HIGH, stop_time);
+   stop_time = shell_run_limit(sh);   // May have changed while stopped
+
+   shell_cancel_step(sh);
+
+   return shell_run_result(sh, sh->json_result,
+                           model_next_time(sh->model) == TIME_HIGH,
+                           interrupted, stop_time);
 }
 
 static const char step_help[] =
-   "Advance the simulation by a single cycle\n"
+   "Advance the simulation by a single cycle or statement\n"
    "\n"
    "Syntax:\n"
    "  step [options]\n"
    "\n"
    "Options:\n"
-   "  -delta\tRun one delta cycle or time step. This is the default.\n"
+   "  -delta\tRun one delta cycle or time step. This is the default\n"
+   "\t\twhen the simulation is not stopped in a process.\n"
    "  -time\t\tRun to the end of the current time step, or if it has\n"
    "\t\talready finished, the whole of the next time step.\n"
+   "  -into\t\tRun until a process starts a new source line, also in\n"
+   "\t\ta called subprogram. This is the default when stopped.\n"
+   "  -over\t\tRun until the stopped process starts a new source line\n"
+   "\t\toutside the subprograms called from the current one.\n"
+   "  -out\t\tRun until the stopped process returns from the current\n"
+   "\t\tsubprogram.\n"
+   "  -command <script>\tEvaluate the script when the step stops.\n"
    "  -json\t\tReply with a single line JSON object.\n"
    "\n"
    "The now and deltas variables give the new simulation "
-   "time and delta cycle number.\n";
+   "time and delta cycle number. The -over and -out options need a "
+   "process stopped by a breakpoint or step.\n";
 
 static int shell_cmd_step(ClientData cd, Tcl_Interp *interp,
                           int objc, Tcl_Obj *const objv[])
@@ -435,45 +944,257 @@ static int shell_cmd_step(ClientData cd, Tcl_Interp *interp,
    if (!shell_has_model(sh))
       return TCL_ERROR;
 
-   bool json = false, whole_time = false;
+   bool json = false, whole_time = false, cycle = false;
+   shell_step_t mode = STEP_NONE;
+   Tcl_Obj *command = NULL;
    int pos = 1;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-json") == 0)
          json = true;
       else if (strcmp(opt, "-time") == 0)
-         whole_time = true;
-      else if (strcmp(opt, "-delta") == 0)
+         whole_time = cycle = true;
+      else if (strcmp(opt, "-delta") == 0) {
          whole_time = false;
+         cycle = true;
+      }
+      else if (strcmp(opt, "-into") == 0)
+         mode = STEP_INTO;
+      else if (strcmp(opt, "-over") == 0)
+         mode = STEP_OVER;
+      else if (strcmp(opt, "-out") == 0)
+         mode = STEP_OUT;
+      else if (strcmp(opt, "-command") == 0 && pos < objc)
+         command = objv[pos++];
       else
          return syntax_error(sh, objv);
    }
 
-   if (pos != objc)
+   if (pos != objc || (cycle && mode != STEP_NONE))
       return syntax_error(sh, objv);
 
-   const bool more = model_step_cycle(sh->model, whole_time);
+   if (sh->stopped != NULL) {
+      if (cycle)
+         return tcl_error(sh, "the simulation is stopped in a process, "
+                          "enter $bold$run$$ to finish the cycle");
+      else if (!sh->debugging)
+         return tcl_error(sh, "cannot step from a %s in a run started "
+                          "without source line breakpoints, enter "
+                          "$bold$run$$ to resume", "$stop");
 
-   return shell_run_result(sh, json, !more, UINT64_MAX);
+      sh->step = mode == STEP_NONE ? STEP_INTO : mode;
+      sh->step_proc = sh->stopped->proc;
+      sh->step_depth = sh->stopped->depth;
+
+      // Leaving the process itself is the same as stepping over
+      if (sh->step == STEP_OUT && sh->step_depth <= 1)
+         sh->step = STEP_OVER;
+   }
+   else if (mode == STEP_OVER || mode == STEP_OUT)
+      return tcl_error(sh, "the simulation is not stopped in a process");
+   else if (mode == STEP_INTO) {
+      sh->step = STEP_INTO;
+      sh->step_proc = NULL;
+      sh->step_depth = 0;
+   }
+   else if (command != NULL)
+      return tcl_error(sh, "the $bold$-command$$ option needs a step by "
+                       "statement");
+
+   if (sh->step_command != NULL)
+      Tcl_DecrRefCount(sh->step_command);
+
+   if ((sh->step_command = command) != NULL)
+      Tcl_IncrRefCount(command);
+
+   sh->json_result = json;
+
+   if (sh->stopped != NULL) {
+      sh->resume = true;
+      return TCL_OK;
+   }
+
+   shell_update_debug_hook(sh);
+
+   bool more, interrupted = false;
+   uint64_t stop_time = UINT64_MAX;
+   if (sh->step == STEP_INTO) {
+      // Run until any process starts a statement or a time breakpoint
+      sh->run_stop = stop_time;
+      stop_time = shell_run_limit(sh);
+
+      interrupted = shell_model_run(sh, stop_time);
+      more = model_next_time(sh->model) != TIME_HIGH;
+      stop_time = shell_run_limit(sh);
+   }
+   else
+      more = model_step_cycle(sh->model, whole_time);
+
+   shell_cancel_step(sh);
+
+   return shell_run_result(sh, sh->json_result, !more, interrupted,
+                           stop_time);
 }
 
 static const char breakpoint_help[] =
-   "Stop the simulation at a given time\n"
+   "Stop the simulation at a given time or source line\n"
    "\n"
    "Syntax:\n"
    "  breakpoint add [options] <time> <units>\n"
+   "  breakpoint add [options] <file>:<line>\n"
    "  breakpoint list [options]\n"
    "  breakpoint delete [options] <id>|all\n"
    "\n"
    "Options:\n"
-   "  -json\tReply with a single line JSON object.\n"
+   "  -command <script>\tEvaluate the script when a process stops at\n"
+   "\t\t\tthe source line.\n"
+   "  -json\t\t\tReply with a single line JSON object.\n"
    "\n"
    "The time is absolute simulation time and must be after the current "
    "time. The run command stops once all events up to the "
    "breakpoint time have been processed and then deletes the breakpoint.\n"
    "\n"
+   "A process stops when it starts to execute the source line. The file "
+   "name matches the whole path of a source file or its last components. "
+   "A line where no statement starts moves the breakpoint to the next "
+   "line with a statement. "
+   "The shell then reads commands until run or step resumes the "
+   "simulation; the stack and locals commands show where it stopped. "
+   "While a source line breakpoint exists all code runs in the "
+   "interpreter.\n"
+   "\n"
    "Examples:\n"
    "  breakpoint add 250 ns\n"
+   "  breakpoint add counter.vhd:42\n"
    "  breakpoint delete all\n";
+
+typedef struct {
+   const char *file;
+   unsigned    line;
+   unsigned    found;
+   bool        known;
+} shell_line_search_t;
+
+static void shell_search_loc(const loc_t *loc, bool stmt,
+                             shell_line_search_t *search)
+{
+   if (loc->first_line == LINE_INVALID || !shell_match_file(search->file, loc))
+      return;
+
+   search->known = true;
+
+   if (stmt && loc->first_line >= search->line
+       && loc->first_line < search->found)
+      search->found = loc->first_line;
+}
+
+static void shell_search_vlog_cb(vlog_node_t v, void *ctx)
+{
+   shell_search_loc(vlog_loc(v), true, ctx);
+}
+
+static void shell_search_tree_cb(tree_t t, void *ctx)
+{
+   bool stmt = false;
+   switch (tree_kind(t)) {
+   case T_WAIT:
+   case T_VAR_ASSIGN:
+   case T_SIGNAL_ASSIGN:
+   case T_COND_ASSIGN:
+   case T_FORCE:
+   case T_RELEASE:
+   case T_ASSERT:
+   case T_IF:
+   case T_CASE:
+   case T_MATCH_CASE:
+   case T_WHILE:
+   case T_FOR:
+   case T_EXIT:
+   case T_NEXT:
+   case T_RETURN:
+   case T_NULL:
+   case T_PCALL:
+   case T_PROT_PCALL:
+   case T_SEQUENCE:
+      stmt = true;
+      break;
+   case T_VAR_DECL:
+   case T_CONST_DECL:
+      stmt = tree_has_value(t);   // Initialised when the scope starts
+      break;
+   case T_VERILOG:
+      switch (vlog_kind(tree_vlog(t))) {
+      case V_ALWAYS:
+      case V_INITIAL:
+      case V_FINAL:
+         vlog_visit(tree_vlog(t), shell_search_vlog_cb, ctx);
+         break;
+      default:
+         break;
+      }
+      break;
+   default:
+      break;
+   }
+
+   shell_search_loc(tree_loc(t), stmt, ctx);
+}
+
+static bool shell_find_line(tcl_shell_t *sh, const char *file,
+                            unsigned *line)
+{
+   // Find the first line at or after the given one where a statement
+   // starts in a source file of the design
+   shell_line_search_t search = {
+      .file  = file,
+      .line  = *line,
+      .found = LINE_INVALID,
+   };
+
+   tree_visit(sh->top, shell_search_tree_cb, &search);
+
+   rt_scope_t *root = root_scope(sh->model);
+   for (int i = 0; i < root->children.count; i++) {
+      rt_scope_t *s = root->children.items[i];
+      if (s->kind != SCOPE_PACKAGE)
+         continue;
+
+      tree_visit(s->where, shell_search_tree_cb, &search);
+
+      tree_t body = body_of(s->where);
+      if (body != NULL)
+         tree_visit(body, shell_search_tree_cb, &search);
+   }
+
+   if (!search.known) {
+      tcl_error(sh, "no source file of the design matches '%s'", file);
+      return false;
+   }
+   else if (search.found == LINE_INVALID) {
+      tcl_error(sh, "no statement at or after line %u of %s", *line, file);
+      return false;
+   }
+
+   *line = search.found;
+   return true;
+}
+
+static bool shell_parse_line(const char *str, char **file, unsigned *line)
+{
+   // The line number follows the last colon so the file name may contain
+   // a drive letter
+   const char *colon = strrchr(str, ':');
+   if (colon == NULL || colon == str || colon[1] == '\0')
+      return false;
+
+   char *eptr;
+   const unsigned long value = strtoul(colon + 1, &eptr, 10);
+   if (*eptr != '\0' || value == 0 || value >= LINE_INVALID)
+      return false;
+
+   *file = xstrndup(str, colon - str);
+   *line = value;
+   return true;
+}
 
 static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                                 int objc, Tcl_Obj *const objv[])
@@ -488,10 +1209,14 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
    const char *cmd = Tcl_GetString(objv[1]);
 
    bool json = false;
+   Tcl_Obj *command = NULL;
    int pos = 2;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-json") == 0)
          json = true;
+      else if (strcmp(opt, "-command") == 0 && pos < objc
+               && strcmp(cmd, "add") == 0)
+         command = objv[pos++];
       else
          return syntax_error(sh, objv);
    }
@@ -500,10 +1225,63 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
    if (json)
       json_begin(tb);
 
-   if (strcmp(cmd, "add") == 0) {
+   if (strcmp(cmd, "add") == 0 && objc - pos == 1) {
+      char *file;
+      unsigned line;
+      if (!shell_parse_line(Tcl_GetString(objv[pos]), &file, &line))
+         return tcl_error(sh, "invalid source location '%s', expected "
+                          "<file>:<line>", Tcl_GetString(objv[pos]));
+
+      // A line without a statement moves to the next one with a statement
+      const unsigned requested = line;
+      if (!shell_find_line(sh, file, &line)) {
+         free(file);
+         return TCL_ERROR;
+      }
+
+      if (sh->nlbreaks == sh->lbreakalloc) {
+         sh->lbreakalloc = MAX(sh->lbreakalloc * 2, 8);
+         sh->lbreaks = xrealloc_array(sh->lbreaks, sh->lbreakalloc,
+                                      sizeof(shell_line_break_t));
+      }
+
+      if (command != NULL)
+         Tcl_IncrRefCount(command);
+
+      const unsigned id = ++(sh->nextbreak);
+      sh->lbreaks[sh->nlbreaks++] = (shell_line_break_t){
+         .id      = id,
+         .file    = file,
+         .line    = line,
+         .command = command,
+      };
+
+      if (sh->stopped != NULL && !sh->debugging)
+         notef("breakpoint %u takes effect from the next run: this run "
+               "was started without source line breakpoints", id);
+
+      if (json) {
+         tb_printf(tb, ",\"id\":%u,\"file\":", id);
+         json_string(tb, file, strlen(file));
+         tb_printf(tb, ",\"line\":%u", line);
+         if (line != requested)
+            tb_printf(tb, ",\"requested\":%u", requested);
+         return json_reply(sh, tb);
+      }
+      else if (line != requested)
+         notef("breakpoint %u is at line %u of %s, the first statement "
+               "after line %u", id, line, file, requested);
+
+      Tcl_SetObjResult(interp, Tcl_NewIntObj(id));
+      return TCL_OK;
+   }
+   else if (strcmp(cmd, "add") == 0) {
       uint64_t when;
       if (objc - pos != 2)
          return syntax_error(sh, objv);
+      else if (command != NULL)
+         return tcl_error(sh, "the $bold$-command$$ option needs a source "
+                          "line breakpoint");
       else if (!shell_parse_time(sh, objv[pos], objv[pos + 1], &when))
          return TCL_ERROR;
       else if (when <= model_now(sh->model, NULL))
@@ -518,6 +1296,7 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
 
       const unsigned id = ++(sh->nextbreak);
       sh->breaks[sh->nbreaks++] = (shell_break_t){ id, when };
+      shell_breaks_changed(sh);
 
       if (json) {
          tb_printf(tb, ",\"id\":%u,\"time\":%"PRIu64, id, when);
@@ -564,6 +1343,26 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
          }
       }
 
+      // Source line breakpoints follow in creation order
+      for (unsigned i = 0; i < sh->nlbreaks; i++) {
+         const shell_line_break_t *b = &(sh->lbreaks[i]);
+         if (json) {
+            if (i > 0 || sh->nbreaks > 0)
+               tb_append(tb, ',');
+            tb_printf(tb, "{\"id\":%u,\"file\":", b->id);
+            json_string(tb, b->file, strlen(b->file));
+            tb_printf(tb, ",\"line\":%u,\"hits\":%u}", b->line, b->hits);
+         }
+         else {
+            Tcl_Obj *d = Tcl_NewDictObj();
+            tcl_dict_put(sh, d, "id", Tcl_NewIntObj(b->id));
+            tcl_dict_put(sh, d, "file", Tcl_NewStringObj(b->file, -1));
+            tcl_dict_put(sh, d, "line", Tcl_NewIntObj(b->line));
+            tcl_dict_put(sh, d, "hits", Tcl_NewIntObj(b->hits));
+            Tcl_ListObjAppendElement(interp, list, d);
+         }
+      }
+
       if (json) {
          Tcl_DecrRefCount(list);
          tb_append(tb, ']');
@@ -580,8 +1379,11 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       unsigned deleted = 0;
       const char *arg = Tcl_GetString(objv[pos]);
       if (strcmp(arg, "all") == 0) {
-         deleted = sh->nbreaks;
+         deleted = sh->nbreaks + sh->nlbreaks;
          sh->nbreaks = 0;
+
+         while (sh->nlbreaks > 0)
+            shell_free_line_break(&(sh->lbreaks[--sh->nlbreaks]));
       }
       else {
          int id;
@@ -598,9 +1400,21 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
             }
          }
 
+         for (unsigned i = 0; deleted == 0 && i < sh->nlbreaks; i++) {
+            if ((int)sh->lbreaks[i].id == id) {
+               shell_free_line_break(&(sh->lbreaks[i]));
+               memmove(sh->lbreaks + i, sh->lbreaks + i + 1,
+                       (sh->nlbreaks - i - 1) * sizeof(shell_line_break_t));
+               sh->nlbreaks--;
+               deleted++;
+            }
+         }
+
          if (deleted == 0)
             return tcl_error(sh, "no breakpoint with id %d", id);
       }
+
+      shell_breaks_changed(sh);
 
       if (json) {
          tb_printf(tb, ",\"deleted\":%u", deleted);
@@ -611,6 +1425,370 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
    }
    else
       return syntax_error(sh, objv);
+}
+
+static const char stack_help[] =
+   "Show the call stack of the stopped process\n"
+   "\n"
+   "Syntax:\n"
+   "  stack [options]\n"
+   "\n"
+   "Options:\n"
+   "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "Each frame has a level, starting at zero for the innermost frame, a "
+   "kind (process, function, procedure or other), a name, the internal "
+   "symbol, and the file and line it executes. Only available while a "
+   "process is stopped at a breakpoint or after a step.\n"
+   "\n"
+   "Examples:\n"
+   "  stack\n"
+   "  stack -json\n";
+
+static int shell_cmd_stack(ClientData cd, Tcl_Interp *interp,
+                           int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   bool json = false;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos != objc)
+      return syntax_error(sh, objv);
+   else if (sh->stopped == NULL)
+      return tcl_error(sh, "the simulation is not stopped in a process");
+
+   const jit_stack_trace_t *stack = sh->stopped->stack;
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      json_key(tb, "frames");
+      tb_append(tb, '[');
+      for (int i = 0; i < stack->count; i++) {
+         if (i > 0)
+            tb_append(tb, ',');
+         shell_frame_json(sh, tb, i);
+      }
+      tb_append(tb, ']');
+      return json_reply(sh, tb);
+   }
+
+   Tcl_Obj *list = Tcl_NewListObj(0, NULL);
+
+   for (int i = 0; i < stack->count; i++) {
+      const jit_frame_t *frame = &(stack->frames[i]);
+
+      LOCAL_TEXT_BUF name = tb_new();
+      const char *kind = shell_frame_kind(sh, i, name);
+      const char *file = loc_file_str(&(frame->loc));
+
+      Tcl_Obj *d = Tcl_NewDictObj();
+      tcl_dict_put(sh, d, "level", Tcl_NewIntObj(i));
+      tcl_dict_put(sh, d, "kind", Tcl_NewStringObj(kind, -1));
+      tcl_dict_put(sh, d, "name", Tcl_NewStringObj(tb_get(name), -1));
+      tcl_dict_put(sh, d, "symbol", tcl_ident_string(frame->symbol));
+      if (file != NULL)
+         tcl_dict_put(sh, d, "file", Tcl_NewStringObj(file, -1));
+      if (frame->loc.first_line != LINE_INVALID)
+         tcl_dict_put(sh, d, "line", Tcl_NewIntObj(frame->loc.first_line));
+      Tcl_ListObjAppendElement(interp, list, d);
+   }
+
+   Tcl_SetObjResult(interp, list);
+   return TCL_OK;
+}
+
+static const char locals_help[] =
+   "Show the variables of a frame of the stopped process\n"
+   "\n"
+   "Syntax:\n"
+   "  locals [options]\n"
+   "\n"
+   "Options:\n"
+   "  -frame <level>\tFrame as numbered by the stack command, the\n"
+   "\t\tinnermost frame by default.\n"
+   "  -json\t\tReply with a single line JSON object.\n"
+   "\n"
+   "Gives the name, kind, type and value of the variables declared in "
+   "a process, and of the variables and parameters a procedure keeps "
+   "between calls. The value is empty for types the shell cannot "
+   "display. Only available while a process is stopped at a breakpoint "
+   "or after a step.\n"
+   "\n"
+   "Examples:\n"
+   "  locals\n"
+   "  locals -frame 1 -json\n";
+
+static tree_t shell_find_local(tree_t container, ident_t name,
+                               const char **kind)
+{
+   switch (tree_kind(container)) {
+   case T_PROCESS:
+   case T_FUNC_BODY:
+   case T_PROC_BODY:
+      break;
+   default:
+      return NULL;
+   }
+
+   const int ndecls = tree_decls(container);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(container, i);
+      if (tree_kind(d) == T_VAR_DECL && tree_ident(d) == name) {
+         *kind = "variable";
+         return d;
+      }
+      else if (tree_kind(d) == T_CONST_DECL && tree_ident(d) == name) {
+         *kind = "constant";
+         return d;
+      }
+   }
+
+   if (tree_kind(container) != T_PROCESS) {
+      const int nports = tree_ports(container);
+      for (int i = 0; i < nports; i++) {
+         tree_t p = tree_port(container, i);
+         if (tree_ident(p) == name) {
+            *kind = "parameter";
+            return p;
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static const void *shell_param_data(tree_t port, const void *ptr)
+{
+   // Parameters are stored as they are passed
+   switch (tree_class(port)) {
+   case C_SIGNAL:
+   case C_FILE:
+      return NULL;
+   default:
+      break;
+   }
+
+   type_t type = tree_type(port);
+   if (type_is_array(type))
+      return type_const_bounds(type) ? *(void *const *)ptr : ptr;
+   else if (type_is_record(type))
+      return *(void *const *)ptr;
+   else if (tree_subkind(port) == PORT_OUT || tree_subkind(port) == PORT_INOUT)
+      return *(void *const *)ptr;
+   else
+      return ptr;
+}
+
+static bool shell_has_layout(type_t type)
+{
+   // Types layout_of() accepts: no access, file or protected types
+   if (type_is_integer(type) || type_is_real(type) || type_is_enum(type)
+       || type_is_physical(type))
+      return true;
+   else if (type_is_array(type))
+      return shell_has_layout(type_elem(type));
+   else if (type_is_record(type)) {
+      const int nfields = type_fields(type);
+      for (int i = 0; i < nfields; i++) {
+         if (!shell_has_layout(tree_type(type_field(type, i))))
+            return false;
+      }
+      return true;
+   }
+   else
+      return false;
+}
+
+static bool shell_format_value(tcl_shell_t *sh, type_t type, const void *ptr,
+                               text_buf_t *tb)
+{
+   if (!shell_has_layout(type))
+      return false;
+
+   const jit_layout_t *l = layout_of(type);
+
+   if (type_is_real(type)) {
+      tb_printf(tb, "%.17g", *(const double *)ptr);
+      return true;
+   }
+   else if (type_is_record(type)) {
+      tb_append(tb, '(');
+      const int nfields = type_fields(type);
+      for (int i = 0; i < nfields; i++) {
+         tree_t f = type_field(type, i);
+         if (i > 0)
+            tb_cat(tb, ", ");
+         tb_istr(tb, ident_downcase(tree_ident(f)));
+         tb_cat(tb, " => ");
+         const void *fptr = (const char *)ptr + l->parts[i].offset;
+         if (!shell_format_value(sh, tree_type(f), fptr, tb))
+            return false;
+      }
+      tb_append(tb, ')');
+      return true;
+   }
+
+   print_func_t *fn = printer_for(sh->printer, type);
+
+   if (!type_is_array(type)) {
+      if (fn == NULL)
+         return false;
+
+      tb_cat(tb, print_raw(fn, ptr, l->size, 0));
+      return true;
+   }
+   else if (dimension_of(type) != 1)
+      return false;
+
+   type_t elem = type_elem(type);
+   const jit_layout_t *el = layout_of(elem);
+
+   const void *data;
+   int64_t length;
+   if (l->nparts == 1 && l->parts[0].class == LC_DATA) {
+      data = ptr;
+      length = l->size / el->size;
+   }
+   else if (l->nparts == 2 && l->parts[1].class == LC_BOUNDS) {
+      // Pointer to the elements followed by the left bound and length
+      const int64_t *dims =
+         (const int64_t *)((const char *)ptr + l->parts[1].offset);
+      data = *(void *const *)ptr;
+      length = ffi_array_length(dims[1]);
+      if (data == NULL && length > 0)
+         return false;
+   }
+   else
+      return false;
+
+   if (fn != NULL) {
+      tb_cat(tb, print_raw(fn, data, length * el->size, 0));
+      return true;
+   }
+
+   // Element by element when the printer does not know the array type
+   const int64_t max = 256;
+   tb_append(tb, '(');
+   for (int64_t i = 0; i < MIN(length, max); i++) {
+      if (i > 0)
+         tb_cat(tb, ", ");
+      const void *eptr = (const char *)data + i * el->size;
+      if (!shell_format_value(sh, elem, eptr, tb))
+         return false;
+   }
+   if (length > max)
+      tb_cat(tb, ", ...");
+   tb_append(tb, ')');
+   return true;
+}
+
+static int shell_cmd_locals(ClientData cd, Tcl_Interp *interp,
+                            int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   bool json = false;
+   int level = 0, pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-frame") == 0 && pos < objc) {
+         if (Tcl_GetIntFromObj(interp, objv[pos++], &level) != TCL_OK)
+            return TCL_ERROR;
+      }
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos != objc)
+      return syntax_error(sh, objv);
+   else if (sh->stopped == NULL)
+      return tcl_error(sh, "the simulation is not stopped in a process");
+   else if (level < 0 || level >= sh->stopped->stack->count)
+      return tcl_error(sh, "no frame %d, enter $bold$stack$$ for the "
+                       "list of frames", level);
+
+   const jit_frame_t *frame = &(sh->stopped->stack->frames[level]);
+   tree_t container = NULL;
+   if (frame->object != NULL)
+      container = tree_from_object(frame->object);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   LOCAL_TEXT_BUF value = tb_new();
+   Tcl_Obj *list = Tcl_NewListObj(0, NULL);
+
+   if (json) {
+      json_begin(tb);
+      tb_printf(tb, ",\"frame\":%d", level);
+      json_key(tb, "variables");
+      tb_append(tb, '[');
+   }
+
+   // Only variables stored in the frame's context have a known address
+   const unsigned char *context = frame->context;
+   ident_t name;
+   ptrdiff_t offset;
+   for (int nth = 0, count = 0; context != NULL && container != NULL
+           && jit_get_frame_var_info(sh->jit, frame->handle, nth,
+                                     &name, &offset); nth++) {
+      const char *kind = NULL;
+      tree_t decl;
+      if (name == NULL || !(decl = shell_find_local(container, name, &kind)))
+         continue;
+
+      type_t type = tree_type(decl);
+      const void *data = context + offset;
+      if (tree_kind(decl) == T_PARAM_DECL)
+         data = shell_param_data(decl, data);
+
+      tb_rewind(value);
+      const bool valid =
+         data != NULL && shell_format_value(sh, type, data, value);
+
+      ident_t lname = ident_downcase(name);
+
+      if (json) {
+         if (count++ > 0)
+            tb_append(tb, ',');
+         tb_cat(tb, "{\"name\":");
+         json_string(tb, istr(lname), ident_len(lname));
+         tb_printf(tb, ",\"kind\":\"%s\",\"type\":", kind);
+         const char *tstr = type_pp(type);
+         json_string(tb, tstr, strlen(tstr));
+         tb_cat(tb, ",\"value\":");
+         if (valid)
+            json_string(tb, tb_get(value), tb_len(value));
+         else
+            tb_cat(tb, "null");
+         tb_append(tb, '}');
+      }
+      else {
+         Tcl_Obj *d = Tcl_NewDictObj();
+         tcl_dict_put(sh, d, "name", tcl_ident_string(lname));
+         tcl_dict_put(sh, d, "kind", Tcl_NewStringObj(kind, -1));
+         tcl_dict_put(sh, d, "type", Tcl_NewStringObj(type_pp(type), -1));
+         tcl_dict_put(sh, d, "value",
+                      Tcl_NewStringObj(valid ? tb_get(value) : "", -1));
+         Tcl_ListObjAppendElement(interp, list, d);
+      }
+   }
+
+   if (json) {
+      Tcl_DecrRefCount(list);
+      tb_append(tb, ']');
+      return json_reply(sh, tb);
+   }
+
+   Tcl_SetObjResult(interp, list);
+   return TCL_OK;
 }
 
 static const char find_help[] =
@@ -722,6 +1900,432 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
    return syntax_error(sh, objv);
 }
 
+typedef struct {
+   shell_signal_t *ss;
+   type_t          type;     // Element type, NULL for Verilog
+   unsigned        offset;   // First scalar sub-element
+   unsigned        width;    // Number of scalar sub-elements
+} shell_target_t;
+
+static bool shell_array_bounds(type_t type, vlog_node_t v, int dim,
+                               int64_t *left, bool *up, int64_t *length)
+{
+   if (v != NULL) {
+      // Unpacked dimensions of a Verilog memory
+      if (dim >= vlog_ranges(v))
+         return false;
+
+      vlog_node_t r = vlog_range(v, dim);
+      int64_t right;
+      if (!vlog_bounds(r, left, &right))
+         return false;
+
+      *up = *left < right;
+      *length = vlog_size(r);
+      return true;
+   }
+   else if (!type_is_array(type) || dimension_of(type) != 1
+            || type_is_unconstrained(type)
+            || !type_is_integer(index_type_of(type, 0)))
+      return false;
+
+   tree_t r = range_of(type, 0);
+   int64_t low, high;
+   if (!folded_bounds(r, &low, &high))
+      return false;
+
+   *up = (tree_subkind(r) == RANGE_TO);
+   *left = *up ? low : high;
+   *length = MAX(high - low + 1, 0);
+   return true;
+}
+
+static bool shell_get_target(tcl_shell_t *sh, const char *name,
+                             shell_target_t *t)
+{
+   // An element of an array signal has one index per level of the
+   // type after the signal name such as /uut/mem(5) or /uut/mem(5)(0)
+   const char *slash = strrchr(name, '/');
+   const char *index = strpbrk(slash ?: name, "([");
+
+   shell_signal_t *ss;
+   if (index == NULL || hash_get(sh->namemap, ident_new(name)) != NULL) {
+      ss = get_signal(sh, name);
+      index = NULL;
+   }
+   else {
+      char *base LOCAL = xstrndup(name, index - name);
+      ss = get_signal(sh, base);
+   }
+
+   if (ss == NULL)
+      return false;
+
+   tree_t where = ss->signal->where;
+   vlog_node_t v = NULL;
+   if (tree_kind(where) == T_VERILOG)
+      v = tree_vlog(where);
+
+   t->ss     = ss;
+   t->type   = v == NULL ? tree_type(where) : NULL;
+   t->offset = 0;
+   t->width  = signal_width(ss->signal);
+
+   for (int dim = 0; index != NULL && *index != '\0'; dim++) {
+      const char close = *index == '(' ? ')' : *index == '[' ? ']' : '\0';
+
+      char *eptr = NULL;
+      const long long ival = close ? strtoll(index + 1, &eptr, 10) : 0;
+      if (close == '\0' || eptr == index + 1 || *eptr != close) {
+         tcl_error(sh, "invalid index in '%s'", name);
+         return false;
+      }
+
+      int64_t left, length;
+      bool up;
+      if (!shell_array_bounds(t->type, v, dim, &left, &up, &length)) {
+         tcl_error(sh, "cannot index '%.*s'", (int)(index - name), name);
+         return false;
+      }
+
+      const int64_t pos = up ? ival - left : left - ival;
+      if (pos < 0 || pos >= length) {
+         tcl_error(sh, "index %lld is out of range for '%.*s'", ival,
+                   (int)(index - name), name);
+         return false;
+      }
+
+      t->width /= length;
+      t->offset += pos * t->width;
+
+      if (v == NULL)
+         t->type = type_elem(t->type);
+
+      index = eptr + 1;
+   }
+
+   return true;
+}
+
+static bool shell_bit_map(type_t type, uint8_t map[4])
+{
+   // Encoding of the bits 0, 1, X and Z or 0xff if the type has none
+   if (type == NULL) {
+      // Verilog logic
+      static const uint8_t vlog[4] = { 0, 1, 3, 2 };
+      memcpy(map, vlog, 4);
+      return true;
+   }
+
+   type_t elem = type_base_recur(type_is_array(type) ? type_elem(type) : type);
+   if (!type_is_enum(elem))
+      return false;
+
+   memset(map, 0xff, 4);
+
+   const int nlits = type_enum_literals(elem);
+   for (int i = 0; i < nlits; i++) {
+      ident_t id = tree_ident(type_enum_literal(elem, i));
+      if (ident_len(id) != 3 || ident_char(id, 0) != '\'')
+         continue;
+
+      int bit;
+      switch (ident_char(id, 1)) {
+      case '0': bit = 0; break;
+      case '1': bit = 1; break;
+      case 'X': case 'x': bit = 2; break;
+      case 'Z': case 'z': bit = 3; break;
+      default: continue;
+      }
+
+      if (map[bit] == 0xff)
+         map[bit] = i;
+   }
+
+   return map[0] != 0xff && map[1] != 0xff;
+}
+
+static bool shell_parse_digits(const char *str, size_t len, int radix,
+                               text_buf_t *bits)
+{
+   // Digits of a memory file word or bit string literal with radix 2, 8
+   // or 16 to the characters 0, 1, X and Z
+   const int nbits = radix == 16 ? 4 : radix == 8 ? 3 : 1;
+
+   for (size_t i = 0; i < len; i++) {
+      const char c = str[i];
+      int digit;
+      if (c == '_')
+         continue;
+      else if (c == 'x' || c == 'X') {
+         tb_repeat(bits, 'X', nbits);
+         continue;
+      }
+      else if (c == 'z' || c == 'Z' || c == '?') {
+         tb_repeat(bits, 'Z', nbits);
+         continue;
+      }
+      else if (c >= '0' && c <= '9')
+         digit = c - '0';
+      else if (c >= 'a' && c <= 'f')
+         digit = 10 + c - 'a';
+      else if (c >= 'A' && c <= 'F')
+         digit = 10 + c - 'A';
+      else
+         return false;
+
+      if (digit >= radix)
+         return false;
+
+      for (int j = nbits - 1; j >= 0; j--)
+         tb_append(bits, (digit >> j) & 1 ? '1' : '0');
+   }
+
+   return tb_len(bits) > 0;
+}
+
+static bool shell_map_bits(text_buf_t *bits, const uint8_t map[4],
+                           unsigned width, uint8_t *values)
+{
+   // Fewer bits than the width are extended with zeros on the left and
+   // more are allowed if the extra bits are zero
+   const char *str = tb_get(bits);
+   const size_t len = tb_len(bits);
+
+   for (size_t i = 0; i + width < len; i++) {
+      if (str[i] != '0')
+         return false;
+   }
+
+   for (unsigned i = 0; i < width; i++) {
+      const char c = i + len < width ? '0' : str[i + len - width];
+      const int bit = c == '0' ? 0 : c == '1' ? 1 : c == 'X' ? 2 : 3;
+      if (map[bit] == 0xff)
+         return false;
+
+      values[i] = map[bit];
+   }
+
+   return true;
+}
+
+static bool shell_parse_vlog_value(const char *str, text_buf_t *bits)
+{
+   // Bit string of a Verilog variable: 0101, "0101", X"A5", 8'hA5
+   int radix = 2;
+   const char *tick = strchr(str, '\'');
+   if (tick != NULL) {
+      switch (tick[1]) {
+      case 'b': case 'B': radix = 2; break;
+      case 'o': case 'O': radix = 8; break;
+      case 'h': case 'H': radix = 16; break;
+      default: return false;
+      }
+
+      str = tick + 2;
+   }
+   else if (str[0] != '\0' && str[1] == '"') {
+      switch (str[0]) {
+      case 'b': case 'B': radix = 2; break;
+      case 'o': case 'O': radix = 8; break;
+      case 'x': case 'X': radix = 16; break;
+      default: return false;
+      }
+
+      str++;
+   }
+
+   size_t len = strlen(str);
+   if (len >= 2 && str[0] == '"' && str[len - 1] == '"') {
+      str++;
+      len -= 2;
+   }
+
+   return shell_parse_digits(str, len, radix, bits);
+}
+
+static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
+                                const char *name, const char *str,
+                                const char *what)
+{
+   if (t->type == NULL) {
+      vlog_node_t v = tree_vlog(t->ss->signal->where);
+      if (vlog_kind(v) != V_VAR_DECL) {
+         tcl_error(sh, "cannot %s Verilog net %s", what, name);
+         return NULL;
+      }
+
+      uint8_t map[4];
+      shell_bit_map(NULL, map);
+
+      LOCAL_TEXT_BUF bits = tb_new();
+      uint8_t *buf = xmalloc(t->width);
+      if (!shell_parse_vlog_value(str, bits)
+          || !shell_map_bits(bits, map, t->width, buf)) {
+         tcl_error(sh, "value '%s' is not valid for %s with %u bits",
+                   str, name, t->width);
+         free(buf);
+         return NULL;
+      }
+
+      return buf;
+   }
+
+   parsed_value_t value;
+   if (!parse_value(t->type, str, &value)) {
+      tcl_error(sh, "value '%s' is not valid for type %s",
+                str, type_pp(t->type));
+      return NULL;
+   }
+
+   if (type_is_scalar(t->type)) {
+      uint8_t *buf = xmalloc(sizeof(value));
+      memcpy(buf, &value, sizeof(value));
+      return buf;
+   }
+   else if (type_is_character_array(t->type)) {
+      if (value.enums->count != t->width) {
+         tcl_error(sh, "expected %d elements for signal %s but have %d",
+                   t->width, name, value.enums->count);
+         free(value.enums);
+         return NULL;
+      }
+
+      uint8_t *buf = xmalloc(t->width);
+      memcpy(buf, value.enums->values, t->width);
+      free(value.enums);
+      return buf;
+   }
+   else {
+      tcl_error(sh, "cannot %s signals of type %s", what, type_pp(t->type));
+      return NULL;
+   }
+}
+
+static bool shell_is_forced(rt_signal_t *s, unsigned offset, unsigned width,
+                            bool all)
+{
+   // True if any or all of the scalars in the range are forced
+   rt_nexus_t *n = &(s->nexus);
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      const unsigned first = n->offset / n->size;
+      if (first >= offset + width || first + n->width <= offset)
+         continue;
+      else if ((n->flags & NET_F_FORCED) && !all)
+         return true;
+      else if (!(n->flags & NET_F_FORCED) && all)
+         return false;
+   }
+
+   return all;
+}
+
+static void shell_release(tcl_shell_t *sh, rt_signal_t *s, unsigned offset,
+                          unsigned width)
+{
+   // Release only the forced parts of the range
+   rt_nexus_t *n = &(s->nexus);
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      const unsigned first = n->offset / n->size;
+      if (first >= offset + width || first + n->width <= offset)
+         continue;
+      else if (!(n->flags & NET_F_FORCED))
+         continue;
+
+      const unsigned lo = MAX(first, offset);
+      const unsigned hi = MIN(first + n->width, offset + width);
+      release_signal(sh->model, s, lo, hi - lo, RELEASE_RECOMPUTE);
+   }
+}
+
+static void shell_remove_force(tcl_shell_t *sh, unsigned index)
+{
+   // Later forces override earlier ones so the order is kept
+   free(sh->forces[index].value);
+   memmove(sh->forces + index, sh->forces + index + 1,
+           (--sh->nforces - index) * sizeof(shell_force_t));
+}
+
+static void shell_drop_forces(tcl_shell_t *sh, rt_signal_t *s,
+                              unsigned offset, unsigned width)
+{
+   // Forget the forces entered for parts of the released range
+   for (unsigned i = 0; i < sh->nforces; ) {
+      const shell_force_t *f = &(sh->forces[i]);
+      if (sh->signals[f->signal].signal == s && f->offset >= offset
+          && f->offset + f->width <= offset + width)
+         shell_remove_force(sh, i);
+      else
+         i++;
+   }
+}
+
+static void shell_append_force(tcl_shell_t *sh, unsigned signal,
+                               unsigned offset, unsigned width,
+                               const uint8_t *value)
+{
+   if (sh->nforces == sh->forcealloc) {
+      sh->forcealloc = MAX(sh->forcealloc * 2, 8);
+      sh->forces = xrealloc_array(sh->forces, sh->forcealloc,
+                                  sizeof(shell_force_t));
+   }
+
+   const size_t size = width * signal_size(sh->signals[signal].signal);
+   uint8_t *copy = xmalloc(size);
+   memcpy(copy, value, size);
+
+   sh->forces[sh->nforces++] = (shell_force_t){
+      .signal = signal,
+      .offset = offset,
+      .width  = width,
+      .value  = copy,
+   };
+}
+
+static void shell_add_force(tcl_shell_t *sh, const shell_target_t *t,
+                            const uint8_t *value)
+{
+   // Remembered so that restart can apply the force again
+   shell_drop_forces(sh, t->ss->signal, t->offset, t->width);
+   shell_append_force(sh, t->ss - sh->signals, t->offset, t->width, value);
+}
+
+static const char *shell_format_target(tcl_shell_t *sh,
+                                       const shell_target_t *t,
+                                       const uint8_t *value,
+                                       print_flags_t flags)
+{
+   if (t->type == NULL) {
+      // Verilog logic as a binary string
+      static __thread char *buf = NULL;
+      buf = xrealloc(buf, t->width + 1);
+      for (unsigned i = 0; i < t->width; i++)
+         buf[i] = "01zx"[value[t->offset + i] & 3];
+      buf[t->width] = '\0';
+      return buf;
+   }
+
+   print_func_t *fn = printer_for(sh->printer, t->type);
+   if (fn == NULL) {
+      tcl_error(sh, "cannot display type %s", type_pp(t->type));
+      return NULL;
+   }
+
+   const size_t size = signal_size(t->ss->signal);
+   return print_raw(fn, value + t->offset * size, t->width * size, flags);
+}
+
+static int shell_assign_reply(tcl_shell_t *sh, const char *name,
+                              const shell_target_t *t)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   json_begin(tb);
+   json_key(tb, "name");
+   json_string(tb, name, strlen(name));
+   tb_printf(tb, ",\"width\":%u", t->width);
+   return json_reply(sh, tb);
+}
+
 static const char examine_help[] =
    "Display current value of one of more signals\n"
    "\n"
@@ -734,6 +2338,9 @@ static const char examine_help[] =
    "  -radix <type>\tFormat as hexadecimal, decimal, or binary.\n"
    "  -json\tReply with a single line JSON object.\n"
    "  -<radix>\tAlias of \"-radix <radix>\".\n"
+   "\n"
+   "The name may be an element of an array such as /uut/mem(5).  Verilog "
+   "variables are shown as binary strings.\n"
    "\n"
    "Examples:\n"
    "  examine /uut/foo\n"
@@ -755,6 +2362,20 @@ static bool parse_radix(const char *str, print_flags_t *flags)
    }
    else
       return false;
+}
+
+static const char *shell_examine_value(tcl_shell_t *sh, const char *name,
+                                       print_flags_t flags)
+{
+   shell_target_t t;
+   if (!shell_get_target(sh, name, &t))
+      return NULL;
+   else if (t.type == NULL || t.type != tree_type(t.ss->signal->where))
+      return shell_format_target(sh, &t, signal_value(t.ss->signal), flags);
+   else if (!shell_get_printer(sh, t.ss))
+      return NULL;
+   else
+      return print_signal(t.ss->printer, t.ss->signal, flags);
 }
 
 static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
@@ -793,14 +2414,9 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
 
       for (int i = 0; pos < objc; pos++, i++) {
          const char *name = Tcl_GetString(objv[pos]);
-         shell_signal_t *ss = get_signal(sh, name);
-         if (ss == NULL)
+         const char *str = shell_examine_value(sh, name, flags);
+         if (str == NULL)
             return TCL_ERROR;
-
-         if (!shell_get_printer(sh, ss))
-            return TCL_ERROR;
-
-         const char *str = print_signal(ss->printer, ss->signal, flags);
 
          if (i > 0)
             tb_append(tb, ',');
@@ -823,14 +2439,10 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
 
    for (int i = 0; pos < objc; pos++, i++) {
       const char *name = Tcl_GetString(objv[pos]);
-      shell_signal_t *ss = get_signal(sh, name);
-      if (ss == NULL)
+      const char *str = shell_examine_value(sh, name, flags);
+      if (str == NULL)
          return TCL_ERROR;
 
-      if (!shell_get_printer(sh, ss))
-         return TCL_ERROR;
-
-      const char *str = print_signal(ss->printer, ss->signal, flags);
       result[i] = Tcl_NewStringObj(str, -1);
    }
 
@@ -848,6 +2460,215 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
    return syntax_error(sh, objv);
 }
 
+static void shell_put_loc(tcl_shell_t *sh, Tcl_Obj *d, const char *prefix,
+                          const loc_t *loc, bool column)
+{
+   const char *file = loc_file_str(loc);
+   if (loc_invalid_p(loc) || file == NULL)
+      return;
+
+   char key[32];
+   checked_sprintf(key, sizeof(key), "%sfile", prefix);
+   tcl_dict_put(sh, d, key, Tcl_NewStringObj(file, -1));
+   checked_sprintf(key, sizeof(key), "%sline", prefix);
+   tcl_dict_put(sh, d, key, Tcl_NewIntObj(loc->first_line));
+
+   if (column && loc->first_column != COLUMN_INVALID) {
+      checked_sprintf(key, sizeof(key), "%scolumn", prefix);
+      tcl_dict_put(sh, d, key, Tcl_NewIntObj(loc->first_column + 1));
+   }
+}
+
+static rt_scope_t *shell_parent_scope(tcl_shell_t *sh, const char *path,
+                                      const char *slash)
+{
+   ident_t rpath = ident_new_n(path, slash - path + 1);
+   shell_object_t *obj = hash_get(sh->namemap, rpath);
+   if (obj == NULL || obj->kind != SHELL_REGION)
+      return NULL;
+
+   return container_of(obj, shell_region_t, obj)->scope;
+}
+
+static tree_t shell_signal_decl(tcl_shell_t *sh, shell_object_t *obj)
+{
+   // A port collapsed into the signal of an outer region is an alias in
+   // the region the name belongs to: give the declaration seen there
+   const char *path = istr(obj->path);
+   rt_scope_t *scope = shell_parent_scope(sh, path, strrchr(path, '/'));
+   if (scope == NULL)
+      return NULL;
+   else if (is_signal_scope(scope)) {
+      // Elements of a composite signal belong to its declaration
+      for (; is_signal_scope(scope->parent); scope = scope->parent)
+         ;
+      return scope->where;
+   }
+
+   for (int i = 0; i < scope->signals.count; i++) {
+      tree_t where = scope->signals.items[i]->where;
+      if (ident_downcase(tree_ident(where)) == obj->name)
+         return where;
+   }
+
+   for (int i = 0; i < scope->aliases.count; i++) {
+      tree_t where = scope->aliases.items[i]->where;
+      if (ident_downcase(tree_ident(where)) == obj->name)
+         return where;
+   }
+
+   return NULL;
+}
+
+static void shell_describe_location(tcl_shell_t *sh, Tcl_Obj *d,
+                                    shell_object_t *obj)
+{
+   if (obj->kind == SHELL_SIGNAL) {
+      shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+      tree_t decl = shell_signal_decl(sh, obj) ?: ss->signal->where;
+      shell_put_loc(sh, d, "", tree_loc(decl), true);
+      return;
+   }
+
+   rt_scope_t *scope = container_of(obj, shell_region_t, obj)->scope;
+   if (is_signal_scope(scope)) {
+      // A composite signal
+      for (; is_signal_scope(scope->parent); scope = scope->parent)
+         ;
+      shell_put_loc(sh, d, "", tree_loc(scope->where), true);
+      return;
+   }
+
+   tree_t block = scope->where;
+   if (tree_kind(block) != T_BLOCK || tree_decls(block) == 0)
+      return;
+
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER)
+      return;
+   else if (tree_subkind(hier) == T_COMPONENT && tree_stmts(block) > 0) {
+      // The implicit block of a component instance holds the bound unit
+      tree_t inner = tree_stmt(block, 0);
+      if (tree_kind(inner) == T_BLOCK && tree_decls(inner) > 0
+          && tree_kind(tree_decl(inner, 0)) == T_HIER)
+         hier = tree_decl(inner, 0);
+   }
+
+   // The design unit of an instance, the label of a block or generate
+   // statement otherwise
+   tree_t unit = tree_ref(hier);
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (tree_kind(unit) == T_ARCH) {
+      tb_istr(tb, ident_runtil(tree_ident(unit), '-'));
+      tb_append(tb, '(');
+      tb_istr(tb, ident_rfrom(tree_ident(unit), '-'));
+      tb_append(tb, ')');
+   }
+   else
+      tb_istr(tb, tree_ident(unit));
+   tb_downcase(tb);
+
+   tcl_dict_put(sh, d, "unit", Tcl_NewStringObj(tb_get(tb), tb_len(tb)));
+   shell_put_loc(sh, d, "unit_", tree_loc(unit), false);
+
+   if (scope != sh->root)
+      shell_put_loc(sh, d, "inst_", tree_loc(block), false);
+}
+
+static tree_t shell_find_named(tree_t container, ident_t name, bool generics)
+{
+   if (generics) {
+      const int ngenerics = tree_generics(container);
+      for (int i = 0; i < ngenerics; i++) {
+         tree_t g = tree_generic(container, i);
+         if (tree_class(g) == C_CONSTANT
+             && ident_downcase(tree_ident(g)) == name)
+            return g;
+      }
+   }
+
+   const int ndecls = tree_decls(container);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(container, i);
+      switch (tree_kind(d)) {
+      case T_CONST_DECL:
+      case T_VAR_DECL:
+         if (ident_downcase(tree_ident(d)) == name)
+            return d;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return NULL;
+}
+
+static tree_t shell_find_decl(tcl_shell_t *sh, const char *name)
+{
+   // Generics, constants and variables have no shell object: look for
+   // <region>/<name> and <region>/<process>/<name> in the design
+   if (hash_get(sh->namemap, ident_new(name)) != NULL)
+      return NULL;
+
+   const char *slash = strrchr(name, '/');
+   if (slash == NULL || slash[1] == '\0')
+      return NULL;
+
+   ident_t id = ident_new(slash + 1);
+
+   rt_scope_t *scope = shell_parent_scope(sh, name, slash);
+   if (scope != NULL) {
+      if (tree_kind(scope->where) != T_BLOCK)
+         return NULL;
+      return shell_find_named(scope->where, id, true);
+   }
+
+   const char *pslash = slash;
+   while (pslash > name && *--pslash != '/')
+      ;
+
+   if (pslash == slash || *pslash != '/'
+       || (scope = shell_parent_scope(sh, name, pslash)) == NULL)
+      return NULL;
+
+   ident_t label = ident_new_n(pslash + 1, slash - pslash - 1);
+
+   for (int i = 0; i < scope->procs.count; i++) {
+      rt_proc_t *proc = scope->procs.items[i];
+      const char *full = istr(ident_downcase(proc->name));
+      const char *last = strrchr(full, ':');
+      if (ident_new(last != NULL ? last + 1 : full) != label)
+         continue;
+      else if (tree_kind(proc->where) != T_PROCESS)
+         return NULL;
+
+      return shell_find_named(proc->where, id, false);
+   }
+
+   return NULL;
+}
+
+static void shell_describe_decl(tcl_shell_t *sh, Tcl_Obj *d,
+                                const char *name, tree_t decl, bool location)
+{
+   const char *kind = "variable";
+   switch (tree_kind(decl)) {
+   case T_GENERIC_DECL: kind = "generic"; break;
+   case T_CONST_DECL: kind = "constant"; break;
+   default: break;
+   }
+
+   ident_t id = ident_downcase(tree_ident(decl));
+   tcl_dict_put(sh, d, "name", tcl_ident_string(id));
+   tcl_dict_put(sh, d, "path", Tcl_NewStringObj(name, -1));
+   tcl_dict_put(sh, d, "kind", Tcl_NewStringObj(kind, -1));
+   tcl_dict_put(sh, d, "type", Tcl_NewStringObj(type_pp(tree_type(decl)), -1));
+
+   if (location)
+      shell_put_loc(sh, d, "", tree_loc(decl), true);
+}
+
 static const char describe_help[] =
    "Return information about an object or region\n"
    "\n"
@@ -856,10 +2677,135 @@ static const char describe_help[] =
    "\n"
    "Options:\n"
    "  -json\tReply with a single line JSON object.\n"
+   "  -location\tAdd the source location of the declaration.\n"
    "\n"
    "Examples:\n"
    "  describe /uut/foo\n"
    "  describe /uut\n";
+
+static const char *shell_mode_str(tree_t port)
+{
+   if (port == NULL)
+      return "internal";
+
+   switch (tree_subkind(port)) {
+   case PORT_IN:      return "in";
+   case PORT_OUT:     return "out";
+   case PORT_INOUT:   return "inout";
+   case PORT_BUFFER:  return "buffer";
+   case PORT_LINKAGE: return "linkage";
+   default:           return NULL;   // Mode view
+   }
+}
+
+static void shell_vlog_dims(vlog_node_t v, text_buf_t *tb)
+{
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++) {
+      int64_t left, right;
+      vlog_node_t r = vlog_range(v, i);
+      if (vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_UNSIZED)
+         tb_cat(tb, " []");
+      else if (vlog_bounds(r, &left, &right))
+         tb_printf(tb, " [%"PRIi64":%"PRIi64"]", left, right);
+      else
+         tb_cat(tb, " [?]");
+   }
+}
+
+static Tcl_Obj *shell_type_name(tree_t where)
+{
+   if (tree_kind(where) != T_VERILOG)
+      return Tcl_NewStringObj(type_pp(tree_type(where)), -1);
+
+   // Verilog nets and variables have no VHDL type: give the keyword
+   // and the bounds as in the declaration
+   vlog_node_t v = tree_vlog(where);
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   if (vlog_kind(v) == V_NET_DECL) {
+      switch (vlog_subkind(v)) {
+      case V_NET_UWIRE:   tb_cat(tb, "uwire"); break;
+      case V_NET_SUPPLY0: tb_cat(tb, "supply0"); break;
+      case V_NET_SUPPLY1: tb_cat(tb, "supply1"); break;
+      case V_NET_TRI:     tb_cat(tb, "tri"); break;
+      case V_NET_TRIAND:  tb_cat(tb, "triand"); break;
+      case V_NET_TRIOR:   tb_cat(tb, "trior"); break;
+      case V_NET_TRIREG:  tb_cat(tb, "trireg"); break;
+      case V_NET_TRI0:    tb_cat(tb, "tri0"); break;
+      case V_NET_TRI1:    tb_cat(tb, "tri1"); break;
+      case V_NET_WAND:    tb_cat(tb, "wand"); break;
+      case V_NET_WOR:     tb_cat(tb, "wor"); break;
+      default:            tb_cat(tb, "wire"); break;
+      }
+   }
+
+   vlog_node_t dt = NULL;
+   switch (vlog_kind(v)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      dt = vlog_get_type(v);
+      break;
+   default:
+      break;
+   }
+
+   if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE) {
+      const char *what = NULL;
+      bool vector = false;
+      switch (vlog_subkind(dt)) {
+      case DT_LOGIC:     what = "logic"; vector = true; break;
+      case DT_BIT:       what = "bit"; vector = true; break;
+      case DT_INTEGER:   what = "integer"; break;
+      case DT_REAL:      what = "real"; break;
+      case DT_BYTE:      what = "byte"; break;
+      case DT_SHORTINT:  what = "shortint"; break;
+      case DT_INT:       what = "int"; break;
+      case DT_LONGINT:   what = "longint"; break;
+      case DT_TIME:      what = "time"; break;
+      case DT_SHORTREAL: what = "shortreal"; break;
+      case DT_REALTIME:  what = "realtime"; break;
+      case DT_EVENT:     what = "event"; break;
+      case DT_STRING:    what = "string"; break;
+      default:           vector = true; break;
+      }
+
+      if (what != NULL) {
+         if (tb_len(tb) > 0)
+            tb_append(tb, ' ');
+         tb_cat(tb, what);
+      }
+
+      if (vector)
+         shell_vlog_dims(dt, tb);
+   }
+   else if (dt != NULL) {
+      const char *what = NULL;
+      switch (vlog_kind(dt)) {
+      case V_ENUM_DECL:   what = "enum"; break;
+      case V_STRUCT_DECL: what = "struct"; break;
+      case V_UNION_DECL:  what = "union"; break;
+      default: break;
+      }
+
+      if (what != NULL) {
+         if (tb_len(tb) > 0)
+            tb_append(tb, ' ');
+         tb_cat(tb, what);
+      }
+   }
+
+   switch (vlog_kind(v)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      shell_vlog_dims(v, tb);
+      break;
+   default:
+      break;
+   }
+
+   return Tcl_NewStringObj(tb_get(tb), -1);
+}
 
 static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
                               int objc, Tcl_Obj *const objv[])
@@ -869,11 +2815,13 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
    if (!shell_has_model(sh))
       return TCL_ERROR;
 
-   bool json = false;
+   bool json = false, location = false;
    int pos = 1;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-json") == 0)
          json = true;
+      else if (strcmp(opt, "-location") == 0)
+         location = true;
       else
          goto usage;
    }
@@ -889,11 +2837,17 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
 
    for (int i = 0; pos < objc; pos++, i++) {
       const char *name = Tcl_GetString(objv[pos]);
-      shell_object_t *obj = get_object(sh, name);
-      if (obj == NULL)
+      tree_t decl = shell_find_decl(sh, name);
+      shell_object_t *obj = decl != NULL ? NULL : get_object(sh, name);
+      if (obj == NULL && decl == NULL)
          return TCL_ERROR;
 
       Tcl_Obj *d = result[i] = Tcl_NewDictObj();
+
+      if (decl != NULL) {
+         shell_describe_decl(sh, d, name, decl, location);
+         continue;
+      }
 
       tcl_dict_put(sh, d, "name", tcl_ident_string(obj->name));
       tcl_dict_put(sh, d, "path", tcl_ident_string(obj->path));
@@ -904,14 +2858,21 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "kind", Tcl_NewStringObj("signal", -1));
 
             shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
-            type_t type = tree_type(ss->signal->where);
-            tcl_dict_put(sh, d, "type", Tcl_NewStringObj(type_pp(type), -1));
+            tcl_dict_put(sh, d, "type", shell_type_name(ss->signal->where));
+
+            // Only in the JSON reply so the plain reply is unchanged
+            const char *mode = shell_mode_str(ss->port);
+            if (json && mode != NULL)
+               tcl_dict_put(sh, d, "mode", Tcl_NewStringObj(mode, -1));
          }
          break;
       case SHELL_REGION:
          tcl_dict_put(sh, d, "kind", Tcl_NewStringObj("region", -1));
          break;
       }
+
+      if (location)
+         shell_describe_location(sh, d, obj);
    }
 
    if (json) {
@@ -1083,16 +3044,25 @@ static const char force_help[] =
    "Force the value of a signal\n"
    "\n"
    "Syntax:\n"
-   "  force [<signal> <value>]\n"
+   "  force [options] [<signal> <value>]\n"
+   "\n"
+   "Options:\n"
+   "  -json\tReply with a single line JSON object.\n"
    "\n"
    "Value can be either an enumeration literal ('1', true), an integer "
    "(42, 0), or a bit string literal (\"10111\") and must be appropriate "
    "for the signal type. Without arguments lists all currently forced "
    "signals.\n"
    "\n"
+   "The signal may be an element of an array with one index in "
+   "parentheses per level such as /uut/mem(5).  The value of a Verilog "
+   "variable or memory word is a bit string such as 0101, X\"A5\" or "
+   "8'hA5.\n"
+   "\n"
    "Examples:\n"
    "  force /uut/foo '1'\n"
-   "  force /bitvec \"10011\"\n";
+   "  force /bitvec \"10011\"\n"
+   "  force /uut/mem(5) X\"AB\"\n";
 
 static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
                            int objc, Tcl_Obj *const objv[])
@@ -1101,59 +3071,91 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
 
    if (!shell_has_model(sh))
       return TCL_ERROR;
-   else if (objc != 3 && objc != 1)
-      return syntax_error(sh, objv);
 
-   if (objc == 1) {
+   bool json = false;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos == objc) {
       for (int i = 0; i < sh->nsignals; i++) {
          shell_signal_t *ss = &(sh->signals[i]);
-         if (!(ss->signal->nexus.flags & NET_F_FORCED))
+         rt_signal_t *s = ss->signal;
+         const unsigned width = signal_width(s);
+         if (!shell_is_forced(s, 0, width, false))
             continue;
 
-         if (!shell_get_printer(sh, ss))
+         shell_target_t t;
+         if (!shell_get_target(sh, istr(ss->obj.path), &t))
             return TCL_ERROR;
 
-         const size_t nbytes = ss->signal->shared.size;
-         uint8_t *value LOCAL = xmalloc(nbytes);
-         get_forcing_value(ss->signal, value);
+         uint8_t *value LOCAL = xmalloc(s->shared.size);
+         get_forcing_value(s, value);
 
-         shell_printf(sh, "force %s %s\n", istr(ss->obj.path),
-                      print_raw(ss->printer, value, nbytes, 0));
+         // Arrays forced in part or that cannot be printed as a whole are
+         // listed by element
+         vlog_node_t v = t.type == NULL ? tree_vlog(s->where) : NULL;
+         const bool whole = shell_is_forced(s, 0, width, true)
+            && (v != NULL || printer_for(sh->printer, t.type) != NULL);
+         int64_t left, length;
+         bool up;
+         if (!whole
+             && shell_array_bounds(t.type, v, 0, &left, &up, &length)
+             && length > 0) {
+            shell_target_t e = t;
+            e.width = width / length;
+            e.type  = v == NULL ? type_elem(t.type) : NULL;
+
+            for (int64_t j = 0; j < length; j++) {
+               e.offset = j * e.width;
+               if (!shell_is_forced(s, e.offset, e.width, true))
+                  continue;
+
+               const char *str = shell_format_target(sh, &e, value, 0);
+               if (str == NULL)
+                  return TCL_ERROR;
+
+               shell_printf(sh, "force %s(%"PRIi64") %s\n",
+                            istr(ss->obj.path), up ? left + j : left - j, str);
+            }
+         }
+         else {
+            const char *str = shell_format_target(sh, &t, value, 0);
+            if (str == NULL)
+               return TCL_ERROR;
+
+            shell_printf(sh, "force %s %s\n", istr(ss->obj.path), str);
+         }
       }
 
       return TCL_OK;
    }
-
-   const char *signame = Tcl_GetString(objv[1]);
-   const char *valstr = Tcl_GetString(objv[2]);
-
-   shell_signal_t *ss = get_signal(sh, signame);
-   if (ss == NULL)
+   else if (objc - pos != 2)
+      return syntax_error(sh, objv);
+   else if (!shell_not_stopped(sh))
       return TCL_ERROR;
 
-   type_t type = tree_type(ss->signal->where);
+   const char *signame = Tcl_GetString(objv[pos]);
+   const char *valstr = Tcl_GetString(objv[pos + 1]);
 
-   parsed_value_t value;
-   if (!parse_value(type, valstr, &value))
-      return tcl_error(sh, "value '%s' is not valid for type %s",
-                       valstr, type_pp(type));
+   shell_target_t t;
+   if (!shell_get_target(sh, signame, &t))
+      return TCL_ERROR;
 
-   if (type_is_scalar(type))
-      force_signal(sh->model, ss->signal, &value.integer, 0, 1);
-   else if (type_is_character_array(type)) {
-      const int width = signal_width(ss->signal);
-      if (value.enums->count != width) {
-         tcl_error(sh, "expected %d elements for signal %s but have %d", width,
-                   signame, value.enums->count);
-         free(value.enums);
-         return TCL_ERROR;
-      }
+   uint8_t *value LOCAL =
+      shell_target_value(sh, &t, signame, valstr, "force");
+   if (value == NULL)
+      return TCL_ERROR;
 
-      force_signal(sh->model, ss->signal, value.enums->values, 0, width);
-      free(value.enums);
-   }
-   else
-      return tcl_error(sh, "cannot force signals of type %s", type_pp(type));
+   force_signal(sh->model, t.ss->signal, value, t.offset, t.width);
+   shell_add_force(sh, &t, value);
+
+   if (json)
+      return shell_assign_reply(sh, signame, &t);
 
    return TCL_OK;
 }
@@ -1179,30 +3181,396 @@ static int shell_cmd_noforce(ClientData cd, Tcl_Interp *interp,
       return TCL_ERROR;
    else if (objc == 1)
       return syntax_error(sh, objv);
+   else if (!shell_not_stopped(sh))
+      return TCL_ERROR;
 
    for (int i = 1; i < objc; i++) {
       const char *signame = Tcl_GetString(objv[i]);
       if (strcmp(signame, "*") == 0) {
          for (int i = 0; i < sh->nsignals; i++) {
-            shell_signal_t *ss = &(sh->signals[i]);
-            if (ss->signal->nexus.flags & NET_F_FORCED)
-               release_signal(sh->model, ss->signal, 0,
-                              signal_width(ss->signal), RELEASE_RECOMPUTE);
+            rt_signal_t *s = sh->signals[i].signal;
+            shell_release(sh, s, 0, signal_width(s));
          }
+
+         while (sh->nforces > 0)
+            shell_remove_force(sh, sh->nforces - 1);
       }
       else {
-         shell_signal_t *ss = get_signal(sh, signame);
-         if (ss == NULL)
+         shell_target_t t;
+         if (!shell_get_target(sh, signame, &t))
             return TCL_ERROR;
 
-         if (!(ss->signal->nexus.flags & NET_F_FORCED))
+         if (!shell_is_forced(t.ss->signal, t.offset, t.width, false))
             return tcl_error(sh, "signal %s is not forced", signame);
 
-         release_signal(sh->model, ss->signal, 0, signal_width(ss->signal),
-                        RELEASE_RECOMPUTE);
+         shell_release(sh, t.ss->signal, t.offset, t.width);
+         shell_drop_forces(sh, t.ss->signal, t.offset, t.width);
       }
    }
 
+   return TCL_OK;
+}
+
+static const char deposit_help[] =
+   "Deposit a value on a signal\n"
+   "\n"
+   "Syntax:\n"
+   "  deposit [options] <signal> <value>\n"
+   "\n"
+   "Options:\n"
+   "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "The value becomes the driving value of the signal in the next delta "
+   "cycle of the simulation and lasts until a driver of the signal "
+   "changes it.  The signal and value are written as for $bold$force$$.\n"
+   "\n"
+   "Examples:\n"
+   "  deposit /uut/count 5\n"
+   "  deposit /uut/mem(3) X\"A5\"\n";
+
+static int shell_cmd_deposit(ClientData cd, Tcl_Interp *interp,
+                             int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   bool json = false;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (objc - pos != 2)
+      return syntax_error(sh, objv);
+   else if (!shell_not_stopped(sh))
+      return TCL_ERROR;
+
+   const char *signame = Tcl_GetString(objv[pos]);
+   const char *valstr = Tcl_GetString(objv[pos + 1]);
+
+   shell_target_t t;
+   if (!shell_get_target(sh, signame, &t))
+      return TCL_ERROR;
+
+   uint8_t *value LOCAL =
+      shell_target_value(sh, &t, signame, valstr, "deposit");
+   if (value == NULL)
+      return TCL_ERROR;
+
+   sched_deposit(sh->model, t.ss->signal, value, t.offset, t.width, 0, false);
+
+   if (json)
+      return shell_assign_reply(sh, signame, &t);
+
+   return TCL_OK;
+}
+
+static const char readmem_help[] =
+   "Load the elements of an array signal from a memory file\n"
+   "\n"
+   "Syntax:\n"
+   "  readmem [options] <file> <signal> [<start> [<end>]]\n"
+   "\n"
+   "Options:\n"
+   "  -binary\tWords in the file are binary, default is hexadecimal.\n"
+   "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "The file has the format of the Verilog readmemh and readmemb system "
+   "tasks: words separated by white space, // and /* */ comments, and "
+   "@ followed by a hexadecimal index to continue loading from that "
+   "index.  The first word goes to the lowest index or to <start>, the "
+   "following ones towards the highest index or towards <end>.  Words "
+   "are deposited as with $bold$deposit$$.  The elements of the array "
+   "must be bit vectors, bits or integers, or the words of a Verilog "
+   "memory.  Returns the number of words loaded.\n"
+   "\n"
+   "Examples:\n"
+   "  readmem rom.hex /uut/rom\n"
+   "  readmem -binary init.txt /uut/mem 16 31\n";
+
+static bool shell_load_word(const char *word, size_t len, int radix,
+                            type_t elem, const uint8_t map[4],
+                            unsigned width, size_t valuesz, uint8_t *dst)
+{
+   if (elem != NULL && type_is_integer(elem)) {
+      // Unsigned integer in the radix of the file
+      uint64_t value = 0;
+      bool any = false;
+      for (size_t i = 0; i < len; i++) {
+         const char c = word[i];
+         int digit;
+         if (c == '_')
+            continue;
+         else if (c >= '0' && c <= '9')
+            digit = c - '0';
+         else if (c >= 'a' && c <= 'f')
+            digit = 10 + c - 'a';
+         else if (c >= 'A' && c <= 'F')
+            digit = 10 + c - 'A';
+         else
+            return false;
+
+         if (digit >= radix || value > (UINT64_MAX - digit) / radix)
+            return false;
+
+         value = value * radix + digit;
+         any = true;
+      }
+
+      int64_t low, high;
+      range_bounds(range_of(elem, 0), &low, &high);
+      if (!any || value > INT64_MAX || (int64_t)value < low
+          || (int64_t)value > high)
+         return false;
+
+      const int64_t ival = value;
+      memcpy(dst, &ival, valuesz);
+      return true;
+   }
+
+   LOCAL_TEXT_BUF bits = tb_new();
+   return shell_parse_digits(word, len, radix, bits)
+      && shell_map_bits(bits, map, width, dst);
+}
+
+static int shell_cmd_readmem(ClientData cd, Tcl_Interp *interp,
+                             int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   bool json = false;
+   int radix = 16, pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-binary") == 0)
+         radix = 2;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (objc - pos < 2 || objc - pos > 4)
+      return syntax_error(sh, objv);
+   else if (!shell_not_stopped(sh))
+      return TCL_ERROR;
+
+   const char *fname = Tcl_GetString(objv[pos++]);
+   const char *signame = Tcl_GetString(objv[pos++]);
+
+   shell_target_t t;
+   if (!shell_get_target(sh, signame, &t))
+      return TCL_ERROR;
+
+   rt_signal_t *s = t.ss->signal;
+   vlog_node_t v = t.type == NULL ? tree_vlog(s->where) : NULL;
+
+   int64_t left, length;
+   bool up;
+   if (v != NULL && (vlog_kind(v) != V_VAR_DECL || vlog_ranges(v) != 1
+                     || t.width != signal_width(s)))
+      return tcl_error(sh, "%s is not a Verilog memory variable with one "
+                       "unpacked dimension", signame);
+   else if (!shell_array_bounds(t.type, v, 0, &left, &up, &length)
+            || length == 0)
+      return tcl_error(sh, "%s is not an array", signame);
+
+   const unsigned ew = t.width / length;
+   const size_t valuesz = signal_size(s);
+   type_t elem = v == NULL ? type_elem(t.type) : NULL;
+
+   uint8_t map[4] = {};
+   if (elem != NULL && type_is_integer(elem))
+      ;
+   else if ((elem != NULL && !type_is_character_array(elem)
+             && !(type_is_enum(elem) && ew == 1))
+            || !shell_bit_map(elem, map) || valuesz != 1)
+      return tcl_error(sh, "cannot load the elements of %s from a memory "
+                       "file", signame);
+
+   const int64_t low = up ? left : left - length + 1;
+   const int64_t high = low + length - 1;
+
+   Tcl_WideInt start = low, end = high;
+   if (pos < objc && Tcl_GetWideIntFromObj(interp, objv[pos++], &start))
+      return TCL_ERROR;
+   else if (pos < objc && Tcl_GetWideIntFromObj(interp, objv[pos++], &end))
+      return TCL_ERROR;
+
+   if (start < low || start > high || end < low || end > high)
+      return tcl_error(sh, "range %"PRIi64" to %"PRIi64" is outside the "
+                       "index range %"PRIi64" to %"PRIi64" of %s",
+                       (int64_t)start, (int64_t)end, low, high, signame);
+
+   FILE *f = fopen(fname, "rb");
+   if (f == NULL)
+      return tcl_error(sh, "cannot open %s: %s", fname, strerror(errno));
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   char chunk[4096];
+   size_t nread;
+   while ((nread = fread(chunk, 1, sizeof(chunk), f)) > 0)
+      tb_catn(tb, chunk, nread);
+   fclose(f);
+
+   // Parse the whole file before changing anything
+   uint8_t *values LOCAL = xmalloc(s->shared.size);
+   memcpy(values, signal_value(s), s->shared.size);
+   bool *loaded LOCAL = xcalloc_array(length, sizeof(bool));
+
+   const int64_t step = start <= end ? 1 : -1;
+   const int64_t amin = MIN(start, end), amax = MAX(start, end);
+   int64_t addr = start;
+   unsigned nwords = 0, line = 1;
+
+   for (const char *p = tb_get(tb); *p != '\0'; ) {
+      if (*p == '\n') {
+         line++;
+         p++;
+      }
+      else if (isspace_iso88591(*p))
+         p++;
+      else if (p[0] == '/' && p[1] == '/') {
+         while (*p != '\0' && *p != '\n')
+            p++;
+      }
+      else if (p[0] == '/' && p[1] == '*') {
+         for (p += 2; *p != '\0' && !(p[0] == '*' && p[1] == '/'); p++) {
+            if (*p == '\n')
+               line++;
+         }
+
+         if (*p == '\0')
+            return tcl_error(sh, "%s:%u: unterminated comment", fname, line);
+
+         p += 2;
+      }
+      else if (*p == '@') {
+         char *eptr;
+         addr = strtoll(p + 1, &eptr, 16);
+         if (eptr == p + 1)
+            return tcl_error(sh, "%s:%u: invalid address", fname, line);
+
+         p = eptr;
+      }
+      else {
+         const char *word = p;
+         while (*p != '\0' && !isspace_iso88591(*p) && *p != '/')
+            p++;
+
+         if (addr < amin || addr > amax)
+            return tcl_error(sh, "%s:%u: index %"PRIi64" is outside the "
+                             "range %"PRIi64" to %"PRIi64, fname, line,
+                             addr, amin, amax);
+
+         const int64_t epos = up ? addr - left : left - addr;
+         uint8_t *dst = values + (t.offset + epos * ew) * valuesz;
+         if (!shell_load_word(word, p - word, radix, elem, map, ew,
+                              valuesz, dst))
+            return tcl_error(sh, "%s:%u: invalid word '%.*s' for %s",
+                             fname, line, (int)(p - word), word, signame);
+
+         loaded[epos] = true;
+         nwords++;
+         addr += step;
+      }
+   }
+
+   // One deposit for each run of consecutive elements
+   for (int64_t i = 0, j; i < length; i = j) {
+      for (j = i; j < length && loaded[j]; j++)
+         ;
+
+      if (j > i)
+         sched_deposit(sh->model, s, values + (t.offset + i * ew) * valuesz,
+                       t.offset + i * ew, (j - i) * ew, 0, false);
+      else
+         j++;
+   }
+
+   if (json) {
+      LOCAL_TEXT_BUF reply = tb_new();
+      json_begin(reply);
+      json_key(reply, "name");
+      json_string(reply, signame, strlen(signame));
+      tb_printf(reply, ",\"words\":%u", nwords);
+      return json_reply(sh, reply);
+   }
+
+   Tcl_SetObjResult(interp, Tcl_NewIntObj(nwords));
+   return TCL_OK;
+}
+
+static const char coverage_help[] =
+   "Write the coverage database\n"
+   "\n"
+   "Syntax:\n"
+   "  coverage save [options] [<file>]\n"
+   "\n"
+   "Options:\n"
+   "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "Writes the coverage counts collected so far to the database of the "
+   "design, or to <file>. The database is also written when the shell "
+   "ends. The counts of all runs since the shell started are added up, "
+   "also across restart. The design must be elaborated with coverage "
+   "enabled.\n"
+   "\n"
+   "Examples:\n"
+   "  coverage save\n"
+   "  coverage save snapshot.ncdb\n";
+
+static int shell_cmd_coverage(ClientData cd, Tcl_Interp *interp,
+                              int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+   else if (objc < 2 || strcmp(Tcl_GetString(objv[1]), "save") != 0)
+      return syntax_error(sh, objv);
+
+   bool json = false;
+   int pos = 2;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (objc - pos > 1)
+      return syntax_error(sh, objv);
+
+   const char *file = pos < objc ? Tcl_GetString(objv[pos]) : NULL;
+
+   if (get_coverage(sh->model) == NULL || sh->handler.save_coverage == NULL)
+      return tcl_error(sh, "coverage was not enabled when the design was "
+                       "elaborated");
+
+   const char *written =
+      (*sh->handler.save_coverage)(file, sh->handler.context);
+   if (written == NULL)
+      return tcl_error(sh, "cannot write coverage database%s%s: %s",
+                       file ? " " : "", file ?: "", strerror(errno));
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      json_key(tb, "file");
+      json_string(tb, written, strlen(written));
+      tb_printf(tb, ",\"now\":%"PRIi64, model_now(sh->model, NULL));
+      return json_reply(sh, tb);
+   }
+
+   Tcl_SetObjResult(interp, Tcl_NewStringObj(written, -1));
    return TCL_OK;
 }
 
@@ -1508,14 +3876,19 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    shell_add_cmd(sh, "run", shell_cmd_run, run_help);
    shell_add_cmd(sh, "step", shell_cmd_step, step_help);
    shell_add_cmd(sh, "breakpoint", shell_cmd_breakpoint, breakpoint_help);
+   shell_add_cmd(sh, "stack", shell_cmd_stack, stack_help);
+   shell_add_cmd(sh, "locals", shell_cmd_locals, locals_help);
    shell_add_cmd(sh, "restart", shell_cmd_restart, restart_help);
    shell_add_cmd(sh, "examine", shell_cmd_examine, examine_help);
    shell_add_cmd(sh, "exa", shell_cmd_examine, examine_help);
    shell_add_cmd(sh, "force", shell_cmd_force, force_help);
    shell_add_cmd(sh, "noforce", shell_cmd_noforce, noforce_help);
+   shell_add_cmd(sh, "deposit", shell_cmd_deposit, deposit_help);
+   shell_add_cmd(sh, "readmem", shell_cmd_readmem, readmem_help);
    shell_add_cmd(sh, "echo", shell_cmd_echo, echo_help);
    shell_add_cmd(sh, "describe", shell_cmd_describe, describe_help);
    shell_add_cmd(sh, "processes", shell_cmd_processes, processes_help);
+   shell_add_cmd(sh, "coverage", shell_cmd_coverage, coverage_help);
 
    shell_add_vhpi_cmds(sh);
 
@@ -1530,9 +3903,23 @@ void shell_free(tcl_shell_t *sh)
    printer_free(sh->printer);
    Tcl_DeleteInterp(sh->interp);
 
+   for (unsigned i = 0; i < sh->nlbreaks; i++)
+      shell_free_line_break(&(sh->lbreaks[i]));
+
+   if (sh->step_command != NULL)
+      Tcl_DecrRefCount(sh->step_command);
+
+   if (sh->prochandles != NULL)
+      ihash_free(sh->prochandles);
+
+   for (unsigned i = 0; i < sh->nforces; i++)
+      free(sh->forces[i].value);
+
+   free(sh->forces);
    free(sh->signals);
    free(sh->regions);
    free(sh->breaks);
+   free(sh->lbreaks);
    free(sh->datadir);
    free(sh->prompt);
    free(sh->cmds);
@@ -1575,6 +3962,28 @@ static void count_objects(rt_scope_t *scope, unsigned *nsignals,
       count_objects(scope->children.items[i], nsignals, nregions);
 }
 
+static tree_t find_port_decl(rt_scope_t *scope, tree_t where)
+{
+   // Elements of a composite port belong to the port
+   for (; is_signal_scope(scope); scope = scope->parent)
+      where = scope->where;
+
+   if (tree_kind(where) == T_PORT_DECL)
+      return where;
+   else if (tree_kind(where) == T_VERILOG) {
+      // Verilog ports are translated to VHDL port declarations with the
+      // same name as the net or variable
+      const int nports = tree_ports(scope->where);
+      for (int i = 0; i < nports; i++) {
+         tree_t p = tree_port(scope->where, i);
+         if (tree_ident(p) == tree_ident(where))
+            return p;
+      }
+   }
+
+   return NULL;
+}
+
 static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
                             text_buf_t *path, shell_signal_t **sptr,
                             shell_region_t **rptr)
@@ -1592,6 +4001,7 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
    for (int i = 0; i < scope->signals.count; i++) {
       shell_signal_t *ss = (*sptr)++;
       ss->signal = scope->signals.items[i];
+      ss->port = find_port_decl(scope, ss->signal->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(ss->signal->where));
       ss->owner = sh;
@@ -1608,6 +4018,7 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
 
       shell_signal_t *ss = (*sptr)++;
       ss->signal = a->signal;
+      ss->port = find_port_decl(scope, a->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(a->where));
       ss->owner = sh;
@@ -1629,10 +4040,8 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
    }
 }
 
-void shell_reset(tcl_shell_t *sh)
+static void shell_create_objects(tcl_shell_t *sh)
 {
-   model_reset(sh->model);
-
    if ((sh->root = find_scope(sh->model, tree_stmt(sh->top, 0))) == NULL)
       fatal_trace("cannot find root scope");
 
@@ -1651,14 +4060,134 @@ void shell_reset(tcl_shell_t *sh)
    assert(sptr == sh->signals + sh->nsignals);
    assert(rptr == sh->regions + sh->nregions);
    tb_free(path);
+}
+
+void shell_reset(tcl_shell_t *sh)
+{
+   model_set_pause_cb(sh->model, shell_pause_cb, sh);
+   model_reset(sh->model);
+   shell_create_objects(sh);
+   shell_update_now(sh);
+}
+
+static void shell_keep_forces(tcl_shell_t *sh)
+{
+   // Keep the parts of the forces entered in the shell that are still
+   // in effect, one entry for each contiguous range
+   const unsigned count = sh->nforces;
+   if (count == 0)
+      return;
+
+   for (unsigned i = 0; i < count; i++) {
+      const unsigned signal = sh->forces[i].signal;
+      const unsigned offset = sh->forces[i].offset;
+      const unsigned end = offset + sh->forces[i].width;
+      const uint8_t *value = sh->forces[i].value;
+      rt_signal_t *s = sh->signals[signal].signal;
+      const size_t size = signal_size(s);
+
+      unsigned lo = 0, hi = 0;
+      rt_nexus_t *n = &(s->nexus);
+      for (int j = 0; j < s->n_nexus; j++, n = n->chain) {
+         const unsigned first = n->offset / n->size;
+         if (!(n->flags & NET_F_FORCED) || first >= end
+             || first + n->width <= offset)
+            continue;
+
+         const unsigned nlo = MAX(first, offset);
+         if (lo == hi || hi != nlo) {
+            if (lo < hi)
+               shell_append_force(sh, signal, lo, hi - lo,
+                                  value + (lo - offset) * size);
+            lo = nlo;
+         }
+         hi = MIN(first + n->width, end);
+      }
+
+      if (lo < hi)
+         shell_append_force(sh, signal, lo, hi - lo,
+                            value + (lo - offset) * size);
+   }
+
+   for (unsigned i = 0; i < count; i++)
+      free(sh->forces[i].value);
+
+   sh->nforces -= count;
+   memmove(sh->forces, sh->forces + count,
+           sh->nforces * sizeof(shell_force_t));
+}
+
+static int shell_restart(tcl_shell_t *sh, bool json)
+{
+   const unsigned flags = sh->restart;
+   sh->restart = 0;
+
+   if (flags & RESTART_NOFORCE) {
+      while (sh->nforces > 0)
+         shell_remove_force(sh, sh->nforces - 1);
+   }
+   else
+      shell_keep_forces(sh);
+
+   if (flags & RESTART_NOBREAK) {
+      for (unsigned i = 0; i < sh->nlbreaks; i++)
+         shell_free_line_break(&(sh->lbreaks[i]));
+
+      sh->nlbreaks = sh->nbreaks = 0;
+   }
+
+   for (unsigned i = 0; i < sh->nlbreaks; i++)
+      sh->lbreaks[i].hits = 0;
+
+   // Initialisation does not stop at breakpoints, as at the first start;
+   // the next run or step installs the hook again
+   shell_cancel_step(sh);
+   jit_set_debug_hook(sh->jit, NULL, NULL);
+
+   if (sh->prochandles != NULL) {
+      ihash_free(sh->prochandles);
+      sh->prochandles = NULL;
+   }
+
+   hash_free(sh->namemap);
+   free(sh->signals);
+   free(sh->regions);
+
+   // The host replaces the model with a new one that has been reset
+   sh->model = (*sh->handler.restart)(sh->handler.context);
+   model_set_pause_cb(sh->model, shell_pause_cb, sh);
+
+   shell_create_objects(sh);
+
+   for (unsigned i = 0; i < sh->nforces; i++) {
+      const shell_force_t *f = &(sh->forces[i]);
+      force_signal(sh->model, sh->signals[f->signal].signal, f->value,
+                   f->offset, f->width);
+   }
 
    shell_update_now(sh);
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      tb_printf(tb, ",\"now\":%"PRIi64",\"delta\":%u", sh->now_var,
+                sh->deltas_var);
+      tb_printf(tb, ",\"status\":\"restarted\",\"breakpoints\":%u,"
+                "\"forces\":%u", sh->nbreaks + sh->nlbreaks, sh->nforces);
+      return json_reply(sh, tb);
+   }
+
+   Tcl_ResetResult(sh->interp);
+   return TCL_OK;
 }
 
 void shell_interact(tcl_shell_t *sh)
 {
    sh->interactive_var = 1;
    Tcl_UpdateLinkedVar(sh->interp, "tcl_interactive");
+
+   // Ctrl-C ends a run but must not end the shell
+   set_ctrl_c_handler(shell_ctrl_c_handler, sh);
 
    shell_print_banner(sh);
 
@@ -1670,6 +4199,8 @@ void shell_interact(tcl_shell_t *sh)
 
       free(line);
    }
+
+   set_ctrl_c_handler(NULL, NULL);
 
    sh->interactive_var = 0;
    Tcl_UpdateLinkedVar(sh->interp, "tcl_interactive");
