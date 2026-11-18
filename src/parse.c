@@ -3252,6 +3252,42 @@ static tree_t p_actual_part(class_t class, type_t constraint, tree_t head,
    return actual;
 }
 
+static bool looking_at_named_association(void)
+{
+   // True if "=>" (or a "[" signature) follows at parenthesis depth zero
+   // before the "," or ")" that ends this association element.  Limited
+   // by the token queue: returns false when no decision is possible.
+
+   int depth = 0;
+   for (int n = 1; n < TOKENQ_SIZE; n++) {
+      switch (peek_nth(n)) {
+      case tLPAREN:
+         depth++;
+         break;
+      case tRPAREN:
+         if (depth-- == 0)
+            return false;
+         break;
+      case tCOMMA:
+         if (depth == 0)
+            return false;
+         break;
+      case tASSOC:
+      case tLSQUARE:
+         if (depth == 0)
+            return true;
+         break;
+      case tSEMI:
+      case tEOF:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static tree_t p_association_element(tree_t unit, int pos, tree_t formal,
                                     formal_kind_t kind)
 {
@@ -3277,10 +3313,23 @@ static tree_t p_association_element(tree_t unit, int pos, tree_t formal,
       || tok2 == tASSOC;
 
    if (maybe_named) {
+      // For a formal such as "x(0) =>" the name must be resolved with the
+      // formals visible: otherwise a homograph in the enclosing scope (for
+      // example a type called "x") turns it into a type conversion
+      const bool formal_scope =
+         (tok2 == tLPAREN || tok2 == tDOT) && looking_at_named_association();
+
+      if (formal_scope)
+         push_scope_for_formals(nametab, kind, unit);
+
       head = p_name(0);
 
+      if (formal_scope && !scan(tASSOC, tLSQUARE))
+         pop_scope(nametab);
+
       if (scan(tASSOC, tLSQUARE)) {
-         push_scope_for_formals(nametab, kind, unit);
+         if (!formal_scope)
+            push_scope_for_formals(nametab, kind, unit);
 
          type_t signature = NULL;
          tree_t name = p_formal_part(head, &signature, kind);

@@ -1140,8 +1140,10 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    rt_signal_t *s = find_signal(scope, wrap, NULL);
    if (s == NULL)
       return;
-   else if (s->where != wrap)
-      return;  // Collapsed with another signal
+
+   // A port collapsed into the net it is connected to: dumped below as
+   // an alias of that net's variable
+   const bool collapsed = (s->where != wrap);
 
    vlog_node_t type = vlog_type(v);
    if (vlog_kind(type) != V_DATA_TYPE)
@@ -1189,13 +1191,6 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    char *packed LOCAL = xstrdup(tb_get(tb) + ident_len(vlog_ident(v)));
    tb_trim(tb, ident_len(vlog_ident(v)));
 
-   fst_data_t *data = xcalloc_flex(sizeof(fst_data_t), words,
-                                   sizeof(fstHandle));
-   data->type   = ft;
-   data->count  = words;
-   data->size   = ft->size * vlog_size(type);
-   data->dumper = wd;
-
    // Ports of a Verilog module are translated to VHDL port declarations
    // with the same name as the net or variable
    enum fstVarDir dir = FST_VD_IMPLICIT;
@@ -1207,6 +1202,31 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
          break;
       }
    }
+
+   if (collapsed) {
+      rt_watch_t *w = find_watch(&(s->nexus), fst_event_cb);
+      if (w == NULL || nunpacked > 0)
+         return;   // Did not dump the primary signal, or a memory
+
+      const fst_data_t *primary = w->user_data;
+      if (primary->count != 1 || primary->type->vartype != ft->vartype
+          || primary->size != ft->size * vlog_size(type))
+         return;   // Cannot handle for now
+
+      tb_cat(tb, packed);
+      WV(wd, CreateVar2, ft->vartype, dir, primary->size, tb_get(tb),
+         primary->handle[0], NULL, FST_SVT_NONE, ft->sdt);
+
+      gtkw_end_of_signal(wd->gtkw, tb_get(tb));
+      return;
+   }
+
+   fst_data_t *data = xcalloc_flex(sizeof(fst_data_t), words,
+                                   sizeof(fstHandle));
+   data->type   = ft;
+   data->count  = words;
+   data->size   = ft->size * vlog_size(type);
+   data->dumper = wd;
 
    int pos = 0;
    fst_create_verilog_words(wd, data, &pos, v, 0, dir, packed, tb);

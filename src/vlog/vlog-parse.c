@@ -75,6 +75,7 @@ static vlog_node_t p_variable_lvalue(void);
 static vlog_node_t p_select(ident_t id);
 static vlog_net_kind_t p_net_type(void);
 static void p_module_or_generate_item(vlog_node_t mod);
+static vlog_node_t p_generate_block(void);
 static void p_block_item_declaration(vlog_node_t parent);
 static vlog_node_t p_attribute_instance(void);
 static vlog_node_t  p_drive_strength(void);
@@ -5140,6 +5141,15 @@ static void p_generate_item(vlog_node_t parent)
 
    BEGIN("generate item");
 
+   if (peek() == tBEGIN) {
+      // A bare "begin [ : name ] ... end" directly inside a generate
+      // block or region is a generate block in IEEE 1364-2001 (removed in
+      // 1364-2005); Xilinx simulation models use it and other simulators
+      // accept it
+      vlog_add_stmt(parent, p_generate_block());
+      return;
+   }
+
    p_module_or_generate_item(parent);
 }
 
@@ -7410,7 +7420,8 @@ static void p_generate_region(vlog_node_t mod)
 
    consume(tGENERATE);
 
-   if (optional(tBEGIN)) {
+   if (peek() == tBEGIN && peek_nth(2) == tCOLON) {
+      consume(tBEGIN);
       // This is non-standard but seen in some legacy code
       consume(tCOLON);
 

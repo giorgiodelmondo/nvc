@@ -1,4 +1,15 @@
 ## Unreleased changes
+- An indexed or selected formal such as `x(0) =>` is no longer parsed
+  as a type conversion when a type named `x` is also visible.
+- The default binding of a component now finds the architecture of an
+  entity found in another library when that library is called `WORK`
+  but is not the working library of the component.
+- A bare `begin ... end` block directly inside a Verilog generate block
+  or region is accepted as a nested generate block (IEEE 1364-2001
+  syntax used by Xilinx simulation models).
+- A Verilog port connected to a whole net, which shares that net's
+  signal, is now visible under its own name in the instance: in the
+  Tcl shell (`examine`, `find`) and in the waveform dump.
 - Logical operators on arrays and IEEE vectors now emit a warning if
   their operands differ in length (from @NikLeberg) (#1667).
 - Added basic support for Verilog `$setup`, `$hold`, `$recovery`, and

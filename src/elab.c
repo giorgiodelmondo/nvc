@@ -114,6 +114,7 @@ typedef struct {
    tree_t       comp;
    tree_t      *result;
    vlog_node_t *mod;
+   lib_t        lib;
 } synth_binding_params_t;
 
 typedef struct {
@@ -204,18 +205,21 @@ static void elab_find_arch_cb(lib_t lib, ident_t name, int kind, void *context)
    }
 }
 
-static tree_t elab_pick_arch(tree_t entity, const loc_t *loc,
+static tree_t elab_pick_arch(tree_t entity, lib_t lib, const loc_t *loc,
                              const elab_ctx_t *ctx)
 {
    // When an explicit architecture name is not given select the most
-   // recently analysed architecture of this entity
+   // recently analysed architecture of this entity.  The library that
+   // holds the entity is passed when it is known: the name alone is
+   // ambiguous for a library called WORK that is not the current one
 
    tree_t cached = hash_get(ctx->mracache, entity);
    if (cached != NULL)
       return cached;
 
    ident_t name = tree_ident(entity);
-   lib_t lib = elab_find_lib(name, ctx);
+   if (lib == NULL)
+      lib = elab_find_lib(name, ctx);
    ident_t search_name =
       ident_prefix(lib_name(lib), ident_rfrom(name, '.'), '.');
 
@@ -518,6 +522,7 @@ static bool elab_synth_binding_cb(lib_t lib, void *__ctx)
 
    *(params->mod) = vlog_from_object(obj);
    *(params->result) = tree_from_object(obj);
+   params->lib = lib;
 
    return obj == NULL;
 }
@@ -760,6 +765,7 @@ static tree_t elab_default_binding(tree_t inst, vlog_node_t *mod,
       return NULL;  // Verilog binding handled separately
 
    tree_t entity = tree_from_object(obj);
+   lib_t entity_lib = lib;
 
    if (entity == NULL && synth_binding) {
       // This is not correct according to the LRM but matches the
@@ -773,6 +779,8 @@ static tree_t elab_default_binding(tree_t inst, vlog_node_t *mod,
 
       if (*mod != NULL)
          return NULL;
+
+      entity_lib = params.lib;
    }
 
    if (entity == NULL) {
@@ -781,7 +789,7 @@ static tree_t elab_default_binding(tree_t inst, vlog_node_t *mod,
       return NULL;
    }
 
-   tree_t arch = elab_pick_arch(entity, tree_loc(comp), ctx);
+   tree_t arch = elab_pick_arch(entity, entity_lib, tree_loc(comp), ctx);
 
    // Check entity is compatible with component declaration
 
@@ -3355,7 +3363,7 @@ static void elab_instance(tree_t t, const elab_ctx_t *ctx)
    switch (tree_kind(ref)) {
    case T_ENTITY:
       {
-         tree_t arch = elab_pick_arch(ref, tree_loc(new), ctx);
+         tree_t arch = elab_pick_arch(ref, NULL, tree_loc(new), ctx);
          elab_architecture(new, arch, ctx);
       }
       break;
@@ -3822,7 +3830,7 @@ static void elab_vhdl_root(tree_t t, const elab_ctx_t *ctx)
    tree_t arch = t;
    switch (tree_kind(t)) {
    case T_ENTITY:
-      arch = elab_pick_arch(t, tree_loc(t), ctx);
+      arch = elab_pick_arch(t, NULL, tree_loc(t), ctx);
       // Fall-through
    case T_ARCH:
       {

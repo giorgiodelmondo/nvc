@@ -1576,3 +1576,7 @@ udp3            verilog
 issue1730       verilog
 tcl7            tcl
 live2           shell,tcl
+formal_clash1   normal,2008
+bind_lib1       shell
+genblk_bare1    verilog
+port_alias1     shell

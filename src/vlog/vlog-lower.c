@@ -5073,6 +5073,18 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                mir_build_array_ref(mu, lvalue.obj, lvalue.dst_offset);
 
             mir_put_object(mu, port, nets);
+
+            // The port shares the signal of the net it is connected to:
+            // make it visible under its own name in this instance (the
+            // shell, VHPI and the wave dumper find it as an alias, as for
+            // collapsed VHDL ports).  Only for a whole net, as an alias
+            // has no width of its own.
+            tree_t where = hash_get(map, vlog_ref(port));
+            if (vlog_kind(value) == V_REF && where != NULL) {
+               mir_value_t locus =
+                  mir_build_debug_locus(mu, tree_to_object(where));
+               mir_build_alias_signal(mu, nets, locus);
+            }
          }
          continue;
       default:
