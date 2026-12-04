@@ -1580,3 +1580,12 @@ formal_clash1   normal,2008
 bind_lib1       shell
 genblk_bare1    verilog
 port_alias1     shell
+issue1724       normal,2008
+issue1764       normal,2008
+driver24        normal
+implicit12      normal,2008
+ename19         fail,gold,2008
+string5         verilog
+predef6         normal,2008
+vhpi37          tcl
+issue1779       normal,2008
