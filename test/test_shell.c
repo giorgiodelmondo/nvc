@@ -86,6 +86,7 @@ START_TEST(test_examine1)
       { "/v", "(FOO, BAR, BAZ)" },
       { "/p", "42000000 FS" },
       { "/ss", "('a', NUL)" },
+      { "/n /m", "200 -3" },
    };
 
    for (int i = 0; i < ARRAY_LEN(tests); i++) {

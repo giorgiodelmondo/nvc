@@ -18,6 +18,12 @@ architecture test of examine1 is
     signal v : t_vec(1 to 3) := (foo, bar, baz);
 
     signal p : time := 42 ns;
+
+    type t_byte is range 0 to 255;
+    type t_small is range -5 to 5;
+
+    signal n : t_byte := 200;
+    signal m : t_small := -3;
 begin
 
 end architecture;
