@@ -173,8 +173,15 @@ static void shell_printf(tcl_shell_t *sh, const char *fmt, ...)
       };
       nvc_vfprintf(&os, fmt, ap);
    }
-   else
+   else {
+      // Keep the order with output written through the Tcl channel
+      Tcl_Channel channel = Tcl_GetStdChannel(TCL_STDOUT);
+      if (channel != NULL)
+         Tcl_Flush(channel);
+
       wrapped_vprintf(fmt, ap);
+      fflush(stdout);
+   }
 
    va_end(ap);
 }

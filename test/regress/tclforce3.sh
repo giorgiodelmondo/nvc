@@ -5,9 +5,9 @@ nvc -e tclforce3 \
     --do --format=vcd --wave=out.vcd $TESTDIR/regress/tclforce3.tcl > out.txt
 
 diff -u - out.txt <<EOT
-end 143000000
 force /clk '1', '0' at 145 ns, '0' at 152 ns, '1' at 153 ns, repeat 10 ns
 force /quiet '1'
+end 143000000
 EOT
 
 # Times and values of the forced signals
