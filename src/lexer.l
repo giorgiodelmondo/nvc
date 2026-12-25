@@ -79,6 +79,7 @@
 
 #define KEYWORD_2001(t) verilog_keyword(t, VLOG_1364_2001);
 #define KEYWORD_2005(t) verilog_keyword(t, VLOG_1800_2005);
+#define KEYWORD_2009(t) verilog_keyword(t, VLOG_1800_2009);
 
 static int parse_id(char *str);
 static int parse_ex_id(char *str);
@@ -897,6 +898,9 @@ PROTECT           ?i:protect
 <VLOG>"virtual"          { return KEYWORD_2005(tVIRTUAL); }
 <VLOG>"final"            { return KEYWORD_2005(tFINAL); }
 <VLOG>"defparam"         { return tDEFPARAM; }
+<VLOG>"unique"           { return KEYWORD_2005(tUNIQUE); }
+<VLOG>"unique0"          { return KEYWORD_2009(tUNIQUE0); }
+<VLOG>"priority"         { return KEYWORD_2005(tPRIORITY); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }
 
 <VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }

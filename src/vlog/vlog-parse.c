@@ -3083,6 +3083,17 @@ static vlog_node_t p_subroutine_call_statement(void)
    return v;
 }
 
+static void p_unique_priority(void)
+{
+   // unique | unique0 | priority
+
+   BEGIN("unique priority");
+
+   // The qualifier does not change which statement is executed.
+   // TODO: issue the violation reports in 1800-2023 section 12.4.2
+   one_of(tUNIQUE, tUNIQUE0, tPRIORITY);
+}
+
 static vlog_node_t p_conditional_statement(void)
 {
    // [ unique_priority ] if ( cond_predicate ) statement_or_null
@@ -3092,6 +3103,9 @@ static vlog_node_t p_conditional_statement(void)
    BEGIN("conditional statement");
 
    vlog_node_t v = vlog_new(V_IF);
+
+   if (scan(tUNIQUE, tUNIQUE0, tPRIORITY))
+      p_unique_priority();
 
    consume(tIF);
    consume(tLPAREN);
@@ -3430,6 +3444,9 @@ static vlog_node_t p_case_statement(void)
 
    BEGIN("case statement");
 
+   if (scan(tUNIQUE, tUNIQUE0, tPRIORITY))
+      p_unique_priority();
+
    vlog_case_kind_t kind = V_CASE_NORMAL;
    switch (one_of(tCASE, tCASEX, tCASEZ)) {
    case tCASEX: kind = V_CASE_X; break;
@@ -3625,6 +3642,18 @@ static vlog_node_t p_procedural_assertion_statement(void)
    return p_immediate_assertion_statement();
 }
 
+static bool scan_unique_case(void)
+{
+   switch (peek_nth(2)) {
+   case tCASE:
+   case tCASEX:
+   case tCASEZ:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t p_statement_item(ident_t id)
 {
    // blocking_assignment ; | nonblocking_assignment ;
@@ -3702,6 +3731,12 @@ static vlog_node_t p_statement_item(ident_t id)
    case tSYSTASK:
    case tVOID:
       return p_subroutine_call_statement();
+   case tUNIQUE:
+   case tUNIQUE0:
+   case tPRIORITY:
+      if (scan_unique_case())
+         return p_case_statement();
+      // Fall-through
    case tIF:
       return p_conditional_statement();
    case tFOREVER:
@@ -3734,7 +3769,8 @@ static vlog_node_t p_statement_item(ident_t id)
    default:
       one_of(tID, tAT, tHASH, tBEGIN, tFORK, tSYSTASK, tVOID, tIF, tFOREVER,
              tWHILE, tREPEAT, tDO, tFOR, tWAIT, tCASE, tCASEX, tCASEZ, tIFIMPL,
-             tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT);
+             tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT, tUNIQUE,
+             tUNIQUE0, tPRIORITY);
       drop_tokens_until(&state, tSEMI);
       return vlog_new(V_SEQ_BLOCK);  // Dummy statement
    }

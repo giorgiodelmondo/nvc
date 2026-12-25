@@ -1621,3 +1621,4 @@ signed9         verilog
 vcase1          verilog
 pattern2        verilog
 unbased1        verilog
+unique1         verilog
