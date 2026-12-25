@@ -339,7 +339,13 @@ print_func_t *printer_for(printer_t *p, type_t type)
       default:
          {
             type_t elem = type_elem(type);
-            if (type_is_enum(elem)) {
+            if (is_well_known(type_ident(type_base_recur(elem)))
+                == W_IEEE_ULOGIC) {
+               // Includes the unresolved types of NUMERIC_STD
+               f->typefn = std_logic_vector_printer;
+               break;
+            }
+            else if (type_is_enum(elem)) {
                f->typefn = enum_vector_printer;
                f->elem = printer_for(p, type_elem(base));
                break;
