@@ -1624,3 +1624,5 @@ stime1          verilog
 strobe1         verilog,gold
 fileio1         verilog,gold
 sformat1        verilog,gold
+plusargs1       shell
+plusargs2       shell,tcl

@@ -52,6 +52,7 @@ typedef enum {
 vpi_context_t *vpi_context_new(void);
 void vpi_context_initialise(vpi_context_t *c, tree_t top, rt_model_t *model,
                             jit_t *jit, int argc, char **argv);
+void vpi_set_plusargs(vpi_context_t *c, int argc, char **argv);
 void vpi_context_free(vpi_context_t *c);
 
 vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where);

@@ -1503,6 +1503,95 @@ static PLI_INT32 fgets_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static PLI_INT32 test_plusargs_tf(PLI_BYTE8 *userdata)
+{
+   PLI_INT32 result = 0;
+   vpiHandle arg;
+   if (scan_args(&arg, 1)) {
+      char *str LOCAL = get_string_arg(arg);
+      if (str != NULL && vpi_find_plusarg(str, strlen(str)) != NULL)
+         result = 1;
+      vpi_release_handle(arg);
+   }
+
+   put_int_result(result);
+   return 0;
+}
+
+static void assign_plusarg(vpiHandle var, char conv, const char *str)
+{
+   if (conv != 's' && *str == '\0')
+      str = "0";
+   else if (conv == 'f') {
+      char *end;
+      strtod(str, &end);
+      if (*end != '\0') {
+         jit_msg(NULL, DIAG_WARN, "invalid value %s for $value$plusargs",
+                 str);
+         return;
+      }
+   }
+
+   if (scan_assign(var, conv, str))
+      return;
+
+   // See 1800-2023 section 21.6
+   jit_msg(NULL, DIAG_WARN, "invalid value %s for $value$plusargs", str);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   for (int i = vpi_get(vpiSize, var); i > 0; i--)
+      tb_append(tb, 'x');
+
+   scan_assign(var, 'b', tb_get(tb));
+}
+
+static PLI_INT32 value_plusargs_tf(PLI_BYTE8 *userdata)
+{
+   PLI_INT32 result = 0;
+   vpiHandle args[2];
+   if (scan_args(args, 2)) {
+      char *str LOCAL = get_string_arg(args[0]);
+      const char *fmt = str != NULL ? strchr(str, '%') : NULL;
+      const char *p = fmt;
+      if (p != NULL)
+         for (p++; isdigit_iso88591(*p); p++);
+
+      char conv = p != NULL ? tolower_iso88591(*p) : '\0';
+      switch (conv) {
+      case 'd':
+      case 'o':
+      case 'h':
+      case 'b':
+      case 's':
+         break;
+      case 'x':
+         conv = 'h';
+         break;
+      case 'e':
+      case 'f':
+      case 'g':
+         conv = 'f';
+         break;
+      default:
+         jit_msg(NULL, DIAG_WARN, "invalid format \"%s\" for $value$plusargs",
+                 str ?: "");
+         fmt = NULL;
+         break;
+      }
+
+      const char *value =
+         fmt != NULL ? vpi_find_plusarg(str, fmt - str) : NULL;
+      if (value != NULL) {
+         assign_plusarg(args[1], conv, value);
+         result = 1;
+      }
+   }
+
+   release_args(args, 2);
+   put_int_result(result);
+   return 0;
+}
+
 static PLI_INT32 finish_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -2559,6 +2648,18 @@ static s_vpi_systf_data builtins[] = {
    },
    {
       .type        = vpiSysFunc,
+      .tfname      = "$test$plusargs",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = test_plusargs_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$value$plusargs",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = value_plusargs_tf
+   },
+   {
+      .type        = vpiSysFunc,
       .tfname      = "$fgets",
       .sysfunctype = vpiIntFunc,
       .calltf      = fgets_tf
@@ -2735,6 +2836,7 @@ bool vpi_is_output_arg(ident_t name, int nth)
       { "$sscanf", 2, INT_MAX },
       { "$fread",  0, 0 },
       { "$ferror", 1, 1 },
+      { "$value$plusargs", 1, 1 },
       { "$random", 0, 0 },
       { "$sformat", 0, 0 },
       { "$swrite",  0, 0 },

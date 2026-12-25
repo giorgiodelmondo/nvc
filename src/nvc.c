@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "array.h"
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
@@ -72,6 +73,7 @@ typedef struct {
    ident_t          top_level;
    const char      *top_level_arg;
    lib_t            work;
+   A(char *)        plusargs;
 } cmd_state_t;
 
 const char copy_string[] =
@@ -943,17 +945,58 @@ static jit_t *get_jit(cmd_state_t *state)
    return jit;
 }
 
-static int plusarg_cmp(const void *lptr, const void *rptr)
+static void take_plusargs(char **argv, int next_cmd, cmd_state_t *state)
 {
-   const char *lstr = *(const char **)lptr;
-   const char *rstr = *(const char **)rptr;
+   // Shuffle the arguments to put all the plusargs first without changing
+   // the order of either
+   for (int i = optind; i < next_cmd; i++) {
+      char *arg = argv[i];
+      if (arg[0] != '+')
+         continue;
 
-   if (lstr[0] == '+' && rstr[0] != '+')
-      return -1;
-   else if (lstr[0] != '+' && rstr[0] == '+')
-      return 1;
-   else
-      return lptr - rptr;
+      memmove(argv + optind + 1, argv + optind, (i - optind) * sizeof(char *));
+      argv[optind++] = arg;
+
+      APUSH(state->plusargs, arg);
+   }
+}
+
+static void pli_context_new(cmd_state_t *state, int nglobal)
+{
+   // The plusargs before the first command were already passed to a VHPI
+   // context that was created for a plugin given there
+   const int first = state->vhpi != NULL ? nglobal : 0;
+
+   if (state->vhpi == NULL)
+      state->vhpi = vhpi_context_new();
+
+   if (state->vpi == NULL)
+      state->vpi = vpi_context_new();
+
+   if (state->plusargs.count > first)
+      vhpi_set_plusargs(state->vhpi, state->plusargs.count - first,
+                        state->plusargs.items + first);
+
+   vpi_set_plusargs(state->vpi, state->plusargs.count, state->plusargs.items);
+}
+
+static bool contains_verilog(tree_t block)
+{
+   if (tree_decls(block) > 0) {
+      tree_t hier = tree_decl(block, 0);
+      if (tree_kind(hier) == T_HIER && tree_has_ref(hier)
+          && tree_kind(tree_ref(hier)) == T_VERILOG)
+         return true;
+   }
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      if (tree_kind(s) == T_BLOCK && contains_verilog(s))
+         return true;
+   }
+
+   return false;
 }
 
 static cover_data_t *load_coverage(const unit_meta_t *meta)
@@ -1139,15 +1182,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       }
    }
 
-   // Shuffle the arguments to put all the plusargs first
-   qsort(argv + optind, next_cmd - optind, sizeof(char *), plusarg_cmp);
-
-   int nplusargs = 0;
-   char **plusargs = argv + optind;
-   for (int i = optind; i < next_cmd; i++) {
-      if (argv[i][0] == '+')
-         nplusargs++, optind++;
-   }
+   const int nglobal = state->plusargs.count;
+   take_plusargs(argv, next_cmd, state);
 
    set_top_level(argv, next_cmd, state);
 
@@ -1207,21 +1243,14 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       reheat(top, state->registry, state->mir, state->cover, state->model);
    }
 
-   if (state->vhpi == NULL)
-      state->vhpi = vhpi_context_new();
-
-   if (state->vpi == NULL)
-      state->vpi = vpi_context_new();
-
-   if (nplusargs > 0)
-      vhpi_set_plusargs(state->vhpi, nplusargs, plusargs);
+   pli_context_new(state, nglobal);
 
    if (tb_len(pli_plugins) > 0 || tb_len(state->plugins) > 0) {
       vhpi_context_initialise(state->vhpi, top, state->model, state->jit);
       vpi_context_initialise(state->vpi, top, state->model, state->jit,
-                             nplusargs, plusargs);
+                             state->plusargs.count, state->plusargs.items);
    }
-   else if (nplusargs > 0)
+   else if (state->plusargs.count > 0 && !contains_verilog(top))
       warnf("found plusargs on command line but no VHPI plugin was loaded");
 
    if (tb_len(pli_plugins) > 0)
@@ -1818,10 +1847,11 @@ static rt_model_t *shell_restart_model(void *ctx)
    rt_model_t *m = model_new(state->jit, state->cover);
    shell_create_scopes(m, ss->top, NULL);
 
-   state->vhpi = vhpi_context_new();
-   vhpi_context_initialise(state->vhpi, ss->top, m, state->jit);
+   state->vhpi = NULL;
+   state->vpi = NULL;
+   pli_context_new(state, 0);
 
-   state->vpi = vpi_context_new();
+   vhpi_context_initialise(state->vhpi, ss->top, m, state->jit);
    vpi_context_initialise(state->vpi, ss->top, m, state->jit, 0, NULL);
 
    model_reset(m);
@@ -1878,6 +1908,9 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       }
    }
 
+   const int nglobal = state->plusargs.count;
+   take_plusargs(argv, next_cmd, state);
+
    if (state->mir == NULL)
       state->mir = mir_context_new();
 
@@ -1887,11 +1920,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    if (state->jit == NULL)
       state->jit = get_jit(state);
 
-   if (state->vhpi == NULL)
-      state->vhpi = vhpi_context_new();
-
-   if (state->vpi == NULL)
-      state->vpi = vpi_context_new();
+   pli_context_new(state, nglobal);
 
 #ifdef ENABLE_TCL
    if (optind < next_cmd && strpbrk(argv[optind], "./\\") == NULL) {
@@ -1994,6 +2023,9 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       }
    }
 
+   const int nglobal = state->plusargs.count;
+   take_plusargs(argv, next_cmd, state);
+
    if (state->mir == NULL)
       state->mir = mir_context_new();
 
@@ -2003,11 +2035,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
    if (state->jit == NULL)
       state->jit = get_jit(state);
 
-   if (state->vhpi == NULL)
-      state->vhpi = vhpi_context_new();
-
-   if (state->vpi == NULL)
-      state->vpi = vpi_context_new();
+   pli_context_new(state, nglobal);
 
 #ifdef ENABLE_TCL
    if (optind < next_cmd)
@@ -3050,31 +3078,24 @@ int main(int argc, char **argv)
    state.work = lib_new(work_name);
    lib_set_work(state.work);
 
-   // Shuffle the arguments to put all the plusargs first
-   qsort(argv + optind, next_cmd - optind, sizeof(char *), plusarg_cmp);
-
-   int nplusargs = 0;
-   char **plusargs = argv + optind;
-   for (int i = optind; i < next_cmd; i++) {
-      if (argv[i][0] == '+')
-         nplusargs++, optind++;
-   }
+   take_plusargs(argv, next_cmd, &state);
 
    if (tb_len(state.plugins) > 0) {
       state.vhpi = vhpi_context_new();
 
-      if (nplusargs > 0)
-         vhpi_set_plusargs(state.vhpi, nplusargs, plusargs);
+      if (state.plusargs.count > 0)
+         vhpi_set_plusargs(state.vhpi, state.plusargs.count,
+                           state.plusargs.items);
 
       vhpi_load_plugins(tb_get(state.plugins));
    }
-   else if (nplusargs > 0)
-      warnf("found plusargs on command line but no VHPI plugin was loaded");
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
 
    const int ret = process_command(argc, argv, &state);
+
+   ACLEAR(state.plusargs);
 
    if (state.model != NULL)
       model_free(state.model);

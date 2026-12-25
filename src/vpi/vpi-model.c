@@ -220,6 +220,8 @@ typedef struct _vpi_context {
    mem_pool_t    *pool;
    vpiObjectList  recycle;
    int64_t        precision;   // Simulation time precision in fs
+   int            nplusargs;
+   char         **plusargs;
    deferred_call_t *strobes;
    deferred_call_t *monitors;
    deferred_call_t *deferred;  // Making its second call
@@ -1436,6 +1438,28 @@ void vpi_context_initialise(vpi_context_t *c, tree_t top, rt_model_t *model,
    c->model = model;
    c->top   = top;
    c->jit   = jit;
+}
+
+void vpi_set_plusargs(vpi_context_t *c, int argc, char **argv)
+{
+   // These are not copied so must exist until the context is freed
+   c->nplusargs = argc;
+   c->plusargs  = argv;
+}
+
+const char *vpi_find_plusarg(const char *prefix, size_t len)
+{
+   // Returns the rest of the first argument which starts with the prefix
+
+   vpi_context_t *c = vpi_context();
+
+   for (int i = 0; i < c->nplusargs; i++) {
+      assert(c->plusargs[i][0] == '+');
+      if (strncmp(c->plusargs[i] + 1, prefix, len) == 0)
+         return c->plusargs[i] + 1 + len;
+   }
+
+   return NULL;
 }
 
 static void vpi_handles_diag(vpi_context_t *c, diag_t *d, handle_kind_t kind)

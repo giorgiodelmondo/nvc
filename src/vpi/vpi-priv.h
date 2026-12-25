@@ -52,6 +52,8 @@ void vpi_put_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
 void vpi_get_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
                   uint64_t *abits, uint64_t *bbits);
 
+const char *vpi_find_plusarg(const char *prefix, size_t len);
+
 void vpi_enable_monitor(bool enable);
 void vpi_close_monitors(PLI_INT32 fd);
 
