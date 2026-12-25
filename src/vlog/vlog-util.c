@@ -260,7 +260,10 @@ unsigned vlog_width(vlog_node_t v)
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
             vlog_node_t dim = vlog_get_dim(value, i);
-            width = dim == NULL ? 1 : width / vlog_size(dim);
+            if (dim == NULL)
+               width = 1;
+            else if (vlog_subkind(dim) == V_DIM_PACKED)
+               width /= vlog_size(dim);
          }
 
          return width;
