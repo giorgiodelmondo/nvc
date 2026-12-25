@@ -60,6 +60,7 @@ typedef enum {
    EVENT_DRIVER,
    EVENT_PROCESS,
    EVENT_PSEUDO,
+   EVENT_STIMULUS,
 } event_kind_t;
 
 #define MEMBLOCK_ALIGN   64
@@ -125,6 +126,9 @@ typedef struct _rt_model {
    heap_t            *eventq_heap;
    ihash_t           *res_memo;
    rt_watch_t        *watches;
+   rt_stimulus_t     *stimuli;
+   unsigned           n_stimuli;
+   uint64_t           stimulus_active;
    deferq_t           procq;
    deferq_t           next_procq;
    deferq_t           driverq;
@@ -189,6 +193,7 @@ static void async_fast_all_drivers(rt_model_t *m, void *arg);
 static void async_pseudo_source(rt_model_t *m, void *arg);
 static void async_transfer_signal(rt_model_t *m, void *arg);
 static void async_run_trigger(rt_model_t *m, void *arg);
+static void async_stimulus(rt_model_t *m, void *arg);
 
 static int fmt_time_r(char *buf, size_t len, int64_t t, const char *sep)
 {
@@ -3331,6 +3336,12 @@ static void model_cycle(rt_model_t *m)
                deferq_do(&m->driverq, async_pseudo_source, source);
             }
             break;
+         case EVENT_STIMULUS:
+            {
+               rt_stimulus_t *st = untag_pointer(e, rt_stimulus_t);
+               deferq_do(&m->driverq, async_stimulus, st);
+            }
+            break;
          }
 
          if (heap_size(m->eventq_heap) == 0)
@@ -3446,6 +3457,28 @@ static bool should_stop_now(rt_model_t *m, uint64_t stop_time)
       return heap_min_key(m->eventq_heap) > stop_time;
 }
 
+static bool stimuli_idle(rt_model_t *m)
+{
+   // True if the only events left are the edges of repeating stimuli and
+   // no process was woken in a whole period of each of them: nothing can
+   // change from now on except the stimuli themselves
+
+   if (m->n_stimuli == 0 || m->next_is_delta
+       || heap_size(m->eventq_heap) != m->n_stimuli)
+      return false;
+
+   for (rt_stimulus_t *it = m->stimuli; it; it = it->chain) {
+      if (!it->queued)
+         continue;
+      else if (it->period == 0 || it->cancel != 0)
+         return false;   // Will end by itself
+      else if (m->now < m->stimulus_active + it->period)
+         return false;
+   }
+
+   return true;
+}
+
 static void check_liveness_properties(rt_model_t *m, rt_scope_t *s)
 {
    model_thread_t *thread = model_thread(m);
@@ -3478,6 +3511,11 @@ void model_run(rt_model_t *m, uint64_t stop_time)
       return;   // Was error during intialisation
 
    run_callbacks(m, START_OF_SIMULATION);
+
+   if (m->next_is_delta)
+      m->stimulus_active = m->now;
+   else if (stop_time >= TIME_HIGH && stimuli_idle(m))
+      stop_time = m->now;   // Only stimuli would run
 
    m->run_limit = stop_time;
    m->interrupted = false;
@@ -3527,6 +3565,9 @@ bool model_step_cycle(rt_model_t *m, bool finish_time_step)
       return false;   // Was error during intialisation
 
    run_callbacks(m, START_OF_SIMULATION);
+
+   if (m->next_is_delta)
+      m->stimulus_active = m->now;
 
    do {
       if (should_stop_now(m, TIME_HIGH))
@@ -3774,6 +3815,227 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
    }
 }
 
+static void advance_time(rt_model_t *m)
+{
+   // The last run may have ended at a time with no events: move there so
+   // that a change made now does not happen at the time of the last event
+
+   if (m->next_is_delta || m->stop_time <= m->now)
+      return;
+   else if (heap_size(m->eventq_heap) > 0
+            && heap_min_key(m->eventq_heap) <= m->stop_time)
+      return;
+
+   m->now = m->stop_time;
+   m->iteration = -1;   // Next cycle is the first one at this time
+}
+
+static int begin_update(rt_model_t *m)
+{
+   // Update signals between two simulation cycles as if in the update
+   // phase of the next one, in which the events are then visible.  Before
+   // the first cycle this only changes the initial values.
+
+   advance_time(m);
+
+   const int save = m->iteration;
+   if (save >= 0 || m->now > 0)
+      m->iteration++;
+
+   m->blocking_update = false;
+   return save;
+}
+
+static void end_update(rt_model_t *m, int save)
+{
+   // Continuous assignments run in the update phase of the next cycle
+   for (int i = 0; i < m->reschedq.count; i++)
+      deferq_do(&m->driverq, m->reschedq.tasks[i].fn, m->reschedq.tasks[i].arg);
+   m->reschedq.count = 0;
+
+   m->iteration = save;
+   m->next_is_delta = true;
+}
+
+void model_force(rt_model_t *m, rt_signal_t *s, const void *values,
+                 int offset, size_t count)
+{
+   MODEL_ENTRY(m);
+
+   const int save = begin_update(m);
+   force_signal(m, s, values, offset, count);
+   end_update(m, save);
+}
+
+void model_release(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
+                   release_mode_t mode)
+{
+   MODEL_ENTRY(m);
+
+   const int save = begin_update(m);
+   release_signal(m, s, offset, count, mode);
+   end_update(m, save);
+}
+
+void model_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
+                   int offset, size_t count)
+{
+   MODEL_ENTRY(m);
+
+   advance_time(m);
+   sched_deposit(m, s, values, offset, count, 0, false);
+}
+
+static uint64_t stimulus_time(uint64_t base, uint64_t delay)
+{
+   return delay < TIME_HIGH - base ? base + delay : TIME_HIGH;
+}
+
+static void queue_stimulus(rt_model_t *m, rt_stimulus_t *st)
+{
+   if (st->next == st->count && st->period > 0) {
+      st->base = stimulus_time(st->base, st->period);
+      st->next = 0;
+   }
+
+   uint64_t when = TIME_HIGH;
+   if (st->next < st->count)
+      when = stimulus_time(st->base, st->times[st->next]);
+
+   if (st->cancel > 0)
+      when = MIN(when, stimulus_time(st->start, st->cancel));
+
+   if (when == TIME_HIGH)
+      return;
+
+   heap_insert(m->eventq_heap, when, tag_pointer(st, EVENT_STIMULUS));
+   st->queued = true;
+   m->n_stimuli++;
+}
+
+static void stimulus_activity_cb(rt_model_t *m, void *arg)
+{
+   // Called after the signals have been updated in a cycle where a
+   // stimulus changed: find out if anything in the design reacted
+
+   bool active = m->next_is_delta || m->procq.count > 0
+      || heap_size(m->eventq_heap) != m->n_stimuli;
+
+   for (int i = 0; !active && i < m->postponedq.count; i++)
+      active = m->postponedq.tasks[i].fn != async_watch_callback;
+
+   if (active)
+      m->stimulus_active = m->now;
+   else if (m->run_limit >= TIME_HIGH && stimuli_idle(m))
+      m->run_limit = m->now;
+}
+
+static void async_stimulus(rt_model_t *m, void *arg)
+{
+   rt_stimulus_t *st = arg;
+
+   assert(st->queued);
+   st->queued = false;
+   m->n_stimuli--;
+
+   rt_signal_t *s = st->signal;
+   RT_LOCK(s->lock);
+
+   const uint8_t *vptr = NULL;
+   if (st->cancel > 0 && m->now >= st->start + st->cancel)
+      st->released = true;
+   else {
+      vptr = st->values + (size_t)st->next * st->width * s->nexus.size;
+      st->current = st->next++;
+      queue_stimulus(m, st);
+   }
+
+   TRACE("stimulus %s signal %s+%d", vptr ? "force" : "release",
+         istr(tree_ident(s->where)), st->offset);
+
+   int count = st->width;
+   rt_nexus_t *n = split_nexus(m, s, st->offset, count);
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+
+      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+
+      if (vptr != NULL) {
+         n->flags |= NET_F_FORCED;
+         copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
+         src->u.pseudo.waveforms.when = m->now;
+         src->disconnected = 0;
+         vptr += n->width * n->size;
+      }
+      else {
+         n->flags &= ~NET_F_FORCED;
+         src->disconnected = 1;
+         if (st->mode == RELEASE_RETAIN)
+            continue;
+      }
+
+      update_driving(m, n, false);
+   }
+
+   model_set_phase_cb(m, START_OF_PROCESSES, stimulus_activity_cb, NULL);
+}
+
+void model_start_stimulus(rt_model_t *m, rt_stimulus_t *st)
+{
+   assert(st->count > 0);
+   assert(!st->queued);
+
+   if (st->times[0] == 0)
+      model_force(m, st->signal, st->values, st->offset, st->width);
+
+   MODEL_ENTRY(m);
+
+   st->start = st->base = model_stop_time(m);
+   st->next = st->times[0] == 0 ? 1 : 0;
+   st->current = (int)st->next - 1;
+   st->released = false;
+
+   st->chain = m->stimuli;
+   m->stimuli = st;
+
+   m->stimulus_active = st->start;
+
+   {
+      // Split now as this must not happen while updating drivers
+      RT_LOCK(st->signal->lock);
+      split_nexus(m, st->signal, st->offset, st->width);
+   }
+
+   queue_stimulus(m, st);
+}
+
+static bool heap_delete_stimulus_cb(uint64_t key, void *value, void *search)
+{
+   return pointer_tag(value) == EVENT_STIMULUS
+      && untag_pointer(value, rt_stimulus_t) == search;
+}
+
+void model_stop_stimulus(rt_model_t *m, rt_stimulus_t *st)
+{
+   // The signal keeps the value it has
+
+   if (st->queued) {
+      heap_delete(m->eventq_heap, heap_delete_stimulus_cb, st);
+      st->queued = false;
+      m->n_stimuli--;
+   }
+
+   for (rt_stimulus_t **p = &(m->stimuli); *p; p = &((*p)->chain)) {
+      if (*p == st) {
+         *p = st->chain;
+         return;
+      }
+   }
+
+   should_not_reach_here();
+}
+
 bool model_can_create_delta(rt_model_t *m)
 {
    return m->can_create_delta;
@@ -3800,6 +4062,12 @@ int64_t model_next_time(rt_model_t *m)
       return TIME_HIGH;
    else
       return heap_min_key(m->eventq_heap);
+}
+
+bool model_finished(rt_model_t *m)
+{
+   // True if a run without a time limit has nothing left to do
+   return heap_size(m->eventq_heap) == 0 || stimuli_idle(m);
 }
 
 void model_stop(rt_model_t *m)

@@ -352,6 +352,97 @@ START_TEST(test_force2)
 }
 END_TEST
 
+START_TEST(test_force3)
+{
+   const error_t expect[] = {
+      { LINE_INVALID, "value '01' has no time" },
+      { LINE_INVALID, "signal /m(3) is not forced" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/shell/force2.vhd");
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+
+   tree_t arch = parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { tree_to_object(arch) };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_if(top == NULL);
+
+   tcl_shell_t *sh = shell_new(top, j, m);
+   shell_reset(sh);
+
+   text_buf_t *tb = tb_new();
+   shell_handler_t handler = {
+      .stdout_write = force2_stdout_handler,
+      .context = tb
+   };
+   shell_set_handler(sh, &handler);
+
+   const char *result = NULL;
+
+   // Values at later times are listed with the elements forced now
+   fail_unless(shell_eval(sh, "run 2 ns", &result));
+   fail_unless(shell_eval(sh, "force /m(0) \"11\"", &result));
+   fail_unless(shell_eval(sh, "force /m(1) \"10\" 0 \"01\" 1500 ps "
+                          "\"11\" {2 us} -cancel 1 ms", &result));
+   fail_unless(shell_eval(sh, "force /m(2)(1) '1' {3 ns} '0' 4ns "
+                          "-repeat 5 ns", &result));
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb),
+                    "force /m(0) \"11\"\n"
+                    "force /m(1) \"10\", \"01\" at 3500 ps, "
+                    "\"11\" at 2002 ns, cancel at 1000002 ns\n"
+                    "force /m(2)(1) '1' at 5 ns, '0' at 6 ns, repeat 5 ns\n");
+
+   tb_rewind(tb);
+   fail_unless(shell_eval(sh, "run 6 ns", &result));
+   fail_unless(shell_eval(sh, "examine /m(1) /m(2)(1)", &result));
+   ck_assert_str_eq(result, "{\"01\"} '0'");
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb),
+                    "force /m(0) \"11\"\n"
+                    "force /m(1) \"01\", \"11\" at 2002 ns, "
+                    "cancel at 1000002 ns\n"
+                    "force /m(2)(1) '0', '1' at 10 ns, '0' at 11 ns, "
+                    "repeat 5 ns\n");
+
+   // A force of the element cancels the list of a part of it
+   tb_rewind(tb);
+   fail_unless(shell_eval(sh, "force /m(2) \"11\"", &result));
+   fail_unless(shell_eval(sh, "force /m(3) \"11\" {1 ns}", &result));
+   fail_unless(shell_eval(sh, "noforce /m(0) /m(3)", &result));
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb),
+                    "force /m(1) \"01\", \"11\" at 2002 ns, "
+                    "cancel at 1000002 ns\n"
+                    "force /m(2) \"11\"\n");
+
+   // Nothing changes after an error
+   tb_rewind(tb);
+   fail_if(shell_eval(sh, "force /m(1) \"10\" 0 \"01\"", &result));
+   fail_if(shell_eval(sh, "noforce /m(3)", &result));
+   fail_unless(shell_eval(sh, "run", &result));
+   fail_unless(shell_eval(sh, "examine /m(1) /m(2)", &result));
+   ck_assert_str_eq(result, "{\"00\"} {\"11\"}");
+   fail_unless(shell_eval(sh, "force", &result));
+   ck_assert_str_eq(tb_get(tb), "force /m(2) \"11\"\n");
+
+   tb_free(tb);
+   shell_free(sh);
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 static void echo_stdout_handler(const char *buf, size_t nchars, void *ctx)
 {
    int *state = ctx;
@@ -444,6 +535,7 @@ Suite *get_shell_tests(void)
    tcase_add_test(tc, test_redirect);
    tcase_add_test(tc, test_force1);
    tcase_add_test(tc, test_force2);
+   tcase_add_test(tc, test_force3);
    tcase_add_exit_test(tc, test_exit, 5);
    tcase_add_test(tc, test_echo);
    tcase_add_test(tc, test_describe1);

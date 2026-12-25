@@ -263,6 +263,19 @@ static shell_signal_t *get_signal(tcl_shell_t *sh, const char *name)
    return container_of(obj, shell_signal_t, obj);
 }
 
+static bool shell_time_unit(const char *unit, uint64_t *mult)
+{
+   if      (strcmp(unit, "fs") == 0) *mult = 1;
+   else if (strcmp(unit, "ps") == 0) *mult = 1000;
+   else if (strcmp(unit, "ns") == 0) *mult = 1000000;
+   else if (strcmp(unit, "us") == 0) *mult = 1000000000;
+   else if (strcmp(unit, "ms") == 0) *mult = 1000000000000;
+   else
+      return false;
+
+   return true;
+}
+
 static bool shell_parse_time(tcl_shell_t *sh, Tcl_Obj *amount, Tcl_Obj *units,
                              uint64_t *result)
 {
@@ -276,17 +289,83 @@ static bool shell_parse_time(tcl_shell_t *sh, Tcl_Obj *amount, Tcl_Obj *units,
    const char *unit = Tcl_GetString(units);
 
    uint64_t mult;
-   if      (strcmp(unit, "fs") == 0) mult = 1;
-   else if (strcmp(unit, "ps") == 0) mult = 1000;
-   else if (strcmp(unit, "ns") == 0) mult = 1000000;
-   else if (strcmp(unit, "us") == 0) mult = 1000000000;
-   else if (strcmp(unit, "ms") == 0) mult = 1000000000000;
-   else {
+   if (!shell_time_unit(unit, &mult)) {
       tcl_error(sh, "invalid time unit %s", unit);
       return false;
    }
 
    *result = base * mult;
+   return true;
+}
+
+static bool shell_parse_delay(tcl_shell_t *sh, int *pos, int objc,
+                              Tcl_Obj *const objv[], uint64_t *result)
+{
+   // A time in one word such as {2.5 ns} or 10ns, or with the unit in the
+   // next word.  Only zero needs no unit.
+
+   const char *str = Tcl_GetString(objv[(*pos)++]), *p = str;
+   while (isspace_iso88591(*p)) p++;
+
+   const char *digits = p;
+   while (isdigit_iso88591(*p)) p++;
+
+   const char *frac = p;
+   if (p > digits && *p == '.') {
+      for (p++; isdigit_iso88591(*p); p++);
+   }
+
+   const char *end = p;
+   while (isspace_iso88591(*p)) p++;
+
+   if (end == digits) {
+      tcl_error(sh, "invalid time '%s'", str);
+      return false;
+   }
+
+   uint64_t mult;
+   if (*p != '\0') {
+      if (!shell_time_unit(p, &mult)) {
+         tcl_error(sh, "invalid time unit in '%s'", str);
+         return false;
+      }
+   }
+   else if (*pos < objc && shell_time_unit(Tcl_GetString(objv[*pos]), &mult))
+      (*pos)++;
+   else
+      mult = 0;
+
+   bool zero = true;
+   for (p = digits; p < end; p++)
+      zero &= *p == '0' || *p == '.';
+
+   *result = 0;
+
+   if (zero)
+      return true;
+   else if (mult == 0) {
+      tcl_error(sh, "time '%s' has no unit", str);
+      return false;
+   }
+
+   for (p = digits; p < frac; p++) {
+      const uint64_t digit = (*p - '0') * mult;
+      if (*result > (TIME_HIGH - digit) / 10) {
+         tcl_error(sh, "time '%s' is too large", str);
+         return false;
+      }
+      *result = *result * 10 + digit;
+   }
+
+   for (p = frac + 1; p < end; p++) {
+      if (mult % 10 == 0)
+         *result += (*p - '0') * (mult /= 10);
+      else if (*p != '0') {
+         tcl_error(sh, "time '%s' is not a multiple of 1 fs", str);
+         return false;
+      }
+   }
+
    return true;
 }
 
@@ -781,6 +860,7 @@ static const char restart_help[] =
    "procedures and variables are kept, and so are time breakpoints "
    "that have not been reached, source line breakpoints, and the "
    "values forced with the force command that are still in effect. "
+   "Values given for later times are forced again from time zero. "
    "Deposited values are not kept. A waveform dump starts again at "
    "time zero.\n"
    "\n"
@@ -908,7 +988,7 @@ static int shell_cmd_run(ClientData cd, Tcl_Interp *interp,
    shell_cancel_step(sh);
 
    return shell_run_result(sh, sh->json_result,
-                           model_next_time(sh->model) == TIME_HIGH,
+                           model_finished(sh->model),
                            interrupted, stop_time);
 }
 
@@ -1023,7 +1103,7 @@ static int shell_cmd_step(ClientData cd, Tcl_Interp *interp,
       stop_time = shell_run_limit(sh);
 
       interrupted = shell_model_run(sh, stop_time);
-      more = model_next_time(sh->model) != TIME_HIGH;
+      more = !model_finished(sh->model);
       stop_time = shell_run_limit(sh);
    }
    else
@@ -1902,7 +1982,7 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
 
 typedef struct {
    shell_signal_t *ss;
-   type_t          type;     // Element type, NULL for Verilog
+   type_t          type;     // Element type, NULL for Verilog logic
    unsigned        offset;   // First scalar sub-element
    unsigned        width;    // Number of scalar sub-elements
 } shell_target_t;
@@ -1967,7 +2047,9 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
       v = tree_vlog(where);
 
    t->ss     = ss;
-   t->type   = v == NULL ? tree_type(where) : NULL;
+   t->type   = v == NULL ? tree_type(where)
+      : signal_size(ss->signal) == sizeof(double) ? std_type(NULL, STD_REAL)
+      : NULL;
    t->offset = 0;
    t->width  = signal_width(ss->signal);
 
@@ -2149,14 +2231,14 @@ static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
                                 const char *what)
 {
    if (t->type == NULL) {
-      vlog_node_t v = tree_vlog(t->ss->signal->where);
-      if (vlog_kind(v) != V_VAR_DECL) {
-         tcl_error(sh, "cannot %s Verilog net %s", what, name);
-         return NULL;
-      }
-
       uint8_t map[4];
       shell_bit_map(NULL, map);
+
+      if (vlog_is_net(tree_vlog(t->ss->signal->where))) {
+         // Same encoding as a force statement
+         for (int i = 0; i < ARRAY_LEN(map); i++)
+            map[i] |= ST_STRONG;
+      }
 
       LOCAL_TEXT_BUF bits = tb_new();
       uint8_t *buf = xmalloc(t->width);
@@ -2220,9 +2302,32 @@ static bool shell_is_forced(rt_signal_t *s, unsigned offset, unsigned width,
    return all;
 }
 
+static release_mode_t shell_release_mode(rt_signal_t *s)
+{
+   // A Verilog variable with no driver keeps the forced value until it is
+   // next assigned as after a release statement
+   if (tree_kind(s->where) != T_VERILOG || vlog_is_net(tree_vlog(s->where)))
+      return RELEASE_RECOMPUTE;
+
+   rt_nexus_t *n = &(s->nexus);
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      if (n->n_sources == 0)
+         continue;
+
+      for (rt_source_t *it = &(n->sources); it; it = it->chain_input) {
+         if (it->tag == SOURCE_DRIVER || it->tag == SOURCE_PORT)
+            return RELEASE_RECOMPUTE;
+      }
+   }
+
+   return RELEASE_RETAIN;
+}
+
 static void shell_release(tcl_shell_t *sh, rt_signal_t *s, unsigned offset,
                           unsigned width)
 {
+   const release_mode_t mode = shell_release_mode(s);
+
    // Release only the forced parts of the range
    rt_nexus_t *n = &(s->nexus);
    for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
@@ -2234,14 +2339,34 @@ static void shell_release(tcl_shell_t *sh, rt_signal_t *s, unsigned offset,
 
       const unsigned lo = MAX(first, offset);
       const unsigned hi = MIN(first + n->width, offset + width);
-      release_signal(sh->model, s, lo, hi - lo, RELEASE_RECOMPUTE);
+      model_release(sh->model, s, lo, hi - lo, mode);
    }
+}
+
+static void shell_free_stimulus(rt_stimulus_t *st)
+{
+   free(st->times);
+   free(st->values);
+   free(st);
+}
+
+static void shell_free_force(shell_force_t *f)
+{
+   if (f->stimulus != NULL)
+      shell_free_stimulus(f->stimulus);
+
+   free(f->value);
+   free(f->name);
 }
 
 static void shell_remove_force(tcl_shell_t *sh, unsigned index)
 {
    // Later forces override earlier ones so the order is kept
-   free(sh->forces[index].value);
+   shell_force_t *f = &(sh->forces[index]);
+   if (f->stimulus != NULL)
+      model_stop_stimulus(sh->model, f->stimulus);
+
+   shell_free_force(f);
    memmove(sh->forces + index, sh->forces + index + 1,
            (--sh->nforces - index) * sizeof(shell_force_t));
 }
@@ -2260,9 +2385,66 @@ static void shell_drop_forces(tcl_shell_t *sh, rt_signal_t *s,
    }
 }
 
-static void shell_append_force(tcl_shell_t *sh, unsigned signal,
-                               unsigned offset, unsigned width,
-                               const uint8_t *value)
+static void shell_drop_released(tcl_shell_t *sh)
+{
+   // Forget the forces that ended at their cancel time
+   for (unsigned i = 0; i < sh->nforces; ) {
+      const rt_stimulus_t *st = sh->forces[i].stimulus;
+      if (st != NULL && st->released)
+         shell_remove_force(sh, i);
+      else
+         i++;
+   }
+}
+
+static void shell_cancel_stimuli(tcl_shell_t *sh, rt_signal_t *s,
+                                 unsigned offset, unsigned width)
+{
+   // Nothing pending is left on any part of the range, what a stimulus has
+   // forced up to now stays as with a force without times
+   shell_drop_released(sh);
+
+   for (unsigned i = 0; i < sh->nforces; ) {
+      shell_force_t *f = &(sh->forces[i]);
+      rt_stimulus_t *st = f->stimulus;
+      if (st == NULL || st->signal != s || f->offset >= offset + width
+          || f->offset + f->width <= offset) {
+         i++;
+         continue;
+      }
+      else if (st->current < 0) {   // No value applied yet
+         shell_remove_force(sh, i);
+         continue;
+      }
+
+      model_stop_stimulus(sh->model, st);
+
+      const size_t size = f->width * signal_size(s);
+      f->value = xmalloc(size);
+      memcpy(f->value, st->values + st->current * size, size);
+
+      shell_free_stimulus(st);
+      f->stimulus = NULL;
+
+      // Earlier forces of the same range are no longer of use
+      const unsigned first = f->offset, last = f->offset + f->width;
+      for (unsigned j = 0; j < i; ) {
+         const shell_force_t *e = &(sh->forces[j]);
+         if (sh->signals[e->signal].signal == s && e->offset >= first
+             && e->offset + e->width <= last) {
+            shell_remove_force(sh, j);
+            i--;
+         }
+         else
+            j++;
+      }
+
+      i++;
+   }
+}
+
+static shell_force_t *shell_new_force(tcl_shell_t *sh, unsigned signal,
+                                      unsigned offset, unsigned width)
 {
    if (sh->nforces == sh->forcealloc) {
       sh->forcealloc = MAX(sh->forcealloc * 2, 8);
@@ -2270,22 +2452,31 @@ static void shell_append_force(tcl_shell_t *sh, unsigned signal,
                                   sizeof(shell_force_t));
    }
 
+   shell_force_t *f = &(sh->forces[sh->nforces++]);
+   *f = (shell_force_t){
+      .signal = signal,
+      .offset = offset,
+      .width  = width,
+   };
+   return f;
+}
+
+static void shell_append_force(tcl_shell_t *sh, unsigned signal,
+                               unsigned offset, unsigned width,
+                               const uint8_t *value)
+{
    const size_t size = width * signal_size(sh->signals[signal].signal);
    uint8_t *copy = xmalloc(size);
    memcpy(copy, value, size);
 
-   sh->forces[sh->nforces++] = (shell_force_t){
-      .signal = signal,
-      .offset = offset,
-      .width  = width,
-      .value  = copy,
-   };
+   shell_new_force(sh, signal, offset, width)->value = copy;
 }
 
 static void shell_add_force(tcl_shell_t *sh, const shell_target_t *t,
                             const uint8_t *value)
 {
    // Remembered so that restart can apply the force again
+   shell_cancel_stimuli(sh, t->ss->signal, t->offset, t->width);
    shell_drop_forces(sh, t->ss->signal, t->offset, t->width);
    shell_append_force(sh, t->ss - sh->signals, t->offset, t->width, value);
 }
@@ -2313,17 +2504,6 @@ static const char *shell_format_target(tcl_shell_t *sh,
 
    const size_t size = signal_size(t->ss->signal);
    return print_raw(fn, value + t->offset * size, t->width * size, flags);
-}
-
-static int shell_assign_reply(tcl_shell_t *sh, const char *name,
-                              const shell_target_t *t)
-{
-   LOCAL_TEXT_BUF tb = tb_new();
-   json_begin(tb);
-   json_key(tb, "name");
-   json_string(tb, name, strlen(name));
-   tb_printf(tb, ",\"width\":%u", t->width);
-   return json_reply(sh, tb);
 }
 
 static const char examine_help[] =
@@ -2370,7 +2550,8 @@ static const char *shell_examine_value(tcl_shell_t *sh, const char *name,
    shell_target_t t;
    if (!shell_get_target(sh, name, &t))
       return NULL;
-   else if (t.type == NULL || t.type != tree_type(t.ss->signal->where))
+   else if (tree_kind(t.ss->signal->where) == T_VERILOG
+            || t.type != tree_type(t.ss->signal->where))
       return shell_format_target(sh, &t, signal_value(t.ss->signal), flags);
    else if (!shell_get_printer(sh, t.ss))
       return NULL;
@@ -3044,25 +3225,278 @@ static const char force_help[] =
    "Force the value of a signal\n"
    "\n"
    "Syntax:\n"
-   "  force [options] [<signal> <value>]\n"
+   "  force [options] <signal> <value> [<time>] [<value> <time>]...\n"
+   "  force [-json]\n"
    "\n"
    "Options:\n"
-   "  -json\tReply with a single line JSON object.\n"
+   "  -repeat <time>\tStart the list of values again after this time.\n"
+   "  -cancel <time>\tStop forcing the signal after this time.\n"
+   "  -json\t\tReply with a single line JSON object.\n"
    "\n"
    "Value can be either an enumeration literal ('1', true), an integer "
    "(42, 0), or a bit string literal (\"10111\") and must be appropriate "
    "for the signal type. Without arguments lists all currently forced "
-   "signals.\n"
+   "signals and the values that are still to come.\n"
+   "\n"
+   "A value without a time is forced at once.  Times count from the "
+   "moment the command is given, must be in ascending order, and are "
+   "written with a unit such as {5 ns}, 5ns or 2.5 us.  The repeat time "
+   "must be longer than the last time in the list.  Another "
+   "$bold$force$$ or $bold$noforce$$ of the same signal cancels all the "
+   "values that have not been reached.\n"
+   "\n"
+   "A $bold$run$$ without a time ends when the only events left are the "
+   "values of repeated lists and no process has reacted to them during a "
+   "whole period.\n"
    "\n"
    "The signal may be an element of an array with one index in "
    "parentheses per level such as /uut/mem(5).  The value of a Verilog "
-   "variable or memory word is a bit string such as 0101, X\"A5\" or "
-   "8'hA5.\n"
+   "variable, net or memory word is a bit string such as 0101, X\"A5\" "
+   "or 8'hA5.\n"
    "\n"
    "Examples:\n"
    "  force /uut/foo '1'\n"
    "  force /bitvec \"10011\"\n"
-   "  force /uut/mem(5) X\"AB\"\n";
+   "  force /uut/mem(5) X\"AB\"\n"
+   "  force /uut/reset '1' 0 '0' {100 ns}\n"
+   "  force /uut/clk '0' 0 '1' {5 ns} -repeat {10 ns}\n";
+
+static void shell_format_time(text_buf_t *tb, uint64_t time)
+{
+   static const char *units[] = { "fs", "ps", "ns", "us", "ms" };
+
+   int unit = 0;
+   for (; time > 0 && time % 1000 == 0 && unit + 1 < ARRAY_LEN(units); unit++)
+      time /= 1000;
+
+   tb_printf(tb, "%"PRIu64" %s", time, units[unit]);
+}
+
+static bool shell_list_pending(tcl_shell_t *sh, const shell_target_t *t,
+                               const rt_stimulus_t *st, bool forced,
+                               bool json, text_buf_t *tb)
+{
+   // The values still to come, for a repeated list those of one period
+   const unsigned npending = st->period > 0 ? st->count : st->count - st->next;
+   const uint64_t cancel = st->start + st->cancel;
+
+   if (json)
+      tb_cat(tb, ",\"pending\":[");
+
+   bool first = true;
+   for (unsigned i = 0; i < npending; i++) {
+      const unsigned pos = (st->next + i) % st->count;
+      uint64_t when = st->base + st->times[pos];
+      if (pos < st->next)
+         when += st->period;
+
+      if (st->cancel > 0 && when >= cancel)
+         break;
+
+      shell_target_t e = *t;
+      e.offset = pos * t->width;
+
+      const char *str = shell_format_target(sh, &e, st->values, 0);
+      if (str == NULL)
+         return false;
+
+      if (json) {
+         tb_printf(tb, "%s{\"time\":%"PRIu64",\"value\":", first ? "" : ",",
+                   when);
+         json_string(tb, str, strlen(str));
+         tb_append(tb, '}');
+      }
+      else {
+         tb_printf(tb, "%s%s at ", first && !forced ? "" : ", ", str);
+         shell_format_time(tb, when);
+      }
+
+      first = false;
+   }
+
+   if (json) {
+      tb_append(tb, ']');
+      if (st->period > 0)
+         tb_printf(tb, ",\"repeat\":%"PRIu64, st->period);
+      if (st->cancel > 0)
+         tb_printf(tb, ",\"cancel\":%"PRIu64, cancel);
+   }
+   else {
+      if (st->period > 0) {
+         tb_cat(tb, ", repeat ");
+         shell_format_time(tb, st->period);
+      }
+      if (st->cancel > 0) {
+         tb_cat(tb, ", cancel at ");
+         shell_format_time(tb, cancel);
+      }
+   }
+
+   return true;
+}
+
+static int shell_assign_reply(tcl_shell_t *sh, const char *name,
+                              const shell_target_t *t, bool timed)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   json_begin(tb);
+   json_key(tb, "name");
+   json_string(tb, name, strlen(name));
+   tb_printf(tb, ",\"width\":%u", t->width);
+
+   if (timed) {
+      const rt_stimulus_t *st = sh->forces[sh->nforces - 1].stimulus;
+      if (!shell_list_pending(sh, t, st, st->current >= 0, true, tb))
+         return TCL_ERROR;
+   }
+
+   return json_reply(sh, tb);
+}
+
+static bool shell_list_force(tcl_shell_t *sh, const char *name,
+                             const shell_target_t *t, const uint8_t *value,
+                             text_buf_t *json)
+{
+   // The value is NULL if the signal is only forced at a later time
+   const char *str = NULL;
+   if (value != NULL && (str = shell_format_target(sh, t, value, 0)) == NULL)
+      return false;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (json != NULL) {
+      tb_cat(tb, "{\"name\":");
+      json_string(tb, name, strlen(name));
+      tb_cat(tb, ",\"value\":");
+      if (str != NULL)
+         json_string(tb, str, strlen(str));
+      else
+         tb_cat(tb, "null");
+   }
+   else if (str != NULL)
+      tb_cat(tb, str);
+
+   for (unsigned i = 0; i < sh->nforces; i++) {
+      shell_force_t *f = &(sh->forces[i]);
+      if (f->stimulus == NULL || f->stimulus->signal != t->ss->signal
+          || f->offset != t->offset || f->width != t->width)
+         continue;
+
+      if (!shell_list_pending(sh, t, f->stimulus, value != NULL,
+                              json != NULL, tb))
+         return false;
+
+      f->listed = true;
+      break;
+   }
+
+   if (json != NULL)
+      tb_printf(json, "%s%s}", tb_get(json)[tb_len(json) - 1] == '[' ? "" : ",",
+                tb_get(tb));
+   else
+      shell_printf(sh, "force %s %s\n", name, tb_get(tb));
+
+   return true;
+}
+
+static bool shell_partly_pending(tcl_shell_t *sh, rt_signal_t *s)
+{
+   // True if there is a list of values for an element of the signal
+   for (unsigned i = 0; i < sh->nforces; i++) {
+      const shell_force_t *f = &(sh->forces[i]);
+      if (f->stimulus != NULL && f->stimulus->signal == s
+          && f->width != signal_width(s))
+         return true;
+   }
+
+   return false;
+}
+
+static int shell_list_forces(tcl_shell_t *sh, bool json)
+{
+   shell_drop_released(sh);
+
+   for (unsigned i = 0; i < sh->nforces; i++)
+      sh->forces[i].listed = false;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   text_buf_t *out = json ? tb : NULL;
+   json_begin(tb);
+   json_key(tb, "forces");
+   tb_append(tb, '[');
+
+   for (int i = 0; i < sh->nsignals; i++) {
+      shell_signal_t *ss = &(sh->signals[i]);
+      rt_signal_t *s = ss->signal;
+      const unsigned width = signal_width(s);
+      if (!shell_is_forced(s, 0, width, false))
+         continue;
+
+      shell_target_t t;
+      if (!shell_get_target(sh, istr(ss->obj.path), &t))
+         return TCL_ERROR;
+
+      uint8_t *value LOCAL = xmalloc(s->shared.size);
+      get_forcing_value(s, value);
+
+      // Arrays forced in part or that cannot be printed as a whole are
+      // listed by element
+      vlog_node_t v =
+         tree_kind(s->where) == T_VERILOG ? tree_vlog(s->where) : NULL;
+      const bool whole = shell_is_forced(s, 0, width, true)
+         && !shell_partly_pending(sh, s)
+         && (t.type == NULL || printer_for(sh->printer, t.type) != NULL);
+      int64_t left, length;
+      bool up;
+      if (!whole
+          && shell_array_bounds(t.type, v, 0, &left, &up, &length)
+          && length > 0) {
+         shell_target_t e = t;
+         e.width = width / length;
+         e.type  = v == NULL ? type_elem(t.type) : t.type;
+
+         for (int64_t j = 0; j < length; j++) {
+            e.offset = j * e.width;
+            if (!shell_is_forced(s, e.offset, e.width, true))
+               continue;
+
+            char *name LOCAL =
+               nvc_asprintf("%s(%"PRIi64")", istr(ss->obj.path),
+                            up ? left + j : left - j);
+            if (!shell_list_force(sh, name, &e, value, out))
+               return TCL_ERROR;
+         }
+      }
+      else if (!shell_list_force(sh, istr(ss->obj.path), &t, value, out))
+         return TCL_ERROR;
+   }
+
+   // Signals that are not forced yet and elements of elements
+   for (unsigned i = 0; i < sh->nforces; i++) {
+      const shell_force_t *f = &(sh->forces[i]);
+      if (f->stimulus == NULL || f->listed)
+         continue;
+
+      shell_target_t t;
+      if (!shell_get_target(sh, f->name, &t))
+         return TCL_ERROR;
+
+      rt_signal_t *s = t.ss->signal;
+      uint8_t *value LOCAL = xmalloc(s->shared.size);
+      const bool forced = shell_is_forced(s, t.offset, t.width, true);
+      if (forced)
+         get_forcing_value(s, value);
+
+      if (!shell_list_force(sh, f->name, &t, forced ? value : NULL, out))
+         return TCL_ERROR;
+   }
+
+   if (json) {
+      tb_append(tb, ']');
+      return json_reply(sh, tb);
+   }
+
+   return TCL_OK;
+}
 
 static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
                            int objc, Tcl_Obj *const objv[])
@@ -3072,90 +3506,132 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
    if (!shell_has_model(sh))
       return TCL_ERROR;
 
-   bool json = false;
+   bool json = false, timed = false;
+   uint64_t period = 0, cancel = 0;
    int pos = 1;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-json") == 0)
          json = true;
+      else if (strcmp(opt, "-repeat") == 0 || strcmp(opt, "-cancel") == 0) {
+         pos--;   // Same as at the end
+         break;
+      }
       else
          return syntax_error(sh, objv);
    }
 
-   if (pos == objc) {
-      for (int i = 0; i < sh->nsignals; i++) {
-         shell_signal_t *ss = &(sh->signals[i]);
-         rt_signal_t *s = ss->signal;
-         const unsigned width = signal_width(s);
-         if (!shell_is_forced(s, 0, width, false))
-            continue;
+   if (pos == objc)
+      return shell_list_forces(sh, json);
 
-         shell_target_t t;
-         if (!shell_get_target(sh, istr(ss->obj.path), &t))
+   const char *signame = NULL;
+   uint64_t *times LOCAL = xcalloc_array(objc, sizeof(uint64_t));
+   int *words LOCAL = xcalloc_array(objc, sizeof(int));
+   unsigned count = 0;
+
+   while (pos < objc) {
+      const char *word = Tcl_GetString(objv[pos++]);
+      const bool repeat = strcmp(word, "-repeat") == 0;
+      if (repeat || strcmp(word, "-cancel") == 0) {
+         if (pos == objc)
+            return syntax_error(sh, objv);
+         else if (!shell_parse_delay(sh, &pos, objc, objv,
+                                     repeat ? &period : &cancel))
+            return TCL_ERROR;
+         else if (repeat && period == 0)
+            return tcl_error(sh, "the repeat time must be longer than the "
+                             "last time in the list");
+         else if (!repeat && cancel == 0)
+            return tcl_error(sh, "the cancel time must be after the first "
+                             "time in the list");
+
+         timed = true;
+      }
+      else if (signame == NULL)
+         signame = word;
+      else {
+         words[count] = pos - 1;
+
+         const char *next = pos < objc ? Tcl_GetString(objv[pos]) : NULL;
+         if (next == NULL || strcmp(next, "-repeat") == 0
+             || strcmp(next, "-cancel") == 0) {
+            if (count > 0)
+               return tcl_error(sh, "value '%s' has no time", word);
+         }
+         else if (!shell_parse_delay(sh, &pos, objc, objv, &(times[count])))
             return TCL_ERROR;
 
-         uint8_t *value LOCAL = xmalloc(s->shared.size);
-         get_forcing_value(s, value);
+         if (count > 0 && times[count] <= times[count - 1])
+            return tcl_error(sh, "the times of the values must be in "
+                             "ascending order");
 
-         // Arrays forced in part or that cannot be printed as a whole are
-         // listed by element
-         vlog_node_t v = t.type == NULL ? tree_vlog(s->where) : NULL;
-         const bool whole = shell_is_forced(s, 0, width, true)
-            && (v != NULL || printer_for(sh->printer, t.type) != NULL);
-         int64_t left, length;
-         bool up;
-         if (!whole
-             && shell_array_bounds(t.type, v, 0, &left, &up, &length)
-             && length > 0) {
-            shell_target_t e = t;
-            e.width = width / length;
-            e.type  = v == NULL ? type_elem(t.type) : NULL;
-
-            for (int64_t j = 0; j < length; j++) {
-               e.offset = j * e.width;
-               if (!shell_is_forced(s, e.offset, e.width, true))
-                  continue;
-
-               const char *str = shell_format_target(sh, &e, value, 0);
-               if (str == NULL)
-                  return TCL_ERROR;
-
-               shell_printf(sh, "force %s(%"PRIi64") %s\n",
-                            istr(ss->obj.path), up ? left + j : left - j, str);
-            }
-         }
-         else {
-            const char *str = shell_format_target(sh, &t, value, 0);
-            if (str == NULL)
-               return TCL_ERROR;
-
-            shell_printf(sh, "force %s %s\n", istr(ss->obj.path), str);
-         }
+         timed |= times[count++] > 0;
       }
-
-      return TCL_OK;
    }
-   else if (objc - pos != 2)
+
+   if (count == 0)
       return syntax_error(sh, objv);
+   else if (period > 0 && period <= times[count - 1])
+      return tcl_error(sh, "the repeat time must be longer than the last "
+                       "time in the list");
+   else if (cancel > 0 && cancel <= times[0])
+      return tcl_error(sh, "the cancel time must be after the first time "
+                       "in the list");
    else if (!shell_not_stopped(sh))
       return TCL_ERROR;
-
-   const char *signame = Tcl_GetString(objv[pos]);
-   const char *valstr = Tcl_GetString(objv[pos + 1]);
 
    shell_target_t t;
    if (!shell_get_target(sh, signame, &t))
       return TCL_ERROR;
 
-   uint8_t *value LOCAL =
-      shell_target_value(sh, &t, signame, valstr, "force");
-   if (value == NULL)
-      return TCL_ERROR;
+   rt_signal_t *s = t.ss->signal;
+   const size_t size = t.width * signal_size(s);
+   uint8_t *values LOCAL = xmalloc(count * size);
+   for (unsigned i = 0; i < count; i++) {
+      const char *valstr = Tcl_GetString(objv[words[i]]);
+      uint8_t *value LOCAL =
+         shell_target_value(sh, &t, signame, valstr, "force");
+      if (value == NULL)
+         return TCL_ERROR;
 
-   force_signal(sh->model, t.ss->signal, value, t.offset, t.width);
-   shell_add_force(sh, &t, value);
+      memcpy(values + i * size, value, size);
+   }
+
+   if (timed) {
+      // The present value stays until the first time in the list
+      shell_cancel_stimuli(sh, s, t.offset, t.width);
+      if (times[0] == 0)
+         shell_drop_forces(sh, s, t.offset, t.width);
+
+      rt_stimulus_t *st = xcalloc(sizeof(rt_stimulus_t));
+      st->signal = s;
+      st->offset = t.offset;
+      st->width  = t.width;
+      st->mode   = shell_release_mode(s);
+      st->count  = count;
+      st->period = period;
+      st->cancel = cancel;
+      st->times  = times;
+      st->values = values;
+
+      times = NULL;
+      values = NULL;
+
+      shell_force_t *f =
+         shell_new_force(sh, t.ss - sh->signals, t.offset, t.width);
+      f->stimulus = st;
+      f->name = xstrdup(signame);
+
+      model_start_stimulus(sh->model, st);
+   }
+   else {
+      model_force(sh->model, s, values, t.offset, t.width);
+      shell_add_force(sh, &t, values);
+   }
+
+   shell_update_now(sh);
 
    if (json)
-      return shell_assign_reply(sh, signame, &t);
+      return shell_assign_reply(sh, signame, &t, timed);
 
    return TCL_OK;
 }
@@ -3167,7 +3643,8 @@ static const char noforce_help[] =
    "  noforce <signal>...\n"
    "  noforce *\n"
    "\n"
-   "The second form stops forcing all currently forced signals.\n"
+   "The second form stops forcing all currently forced signals.  Values "
+   "given to $bold$force$$ for later times are cancelled.\n"
    "\n"
    "Examples:\n"
    "  noforce /uut/foo /baz\n";
@@ -3200,14 +3677,24 @@ static int shell_cmd_noforce(ClientData cd, Tcl_Interp *interp,
          if (!shell_get_target(sh, signame, &t))
             return TCL_ERROR;
 
-         if (!shell_is_forced(t.ss->signal, t.offset, t.width, false))
+         shell_drop_released(sh);
+
+         const unsigned before = sh->nforces;
+         shell_cancel_stimuli(sh, t.ss->signal, t.offset, t.width);
+
+         if (!shell_is_forced(t.ss->signal, t.offset, t.width, false)) {
+            if (sh->nforces < before)
+               continue;   // Was only forced at a later time
+
             return tcl_error(sh, "signal %s is not forced", signame);
+         }
 
          shell_release(sh, t.ss->signal, t.offset, t.width);
          shell_drop_forces(sh, t.ss->signal, t.offset, t.width);
       }
    }
 
+   shell_update_now(sh);
    return TCL_OK;
 }
 
@@ -3262,10 +3749,11 @@ static int shell_cmd_deposit(ClientData cd, Tcl_Interp *interp,
    if (value == NULL)
       return TCL_ERROR;
 
-   sched_deposit(sh->model, t.ss->signal, value, t.offset, t.width, 0, false);
+   model_deposit(sh->model, t.ss->signal, value, t.offset, t.width);
+   shell_update_now(sh);
 
    if (json)
-      return shell_assign_reply(sh, signame, &t);
+      return shell_assign_reply(sh, signame, &t, false);
 
    return TCL_OK;
 }
@@ -3489,11 +3977,13 @@ static int shell_cmd_readmem(ClientData cd, Tcl_Interp *interp,
          ;
 
       if (j > i)
-         sched_deposit(sh->model, s, values + (t.offset + i * ew) * valuesz,
-                       t.offset + i * ew, (j - i) * ew, 0, false);
+         model_deposit(sh->model, s, values + (t.offset + i * ew) * valuesz,
+                       t.offset + i * ew, (j - i) * ew);
       else
          j++;
    }
+
+   shell_update_now(sh);
 
    if (json) {
       LOCAL_TEXT_BUF reply = tb_new();
@@ -3912,8 +4402,8 @@ void shell_free(tcl_shell_t *sh)
    if (sh->prochandles != NULL)
       ihash_free(sh->prochandles);
 
-   for (unsigned i = 0; i < sh->nforces; i++)
-      free(sh->forces[i].value);
+   while (sh->nforces > 0)
+      shell_remove_force(sh, sh->nforces - 1);
 
    free(sh->forces);
    free(sh->signals);
@@ -4074,11 +4564,23 @@ static void shell_keep_forces(tcl_shell_t *sh)
 {
    // Keep the parts of the forces entered in the shell that are still
    // in effect, one entry for each contiguous range
+   shell_drop_released(sh);
+
    const unsigned count = sh->nforces;
    if (count == 0)
       return;
 
    for (unsigned i = 0; i < count; i++) {
+      if (sh->forces[i].stimulus != NULL) {
+         // The whole list is applied again from time zero
+         model_stop_stimulus(sh->model, sh->forces[i].stimulus);
+
+         const shell_force_t copy = sh->forces[i];
+         *shell_new_force(sh, copy.signal, copy.offset, copy.width) = copy;
+         sh->forces[i] = (shell_force_t){};
+         continue;
+      }
+
       const unsigned signal = sh->forces[i].signal;
       const unsigned offset = sh->forces[i].offset;
       const unsigned end = offset + sh->forces[i].width;
@@ -4110,7 +4612,7 @@ static void shell_keep_forces(tcl_shell_t *sh)
    }
 
    for (unsigned i = 0; i < count; i++)
-      free(sh->forces[i].value);
+      shell_free_force(&(sh->forces[i]));
 
    sh->nforces -= count;
    memmove(sh->forces, sh->forces + count,
@@ -4161,8 +4663,13 @@ static int shell_restart(tcl_shell_t *sh, bool json)
 
    for (unsigned i = 0; i < sh->nforces; i++) {
       const shell_force_t *f = &(sh->forces[i]);
-      force_signal(sh->model, sh->signals[f->signal].signal, f->value,
-                   f->offset, f->width);
+      rt_signal_t *s = sh->signals[f->signal].signal;
+      if (f->stimulus != NULL) {
+         f->stimulus->signal = s;
+         model_start_stimulus(sh->model, f->stimulus);
+      }
+      else
+         model_force(sh->model, s, f->value, f->offset, f->width);
    }
 
    shell_update_now(sh);

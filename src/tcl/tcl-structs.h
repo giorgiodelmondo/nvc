@@ -86,7 +86,10 @@ typedef struct {
    unsigned  signal;   // Index into the signals array
    unsigned  offset;
    unsigned  width;
-   uint8_t  *value;
+   uint8_t  *value;    // NULL if values are given for later times
+   char     *name;
+   bool      listed;
+   rt_stimulus_t *stimulus;
 } shell_force_t;
 
 typedef enum {

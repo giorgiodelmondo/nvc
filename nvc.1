@@ -774,6 +774,46 @@ extension library, and a number of NVC-specific commands.  Use the
 command in the interactive environment
 .Ns ( Fl i Ns )
 to list these.
+.Pp
+The
+.Cm force
+command overrides the value of a signal and
+.Cm noforce
+gives it back to its drivers.  One value takes effect at once.  A list
+of values, each followed by a time, is played while the simulation runs
+and can be repeated to make a clock:
+.Bd -literal -offset indent
+force /tb/reset '1' 0 '0' {100 ns}
+force /tb/clk '0' 0 '1' {5 ns} -repeat {10 ns}
+force /tb/enable '1' {20 ns} -cancel {1 us}
+.Ed
+.Pp
+Times count from the time the simulation has reached when the command is
+given and must be in ascending order.
+.Fl repeat
+starts the list again after the given time, which must be longer than the
+last time in the list, and
+.Fl cancel
+stops forcing the signal.  Both are given after the values.  A new
+.Cm force
+or
+.Cm noforce
+of the same signal cancels all the values that have not been reached.
+.Cm force
+without arguments lists the forced signals and the values to come, and
+.Cm restart
+applies the whole list again from time zero.
+.Pp
+The
+.Cm run
+command without a time ends when the design has nothing left to do.  A
+repeated force does not count as something to do by itself: the run ends
+when no other events are left and no process was woken by the repeated
+values for a whole period.  A design with a process that is always
+sensitive to a forced clock runs until it is stopped, for example by
+.Ql std.env.finish
+or
+.Ql $finish .
 .\" ------------------------------------------------------------
 .\" SIGNAL INITIALISATION
 .\" ------------------------------------------------------------

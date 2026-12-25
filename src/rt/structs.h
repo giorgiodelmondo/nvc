@@ -252,4 +252,24 @@ typedef struct _rt_watch {
    rt_signal_t    *signals[];
 } rt_watch_t;
 
+// Values forced on a signal at later times from outside the simulation
+typedef struct _rt_stimulus {
+   rt_stimulus_t  *chain;
+   rt_signal_t    *signal;
+   unsigned        offset;
+   unsigned        width;
+   release_mode_t  mode;       // Used to release the signal at cancel time
+   unsigned        count;      // Number of values in the list
+   unsigned        next;       // Index of the next value to apply
+   int             current;    // Index of the value in effect or -1
+   uint64_t        start;      // Absolute time the list starts
+   uint64_t        base;       // Start of the current repeat period
+   uint64_t        period;     // Zero if the list is not repeated
+   uint64_t        cancel;     // Relative to start or zero if never
+   bool            queued;
+   bool            released;
+   uint64_t       *times;      // Relative to start of each period
+   uint8_t        *values;
+} rt_stimulus_t;
+
 #endif  // _RT_STRUCTS_H
