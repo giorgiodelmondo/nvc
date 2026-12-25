@@ -1097,6 +1097,24 @@ static bool vlog_has_side_effects(vlog_node_t v)
 
          return false;
       }
+   case V_INSIDE:
+      {
+         if (vlog_has_side_effects(vlog_value(v)))
+            return true;
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_has_side_effects(vlog_param(v, i)))
+               return true;
+         }
+
+         return false;
+      }
+   case V_VALUE_RANGE:
+      return vlog_has_side_effects(vlog_left(v))
+         || vlog_has_side_effects(vlog_right(v));
+   case V_EMPTY:
+      return false;
    default:
       return true;
    }
@@ -1250,7 +1268,8 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
       || binop == V_BINARY_MOD
       || binop == V_BINARY_LT || binop == V_BINARY_LEQ
       || binop == V_BINARY_GT || binop == V_BINARY_GEQ
-      || binop == V_BINARY_LOG_EQ || binop == V_BINARY_LOG_NEQ;
+      || binop == V_BINARY_LOG_EQ || binop == V_BINARY_LOG_NEQ
+      || binop == V_BINARY_WILD_EQ || binop == V_BINARY_WILD_NEQ;
 
    if (unsigned_numeric && !is_signed) {
       // Mixed signedness binary expressions are evaluated as unsigned, so
@@ -1281,6 +1300,8 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
    case V_BINARY_LOG_NEQ:  mop = MIR_VEC_LOG_NEQ; break;
    case V_BINARY_CASE_EQ:  mop = MIR_VEC_CASE_EQ; break;
    case V_BINARY_CASE_NEQ: mop = MIR_VEC_CASE_NEQ; break;
+   case V_BINARY_WILD_EQ:  mop = MIR_VEC_WILD_EQ; break;
+   case V_BINARY_WILD_NEQ: mop = MIR_VEC_WILD_NEQ; break;
    case V_BINARY_PLUS:     mop = MIR_VEC_ADD; break;
    case V_BINARY_MINUS:    mop = MIR_VEC_SUB; break;
    case V_BINARY_TIMES:    mop = MIR_VEC_MUL; break;
@@ -1454,6 +1475,82 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    return vlog_widen_vector(g, loaded, context);
 }
 
+static mir_value_t vlog_lower_inside_compare(vlog_gen_t *g, vlog_binary_t op,
+                                             vlog_node_t value,
+                                             mir_value_t shared,
+                                             vlog_node_t item)
+{
+   // The type of each comparison is determined separately
+
+   const int size = MAX(vlog_width(value), vlog_width(item));
+   const bool is_signed = vlog_is_signed(value) && vlog_is_signed(item);
+   mir_type_t type = mir_vec4_type(g->mu, size, is_signed);
+
+   mir_value_t left = shared;
+   if (mir_is_null(shared))
+      left = vlog_lower_with_context(g, value, type);
+
+   mir_value_t right = vlog_lower_with_context(g, item, type);
+   return vlog_lower_vector_binary(g, op, left, right, type);
+}
+
+static mir_value_t vlog_lower_inside_shared(vlog_gen_t *g, vlog_node_t v)
+{
+   // The left operand must only be evaluated once
+   if (vlog_has_side_effects(v))
+      return vlog_lower_rvalue(g, v);
+   else
+      return MIR_NULL_VALUE;
+}
+
+static mir_value_t vlog_lower_inside(vlog_gen_t *g, vlog_node_t value,
+                                     mir_value_t shared, vlog_node_t list)
+{
+   // The result is the logical OR of comparing each item, see 1800-2023
+   // section 11.4.13
+
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   mir_value_t result = MIR_NULL_VALUE;
+
+   const int nparams = vlog_params(list);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(list, i);
+
+      mir_value_t match = MIR_NULL_VALUE;
+      if (vlog_kind(p) == V_VALUE_RANGE) {
+         vlog_node_t left = vlog_left(p), right = vlog_right(p);
+
+         if (vlog_kind(left) != V_EMPTY)
+            match = vlog_lower_inside_compare(g, V_BINARY_GEQ, value,
+                                              shared, left);
+
+         if (vlog_kind(right) != V_EMPTY) {
+            mir_value_t cmp = vlog_lower_inside_compare(g, V_BINARY_LEQ, value,
+                                                        shared, right);
+            if (mir_is_null(match))
+               match = cmp;
+            else
+               match = mir_build_binary(g->mu, MIR_VEC_LOG_AND, t_logic,
+                                        match, cmp);
+         }
+
+         if (mir_is_null(match))
+            match = mir_const_vec(g->mu, t_logic, 1, 0);
+      }
+      else
+         match = vlog_lower_inside_compare(g, V_BINARY_WILD_EQ, value,
+                                           shared, p);
+
+      if (mir_is_null(result))
+         result = match;
+      else
+         result = mir_build_binary(g->mu, MIR_VEC_LOG_OR, t_logic,
+                                   result, match);
+   }
+
+   return result;
+}
+
 static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
 {
    // The value is that of the binary expression "target op expression",
@@ -1582,6 +1679,7 @@ static mir_value_t vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v)
    case V_PART_SELECT:
    case V_CONCAT:
    case V_COND_EXPR:
+   case V_INSIDE:
    case V_MEMBER_REF:
    case V_HIER_REF:
    case V_USER_FCALL:
@@ -2190,6 +2288,13 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
 
          return vlog_widen_vector(g, result, context);
       }
+   case V_INSIDE:
+      {
+         vlog_node_t value = vlog_value(v);
+         mir_value_t shared = vlog_lower_inside_shared(g, value);
+         mir_value_t result = vlog_lower_inside(g, value, shared, v);
+         return vlog_widen_vector(g, result, context);
+      }
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_widen_vector(g, vlog_lower_inc_dec(g, v), context);
@@ -2574,6 +2679,25 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 
          return vlog_or_triggers(g, 2, left, right);
       }
+   case V_INSIDE:
+      {
+         mir_value_t trigger = vlog_lower_trigger(g, vlog_value(v));
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            mir_value_t p = vlog_lower_trigger(g, vlog_param(v, i));
+            trigger = vlog_or_triggers(g, 2, trigger, p);
+         }
+
+         return trigger;
+      }
+   case V_VALUE_RANGE:
+      {
+         mir_value_t left = vlog_lower_trigger(g, vlog_left(v));
+         mir_value_t right = vlog_lower_trigger(g, vlog_right(v));
+         return vlog_or_triggers(g, 2, left, right);
+      }
+   case V_EMPTY:
+      return MIR_NULL_VALUE;
    case V_UNARY:
    case V_CAST:
       return vlog_lower_trigger(g, vlog_value(v));
@@ -3361,8 +3485,56 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 }
 
+static void vlog_lower_case_inside(vlog_gen_t *g, vlog_node_t v,
+                                   gen_stack_t *gs)
+{
+   // See 1800-2023 section 12.5.4
+
+   vlog_node_t value = vlog_value(v);
+   mir_value_t shared = vlog_lower_inside_shared(g, value);
+
+   mir_block_t exit_bb = mir_add_block(g->mu);
+
+   vlog_node_t default_item = NULL;
+   const int nitems = vlog_stmts(v);
+   for (int i = 0; i < nitems; i++) {
+      vlog_node_t item = vlog_stmt(v, i);
+      if (vlog_params(item) == 0) {
+         default_item = item;
+         continue;
+      }
+
+      mir_value_t match = vlog_lower_inside(g, value, shared, item);
+
+      mir_block_t item_bb = mir_add_block(g->mu);
+      mir_block_t else_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, vlog_lower_test(g, match), item_bb, else_bb);
+
+      mir_set_cursor(g->mu, item_bb, MIR_APPEND);
+      vlog_lower_stmts(g, item, gs);
+
+      if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+         mir_build_jump(g->mu, exit_bb);
+
+      mir_set_cursor(g->mu, else_bb, MIR_APPEND);
+   }
+
+   if (default_item != NULL)
+      vlog_lower_stmts(g, default_item, gs);
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, exit_bb);
+
+   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+}
+
 static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
+   if (vlog_subkind(v) == V_CASE_INSIDE) {
+      vlog_lower_case_inside(g, v, gs);
+      return;
+   }
+
    mir_comment(g->mu, "Begin case statement");
 
    const int nitems = vlog_stmts(v);
@@ -3861,6 +4033,21 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
    case V_BINARY:
       vlog_lower_sensitivity(g, vlog_left(v));
       vlog_lower_sensitivity(g, vlog_right(v));
+      break;
+   case V_INSIDE:
+      {
+         vlog_lower_sensitivity(g, vlog_value(v));
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_lower_sensitivity(g, vlog_param(v, i));
+      }
+      break;
+   case V_VALUE_RANGE:
+      vlog_lower_sensitivity(g, vlog_left(v));
+      vlog_lower_sensitivity(g, vlog_right(v));
+      break;
+   case V_EMPTY:
       break;
    case V_UNARY:
    case V_CAST:

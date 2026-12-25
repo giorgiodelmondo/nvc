@@ -751,6 +751,9 @@ PROTECT           ?i:protect
 <VLOG>"!="               { return tLOGNEQ; }
 <VLOG>"==="              { return tCASEEQ; }
 <VLOG>"!=="              { return tCASENEQ; }
+<VLOG>"==?"              { return tWILDEQ; }
+<VLOG>"!=?"              { return tWILDNEQ; }
+<VLOG>"$"                { return tDOLLAR; }
 <VLOG>"||"               { return tLOGOR; }
 <VLOG>"&&"               { return tDBLAMP; }
 <VLOG>"&&&"              { return tTRPLAMP; }
@@ -904,6 +907,7 @@ PROTECT           ?i:protect
 <VLOG>"break"            { return KEYWORD_2005(tBREAK); }
 <VLOG>"continue"         { return KEYWORD_2005(tCONTINUE); }
 <VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
+<VLOG>"inside"           { return KEYWORD_2005(tINSIDE); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }
 
 <VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }

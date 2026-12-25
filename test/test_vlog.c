@@ -2387,6 +2387,29 @@ START_TEST(test_incdec2)
 }
 END_TEST
 
+START_TEST(test_inside2)
+{
+   input_from_file(TESTDIR "/vlog/inside2.sv");
+
+   const error_t expect[] = {
+      {  8, "inside can only be used with the case keyword" },
+      {  5, "sorry, arrays are not supported in the inside operator" },
+      {  6, "sorry, only integral operands are supported in the" },
+      {  7, "invalid operands for binary expression" },
+      {  9, "sorry, only integral operands are supported in the" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2477,6 +2500,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_constvar1);
    tcase_add_test(tc, test_loop1);
    tcase_add_test(tc, test_incdec2);
+   tcase_add_test(tc, test_inside2);
    suite_add_tcase(s, tc);
 
    return s;

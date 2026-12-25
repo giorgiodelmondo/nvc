@@ -293,6 +293,19 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
             build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
       }
       break;
+   case V_INSIDE:
+      {
+         build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
+      }
+      break;
+   case V_VALUE_RANGE:
+      build_sensitivity(ctrl, vlog_left(v), set, is_comb);
+      build_sensitivity(ctrl, vlog_right(v), set, is_comb);
+      break;
    case V_COND_EXPR:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
       build_sensitivity(ctrl, vlog_left(v), set, is_comb);

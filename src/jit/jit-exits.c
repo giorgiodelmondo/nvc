@@ -1083,6 +1083,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
    case JIT_VEC_CASE_NEQ:
    case JIT_VEC_CASEX_EQ:
    case JIT_VEC_CASEZ_EQ:
+   case JIT_VEC_WILD_EQ:
+   case JIT_VEC_WILD_NEQ:
    case JIT_VEC_LOG_EQ:
    case JIT_VEC_LOG_NEQ:
    case JIT_VEC_LOG_NOT:
@@ -1142,6 +1144,21 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
                }
             }
             bresult = 0;
+            break;
+         case JIT_VEC_WILD_EQ:
+         case JIT_VEC_WILD_NEQ:
+            {
+               // Only X and Z in the right operand are wildcards, see
+               // 1800-2023 section 11.4.6
+               bool unknown = false, known_diff = false;
+               for (int i = 0; i < nwords; i++) {
+                  unknown |= (xb[i] & ~yb[i]) != 0;
+                  known_diff |= ((xa[i] ^ ya[i]) & ~(xb[i] | yb[i])) != 0;
+               }
+
+               bresult = !known_diff && unknown;
+               aresult = bresult || known_diff == (op == JIT_VEC_WILD_NEQ);
+            }
             break;
          case JIT_VEC_LOG_EQ:
          case JIT_VEC_LOG_NEQ:

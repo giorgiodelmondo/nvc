@@ -744,6 +744,7 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    case V_POSTFIX:
    case V_CONCAT:
    case V_COND_EXPR:
+   case V_INSIDE:
    case V_PART_SELECT:
    case V_BIT_SELECT:   // XXX: check this
    case V_MEMBER_REF:

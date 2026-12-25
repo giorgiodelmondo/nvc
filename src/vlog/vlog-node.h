@@ -65,6 +65,7 @@ typedef enum {
    V_CASE_NORMAL,
    V_CASE_X,
    V_CASE_Z,
+   V_CASE_INSIDE,
 } vlog_case_kind_t;
 
 typedef enum {
@@ -188,6 +189,8 @@ typedef enum {
    V_BREAK,
    V_CONTINUE,
    V_FOREACH,
+   V_INSIDE,
+   V_VALUE_RANGE,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -248,6 +251,8 @@ typedef enum {
    V_BINARY_XNOR,
    V_BINARY_NAND,
    V_BINARY_NOR,
+   V_BINARY_WILD_EQ,
+   V_BINARY_WILD_NEQ,
 } vlog_binary_t;
 
 typedef enum {

@@ -1987,7 +1987,9 @@ static vlog_binary_t p_binary_operator(void)
                   tLOGEQ, tLOGNEQ, tDBLAMP, tSHIFTLL, tSHIFTRL,
                   tSHIFTLA, tSHIFTRA, tLT, tGT, tLE, tGE, tMINUS,
                   tTIMES, tOVER, tPERCENT, tPOWER, tCARET, tTILDECARET,
-                  tTILDEAMP, tTILDEBAR)) {
+                  tTILDEAMP, tTILDEBAR, tWILDEQ, tWILDNEQ)) {
+   case tWILDEQ:     return V_BINARY_WILD_EQ;
+   case tWILDNEQ:    return V_BINARY_WILD_NEQ;
    case tBAR:        return V_BINARY_OR;
    case tAMP:        return V_BINARY_AND;
    case tCASEEQ:     return V_BINARY_CASE_EQ;
@@ -2165,7 +2167,10 @@ static bool peek_binary_operator(int *prec)
    case tLT:
    case tGT:
    case tLE:
-   case tGE:         *prec = 8;  return true;
+   case tGE:
+   case tINSIDE:     *prec = 8;  return true;
+   case tWILDEQ:
+   case tWILDNEQ:
    case tCASEEQ:
    case tCASENEQ:
    case tLOGEQ:
@@ -2184,6 +2189,58 @@ static bool peek_binary_operator(int *prec)
    }
 }
 
+static vlog_node_t p_value_range(void)
+{
+   // expression | [ expression : expression ] | [ $ : expression ]
+   //   | [ expression : $ ]
+
+   BEGIN("value range");
+
+   if (!optional(tLSQUARE))
+      return p_expression();
+
+   vlog_node_t v = vlog_new(V_VALUE_RANGE);
+
+   if (optional(tDOLLAR))
+      vlog_set_left(v, vlog_new(V_EMPTY));
+   else
+      vlog_set_left(v, p_expression());
+
+   consume(tCOLON);
+
+   if (optional(tDOLLAR))
+      vlog_set_right(v, vlog_new(V_EMPTY));
+   else
+      vlog_set_right(v, p_expression());
+
+   consume(tRSQUARE);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t p_inside_expression(vlog_node_t head)
+{
+   // expression inside { range_list }
+
+   BEGIN_WITH_HEAD("inside expression", head);
+
+   vlog_node_t v = vlog_new(V_INSIDE);
+   vlog_set_value(v, head);
+
+   consume(tINSIDE);
+   consume(tLBRACE);
+
+   do {
+      vlog_add_param(v, p_value_range());
+   } while (optional(tCOMMA));
+
+   consume(tRBRACE);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec)
 {
    // Precedence climbing method, see
@@ -2193,6 +2250,8 @@ static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec)
    while (peek_binary_operator(&prec1) && prec1 >= min_prec) {
       if (peek() == tQUESTION)
          lhs = p_conditional_expression(lhs);
+      else if (peek() == tINSIDE)
+         lhs = p_inside_expression(lhs);
       else {
          vlog_node_t v = vlog_new(V_BINARY);
          vlog_set_subkind(v, p_binary_operator());
@@ -3486,9 +3545,10 @@ static vlog_node_t p_wait_statement(void)
    return v;
 }
 
-static vlog_node_t p_case_item(void)
+static vlog_node_t p_case_item(vlog_case_kind_t kind)
 {
    // case_item_expression { , case_item_expression } : statement_or_null
+   //   | range_list : statement_or_null
    //   | default [ : ] statement_or_null
 
    BEGIN("case item");
@@ -3499,7 +3559,10 @@ static vlog_node_t p_case_item(void)
       optional(tCOLON);
    else {
       do {
-         vlog_add_param(v, p_expression());
+         if (kind == V_CASE_INSIDE)
+            vlog_add_param(v, p_value_range());
+         else
+            vlog_add_param(v, p_expression());
       } while (optional(tCOMMA));
 
       consume(tCOLON);
@@ -3543,8 +3606,18 @@ static vlog_node_t p_case_statement(void)
 
    consume(tRPAREN);
 
+   if (peek() == tINSIDE) {
+      consume(tINSIDE);
+
+      if (kind != V_CASE_NORMAL)
+         parse_error(&state.last_loc, "inside can only be used with the case "
+                     "keyword");
+
+      vlog_set_subkind(v, (kind = V_CASE_INSIDE));
+   }
+
    do {
-      vlog_add_stmt(v, p_case_item());
+      vlog_add_stmt(v, p_case_item(kind));
    } while (not_at_token(tENDCASE));
 
    consume(tENDCASE);

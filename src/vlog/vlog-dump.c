@@ -493,6 +493,8 @@ static void vlog_dump_binary(vlog_node_t v)
    case V_BINARY_CASE_NEQ: print_syntax(" !== "); break;
    case V_BINARY_LOG_EQ:   print_syntax(" == "); break;
    case V_BINARY_LOG_NEQ:  print_syntax(" != "); break;
+   case V_BINARY_WILD_EQ:  print_syntax(" ==? "); break;
+   case V_BINARY_WILD_NEQ: print_syntax(" !=? "); break;
    case V_BINARY_LOG_OR:   print_syntax(" || "); break;
    case V_BINARY_LOG_AND:  print_syntax(" && "); break;
    case V_BINARY_PLUS:     print_syntax(" + "); break;
@@ -819,13 +821,49 @@ static void vlog_dump_for_generate(vlog_node_t v, int indent)
    print_syntax("\n");
 }
 
+static void vlog_dump_inside(vlog_node_t v)
+{
+   vlog_dump_paren(vlog_value(v), 0);
+   print_syntax(" #inside { ");
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      if (i > 0) print_syntax(", ");
+      vlog_dump(vlog_param(v, i), 0);
+   }
+
+   print_syntax(" }");
+}
+
+static void vlog_dump_value_range(vlog_node_t v)
+{
+   vlog_node_t left = vlog_left(v), right = vlog_right(v);
+
+   print_syntax("[");
+
+   if (vlog_kind(left) == V_EMPTY)
+      print_syntax("$");
+   else
+      vlog_dump(left, 0);
+
+   print_syntax(":");
+
+   if (vlog_kind(right) == V_EMPTY)
+      print_syntax("$");
+   else
+      vlog_dump(right, 0);
+
+   print_syntax("]");
+}
+
 static void vlog_dump_case(vlog_node_t v, int indent)
 {
-   static const char *suffix[] = { "", "x", "z" };
+   static const char *prefix[] = { "", "x", "z", "" };
+   static const char *suffix[] = { "", "", "", " #inside" };
 
-   print_syntax("#case%s (", suffix[vlog_subkind(v)]);
+   print_syntax("#case%s (", prefix[vlog_subkind(v)]);
    vlog_dump(vlog_value(v), indent);
-   print_syntax(")\n");
+   print_syntax(")%s\n", suffix[vlog_subkind(v)]);
 
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++)
@@ -1222,6 +1260,12 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_BINARY:
       vlog_dump_binary(v);
+      break;
+   case V_INSIDE:
+      vlog_dump_inside(v);
+      break;
+   case V_VALUE_RANGE:
+      vlog_dump_value_range(v);
       break;
    case V_UNARY:
       vlog_dump_unary(v);

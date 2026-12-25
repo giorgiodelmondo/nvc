@@ -48,6 +48,8 @@ static void vlog_check_decls(vlog_node_t v);
 static void vlog_check_stmts(vlog_node_t v);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
+static void vlog_check_inside_operand(vlog_node_t v);
+static void vlog_check_inside_items(vlog_node_t v);
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
 {
@@ -648,7 +650,12 @@ static void vlog_check_defparam(vlog_node_t v)
 
 static void vlog_check_case(vlog_node_t v)
 {
-   vlog_check_expr(vlog_value(v));
+   const bool is_inside = vlog_subkind(v) == V_CASE_INSIDE;
+
+   if (is_inside)
+      vlog_check_inside_operand(vlog_value(v));
+   else
+      vlog_check_expr(vlog_value(v));
 
    bool seen_default = false;
    const int nstmts = vlog_stmts(v);
@@ -662,6 +669,9 @@ static void vlog_check_case(vlog_node_t v)
       else if (nparams == 0)
          error_at(vlog_loc(item), "multiple default statements within a single "
                   "case statement");
+
+      if (is_inside)
+         vlog_check_inside_items(item);
 
       vlog_check_stmts(item);
    }
@@ -1205,6 +1215,11 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_SHIFT_RA:
       allow = TM_INTEGRAL | TM_CONST;
       break;
+   case V_BINARY_WILD_EQ:
+   case V_BINARY_WILD_NEQ:
+      allow = TM_INTEGRAL | TM_CONST;
+      result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
+      break;
    case V_BINARY_CASE_EQ:
    case V_BINARY_CASE_NEQ:
       allow = TM_ANY & ~TM_REAL;
@@ -1224,6 +1239,55 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    diag_emit(d);
 
    return TM_ERROR;
+}
+
+static void vlog_check_inside_operand(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_EMPTY)
+      return;   // Bound given as $
+
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t decl = vlog_ref(v);
+      switch (vlog_kind(decl)) {
+      case V_VAR_DECL:
+      case V_NET_DECL:
+      case V_LOCAL_DECL:
+         if (vlog_ranges(decl) > 0) {
+            error_at(vlog_loc(v), "sorry, arrays are not supported in the "
+                     "inside operator");
+            return;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   type_mask_t tmask = vlog_check_expr(v);
+   if (tmask != TM_ERROR && !(tmask & TM_INTEGRAL))
+      error_at(vlog_loc(v), "sorry, only integral operands are supported in "
+               "the inside operator");
+}
+
+static void vlog_check_inside_items(vlog_node_t v)
+{
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_VALUE_RANGE) {
+         vlog_check_inside_operand(vlog_left(p));
+         vlog_check_inside_operand(vlog_right(p));
+      }
+      else
+         vlog_check_inside_operand(p);
+   }
+}
+
+static type_mask_t vlog_check_inside(vlog_node_t v)
+{
+   vlog_check_inside_operand(vlog_value(v));
+   vlog_check_inside_items(v);
+   return TM(DT_LOGIC);
 }
 
 static type_mask_t vlog_check_unary(vlog_node_t v)
@@ -1399,6 +1463,8 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_check_prefix_postfix(v);
+   case V_INSIDE:
+      return vlog_check_inside(v);
    case V_PATTERN_EXPR:
       return vlog_check_pattern_expr(v);
    case V_CAST:

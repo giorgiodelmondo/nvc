@@ -365,6 +365,12 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_FOREACH
    (I_VALUE | I_DECLS | I_STMTS),
+
+   // V_INSIDE
+   (I_VALUE | I_PARAMS),
+
+   // V_VALUE_RANGE
+   (I_LEFT | I_RIGHT),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -396,7 +402,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_METHOD_CALL",   "V_MOD_REF",      "V_ASSERT",        "V_ASSUME",
    "V_COVER",         "V_PATTERN_EXPR", "V_PATTERN_ITEM",  "V_CAST",
    "V_TCHECK",        "V_TCHECK_EVENT", "V_BREAK",         "V_CONTINUE",
-   "V_FOREACH",
+   "V_FOREACH",       "V_INSIDE",       "V_VALUE_RANGE",
 };
 
 static const change_allowed_t change_allowed[] = {

@@ -162,6 +162,26 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t state = MAX(value, MAX(left, right));
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
+   case V_INSIDE:
+      {
+         fold_state_t state = get_fold_state(vlog_value(v), ctx);
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            state = MAX(state, get_fold_state(vlog_param(v, i), ctx));
+
+         return state == FOLD_CONST ? FOLD_POSSIBLE : state;
+      }
+   case V_VALUE_RANGE:
+      {
+         vlog_node_t bounds[] = { vlog_left(v), vlog_right(v) };
+         fold_state_t state = FOLD_CONST;
+         for (int i = 0; i < ARRAY_LEN(bounds); i++) {
+            if (vlog_kind(bounds[i]) != V_EMPTY)
+               state = MAX(state, get_fold_state(bounds[i], ctx));
+         }
+
+         return state;
+      }
    case V_CONCAT:
       {
          fold_state_t state = FOLD_CONST;

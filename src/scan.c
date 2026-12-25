@@ -463,6 +463,7 @@ const char *token_str(token_t tok)
          "`undefall", "white space", "newline", "\\", "comment", "$.",
          "final", "`\"", "`\\`\"", "``", "##", "time literal", ".*",
          "unique", "unique0", "priority", "break", "continue", "foreach",
+         "inside", "==?", "!=?", "$",
       };
 
       if (tok >= 200 && tok - 200 < ARRAY_LEN(token_strs))

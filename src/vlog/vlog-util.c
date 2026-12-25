@@ -284,6 +284,8 @@ unsigned vlog_width(vlog_node_t v)
       }
    case V_COND_EXPR:
       return MAX(vlog_width(vlog_left(v)), vlog_width(vlog_right(v)));
+   case V_INSIDE:
+      return 1;
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_width(vlog_target(v));
@@ -337,6 +339,8 @@ unsigned vlog_width(vlog_node_t v)
       case V_BINARY_LOG_NEQ:
       case V_BINARY_CASE_EQ:
       case V_BINARY_CASE_NEQ:
+      case V_BINARY_WILD_EQ:
+      case V_BINARY_WILD_NEQ:
          return 1;
       default:
          CANNOT_HANDLE(v);
@@ -415,6 +419,8 @@ bool vlog_is_signed(vlog_node_t v)
       case V_BINARY_LOG_NEQ:
       case V_BINARY_CASE_EQ:
       case V_BINARY_CASE_NEQ:
+      case V_BINARY_WILD_EQ:
+      case V_BINARY_WILD_NEQ:
          return false;   // Result is one bit unsigned
       case V_BINARY_SHIFT_LL:
       case V_BINARY_SHIFT_RL:

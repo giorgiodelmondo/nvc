@@ -596,5 +596,9 @@ void reset_sdf_parser(void);
 #define tBREAK         652
 #define tCONTINUE      653
 #define tFOREACH       654
+#define tINSIDE        655
+#define tWILDEQ        656
+#define tWILDNEQ       657
+#define tDOLLAR        658
 
 #endif  // _SCAN_H
