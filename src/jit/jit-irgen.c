@@ -4300,7 +4300,7 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
 
       j_recv(g, irgen_get_slot(g, n, 0), 0);
 
-      if (is_vec4)
+      if (mir_is(g->mu, n, MIR_TYPE_VEC4))
          j_recv(g, irgen_get_slot(g, n, 1), 1);
 
       return;
@@ -4620,7 +4620,8 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
    j_or(g, abits, abits, xbits);
    j_mov(g, irgen_get_slot(g, n, 0), abits);
 
-   if (is_vec4)
+   // The result of a comparison is always four-state
+   if (mir_is(g->mu, n, MIR_TYPE_VEC4))
       j_mov(g, irgen_get_slot(g, n, 1), xbits);
 }
 
