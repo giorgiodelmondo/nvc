@@ -2365,6 +2365,28 @@ START_TEST(test_loop1)
 }
 END_TEST
 
+START_TEST(test_incdec2)
+{
+   input_from_file(TESTDIR "/vlog/incdec2.sv");
+
+   const error_t expect[] = {
+      {  4, "increment and decrement operators cannot be used" },
+      {  5, "increment and decrement operators cannot be used" },
+      {  7, "sorry, increment and decrement operators in the target of" },
+      {  8, "sorry, increment and decrement operators in the target of" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2454,6 +2476,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_hiercall1);
    tcase_add_test(tc, test_constvar1);
    tcase_add_test(tc, test_loop1);
+   tcase_add_test(tc, test_incdec2);
    suite_add_tcase(s, tc);
 
    return s;

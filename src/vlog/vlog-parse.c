@@ -2085,7 +2085,14 @@ static vlog_node_t p_nonbinary_expression(void)
    case tLBRACE:
    case tNULL:
    case tTICK:
-      return p_primary();
+      {
+         const token_t token = peek();
+         vlog_node_t head = p_primary();
+         if (token == tID && scan(tPLUSPLUS, tMINUSMINUS))
+            return p_inc_or_dec_expression(head);
+         else
+            return head;
+      }
    case tMINUS:
    case tPLUS:
    case tTILDE:
@@ -3861,11 +3868,19 @@ static vlog_node_t p_statement_item(ident_t id)
       return p_jump_statement();
    case tASSERT:
       return p_procedural_assertion_statement();
+   case tPLUSPLUS:
+   case tMINUSMINUS:
+      {
+         vlog_node_t v = p_inc_or_dec_expression(NULL);
+         consume(tSEMI);
+         return v;
+      }
    default:
       one_of(tID, tAT, tHASH, tBEGIN, tFORK, tSYSTASK, tVOID, tIF, tFOREVER,
              tWHILE, tREPEAT, tDO, tFOR, tWAIT, tCASE, tCASEX, tCASEZ, tIFIMPL,
              tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT, tUNIQUE,
-             tUNIQUE0, tPRIORITY, tBREAK, tCONTINUE, tFOREACH);
+             tUNIQUE0, tPRIORITY, tBREAK, tCONTINUE, tFOREACH, tPLUSPLUS,
+             tMINUSMINUS);
       drop_tokens_until(&state, tSEMI);
       return vlog_new(V_SEQ_BLOCK);  // Dummy statement
    }

@@ -317,6 +317,32 @@ static void vlog_check_bassign(vlog_node_t v)
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
+static void inc_dec_not_procedural_cb(vlog_node_t v, void *context)
+{
+   error_at(vlog_loc(v), "increment and decrement operators cannot be used "
+            "outside a procedural statement");
+}
+
+static void inc_dec_in_target_cb(vlog_node_t v, void *context)
+{
+   error_at(vlog_loc(v), "sorry, increment and decrement operators in the "
+            "target of another assignment operator are not supported");
+}
+
+static void vlog_check_no_inc_dec(vlog_node_t v)
+{
+   vlog_visit_only(v, inc_dec_not_procedural_cb, NULL, V_PREFIX);
+   vlog_visit_only(v, inc_dec_not_procedural_cb, NULL, V_POSTFIX);
+}
+
+static void vlog_check_assign_op_target(vlog_node_t v)
+{
+   // The target is evaluated once for reading and once for writing
+   vlog_node_t target = vlog_target(v);
+   vlog_visit_only(target, inc_dec_in_target_cb, NULL, V_PREFIX);
+   vlog_visit_only(target, inc_dec_in_target_cb, NULL, V_POSTFIX);
+}
+
 static void vlog_check_assign(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
@@ -326,6 +352,8 @@ static void vlog_check_assign(vlog_node_t v)
 
    vlog_node_t value = vlog_value(v);
    type_mask_t rmask = vlog_check_expr(value);
+
+   vlog_check_no_inc_dec(value);
 
    vlog_check_same_type(target, lmask, value, rmask);
 }
@@ -1129,6 +1157,7 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
 static type_mask_t vlog_check_event(vlog_node_t v)
 {
    vlog_check_expr(vlog_value(v));
+   vlog_check_no_inc_dec(vlog_value(v));
    return TM(DT_LOGIC);
 }
 
@@ -1293,6 +1322,7 @@ static type_mask_t vlog_check_op_assign(vlog_node_t v)
    type_mask_t tmask = vlog_check_expr(target);
 
    vlog_check_variable_lvalue(target, target);
+   vlog_check_assign_op_target(v);
 
    vlog_check_expr(vlog_value(v));
 
@@ -1305,6 +1335,7 @@ static type_mask_t vlog_check_prefix_postfix(vlog_node_t v)
    type_mask_t tmask = vlog_check_expr(target);
 
    vlog_check_variable_lvalue(target, target);
+   vlog_check_assign_op_target(v);
 
    return tmask;
 }

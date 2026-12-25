@@ -284,6 +284,9 @@ unsigned vlog_width(vlog_node_t v)
       }
    case V_COND_EXPR:
       return MAX(vlog_width(vlog_left(v)), vlog_width(vlog_right(v)));
+   case V_PREFIX:
+   case V_POSTFIX:
+      return vlog_width(vlog_target(v));
    case V_MIN_TYP_MAX:
    case V_SPECPARAM:
       return vlog_width(vlog_value(v));
@@ -433,6 +436,9 @@ bool vlog_is_signed(vlog_node_t v)
          // Integer and real functions are signed but time is not
          return vpi_func_type(vlog_ident(v)) != vpiTimeFunc;
       }
+   case V_PREFIX:
+   case V_POSTFIX:
+      return vlog_is_signed(vlog_target(v));
    case V_MIN_TYP_MAX:
    case V_CAST:
       return vlog_is_signed(vlog_value(v));
@@ -484,6 +490,9 @@ bool vlog_is_real(vlog_node_t v)
    case V_HIER_REF:
    case V_USER_FCALL:
       return vlog_has_ref(v) && vlog_is_real(vlog_ref(v));
+   case V_PREFIX:
+   case V_POSTFIX:
+      return vlog_is_real(vlog_target(v));
    case V_BIT_SELECT:
    case V_MIN_TYP_MAX:
       return vlog_is_real(vlog_value(v));

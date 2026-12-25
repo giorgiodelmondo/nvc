@@ -2192,7 +2192,7 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
       }
    case V_PREFIX:
    case V_POSTFIX:
-      return vlog_lower_inc_dec(g, v);
+      return vlog_widen_vector(g, vlog_lower_inc_dec(g, v), context);
    case V_COND_EXPR:
       {
          // See 1800-2023 section 11.4.11 for semantics
@@ -3673,6 +3673,7 @@ static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       case V_CASE:
          vlog_lower_case(g, s, gs);
          break;
+      case V_PREFIX:
       case V_POSTFIX:
          vlog_lower_rvalue(g, s);
          break;
