@@ -1291,6 +1291,30 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
             return NULL;
          }
 
+      case vpiSizedFunc:
+      case vpiSizedSignedFunc:
+         {
+            const unsigned size =
+               vpi_func_size(fcall->systfcall.callback->name);
+            const int nwords = (size + 63) / 64;
+
+            if (nwords == 1) {
+               uint64_t abits, bbits;
+               vpi_parse_number(value_p, size, &abits, &bbits);
+               c->args[0].integer = abits;
+               c->args[1].integer = bbits;
+            }
+            else {
+               uint64_t *bits =
+                  tlab_alloc(c->tlab, nwords * 2 * sizeof(uint64_t));
+               vpi_parse_number(value_p, size, bits, bits + nwords);
+               c->args[0].pointer = bits;
+               c->args[1].pointer = bits + nwords;
+            }
+
+            return NULL;
+         }
+
       case vpiRealFunc:
          {
             assert(value_p->format == vpiRealVal);
@@ -1908,7 +1932,7 @@ void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args)
    }
 }
 
-PLI_INT32 vpi_func_type(ident_t name)
+static c_callback *find_systf(ident_t name)
 {
    vpi_context_t *c = vpi_context();
 
@@ -1921,8 +1945,33 @@ PLI_INT32 vpi_func_type(ident_t name)
       assert(cb != NULL);
 
       if (cb->name == name)
-         return cb->systf.sysfunctype;
+         return cb;
    }
 
-   return 0;
+   return NULL;
+}
+
+PLI_INT32 vpi_func_type(ident_t name)
+{
+   c_callback *cb = find_systf(name);
+   return cb != NULL ? cb->systf.sysfunctype : 0;
+}
+
+unsigned vpi_func_size(ident_t name)
+{
+   c_callback *cb = find_systf(name);
+   if (cb == NULL)
+      return 32;
+
+   switch (cb->systf.sysfunctype) {
+   case vpiTimeFunc:
+      return 64;
+   case vpiSizedFunc:
+   case vpiSizedSignedFunc:
+      if (cb->systf.sizetf != NULL)
+         return (*cb->systf.sizetf)(cb->systf.user_data);
+      // Fall-through
+   default:
+      return 32;
+   }
 }

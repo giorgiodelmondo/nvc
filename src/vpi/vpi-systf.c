@@ -1396,17 +1396,28 @@ static PLI_INT32 realtime_tf(PLI_BYTE8 *userdata)
 
 static PLI_INT32 stime_tf(PLI_BYTE8 *userdata)
 {
-   rt_model_t *m = get_model();
-   const int64_t now = model_now(m, NULL);
-
-   s_vpi_value result = {
-      .format = vpiIntVal,
-      .value = { .integer = now & 0xffffffff },
-   };
-
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
    assert(call != NULL);
 
+   // The parser adds the length of the time unit as an argument
+   uint64_t scale = 1;
+   vpiHandle argv = vpi_iterate(vpiArgument, call);
+   vpiHandle arg = argv != NULL ? vpi_scan(argv) : NULL;
+   if (arg != NULL) {
+      s_vpi_value value = { .format = vpiRealVal };
+      vpi_get_value(arg, &value);
+      scale = value.value.real;
+
+      vpi_release_handle(arg);
+      vpi_release_handle(argv);
+   }
+
+   const uint64_t now = model_now(get_model(), NULL);
+
+   s_vpi_value result = {
+      .format = vpiIntVal,
+      .value = { .integer = (now + scale / 2) / scale },
+   };
    vpi_put_value(call, &result, NULL, 0);
 
    vpi_release_handle(call);
@@ -1932,7 +1943,7 @@ static s_vpi_systf_data builtins[] = {
    {
       .type        = vpiSysFunc,
       .tfname      = "$stime",
-      .sysfunctype = vpiIntFunc,
+      .sysfunctype = vpiSizedFunc,
       .calltf      = stime_tf
    },
    {

@@ -340,7 +340,7 @@ unsigned vlog_width(vlog_node_t v)
       case V_SYSTF_ISUNKNOWN:
          return 1;
       default:
-         return 32;  // TODO: call VPI
+         return vpi_func_size(vlog_ident(v));
       }
    case V_CAST:
       {
@@ -424,8 +424,11 @@ bool vlog_is_signed(vlog_node_t v)
       case V_SYSTF_UNSIGNED:  return false;
       case V_SYSTF_ISUNKNOWN: return false;
       default:
-         // Integer and real functions are signed but time is not
-         return vpi_func_type(vlog_ident(v)) != vpiTimeFunc;
+         {
+            // Integer and real functions are signed but time is not
+            const PLI_INT32 type = vpi_func_type(vlog_ident(v));
+            return type != vpiTimeFunc && type != vpiSizedFunc;
+         }
       }
    case V_MIN_TYP_MAX:
    case V_CAST:

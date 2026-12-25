@@ -1612,6 +1612,19 @@ static vlog_node_t scale_time_function(vlog_node_t v)
       k = vlog_new(V_REAL);
       vlog_set_dval(k, time_scale);
    }
+   else if (strcmp(name, "$stime") == 0 && vlog_params(v) == 0) {
+      // Only the low 32 bits of the scaled time are returned so the
+      // implementation must divide
+      const jit_scalar_t scale = { .integer = time_scale };
+      const jit_scalar_t zero = { .integer = 0 };
+
+      k = vlog_new(V_NUMBER);
+      vlog_set_number(k, number_from_jit(64, false, scale, zero));
+      vlog_set_loc(k, vlog_loc(v));
+
+      vlog_add_param(v, k);
+      return v;
+   }
    else
       return v;
 

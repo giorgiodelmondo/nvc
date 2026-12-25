@@ -45,6 +45,7 @@ vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where);
 void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab);
 void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args);
 PLI_INT32 vpi_func_type(ident_t name);
+unsigned vpi_func_size(ident_t name);
 bool vpi_is_output_arg(ident_t name, int nth);
 
 #endif  // _VPI_MODEL_H

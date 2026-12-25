@@ -1725,6 +1725,12 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
       case vpiTimeFunc:
          type = mir_vec2_type(g->mu, 64, false);
          break;
+      case vpiSizedFunc:
+         type = mir_vec4_type(g->mu, vpi_func_size(name), false);
+         break;
+      case vpiSizedSignedFunc:
+         type = mir_vec4_type(g->mu, vpi_func_size(name), true);
+         break;
       default:
          warn_at(vlog_loc(v), "result type of system function %pQ is "
                  "not known", name);
