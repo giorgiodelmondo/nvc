@@ -9359,10 +9359,17 @@ static void p_defaultnettype_compiler_directive(void)
 
    consume(tDEFNETTYPE);
 
+   if (peek() == tID
+       && icmp(state.tokenq[state.tokenq_tail].lval.ident, "none")) {
+      // This is only a keyword in this directive
+      consume(tID);
+      implicit_kind = V_NET_NONE;
+      return;
+   }
+
    switch (one_of(tWIRE, tTRI, tTRI0, tTRI1, tWAND, tTRIAND, tWOR, tTRIOR,
                   tTRIREG, tUWIRE, tNONE)) {
    case tWIRE: implicit_kind = V_NET_WIRE; break;
-   case tNONE: implicit_kind = V_NET_NONE; break;
    }
 }
 

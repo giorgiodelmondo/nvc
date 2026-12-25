@@ -710,7 +710,6 @@ PROTECT           ?i:protect
 <VLOG>"trior"            { return tTRIOR; }
 <VLOG>"trireg"           { return tTRIREG; }
 <VLOG>"uwire"            { return KEYWORD_2005(tUWIRE); }
-<VLOG>"none"             { return tNONE; }
 <VLOG>"assign"           { return tASSIGN; }
 <VLOG>"deassign"         { return tDEASSIGN; }
 <VLOG>"if"               { return tIF; }
