@@ -1424,6 +1424,7 @@ issue1528       normal,gold,2019
 ivtest52        verilog
 string3         verilog,gold
 tfcall8         verilog
+vtwostate1      verilog
 ivtest53        verilog
 real12          verilog,gold
 ivtest54        verilog

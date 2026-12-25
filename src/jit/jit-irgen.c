@@ -2387,6 +2387,14 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
             bbits = btmp;
          }
 
+         if (result_kind == MIR_TYPE_VEC2 && mir_is(g->mu, arg, MIR_TYPE_VEC4)) {
+            // X and Z bits become zero, see 1800-2023 section 6.3.1
+            jit_value_t atmp = irgen_alloc_temp(g);
+            j_and(g, atmp, abits, bbits);
+            j_xor(g, atmp, abits, atmp);
+            abits = atmp;
+         }
+
          if (result_size < arg_size) {
             jit_value_t mask = irgen_vector_mask(result_size);
             j_and(g, irgen_get_slot(g, n, 0), abits, mask);
