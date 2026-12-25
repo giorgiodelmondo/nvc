@@ -526,6 +526,8 @@ static void shell_free_line_break(shell_line_break_t *b)
    if (b->command != NULL)
       Tcl_DecrRefCount(b->command);
 
+   cond_free(b->cond);
+   free(b->text);
    free(b->file);
 }
 
@@ -697,6 +699,10 @@ static void shell_cancel_step(tcl_shell_t *sh);
 static void shell_stop_process(tcl_shell_t *sh, shell_stop_t *stop,
                                Tcl_Obj *command);
 
+static shell_line_break_t *shell_hit_line(tcl_shell_t *sh, const loc_t *loc,
+                                          rt_proc_t *proc,
+                                          const jit_stack_trace_t *stack);
+
 static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
 {
    tcl_shell_t *sh = ctx;
@@ -704,13 +710,10 @@ static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
    if (sh->stopped != NULL || sh->quit || sh->restart)
       return;   // Code run by commands while stopped never stops
 
-   shell_line_break_t *hit = NULL;
-   for (unsigned i = 0; i < sh->nlbreaks; i++) {
-      shell_line_break_t *b = &(sh->lbreaks[i]);
-      if (b->line == loc->first_line && shell_match_file(b->file, loc)) {
-         hit = b;
-         break;
-      }
+   bool matched = false;
+   for (unsigned i = 0; !matched && i < sh->nlbreaks; i++) {
+      const shell_line_break_t *b = &(sh->lbreaks[i]);
+      matched = b->line == loc->first_line && shell_match_file(b->file, loc);
    }
 
    bool step = false;
@@ -721,7 +724,7 @@ static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
    case STEP_NONE: break;
    }
 
-   if (hit == NULL && !step)
+   if (!matched && !step)
       return;
 
    // Only stop in processes and the subprograms they call
@@ -730,14 +733,16 @@ static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
    if (stack->count > 0)
       proc = shell_frame_proc(sh, &(stack->frames[stack->count - 1]));
 
-   if (proc == NULL || (hit == NULL && sh->step != STEP_INTO
-                        && proc != sh->step_proc)) {
+   shell_line_break_t *hit = NULL;
+   if (matched && proc != NULL)
+      hit = shell_hit_line(sh, loc, proc, stack);
+
+   if (proc == NULL || (hit == NULL
+                        && (!step || (sh->step != STEP_INTO
+                                      && proc != sh->step_proc)))) {
       free(stack);
       return;
    }
-
-   if (hit != NULL)
-      hit->hits++;
 
    Tcl_Obj *command = hit != NULL ? hit->command : sh->step_command;
    if (command != NULL)
@@ -1171,6 +1176,8 @@ static const char breakpoint_help[] =
    "Options:\n"
    "  -command <script>\tEvaluate the script when a process stops at\n"
    "\t\t\tthe source line.\n"
+   "  -condition <cond>\tOnly count and stop when the condition is true.\n"
+   "  -hits <n>\t\tStop from the given number of hits on.\n"
    "  -json\t\t\tReply with a single line JSON object.\n"
    "\n"
    "The time is absolute simulation time and must be after the current "
@@ -1186,9 +1193,14 @@ static const char breakpoint_help[] =
    "While a source line breakpoint exists all code runs in the "
    "interpreter.\n"
    "\n"
+   "A condition is written as for the when command. Names without a "
+   "slash are looked up in the subprogram and process that execute the "
+   "line and then in the regions around the process.\n"
+   "\n"
    "Examples:\n"
    "  breakpoint add 250 ns\n"
    "  breakpoint add counter.vhd:42\n"
+   "  breakpoint add -condition {count > 5} -hits 3 counter.vhd:42\n"
    "  breakpoint delete all\n";
 
 typedef struct {
@@ -1320,6 +1332,18 @@ static bool shell_parse_line(const char *str, char **file, unsigned *line)
    return true;
 }
 
+typedef struct {
+   rt_proc_t               *proc;
+   const jit_stack_trace_t *stack;   // NULL if not stopped in the process
+   unsigned                 line;
+} shell_place_t;
+
+typedef struct {
+   ident_t  name;
+   unsigned line;
+   tree_t   found;
+} shell_loop_search_t;
+
 static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
                                       const char **suffix);
 static const void *shell_value_data(const shell_value_t *sv);
@@ -1330,6 +1354,9 @@ static bool shell_cond_value(tcl_shell_t *sh, const char *name,
                              const void *ptr, cond_object_t *obj);
 static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
                               cond_object_t *obj);
+static tree_t shell_find_local(tree_t container, ident_t name,
+                               const char **kind);
+static const void *shell_param_data(tree_t port, const void *ptr);
 
 static bool shell_cond_path(tcl_shell_t *sh, const char *path,
                             cond_object_t *obj, bool *found)
@@ -1381,6 +1408,220 @@ static bool shell_cond_resolve(tcl_shell_t *sh, const char *name,
       tcl_error(sh, "cannot find name '%s'", name);
 
    return false;
+}
+
+static void shell_search_loop_cb(tree_t t, void *ctx)
+{
+   // Innermost loop around the line with this parameter
+   shell_loop_search_t *search = ctx;
+
+   if (tree_kind(t) != T_FOR || tree_ident(tree_decl(t, 0)) != search->name)
+      return;
+
+   const loc_t *loc = tree_loc(t);
+   if (search->line < loc->first_line
+       || search->line > loc->first_line + loc->line_delta)
+      return;
+   else if (search->found == NULL
+            || tree_loc(search->found)->first_line <= loc->first_line)
+      search->found = t;
+}
+
+static bool shell_cond_local(tcl_shell_t *sh, const char *name,
+                             const shell_place_t *place, tree_t container,
+                             jit_handle_t handle, const void *context,
+                             cond_object_t *obj, bool *found)
+{
+   // Variable of a subprogram or parameter of a loop
+   const char *suffix = name + strcspn(name, "([.");
+   char *base LOCAL = xstrndup(name, suffix - name);
+   for (char *p = base; *p; p++)
+      *p = toupper_iso88591(*p);
+
+   *found = false;
+
+   if (*base == '\0')
+      return false;
+
+   ident_t id = ident_new(base), var = id;
+   shell_loop_search_t search = { .name = id, .line = place->line };
+   tree_visit(container, shell_search_loop_cb, &search);
+
+   const char *kind;
+   tree_t decl;
+   if (search.found != NULL) {
+      decl = tree_decl(search.found, 0);
+      var = ident_prefix(id, tree_ident(search.found), '.');
+   }
+   else if ((decl = shell_find_local(container, id, &kind)) == NULL)
+      return false;
+
+   ident_t it;
+   ptrdiff_t offset;
+   for (int nth = 0; context != NULL
+           && jit_get_frame_var_info(sh->jit, handle, nth, &it, &offset);
+        nth++) {
+      if (it != var)
+         continue;
+
+      type_t type = tree_type(decl);
+      const void *ptr = context + offset;
+      if (tree_kind(decl) == T_PARAM_DECL)
+         ptr = shell_param_data(decl, ptr);
+
+      *found = true;
+      return shell_select(sh, name, suffix, &type, &ptr)
+         && shell_cond_value(sh, name, NULL, type, ptr, obj);
+   }
+
+   // Variables of a function are kept in registers
+   *found = true;
+   tcl_error(sh, "the value of '%s' is not known here", name);
+   return false;
+}
+
+static bool shell_cond_place(tcl_shell_t *sh, const char *name,
+                             cond_object_t *obj, void *ctx)
+{
+   // Names in the condition of a line breakpoint
+   const shell_place_t *place = ctx;
+   if (*name == '/')
+      return shell_cond_resolve(sh, name, obj, NULL);
+
+   rt_proc_t *proc = place->proc;
+   bool found;
+
+   if (place->stack != NULL && place->stack->count > 1) {
+      const jit_frame_t *frame = &(place->stack->frames[0]);
+      if (frame->object != NULL) {
+         tree_t container = tree_from_object(frame->object);
+         const bool ok = shell_cond_local(sh, name, place, container,
+                                          frame->handle, frame->context,
+                                          obj, &found);
+         if (found)
+            return ok;
+      }
+   }
+   else if (tree_kind(proc->where) == T_PROCESS
+            && proc->privdata != MPTR_INVALID) {
+      const bool ok = shell_cond_local(sh, name, place, proc->where,
+                                       proc->closure.handle,
+                                       *mptr_get(proc->privdata), obj, &found);
+      if (found)
+         return ok;
+   }
+
+   // Then the process and the regions around it
+   char *lower LOCAL = shell_downcase(name);
+   LOCAL_TEXT_BUF path = tb_new();
+   shell_proc_path(sh, proc, path);
+   tb_append(path, '/');
+
+   for (;;) {
+      const size_t base = tb_len(path);
+      tb_cat(path, lower);
+
+      const bool ok = shell_cond_path(sh, tb_get(path), obj, &found);
+      if (found)
+         return ok;
+
+      tb_trim(path, base);
+
+      const char *str = tb_get(path);
+      size_t len = base - 1;
+      while (len > 0 && str[len - 1] != '/')
+         len--;
+
+      if (len == 0) {
+         tcl_error(sh, "cannot find name '%s'", name);
+         return false;
+      }
+
+      tb_trim(path, len);
+   }
+}
+
+static bool shell_check_line(tcl_shell_t *sh, const char *file, unsigned line,
+                             cond_t *cond)
+{
+   // Check the names in the condition in one process with a statement at
+   // this line.  The variables of a subprogram are only known when it runs.
+   for (unsigned i = 0; i < sh->nregions; i++) {
+      rt_scope_t *scope = sh->regions[i].scope;
+      for (int j = 0; j < scope->procs.count; j++) {
+         rt_proc_t *proc = scope->procs.items[j];
+         shell_line_search_t search = {
+            .file  = file,
+            .line  = line,
+            .found = LINE_INVALID,
+         };
+
+         if (tree_kind(proc->where) == T_PROCESS) {
+            const int nstmts = tree_stmts(proc->where);
+            for (int k = 0; k < nstmts; k++)
+               tree_visit(tree_stmt(proc->where, k), shell_search_tree_cb,
+                          &search);
+         }
+         else if (tree_kind(proc->where) == T_VERILOG)
+            vlog_visit(tree_vlog(proc->where), shell_search_vlog_cb, &search);
+
+         if (search.found == line) {
+            shell_place_t place = { .proc = proc, .line = line };
+            return cond_bind(sh, cond, shell_cond_place, &place);
+         }
+      }
+   }
+
+   return true;
+}
+
+static shell_line_break_t *shell_hit_line(tcl_shell_t *sh, const loc_t *loc,
+                                          rt_proc_t *proc,
+                                          const jit_stack_trace_t *stack)
+{
+   // Count all breakpoints at this line and return the first that stops
+   shell_line_break_t *hit = NULL;
+   for (unsigned i = 0; i < sh->nlbreaks; i++) {
+      shell_line_break_t *b = &(sh->lbreaks[i]);
+      if (b->line != loc->first_line || !shell_match_file(b->file, loc))
+         continue;
+
+      if (b->cond != NULL) {
+         shell_place_t place = {
+            .proc  = proc,
+            .stack = stack,
+            .line  = loc->first_line,
+         };
+
+         const bool valid = cond_bind(sh, b->cond, shell_cond_place, &place);
+         if (!valid)
+            warnf("condition of breakpoint %u: %s", b->id,
+                  Tcl_GetStringResult(sh->interp));
+
+         Tcl_ResetResult(sh->interp);
+
+         if (valid && !cond_eval(b->cond, sh->model, true))
+            continue;
+      }
+
+      b->hits++;
+
+      if (hit == NULL && b->hits >= b->stop_hits)
+         hit = b;
+   }
+
+   return hit;
+}
+
+static void shell_json_condition(text_buf_t *tb, const shell_line_break_t *b)
+{
+   if (b->text != NULL) {
+      json_key(tb, "condition");
+      json_string(tb, b->text, strlen(b->text));
+   }
+
+   if (b->stop_hits > 0)
+      tb_printf(tb, ",\"stop_hits\":%u", b->stop_hits);
 }
 
 static void shell_free_when(shell_when_t *w)
@@ -1819,13 +2060,25 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
 
    bool json = false;
    Tcl_Obj *command = NULL;
-   int pos = 2;
+   const char *condition = NULL;
+   int pos = 2, stop_hits = 0;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-json") == 0)
          json = true;
       else if (strcmp(opt, "-command") == 0 && pos < objc
                && strcmp(cmd, "add") == 0)
          command = objv[pos++];
+      else if (strcmp(opt, "-condition") == 0 && pos < objc
+               && strcmp(cmd, "add") == 0)
+         condition = Tcl_GetString(objv[pos++]);
+      else if (strcmp(opt, "-hits") == 0 && pos < objc
+               && strcmp(cmd, "add") == 0) {
+         if (Tcl_GetIntFromObj(NULL, objv[pos], &stop_hits) != TCL_OK
+             || stop_hits <= 0)
+            return tcl_error(sh, "invalid number of hits '%s'",
+                             Tcl_GetString(objv[pos]));
+         pos++;
+      }
       else
          return syntax_error(sh, objv);
    }
@@ -1848,6 +2101,16 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
          return TCL_ERROR;
       }
 
+      cond_t *cond = NULL;
+      if (condition != NULL) {
+         if ((cond = cond_parse(sh, condition)) == NULL
+             || !shell_check_line(sh, file, line, cond)) {
+            cond_free(cond);
+            free(file);
+            return TCL_ERROR;
+         }
+      }
+
       if (sh->nlbreaks == sh->lbreakalloc) {
          sh->lbreakalloc = MAX(sh->lbreakalloc * 2, 8);
          sh->lbreaks = xrealloc_array(sh->lbreaks, sh->lbreakalloc,
@@ -1859,10 +2122,13 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
 
       const unsigned id = ++(sh->nextbreak);
       sh->lbreaks[sh->nlbreaks++] = (shell_line_break_t){
-         .id      = id,
-         .file    = file,
-         .line    = line,
-         .command = command,
+         .id        = id,
+         .file      = file,
+         .line      = line,
+         .command   = command,
+         .cond      = cond,
+         .text      = condition != NULL ? xstrdup(condition) : NULL,
+         .stop_hits = stop_hits,
       };
 
       if (sh->in_script)
@@ -1878,6 +2144,7 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
          tb_printf(tb, ",\"line\":%u", line);
          if (line != requested)
             tb_printf(tb, ",\"requested\":%u", requested);
+         shell_json_condition(tb, &(sh->lbreaks[sh->nlbreaks - 1]));
          return json_reply(sh, tb);
       }
       else if (line != requested)
@@ -1891,9 +2158,10 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       uint64_t when;
       if (objc - pos != 2)
          return syntax_error(sh, objv);
-      else if (command != NULL)
-         return tcl_error(sh, "the $bold$-command$$ option needs a source "
-                          "line breakpoint");
+      else if (command != NULL || condition != NULL || stop_hits > 0)
+         return tcl_error(sh, "the $bold$%s$$ option needs a source line "
+                          "breakpoint", command != NULL ? "-command"
+                          : condition != NULL ? "-condition" : "-hits");
       else if (!shell_parse_time(sh, objv[pos], objv[pos + 1], &when))
          return TCL_ERROR;
       else if (when <= model_now(sh->model, NULL))
@@ -1963,7 +2231,9 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                tb_append(tb, ',');
             tb_printf(tb, "{\"id\":%u,\"file\":", b->id);
             json_string(tb, b->file, strlen(b->file));
-            tb_printf(tb, ",\"line\":%u,\"hits\":%u}", b->line, b->hits);
+            tb_printf(tb, ",\"line\":%u,\"hits\":%u", b->line, b->hits);
+            shell_json_condition(tb, b);
+            tb_append(tb, '}');
          }
          else {
             Tcl_Obj *d = Tcl_NewDictObj();
@@ -1971,6 +2241,10 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "file", Tcl_NewStringObj(b->file, -1));
             tcl_dict_put(sh, d, "line", Tcl_NewIntObj(b->line));
             tcl_dict_put(sh, d, "hits", Tcl_NewIntObj(b->hits));
+            if (b->text != NULL)
+               tcl_dict_put(sh, d, "condition", Tcl_NewStringObj(b->text, -1));
+            if (b->stop_hits > 0)
+               tcl_dict_put(sh, d, "stop_hits", Tcl_NewIntObj(b->stop_hits));
             Tcl_ListObjAppendElement(interp, list, d);
          }
       }

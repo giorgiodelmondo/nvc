@@ -43,3 +43,10 @@ expect {examine {/q[3][0]}} {error: cannot index '/q[3]'}
 expect {when {/uut/st == NOPE}} \
     {error: 'NOPE' is neither an object nor a value of '/uut/st'}
 expect {when {/uut/q == 4'q}} {error: cannot compare '/uut/q' with 4'q}
+
+# Names in the condition of a breakpoint
+restart
+expect {breakpoint add -condition {nope == 1} tclwhen3.sv:16} \
+    {error: cannot find name 'nope'}
+expect {breakpoint add -condition {wide == 1} tclwhen3.sv:16} \
+    {error: cannot use '/uut/always#11#3/wide' in a condition}

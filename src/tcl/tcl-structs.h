@@ -96,6 +96,9 @@ typedef struct {
    unsigned  line;
    unsigned  hits;
    Tcl_Obj  *command;
+   cond_t   *cond;       // NULL to stop every time
+   char     *text;       // Source text of the condition
+   unsigned  stop_hits;  // Stop from this hit on
 } shell_line_break_t;
 
 typedef struct {
