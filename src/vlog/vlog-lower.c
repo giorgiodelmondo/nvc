@@ -589,7 +589,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             .dst_offset = bit_off,
             .count      = count,
             .src_offset = mir_const(g->mu, t_offset, 0),
-            .type       = vlog_slice_type(g, prefix.type, size, false),
+            .type       = vlog_slice_type(g, prefix.type, size,
+                                          vlog_is_signed(v)),
             .size       = size,
          };
          return result;

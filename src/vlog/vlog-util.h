@@ -33,6 +33,7 @@ unsigned vlog_width(vlog_node_t v);
 bool vlog_is_signed(vlog_node_t v);
 bool vlog_is_real(vlog_node_t v);
 bool vlog_is_unsized(vlog_node_t v);
+bool vlog_is_element(vlog_node_t v);
 bool is_top_level(vlog_node_t v);
 bool is_data_type(vlog_node_t v);
 bool is_implicit_data_type(vlog_node_t v);

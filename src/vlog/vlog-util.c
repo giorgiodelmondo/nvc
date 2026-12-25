@@ -396,6 +396,7 @@ bool vlog_is_signed(vlog_node_t v)
    case V_USER_FCALL:
       return vlog_has_ref(v) && vlog_is_signed(vlog_ref(v));
    case V_BIT_SELECT:
+      return vlog_is_element(v) && vlog_is_signed(vlog_value(v));
    case V_PART_SELECT:
       return false;
    case V_UNARY:
@@ -533,6 +534,32 @@ bool vlog_is_real(vlog_node_t v)
       default:
          return vpi_func_type(vlog_ident(v)) == vpiRealFunc;
       }
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_element(vlog_node_t v)
+{
+   // True for a select which gives a whole element of an unpacked array:
+   // the result has the type of the element, unlike a bit or part select
+   // of a vector which is always unsigned
+
+   assert(vlog_kind(v) == V_BIT_SELECT);
+
+   vlog_node_t value = vlog_value(v);
+   if (!vlog_has_ref(value))
+      return false;
+
+   vlog_node_t decl = vlog_ref(value);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCALPARAM:
+      return vlog_ranges(decl) == vlog_params(v);
    default:
       return false;
    }
