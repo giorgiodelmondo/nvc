@@ -1626,3 +1626,4 @@ fileio1         verilog,gold
 sformat1        verilog,gold
 plusargs1       shell
 plusargs2       shell,tcl
+urandom1        verilog,gold

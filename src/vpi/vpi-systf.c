@@ -64,6 +64,10 @@ static unsigned     num_fds;
 static FILE        *mcd_files[MCD_BITS];
 static int          last_error;
 
+static int32_t random_seed;
+static int32_t urandom_seed;
+static bool    random_init;
+
 typedef struct {
    FILE       *file;
    const char *str;
@@ -2009,12 +2013,94 @@ static PLI_INT32 stime_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static void init_random_seeds(void)
+{
+   if (!random_init) {
+      random_seed = urandom_seed = opt_get_int(OPT_RANDOM_SEED);
+      random_init = true;
+   }
+}
+
+static uint32_t next_urandom(void)
+{
+   init_random_seeds();
+   return rtl_dist_uniform(&urandom_seed, INT32_MIN, INT32_MAX);
+}
+
+static PLI_INT32 urandom_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle seed;
+   if (scan_args(&seed, 1)) {
+      init_random_seeds();
+      urandom_seed = get_int_arg(seed);
+      vpi_release_handle(seed);
+   }
+
+   put_int_result(next_urandom());
+   return 0;
+}
+
+static PLI_INT32 urandom_range_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle args[2];
+   scan_args(args, 2);
+
+   uint32_t max = args[0] != NULL ? get_int_arg(args[0]) : UINT32_MAX;
+   uint32_t min = args[1] != NULL ? get_int_arg(args[1]) : 0;
+   release_args(args, 2);
+
+   if (min > max) {
+      const uint32_t tmp = min;
+      min = max;
+      max = tmp;
+   }
+
+   const uint64_t range = (uint64_t)max - min + 1;
+   put_int_result(min + next_urandom() * range / (UINT64_C(1) << 32));
+   return 0;
+}
+
+static PLI_INT32 dist_tf(PLI_BYTE8 *userdata)
+{
+   const char which = userdata[0];
+   const int nargs = userdata[1] - '0';
+
+   vpiHandle args[3];
+   if (!scan_args(args, nargs))
+      jit_msg(NULL, DIAG_FATAL, "missing argument for random distribution "
+              "function");
+
+   int32_t seed = get_int_arg(args[0]);
+   const int32_t p1 = get_int_arg(args[1]);
+   const int32_t p2 = nargs > 2 ? get_int_arg(args[2]) : 0;
+
+   int32_t result = 0;
+   switch (which) {
+   case 'u': result = rtl_dist_uniform(&seed, p1, p2); break;
+   case 'n': result = rtl_dist_normal(&seed, p1, p2); break;
+   case 'g': result = rtl_dist_erlang(&seed, p1, p2); break;
+   case 'e': result = rtl_dist_exponential(&seed, p1); break;
+   case 'p': result = rtl_dist_poisson(&seed, p1); break;
+   case 'c': result = rtl_dist_chi_square(&seed, p1); break;
+   case 't': result = rtl_dist_t(&seed, p1); break;
+   }
+
+   s_vpi_value value = {
+      .format = vpiIntVal,
+      .value = { .integer = seed },
+   };
+   vpi_put_value(args[0], &value, NULL, vpiNoDelay);
+
+   release_args(args, nargs);
+   put_int_result(result);
+   return 0;
+}
+
 static PLI_INT32 random_tf(PLI_BYTE8 *userdata)
 {
-   static __thread int32_t i_seed;
-   INIT_ONCE(i_seed = opt_get_int(OPT_RANDOM_SEED));
+   init_random_seeds();
 
-   int32_t a_seed = i_seed;
+   int32_t a_seed = random_seed;
 
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
    assert(call != NULL);
@@ -2047,7 +2133,7 @@ static PLI_INT32 random_tf(PLI_BYTE8 *userdata)
       vpi_release_handle(seed);
    }
    else
-      i_seed = a_seed;
+      random_seed = a_seed;
 
    vpi_release_handle(call);
    return 0;
@@ -2732,6 +2818,67 @@ static s_vpi_systf_data builtins[] = {
    },
    {
       .type        = vpiSysFunc,
+      .tfname      = "$urandom",
+      .sysfunctype = vpiSizedFunc,
+      .calltf      = urandom_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$urandom_range",
+      .sysfunctype = vpiSizedFunc,
+      .calltf      = urandom_range_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_uniform",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "u3"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_normal",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "n3"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_erlang",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "g3"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_exponential",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "e2"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_poisson",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "p2"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_chi_square",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "c2"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$dist_t",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = dist_tf,
+      .user_data   = "t2"
+   },
+   {
+      .type        = vpiSysFunc,
       .tfname      = "$clog2",
       .sysfunctype = vpiIntFunc,
       .calltf      = clog2_tf
@@ -2838,6 +2985,13 @@ bool vpi_is_output_arg(ident_t name, int nth)
       { "$ferror", 1, 1 },
       { "$value$plusargs", 1, 1 },
       { "$random", 0, 0 },
+      { "$dist_uniform", 0, 0 },
+      { "$dist_normal", 0, 0 },
+      { "$dist_erlang", 0, 0 },
+      { "$dist_exponential", 0, 0 },
+      { "$dist_poisson", 0, 0 },
+      { "$dist_chi_square", 0, 0 },
+      { "$dist_t", 0, 0 },
       { "$sformat", 0, 0 },
       { "$swrite",  0, 0 },
       { "$swriteb", 0, 0 },
@@ -2914,6 +3068,7 @@ void vpi_reset_builtins(void)
    fd_files = NULL;
    num_fds = 0;
    last_error = 0;
+   random_init = false;
 
    reset_time_format();
 }
