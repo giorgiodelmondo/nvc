@@ -15,7 +15,7 @@ module dumpvars1;
   reg clk = 0; reg [3:0] d = 0; wire [7:0] q; reg [7:0] mem[0:3]; tri0 t; reg [15:0] big = 16'hxz01;
   mid m(clk, d, q);
   always #5 clk = ~clk;
-  reg [8*8:1] nm;
+  reg [8*16:1] nm;
   integer fd, show; reg [8*80:1] line;
   initial begin
     nm = "dumpvars1.vcd"; $dumpfile(nm);

@@ -1,4 +1,168 @@
 ** Warning: 0ms+0: cannot find nothing for $dumpvars
 ** Warning: 57300ps+0: ignoring $dumpvars after the dump started
-** Warning: 57300ps+0: stopped writing ars1.vcd after reaching the limit of 100 bytes
-** Fatal: 59300ps+0: invalid file descriptor 0
+** Warning: 57300ps+0: stopped writing dumpvars1.vcd after reaching the limit of 100 bytes
+$timescale
+	100ps
+$end
+$scope module dumpvars1 $end
+$var reg 1 ! clk $end
+$var reg 4 " d [3:0] $end
+$var tri0 1 # t $end
+$var reg 16 $ big [15:0] $end
+$scope module m $end
+$var wire 1 % w $end
+$var wire 1 & clk $end
+$var wire 4 ' d [3:0] $end
+$var wire 8 ( q [7:0] $end
+$scope module g[0] $end
+$scope module u $end
+$var integer 32 ) n $end
+$upscope $end
+$upscope $end
+$scope module g[1] $end
+$scope module u $end
+$var real 64 * r $end
+$var integer 32 + n $end
+$var wire 1 , clk $end
+$var wire 4 - d [3:0] $end
+$var reg 4 . q [3:0] $end
+$upscope $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+b0 "
+0#
+bxzzzz00000001 $
+x%
+0&
+b0 '
+bx (
+b11 )
+r0.25 *
+b11 +
+0,
+b1 -
+bx .
+$end
+#50
+1!
+1&
+1,
+r0.5 *
+b1 .
+b10000 (
+0%
+#70
+b101 "
+b11110000 $
+b101 '
+b110 -
+#100
+0!
+0&
+0,
+#150
+1!
+1&
+1,
+r1 *
+b110 .
+b1100101 (
+1%
+#170
+b111 "
+b111 '
+b1000 -
+#200
+0!
+0&
+0,
+#250
+1!
+1&
+1,
+r2 *
+b1000 .
+b10000111 (
+#270
+$dumpoff
+x!
+bx "
+x#
+bx $
+x%
+x&
+bx '
+bx (
+bx )
+bx +
+x,
+bx -
+bx .
+$end
+#370
+$dumpon
+1!
+b10 "
+0#
+b11110000 $
+1%
+1&
+b10 '
+b100001 (
+b11 )
+r4 *
+b11 +
+1,
+b11 -
+b10 .
+$end
+#400
+0!
+0&
+0,
+#450
+1!
+1&
+1,
+r8 *
+b11 .
+b110010 (
+0%
+#470
+$dumpall
+1!
+b10 "
+0#
+b11110000 $
+0%
+1&
+b10 '
+b110010 (
+b11 )
+r8 *
+b11 +
+1,
+b11 -
+b11 .
+$end
+#473
+bz $
+#500
+0!
+0&
+0,
+#550
+1!
+1&
+1,
+r16 *
+#573
+0!
+0&
+0,
+$comment dump limit reached $end
