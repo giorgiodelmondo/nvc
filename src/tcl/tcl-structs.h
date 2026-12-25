@@ -48,6 +48,7 @@ typedef struct {
    rt_scope_t     *scope;
    unsigned        offset;    // Part of the signal an alias stands for
    tree_t          port;
+   vlog_node_t     vport;     // Port of a Verilog instance
    rt_watch_t     *watch;
    tcl_shell_t    *owner;
 } shell_signal_t;

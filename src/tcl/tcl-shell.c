@@ -2821,7 +2821,8 @@ static void shell_select_object(shell_object_t *obj, const shell_select_t *sel,
       kind = container_of(obj, shell_value_t, obj)->kind;
    else {
       kind = KIND_SIGNAL;
-      if (container_of(obj, shell_signal_t, obj)->port != NULL)
+      const shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+      if (ss->port != NULL || ss->vport != NULL)
          kind |= KIND_PORT;
    }
 
@@ -3779,12 +3780,20 @@ static const char describe_help[] =
    "  describe /uut/foo\n"
    "  describe /uut\n";
 
-static const char *shell_mode_str(tree_t port)
+static const char *shell_mode_str(const shell_signal_t *ss)
 {
-   if (port == NULL)
+   if (ss->vport != NULL) {
+      switch (vlog_subkind(ss->vport)) {
+      case V_PORT_INPUT:  return "in";
+      case V_PORT_OUTPUT: return "out";
+      case V_PORT_INOUT:  return "inout";
+      default:            return "internal";
+      }
+   }
+   else if (ss->port == NULL)
       return "internal";
 
-   switch (tree_subkind(port)) {
+   switch (tree_subkind(ss->port)) {
    case PORT_IN:      return "in";
    case PORT_OUT:     return "out";
    case PORT_INOUT:   return "inout";
@@ -4068,7 +4077,7 @@ static void shell_json_object(tcl_shell_t *sh, shell_object_t *obj,
    json_key(tb, "kind");
    tb_printf(tb, "\"%s\"", shell_kind_str(sv != NULL ? sv->kind : KIND_SIGNAL));
 
-   const char *mode = ss != NULL ? shell_mode_str(ss->port) : NULL;
+   const char *mode = ss != NULL ? shell_mode_str(ss) : NULL;
    if (mode != NULL)
       tb_printf(tb, ",\"mode\":\"%s\"", mode);
 
@@ -4213,7 +4222,7 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "type", shell_type_name(obj));
 
             // Only in the JSON reply so the plain reply is unchanged
-            const char *mode = shell_mode_str(ss->port);
+            const char *mode = shell_mode_str(ss);
             if (json && mode != NULL)
                tcl_dict_put(sh, d, "mode", Tcl_NewStringObj(mode, -1));
          }
@@ -5655,6 +5664,36 @@ static tree_t find_port_decl(rt_scope_t *scope, tree_t where)
    return NULL;
 }
 
+static vlog_node_t find_vlog_port(rt_scope_t *scope, tree_t where)
+{
+   // An instance in a Verilog module has no VHDL port declarations
+   tree_t block = scope->where;
+   if (tree_kind(where) != T_VERILOG || tree_kind(block) != T_BLOCK
+       || tree_decls(block) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER || !tree_has_ref(hier))
+      return NULL;
+
+   tree_t wrap = tree_ref(hier);
+   if (tree_kind(wrap) != T_VERILOG)
+      return NULL;
+
+   vlog_node_t body = tree_vlog(wrap);
+   if (vlog_kind(body) != V_INST_BODY)
+      return NULL;
+
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_ref(vlog_port(body, i));
+      if (vlog_ident(p) == tree_ident(where))
+         return p;
+   }
+
+   return NULL;
+}
+
 static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
                             text_buf_t *path, shell_signal_t **sptr,
                             shell_region_t **rptr)
@@ -5677,6 +5716,7 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
       ss->where = ss->signal->where;
       ss->scope = scope;
       ss->port = find_port_decl(scope, ss->signal->where);
+      ss->vport = find_vlog_port(scope, ss->signal->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(ss->signal->where));
       ss->owner = sh;
@@ -5697,6 +5737,7 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
       ss->scope = scope;
       ss->offset = a->offset;
       ss->port = find_port_decl(scope, a->where);
+      ss->vport = find_vlog_port(scope, a->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(a->where));
       ss->owner = sh;

@@ -18,6 +18,9 @@ expect {find objects -value -r -kind localparam /} \
          {/uut/gen[1]/ten} 10 {/uut/gen[1]/g} 1}
 expect {examine -hex /uut/w /uut/p /uut/mask} {0x4 0x5 0101xxxx}
 expect {examine -bin /uut/w} 00000000000000000000000000000100
+expect {find objects -kind port -r /} {/uut/clk /uut/q}
+expect {find objects -json /uut/q} \
+    {{"v":1,"objects":[{"name":"q","path":"/uut/q","kind":"signal","mode":"out","type":"logic [3:0]","width":4,"ranges":["3:0"]}]}}
 expect {find objects -json /uut/p} \
     {{"v":1,"objects":[{"name":"p","path":"/uut/p","kind":"parameter","type":"logic [3:0]","ranges":["3:0"]}]}}
 expect {find objects -json /uut/mem} \
