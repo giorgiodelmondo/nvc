@@ -5296,7 +5296,7 @@ static void vhpi_initialise_cb(rt_model_t *m, void *arg)
    assert(tree_kind(h) == T_HIER);
 
    tree_t s = tree_ref(h);
-   assert(tree_kind(s) == T_ARCH);
+   assert(tree_kind(s) == T_ARCH || tree_kind(s) == T_VERILOG);
 
    c_designUnit *du = cached_designUnit(s);
 
