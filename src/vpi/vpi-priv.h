@@ -34,6 +34,24 @@ void vpi_error(PLI_INT32 sev, const loc_t *loc, const char *fmt, ...);
 __attribute__((format(printf, 2, 3)))
 void vpi_trace(const char *func, const char *fmt, ...);
 
+typedef struct {
+   rt_signal_t *signal;
+   uint32_t     offset;
+   vlog_node_t  decl;
+   int64_t      low;        // Lowest and highest address
+   int64_t      high;
+   unsigned     per_addr;   // Words at each address
+   unsigned     width;
+   uint8_t     *bits;       // Copy of the whole memory
+} vpi_memory_t;
+
+bool vpi_open_memory(vpiHandle handle, vpi_memory_t *mem);
+void vpi_close_memory(vpi_memory_t *mem, bool write);
+void vpi_put_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
+                  const uint64_t *abits, const uint64_t *bbits);
+void vpi_get_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
+                  uint64_t *abits, uint64_t *bbits);
+
 void vpi_register_builtins(void);
 void vpi_clear_error(void);
 void vpi_format_number(int size, bool is_signed, const uint64_t *abits,

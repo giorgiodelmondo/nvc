@@ -823,6 +823,20 @@ static void vpi_unpack_number(int size, bool twostate, const uint64_t *abits,
    }
 }
 
+static void vpi_pack_number(int size, const uint8_t *unpacked,
+                            uint64_t *abits, uint64_t *bbits)
+{
+   const int nwords = (size + 63) / 64;
+   for (int i = 0; i < nwords; i++)
+      abits[i] = bbits[i] = 0;
+
+   for (int i = 0; i < size; i++) {
+      const int pos = size - 1 - i;
+      abits[pos / 64] |= (uint64_t)(unpacked[i] & 1) << (pos % 64);
+      bbits[pos / 64] |= (uint64_t)((unpacked[i] >> 1) & 1) << (pos % 64);
+   }
+}
+
 static bool vpi_get_range(c_vpiObject *obj, int64_t *ileft, int64_t *iright)
 {
    c_constant *left = NULL, *right = NULL;
@@ -1199,14 +1213,10 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
          goto fail;
 
       const int nwords = (width + 63) / 64;
-      uint64_t *mem LOCAL = xcalloc_array(nwords * 2, sizeof(uint64_t));
+      uint64_t *mem LOCAL = xmalloc_array(nwords * 2, sizeof(uint64_t));
       uint64_t *abits = mem, *bbits = mem + nwords;
 
-      for (int i = 0; i < width; i++) {
-         const int pos = width - 1 - i;
-         abits[pos / 64] |= (uint64_t)(vals[i] & 1) << (pos % 64);
-         bbits[pos / 64] |= (uint64_t)((vals[i] >> 1) & 1) << (pos % 64);
-      }
+      vpi_pack_number(width, vals, abits, bbits);
 
       vpi_format_number(width, is_signed, abits, bbits, value_p, c->valuestr);
    }
@@ -1574,6 +1584,97 @@ void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
    if (call->callback->systf.type == vpiSysFunc && !c->returned)
       jit_msg(NULL, DIAG_FATAL, "system function %s did not return a value",
               call->callback->systf.tfname);
+}
+
+bool vpi_open_memory(vpiHandle handle, vpi_memory_t *mem)
+{
+   vpi_context_t *c = vpi_context();
+   c_vpiObject *obj = from_handle(handle);
+   if (obj == NULL)
+      return false;
+
+   c_regArray *arr = is_regArray(obj);
+   if (arr == NULL || !vpi_get_signal(c, obj, &mem->signal, &mem->offset)
+       || signal_size(mem->signal) != 1)
+      return false;
+
+   mem->decl = arr->decl.where;
+
+   int64_t left, right;
+   vlog_node_t dim = vlog_range(mem->decl, 0);
+   vlog_bounds(dim, &left, &right);
+   mem->low = MIN(left, right);
+   mem->high = MAX(left, right);
+
+   const unsigned nwords = vlog_size(mem->decl);
+   mem->per_addr = nwords / vlog_size(dim);
+   mem->width = vlog_size(vlog_type(mem->decl));
+
+   // Reading or writing the whole signal at once avoids splitting it
+   // into one nexus for every word
+   const size_t nbytes = (size_t)nwords * mem->width;
+   const uint8_t *value = signal_value(mem->signal);
+   mem->bits = xmalloc(nbytes);
+   memcpy(mem->bits, value + mem->offset, nbytes);
+
+   return true;
+}
+
+void vpi_close_memory(vpi_memory_t *mem, bool write)
+{
+   if (write) {
+      const size_t nbytes = (size_t)vlog_size(mem->decl) * mem->width;
+      deposit_signal(vpi_get_model(vpi_context()), mem->signal, mem->bits,
+                     mem->offset, nbytes);
+   }
+
+   free(mem->bits);
+   mem->bits = NULL;
+}
+
+static uint8_t *vpi_find_word(vpi_memory_t *mem, int64_t addr, unsigned nth)
+{
+   // Words are stored in index order starting from the left bounds
+
+   assert(addr >= mem->low && addr <= mem->high);
+   assert(nth < mem->per_addr);
+
+   size_t pos = 0;
+   unsigned stride = vlog_size(mem->decl), rem = nth;
+   const int ndims = vlog_ranges(mem->decl);
+   for (int i = 0; i < ndims; i++) {
+      vlog_node_t dim = vlog_range(mem->decl, i);
+      const unsigned length = vlog_size(dim);
+      stride /= length;
+
+      int64_t index;
+      if (i == 0)
+         index = addr - mem->low;
+      else {
+         index = rem / stride;
+         rem %= stride;
+      }
+
+      int64_t left, right;
+      vlog_bounds(dim, &left, &right);
+
+      pos += (left > right ? length - 1 - index : index) * stride;
+   }
+
+   return mem->bits + pos * mem->width;
+}
+
+void vpi_put_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
+                  const uint64_t *abits, const uint64_t *bbits)
+{
+   vpi_unpack_number(mem->width, is_twostate(mem->decl), abits, bbits,
+                     vpi_find_word(mem, addr, nth));
+}
+
+void vpi_get_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
+                  uint64_t *abits, uint64_t *bbits)
+{
+   vpi_pack_number(mem->width, vpi_find_word(mem, addr, nth), abits, bbits);
 }
 
 typedef struct {

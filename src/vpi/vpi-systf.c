@@ -1113,52 +1113,240 @@ static PLI_INT32 monitor_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
-static PLI_INT32 readmem_tf(PLI_BYTE8 *userdata)
+typedef struct {
+   FILE       *file;
+   const char *name;
+   int         line;
+} mem_reader_t;
+
+static int readmem_getc(mem_reader_t *r)
 {
-   vpiHandle callh = vpi_handle(vpiSysTfCall, 0);
-   vpiHandle argv = vpi_iterate(vpiArgument, callh);
+   // Read one character treating a comment as a space
 
-   vpiHandle file_arg = vpi_scan(argv);
-   vpiHandle mem_arg = vpi_scan(argv);
+   int ch = fgetc(r->file);
+   if (ch == '/') {
+      const int next = fgetc(r->file);
+      if (next == '/') {
+         while ((ch = fgetc(r->file)) != EOF && ch != '\n');
+      }
+      else if (next == '*') {
+         int last = ' ';
+         while ((ch = fgetc(r->file)) != EOF && (last != '*' || ch != '/')) {
+            if (ch == '\n')
+               r->line++;
+            last = ch;
+         }
 
-   s_vpi_value file = { .format = vpiStringVal };
-   vpi_get_value(file_arg, &file);
-   char *file_name LOCAL = xstrdup(file.value.str);
-   vpi_release_handle(file_arg);
+         return ch == EOF ? EOF : ' ';
+      }
+      else
+         ungetc(next, r->file);
+   }
 
-   file_handle_t fh = file_open(file_name, FILE_READ);
-   FILE *f = file_stream(fh);
-   if (f == NULL)
-      jit_msg(NULL, DIAG_FATAL, "failed to open %s: %s",
-              file_name, strerror(errno));
+   if (ch == '\n')
+      r->line++;
 
-   const bool binary = *(char *)userdata == 'b';
-   char *line LOCAL = NULL;
-   size_t line_len = 0, index = 0;
-   while (getline(&line, &line_len, f) != -1) {
-      char *savep = NULL;
-      char *tok = strtok_r(line, " \t\r\n", &savep);
-      if (tok == NULL)
+   return ch;
+}
+
+static bool readmem_token(mem_reader_t *r, text_buf_t *tb, int *line)
+{
+   int ch;
+   while ((ch = readmem_getc(r)) != EOF && isspace_iso88591(ch));
+
+   *line = r->line;
+   tb_rewind(tb);
+
+   for (; ch != EOF && !isspace_iso88591(ch); ch = readmem_getc(r)) {
+      tb_append(tb, ch);
+   }
+
+   return tb_len(tb) > 0;
+}
+
+static bool memory_range(const char *task, const vpi_memory_t *mem,
+                         vpiHandle argv, int64_t *start, int64_t *finish)
+{
+   *start = mem->low;
+   *finish = mem->high;
+
+   int64_t *bounds[] = { start, finish };
+   for (int i = 0; i < ARRAY_LEN(bounds); i++) {
+      vpiHandle arg = vpi_scan(argv);
+      if (arg == NULL)
+         return true;
+
+      if (vpi_get(vpiType, arg) != vpiOperation
+          || vpi_get(vpiOpType, arg) != vpiNullOp)
+         *bounds[i] = get_int_arg(arg);
+
+      vpi_release_handle(arg);
+
+      if (*bounds[i] < mem->low || *bounds[i] > mem->high) {
+         jit_msg(NULL, DIAG_ERROR, "%s address %"PRIi64" is outside the "
+                 "range of the memory [%"PRIi64":%"PRIi64"]", task, *bounds[i],
+                 mem->low, mem->high);
+         vpi_release_handle(argv);
+         return false;
+      }
+   }
+
+   vpi_release_handle(argv);
+   return true;
+}
+
+static void read_memory(mem_reader_t *r, const char *task, vpi_memory_t *mem,
+                        int64_t start, int64_t finish, bool binary)
+{
+   const int64_t step = start > finish ? -1 : 1;
+   const int64_t low = MIN(start, finish), high = MAX(start, finish);
+   const int nwords = (mem->width + 63) / 64;
+
+   uint64_t *bits LOCAL = xmalloc_array(nwords * 2, sizeof(uint64_t));
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   int64_t addr = start, count = 0;
+   unsigned nth = 0;
+   bool has_addr = false;
+   int line;
+   while (readmem_token(r, tb, &line)) {
+      if (tb_get(tb)[0] == '@') {
+         char *end;
+         errno = 0;
+         const int64_t to = strtoll(tb_get(tb) + 1, &end, 16);
+         if (*end != '\0' || end == tb_get(tb) + 1 || errno != 0) {
+            jit_msg(NULL, DIAG_ERROR, "%s:%d: invalid address %s", r->name,
+                    line, tb_get(tb));
+            return;
+         }
+         else if (to < low || to > high) {
+            jit_msg(NULL, DIAG_ERROR, "%s:%d: address %s is outside the "
+                    "range %"PRIi64" to %"PRIi64, r->name, line, tb_get(tb),
+                    start, finish);
+            return;
+         }
+
+         addr = to;
+         nth = 0;
+         has_addr = true;
          continue;
+      }
 
-      vpiHandle elem = vpi_handle_by_index(mem_arg, index++);
-      if (elem == NULL)
-         break;
+      if (addr < low || addr > high) {
+         jit_msg(NULL, DIAG_WARN, "%s:%d: too many words in file for %s "
+                 "into addresses %"PRIi64" to %"PRIi64, r->name, line, task,
+                 start, finish);
+         return;
+      }
 
       s_vpi_value val = {
          .format = binary ? vpiBinStrVal : vpiHexStrVal,
-         .value.str = tok,
+         .value.str = (PLI_BYTE8 *)tb_get(tb),
       };
-      vpi_put_value(elem, &val, NULL, vpiNoDelay);
 
-      vpi_release_handle(elem);
+      if (!vpi_parse_number(&val, mem->width, bits, bits + nwords)) {
+         jit_msg(NULL, DIAG_ERROR, "%s:%d: invalid %s number %s", r->name,
+                 line, binary ? "binary" : "hexadecimal", tb_get(tb));
+         return;
+      }
+
+      vpi_put_word(mem, addr, nth, bits, bits + nwords);
+      count++;
+
+      if (++nth == mem->per_addr) {
+         nth = 0;
+         addr += step;
+      }
+   }
+
+   // See 1800-2023 section 21.4
+   const int64_t expect = (high - low + 1) * mem->per_addr;
+   if (!has_addr && count < expect)
+      jit_msg(NULL, DIAG_WARN, "%s: too few words in file for %s into "
+              "addresses %"PRIi64" to %"PRIi64": expected %"PRIi64" but "
+              "found %"PRIi64, r->name, task, start, finish, expect, count);
+}
+
+static void write_memory(FILE *f, vpi_memory_t *mem, int64_t start,
+                         int64_t finish, bool binary)
+{
+   const int nwords = (mem->width + 63) / 64;
+   uint64_t *bits LOCAL = xmalloc_array(nwords * 2, sizeof(uint64_t));
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   const int64_t step = start > finish ? -1 : 1;
+   for (int64_t addr = start; addr != finish + step; addr += step) {
+      for (unsigned i = 0; i < mem->per_addr; i++) {
+         vpi_get_word(mem, addr, i, bits, bits + nwords);
+
+         tb_rewind(tb);
+
+         s_vpi_value val = { .format = binary ? vpiBinStrVal : vpiHexStrVal };
+         vpi_format_number(mem->width, false, bits, bits + nwords, &val, tb);
+
+         fprintf(f, "%s\n", val.value.str);
+      }
+   }
+}
+
+static PLI_INT32 readmem_tf(PLI_BYTE8 *userdata)
+{
+   const bool binary = userdata[0] == 'b', write = userdata[1] == 'w';
+
+   char task[16];
+   checked_sprintf(task, sizeof(task), "$%smem%c", write ? "write" : "read",
+                   userdata[0]);
+
+   vpiHandle callh = vpi_handle(vpiSysTfCall, 0);
+   vpiHandle argv = vpi_iterate(vpiArgument, callh);
+   vpi_release_handle(callh);
+
+   vpiHandle file_arg = vpi_scan(argv);
+   vpiHandle mem_arg = file_arg != NULL ? vpi_scan(argv) : NULL;
+
+   if (mem_arg == NULL)
+      jit_msg(NULL, DIAG_FATAL, "missing argument for %s", task);
+
+   s_vpi_value file = { .format = vpiStringVal };
+   vpi_get_value(file_arg, &file);
+   if (vpi_chk_error(NULL))
+      jit_msg(NULL, DIAG_FATAL, "invalid file name for %s", task);
+
+   char *file_name LOCAL = xstrdup(file.value.str);
+   vpi_release_handle(file_arg);
+
+   vpi_memory_t mem;
+   const bool ok = vpi_open_memory(mem_arg, &mem);
+   vpi_release_handle(mem_arg);
+
+   if (!ok)
+      jit_msg(NULL, DIAG_FATAL, "second argument of %s must be a memory",
+              task);
+
+   int64_t start, finish;
+   if (!memory_range(task, &mem, argv, &start, &finish)) {
+      vpi_close_memory(&mem, false);
+      return 0;
+   }
+
+   file_handle_t fh = file_open(file_name, write ? FILE_WRITE : FILE_READ);
+   FILE *f = file_stream(fh);
+   if (f == NULL) {
+      const int saved_errno = errno;
+      vpi_close_memory(&mem, false);
+      jit_msg(NULL, DIAG_FATAL, "failed to open %s: %s",
+              file_name, strerror(saved_errno));
+   }
+
+   if (write)
+      write_memory(f, &mem, start, finish, binary);
+   else {
+      mem_reader_t r = { .file = f, .name = file_name, .line = 1 };
+      read_memory(&r, task, &mem, start, finish, binary);
    }
 
    file_close(fh);
-
-   vpi_release_handle(mem_arg);
-   vpi_release_handle(argv);
-   vpi_release_handle(callh);
+   vpi_close_memory(&mem, !write);
    return 0;
 }
 
@@ -1621,13 +1809,25 @@ static s_vpi_systf_data builtins[] = {
       .type   = vpiSysTask,
       .tfname = "$readmemh",
       .calltf = readmem_tf,
-      .user_data = "h"
+      .user_data = "hr"
    },
    {
       .type   = vpiSysTask,
       .tfname = "$readmemb",
       .calltf = readmem_tf,
-      .user_data = "b"
+      .user_data = "br"
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$writememh",
+      .calltf = readmem_tf,
+      .user_data = "hw"
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$writememb",
+      .calltf = readmem_tf,
+      .user_data = "bw"
    },
    {
       .type      = vpiSysTask,
