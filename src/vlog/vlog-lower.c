@@ -706,10 +706,21 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          mir_value_t dst_offset =
             mir_build_add(g->mu, t_offset, prefix.dst_offset, offset);
 
+         // The prefix may be an out-of-range element of an array
+         mir_value_t count = mir_const(g->mu, t_offset, ti->size);
+         int64_t prefix_count;
+         if (!mir_get_const(g->mu, prefix.count, &prefix_count)
+             || prefix_count == 0) {
+            mir_value_t zero = mir_const(g->mu, t_offset, 0);
+            mir_value_t valid =
+               mir_build_cmp(g->mu, MIR_CMP_NEQ, prefix.count, zero);
+            count = mir_build_select(g->mu, t_offset, valid, count, zero);
+         }
+
          vlog_select_t result = {
             .obj        = prefix.obj,
             .dst_offset = dst_offset,
-            .count      = mir_const(g->mu, t_offset, ti->size),
+            .count      = count,
             .src_offset = mir_const(g->mu, t_offset, 0),
             .type       = vlog_slice_type(g, prefix.type, ti->size,
                                           mir_get_signed(g->mu, ti->type)),

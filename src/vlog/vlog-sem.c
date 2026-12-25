@@ -495,6 +495,7 @@ static void vlog_check_genvar_decl(vlog_node_t v)
 static void vlog_check_type_decl(vlog_node_t v)
 {
    vlog_check(vlog_type(v));
+   vlog_check_ranges(v);
 }
 
 static void vlog_check_data_type(vlog_node_t v)
@@ -1095,7 +1096,24 @@ static type_mask_t vlog_check_bit_select(vlog_node_t v)
          return get_type_mask(decl);   // Element of unpacked array
    }
 
-   return vlog_check_index(v);
+   type_mask_t tmask = vlog_check_index(v);
+   if (tmask == TM_ERROR)
+      return TM_ERROR;
+
+   const vlog_kind_t kind = vlog_kind(value);
+   if ((kind == V_REF || kind == V_MEMBER_REF) && vlog_has_ref(value)
+       && vlog_kind(vlog_ref(value)) != V_FUNC_DECL
+       && vlog_kind(vlog_ref(value)) != V_SPECPARAM) {
+      const int max = vlog_max_selects(value);
+      if (max > 0 && vlog_params(v) > max) {
+         error_at(vlog_loc(v), "too many index expressions for %pQ which has "
+                  "%d dimension%s", vlog_ident(value), max,
+                  max > 1 ? "s" : "");
+         return TM_ERROR;
+      }
+   }
+
+   return tmask;
 }
 
 static type_mask_t vlog_check_part_select(vlog_node_t v)

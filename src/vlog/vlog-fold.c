@@ -425,6 +425,24 @@ static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
    if (right != NULL)
       vlog_set_right(v, right);
 
+   int64_t size;
+   if (vlog_subkind(v) == V_DIM_SIZE && right != NULL
+       && vlog_get_const(right, &size)) {
+      // Convert [N] to [0:N-1]
+      if (size <= 0) {
+         error_at(vlog_loc(v), "size of array dimension must be positive "
+                  "but is %"PRIi64, size);
+         size = 1;
+      }
+
+      vlog_node_t last = vlog_new(V_NUMBER);
+      vlog_set_loc(last, vlog_loc(v));
+      vlog_set_number(last, number_from_int(size - 1));
+
+      vlog_set_right(v, last);
+      vlog_set_subkind(v, V_DIM_UNPACKED);
+   }
+
    return v;
 }
 

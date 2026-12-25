@@ -154,6 +154,9 @@ unsigned vlog_size(vlog_node_t v)
          for (int i = 0; i < nranges; i++)
             size *= vlog_size(vlog_range(v, i));
 
+         if (vlog_kind(v) == V_DATA_TYPE && vlog_has_type(v))
+            size *= vlog_size(vlog_type(v));   // Packed array of structures
+
          return size;
       }
    case V_PARAM_DECL:
@@ -172,7 +175,7 @@ unsigned vlog_size(vlog_node_t v)
       // Fall-through
    case V_DIMENSION:
       {
-         if (vlog_subkind(v) == V_DIM_UNSIZED)
+         if (vlog_subkind(v) == V_DIM_UNSIZED || vlog_subkind(v) == V_DIM_SIZE)
             return 0;   // Unknown
 
          int64_t left, right;
@@ -565,6 +568,34 @@ bool vlog_is_element(vlog_node_t v)
    }
 }
 
+int vlog_max_selects(vlog_node_t v)
+{
+   // The number of index expressions that can follow a reference
+
+   vlog_node_t decl = vlog_ref(v);
+   int nunpacked = 0;
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      nunpacked = vlog_ranges(decl);
+      break;
+   default:
+      break;
+   }
+
+   vlog_node_t dt = vlog_type(decl);
+   while (vlog_kind(dt) == V_TYPE_DECL || vlog_kind(dt) == V_ENUM_DECL)
+      dt = vlog_type(dt);
+
+   if (vlog_kind(dt) != V_DATA_TYPE)
+      return nunpacked + 1;   // Packed structure
+   else
+      return nunpacked + vlog_ranges(dt) + vlog_has_type(dt);
+}
+
 bool vlog_is_unsized(vlog_node_t v)
 {
    const int nranges = vlog_ranges(v);
@@ -777,6 +808,26 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_HIER_REF:
    case V_MOD_INST:
       return NULL;
+   case V_BIT_SELECT:
+      {
+         // Only a whole element of an array has a type that can be named
+         vlog_node_t value = vlog_value(v);
+         if (!vlog_has_ref(value))
+            return NULL;
+
+         const int nparams = vlog_params(v);
+
+         vlog_node_t type = vlog_get_type(value);
+         if (type == NULL)
+            return NULL;
+         else if (vlog_is_element(v))
+            return type;
+         else if (vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type)
+                  && nparams == vlog_max_selects(value) - 1)
+            return vlog_get_type(vlog_type(type));
+         else
+            return NULL;
+      }
    case V_NULL:
    case V_PATTERN_EXPR:
       if (vlog_has_type(v))
@@ -815,14 +866,18 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
 
                if (n < nunpacked)
                   return vlog_range(decl, n);
-               else if (is_struct)
-                  return NULL;
-               else
-                  return vlog_range(dt, n - nunpacked);
+
+               n -= nunpacked;
             }
+            break;
          default:
-            return is_struct ? NULL : vlog_range(dt, n);
+            break;
          }
+
+         if (is_struct || (vlog_has_type(dt) && n == vlog_ranges(dt)))
+            return NULL;
+         else
+            return vlog_range(dt, n);
       }
    case V_BIT_SELECT:
       return vlog_get_dim(vlog_value(v), vlog_params(v) + n);

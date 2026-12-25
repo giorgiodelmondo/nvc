@@ -272,6 +272,45 @@ static vlog_node_t get_data_type(ident_t id)
    return v;
 }
 
+static bool scan_type_identifier(void)
+{
+   // True if the next tokens are a type name followed by the name of the
+   // object being declared as in "t x" or "t [3:0] x"
+   assert(peek() == tID);
+
+   switch (peek_nth(2)) {
+   case tID:
+      return true;
+   case tLSQUARE:
+      break;
+   default:
+      return false;
+   }
+
+   vlog_node_t dt = peek_reference();
+   if (dt == NULL || !is_data_type(dt))
+      return false;
+
+   for (int n = 3, depth = 1; n < TOKENQ_SIZE - 1; n++) {
+      switch (peek_nth(n)) {
+      case tLSQUARE:
+         depth++;
+         break;
+      case tRSQUARE:
+         if (--depth == 0 && peek_nth(n + 1) != tLSQUARE)
+            return peek_nth(n + 1) == tID;
+         break;
+      case tSEMI:
+      case tEOF:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   return true;
+}
+
 static bool scan_type_declaration(void)
 {
    switch (peek()) {
@@ -653,16 +692,160 @@ static vlog_node_t p_unpacked_dimension(void)
 
    consume(tLSQUARE);
 
-   vlog_node_t left, right;
-   p_constant_range(&left, &right);
+   vlog_node_t v = vlog_new(V_DIMENSION);
+   vlog_node_t left = p_constant_expression(), right;
+
+   if (optional(tCOLON)) {
+      vlog_set_subkind(v, V_DIM_UNPACKED);
+      right = p_constant_expression();
+   }
+   else {
+      // Converted to a range when the size is known
+      vlog_set_subkind(v, V_DIM_SIZE);
+      right = left;
+
+      left = vlog_new(V_NUMBER);
+      vlog_set_loc(left, vlog_loc(right));
+      vlog_set_number(left, number_from_int(0));
+   }
 
    consume(tRSQUARE);
 
-   vlog_node_t v = vlog_new(V_DIMENSION);
-   vlog_set_subkind(v, V_DIM_UNPACKED);
    vlog_set_left(v, left);
    vlog_set_right(v, right);
    vlog_set_loc(v, CURRENT_LOC);
+
+   return v;
+}
+
+static bool is_twostate_type(vlog_node_t dt)
+{
+   switch (vlog_kind(dt)) {
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+      return is_twostate_type(vlog_type(dt));
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++) {
+            if (!is_twostate_type(vlog_type(vlog_decl(dt, i))))
+               return false;
+         }
+
+         return true;
+      }
+   case V_DATA_TYPE:
+      switch (vlog_subkind(dt)) {
+      case DT_BIT:
+      case DT_INT:
+      case DT_SHORTINT:
+      case DT_LONGINT:
+      case DT_BYTE:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool has_unpacked_dims(vlog_node_t dt)
+{
+   while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL) {
+      if (vlog_ranges(dt) > 0)
+         return true;
+
+      dt = vlog_type(dt);
+   }
+
+   return false;
+}
+
+static void check_no_unpacked_dims(vlog_node_t dt, const char *what)
+{
+   if (has_unpacked_dims(dt))
+      parse_error(&state.last_loc, "sorry, unpacked array types are not "
+                  "supported for %s", what);
+}
+
+static void add_type_dimensions(vlog_node_t v, vlog_node_t dt)
+{
+   // Dimensions of an unpacked array type follow those of the variable
+
+   while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL) {
+      const int nranges = vlog_ranges(dt);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(v, vlog_range(dt, i));
+
+      dt = vlog_type(dt);
+   }
+}
+
+static vlog_node_t p_packed_array_of(vlog_node_t elem)
+{
+   // { packed_dimension }
+
+   if (peek() != tLSQUARE)
+      return elem;
+
+   EXTEND("packed dimension");
+
+   vlog_node_t base = elem;
+   while (vlog_kind(base) == V_TYPE_DECL || vlog_kind(base) == V_ENUM_DECL)
+      base = vlog_type(base);
+
+   bool valid = !has_unpacked_dims(elem);
+
+   vlog_node_t v = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(v, is_twostate_type(elem) ? DT_BIT : DT_LOGIC);
+
+   while (peek() == tLSQUARE)
+      vlog_add_range(v, p_packed_dimension());
+
+   switch (vlog_kind(base)) {
+   case V_DATA_TYPE:
+      switch (vlog_subkind(base)) {
+      case DT_LOGIC:
+      case DT_BIT:
+         vlog_set_flags(v, vlog_flags(base));
+         break;
+      case DT_INTEGER:
+      case DT_INT:
+      case DT_SHORTINT:
+      case DT_LONGINT:
+      case DT_BYTE:
+         // Allowed only if this is the base type of an enumeration
+         valid &= base != vlog_get_type(elem);
+         break;
+      default:
+         valid = false;
+         break;
+      }
+
+      if (vlog_has_type(base))
+         vlog_set_type(v, vlog_type(base));
+
+      const int nranges = vlog_ranges(base);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(v, vlog_range(base, i));
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      valid &= !!(vlog_flags(base) & VLOG_F_PACKED);
+      vlog_set_type(v, elem);
+      break;
+   default:
+      valid = false;
+      break;
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   if (!valid)
+      parse_error(vlog_loc(v), "packed dimensions cannot be used with "
+                  "this type");
 
    return v;
 }
@@ -689,7 +872,18 @@ static void p_struct_union_member(vlog_node_t v)
    optional_attributes();
 
    vlog_node_t dt = p_data_type_or_void();
+   const int first = vlog_decls(v);
    p_list_of_variable_decl_assignments(v, dt, V_VAR_DECL);
+
+   if (vlog_flags(v) & VLOG_F_PACKED) {
+      const int ndecls = vlog_decls(v);
+      for (int i = first; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_ranges(d) > 0)
+            parse_error(vlog_loc(d), "member %pQ of a packed structure cannot "
+                        "be an unpacked array", vlog_ident(d));
+      }
+   }
 
    consume(tSEMI);
 }
@@ -844,7 +1038,7 @@ static vlog_node_t p_enum_base_type(void)
       }
 
    default:
-      return get_data_type(p_identifier());
+      return p_packed_array_of(get_data_type(p_identifier()));
    }
 }
 
@@ -926,11 +1120,8 @@ static vlog_node_t p_data_type(void)
 
          consume(tRBRACE);
 
-         if (peek() == tLSQUARE)
-            vlog_add_range(v, p_packed_dimension());
-
          vlog_set_loc(v, CURRENT_LOC);
-         return v;
+         return p_packed_array_of(v);
       }
 
    case tENUM:
@@ -956,11 +1147,8 @@ static vlog_node_t p_data_type(void)
 
          consume(tRBRACE);
 
-         while (peek() == tLSQUARE)
-            vlog_add_range(v, p_packed_dimension());
-
          vlog_set_loc(v, CURRENT_LOC);
-         return v;
+         return p_packed_array_of(v);
       }
 
    case tEVENT:
@@ -975,7 +1163,7 @@ static vlog_node_t p_data_type(void)
       }
 
    case tID:
-      return get_data_type(p_identifier());
+      return p_packed_array_of(get_data_type(p_identifier()));
 
    case tSTRINGK:
       {
@@ -1023,7 +1211,7 @@ static vlog_node_t p_data_type_or_implicit(void)
 
    switch (peek()) {
    case tID:
-      if (peek_nth(2) == tID)
+      if (scan_type_identifier())
          return p_data_type();
       else
          return p_implicit_data_type();
@@ -1337,6 +1525,29 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
    return v;
 }
 
+static vlog_node_t p_member_select(vlog_node_t prefix)
+{
+   // { . member_identifier }
+
+   if (peek() != tDOT)
+      return prefix;
+
+   EXTEND("select");
+
+   while (optional(tDOT)) {
+      vlog_node_t ref = vlog_new(V_MEMBER_REF);
+      vlog_set_ident(ref, p_identifier());
+      vlog_set_value(ref, prefix);
+      vlog_set_loc(ref, CURRENT_LOC);
+
+      vlog_symtab_lookup(symtab, ref);
+
+      prefix = ref;
+   }
+
+   return prefix;
+}
+
 static vlog_node_t p_select(ident_t id)
 {
    // [ { . member_identifier bit_select } . member_identifier ]
@@ -1362,16 +1573,7 @@ static vlog_node_t p_select(ident_t id)
 
       vlog_symtab_lookup(symtab, prefix);
 
-      while (optional(tDOT)) {
-         vlog_node_t ref = vlog_new(V_MEMBER_REF);
-         vlog_set_ident(ref, p_identifier());
-         vlog_set_value(ref, prefix);
-         vlog_set_loc(ref, CURRENT_LOC);
-
-         vlog_symtab_lookup(symtab, ref);
-
-         prefix = ref;
-      }
+      prefix = p_member_select(prefix);
    }
 
    if (peek() != tLSQUARE)
@@ -1414,6 +1616,8 @@ static vlog_node_t p_select(ident_t id)
       }
 
       consume(tRSQUARE);
+
+      prefix = p_member_select(prefix);
    } while (optional(tLSQUARE));
 
    return prefix;
@@ -4144,6 +4348,8 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_unpacked_dimension());
 
+   add_type_dimensions(v, datatype);
+
    if (optional(tEQ))
       vlog_set_value(v, p_expression());
 
@@ -4388,12 +4594,37 @@ static vlog_node_t p_variable_dimension(void)
 
    BEGIN("variable dimension");
 
+   const char *what = NULL;
    switch (peek_nth(2)) {
    case tRSQUARE:
       return p_unsized_dimension();
+   case tDOLLAR:
+      what = "queues";
+      break;
+   case tTIMES:
+   case tSTRINGK:
+   case tSVINT:
+   case tINTEGER:
+   case tBIT:
+   case tLOGIC:
+   case tREG:
+   case tBYTE:
+   case tSHORTINT:
+   case tLONGINT:
+      what = "associative arrays";
+      break;
    default:
       return p_unpacked_dimension();
    }
+
+   consume(tLSQUARE);
+   parse_error(CURRENT_LOC, "sorry, %s are not supported", what);
+   drop_tokens_until(&state, tRSQUARE);
+
+   vlog_node_t v = vlog_new(V_DIMENSION);
+   vlog_set_subkind(v, V_DIM_UNSIZED);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
@@ -4412,6 +4643,8 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
 
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_variable_dimension());
+
+   add_type_dimensions(v, datatype);
 
    if (optional(tEQ))
       vlog_set_value(v, p_expression());
@@ -4449,6 +4682,9 @@ static vlog_node_t p_type_declaration(void)
    vlog_node_t v = vlog_new(V_TYPE_DECL);
    vlog_set_type(v, p_data_type());
    vlog_set_ident(v, p_identifier());
+
+   while (peek() == tLSQUARE)
+      vlog_add_range(v, p_variable_dimension());
 
    consume(tSEMI);
 
@@ -4867,10 +5103,8 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tID:
       {
          vlog_node_t dt = peek_reference();
-         if (dt != NULL && is_data_type(dt)) {
-            consume(tID);
-            return dt;
-         }
+         if (dt != NULL && is_data_type(dt))
+            return p_data_type();
          else
             return p_implicit_data_type();
       }
@@ -4891,6 +5125,7 @@ static void p_function_body_declaration(vlog_node_t func)
    BEGIN("function body declaration");
 
    vlog_set_type(func, p_function_data_type_or_implicit());
+   check_no_unpacked_dims(vlog_type(func), "the result of a function");
 
    ident_t id = p_identifier();
    vlog_set_ident(func, id);
@@ -4995,6 +5230,11 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
          parse_error(vlog_loc(dim), "sorry, unpacked array parameters are "
                      "not yet supported");
    }
+
+   if (kind == V_LOCALPARAM)
+      add_type_dimensions(v, datatype);
+   else
+      check_no_unpacked_dims(datatype, "parameters");
 
    if (optional(tEQ))
       vlog_set_value(v, p_constant_param_expression());
@@ -7929,7 +8169,7 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
 
    BEGIN("ANSI port declaration");
 
-   if (peek() != tID)
+   if (peek() != tID || scan_type_identifier())
       p_net_port_header(kind, dt);
    else if (*dt == NULL)
       *dt = implicit_type();
@@ -7946,6 +8186,8 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
 
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_unpacked_dimension());
+
+   add_type_dimensions(v, *dt);
 
    if (optional(tEQ))
       vlog_set_value(v, p_constant_expression());
@@ -8021,7 +8263,7 @@ static void p_parameter_port_list(vlog_node_t mod)
 
    if (peek() != tRPAREN) {
       do {
-         if (peek() == tID)
+         if (peek() == tID && !scan_type_identifier())
             p_list_of_param_assignments(mod, implicit_type(), V_PARAM_DECL);
          else
             p_parameter_port_declaration(mod);

@@ -188,7 +188,12 @@ void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind)
 static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
-   if (type == NULL) {  // Was earlier error
+   if (type == NULL && vlog_kind(prefix) == V_BIT_SELECT) {
+      error_at(vlog_loc(prefix), "selected element is not a struct, union, "
+               "or class");
+      return;
+   }
+   else if (type == NULL) {  // Was earlier error
       assert(error_count() > 0);
       return;
    }

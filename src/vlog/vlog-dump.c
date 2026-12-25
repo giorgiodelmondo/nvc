@@ -719,6 +719,12 @@ static void vlog_dump_data_type(vlog_node_t v, int indent)
 
    if (!atom)
       vlog_dump_dimensions(v, indent);
+
+   if (vlog_has_type(v)) {
+      print_syntax(" /* ");
+      vlog_dump(vlog_type(v), indent);
+      print_syntax(" */");
+   }
 }
 
 static void vlog_dump_do_while(vlog_node_t v, int indent)
@@ -1099,7 +1105,9 @@ static void vlog_dump_type_decl(vlog_node_t v, int indent)
 {
    print_syntax("#typedef ");
    vlog_dump(vlog_type(v), indent);
-   print_syntax(" %pi;\n", vlog_ident(v));
+   print_syntax(" %pi", vlog_ident(v));
+   vlog_dump_dimensions(v, indent);
+   print_syntax(";\n");
 }
 
 static void vlog_dump_specify(vlog_node_t v, int indent)

@@ -2410,6 +2410,51 @@ START_TEST(test_inside2)
 }
 END_TEST
 
+START_TEST(test_types2)
+{
+   input_from_file(TESTDIR "/vlog/types2.sv");
+
+   const error_t expect[] = {
+      {  5, "sorry, queues are not supported" },
+      {  6, "sorry, associative arrays are not supported" },
+      {  7, "packed dimensions cannot be used with this type" },
+      {  8, "packed dimensions cannot be used with this type" },
+      {  9, "packed dimensions cannot be used with this type" },
+      { 10, "member 'v' of a packed structure cannot be an unpacked" },
+      { 12, "sorry, unpacked array types are not supported for" },
+      { 14, "prefix is not a struct, union, or class" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_types3)
+{
+   input_from_file(TESTDIR "/vlog/types3.sv");
+
+   const error_t expect[] = {
+      {  4, "too many index expressions for 'v' which has 1 dimension" },
+      {  5, "too many index expressions for 'w' which has 2 dimensions" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2501,6 +2546,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_loop1);
    tcase_add_test(tc, test_incdec2);
    tcase_add_test(tc, test_inside2);
+   tcase_add_test(tc, test_types2);
+   tcase_add_test(tc, test_types3);
    suite_add_tcase(s, tc);
 
    return s;
