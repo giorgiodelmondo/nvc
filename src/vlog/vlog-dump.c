@@ -466,6 +466,28 @@ static void vlog_dump_cast(vlog_node_t v)
    print_syntax(")");
 }
 
+static void vlog_dump_pattern_expr(vlog_node_t v)
+{
+   print_syntax("'{");
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      if (i > 0) print_syntax(", ");
+
+      vlog_node_t item = vlog_param(v, i);
+      if (!vlog_has_left(item))
+         print_syntax("#default: ");
+      else if (vlog_kind(vlog_left(item)) != V_EMPTY) {
+         vlog_dump(vlog_left(item), 0);
+         print_syntax(": ");
+      }
+
+      vlog_dump(vlog_right(item), 0);
+   }
+
+   print_syntax("}");
+}
+
 static void vlog_dump_string(vlog_node_t v)
 {
    print_syntax("\"");
@@ -1274,6 +1296,9 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_CAST:
       vlog_dump_cast(v);
+      break;
+   case V_PATTERN_EXPR:
+      vlog_dump_pattern_expr(v);
       break;
    case V_STRING:
       vlog_dump_string(v);

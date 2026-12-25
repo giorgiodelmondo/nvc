@@ -751,6 +751,7 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    case V_HIER_REF:
    case V_USER_FCALL:
    case V_CAST:
+   case V_PATTERN_EXPR:
       return &(build_operation(v)->expr.object);
    default:
       fatal_trace("cannot build VPI expr for node kind %s",

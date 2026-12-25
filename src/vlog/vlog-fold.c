@@ -140,6 +140,8 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
    case V_PART_SELECT:
       return MAX(get_fold_state(vlog_left(v), ctx),
                  get_fold_state(vlog_right(v), ctx));
+   case V_PATTERN_EXPR:
+      return get_size_state(vlog_type(v), ctx);
    case V_CAST:
       if (vlog_subkind(v) == V_CAST_TYPE)
          return get_size_state(vlog_type(v), ctx);
@@ -268,6 +270,17 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             state = MAX(state, get_fold_state(vlog_param(v, i), ctx));
+
+         return state == FOLD_CONST ? FOLD_POSSIBLE : state;
+      }
+   case V_PATTERN_EXPR:
+      {
+         fold_state_t state = get_size_state(vlog_type(v), ctx);
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t item = vlog_param(v, i);
+            state = MAX(state, get_fold_state(vlog_right(item), ctx));
+         }
 
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
@@ -717,6 +730,14 @@ static vlog_node_t fold_bit_select(vlog_node_t v, fold_ctx_t *ctx)
    vlog_node_t r = vlog_range(decl, 0);
    vlog_node_t lnode = fold_const_expr(vlog_left(r), ctx);
    vlog_node_t rnode = fold_const_expr(vlog_right(r), ctx);
+
+   ctx->nonconst = NULL;
+   if (get_fold_state(vlog_param(v, 0), ctx) == FOLD_NON_CONST) {
+      error_at(vlog_loc(v), "sorry, array parameter %pQ can only be indexed "
+               "with a constant expression", vlog_ident(decl));
+      return v;
+   }
+
    vlog_node_t sel = fold_const_expr(vlog_param(v, 0), ctx);
 
    int64_t left, right, index;

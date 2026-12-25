@@ -1703,6 +1703,7 @@ static mir_value_t vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v)
    case V_HIER_REF:
    case V_USER_FCALL:
    case V_CAST:
+   case V_PATTERN_EXPR:
       // TODO: these should not be evaluated until vpi_get_value is called
       return vlog_lower_rvalue(g, v);
    default:
@@ -2005,6 +2006,48 @@ static mir_value_t vlog_context_for_call(vlog_gen_t *g, vlog_node_t v)
    return mir_build_context_upref(g->mu, 1);  // XXX
 }
 
+static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
+                                           int skip, mir_type_t type,
+                                           vlog_node_t def)
+{
+   // Apply the default value to each member of a nested structure or
+   // each element of an array, see 1800-2023 section 10.9
+
+   dt = vlog_get_type(dt);
+
+   const bool is_struct = vlog_kind(dt) == V_STRUCT_DECL;
+   int nelems = 0;
+   if (is_struct)
+      nelems = vlog_decls(dt);
+   else if (vlog_kind(dt) == V_DATA_TYPE
+            && vlog_ranges(dt) - skip + vlog_has_type(dt) > 1)
+      nelems = vlog_size(vlog_range(dt, skip));
+   else if (vlog_kind(dt) == V_DATA_TYPE && vlog_has_type(dt))
+      return vlog_lower_pattern_fill(g, vlog_type(dt), 0, type, def);
+   else
+      return vlog_lower_as_type(g, def, type);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const int width = mir_get_size(g->mu, type);
+   mir_value_t result = vlog_lower_x(g, type);
+
+   for (int i = 0, offset = 0; i < nelems; i++) {
+      vlog_node_t elem = is_struct ? vlog_decl(dt, i) : dt;
+      const int size = is_struct
+         ? vlog_type_info(g, vlog_type(elem))->size : width / nelems;
+
+      mir_type_t t_part = vlog_slice_type(g, type, size, false);
+      mir_value_t part =
+         vlog_lower_pattern_fill(g, elem, is_struct ? 0 : skip + 1,
+                                 t_part, def);
+      result = mir_build_insert(g->mu, part, result,
+                                mir_const(g->mu, t_offset, offset));
+      offset += size;
+   }
+
+   return result;
+}
+
 static vlog_node_t vlog_pattern_elem(vlog_node_t v, const unsigned *keys,
                                      unsigned nth, vlog_node_t def)
 {
@@ -2032,8 +2075,13 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
    const int width = mir_get_size(g->mu, mir_get_type(g->mu, result));
 
    vlog_node_t dim = NULL;
-   if (vlog_kind(dt) == V_DATA_TYPE)
+   int nelems;
+   if (vlog_kind(dt) == V_DATA_TYPE) {
       dim = vlog_range(dt, 0);
+      nelems = vlog_size(dim);
+   }
+   else
+      nelems = vlog_decls(dt);
 
    const int nparams = vlog_params(v);
    unsigned *keys LOCAL = xmalloc_array(nparams, sizeof(unsigned));
@@ -2047,7 +2095,6 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
       else if (vlog_kind(vlog_left(item)) == V_EMPTY) {
          keys[i] = i;   // Associated by position
 
-         const int nelems = dim != NULL ? width : vlog_decls(dt);
          if (nparams != nelems)
             fatal_at(vlog_loc(v), "expected %d elements in assignment pattern "
                      "but have %d", nelems, nparams);
@@ -2057,8 +2104,11 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
          mir_value_t key = vlog_lower_array_off(g, dim, 0, index);
 
          int64_t ival;
-         if (mir_get_const(g->mu, key, &ival) && ival >= 0 && ival < width)
+         if (mir_get_const(g->mu, key, &ival) && ival >= 0 && ival < nelems)
             keys[i] = ival;
+         else
+            error_at(vlog_loc(vlog_left(item)), "assignment pattern key is "
+                     "not a valid constant index");
       }
       else {
          vlog_node_t f = vlog_ref(vlog_left(item));
@@ -2077,29 +2127,37 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
    case V_DATA_TYPE:
       {
          mir_type_t t_offset = mir_offset_type(g->mu);
+         const int size = width / nelems;
+         mir_type_t t_elem = vlog_slice_type(g, ti->type, size, false);
 
-         for (int i = 0; i < width; i++) {
+         for (int i = 0; i < nelems; i++) {
             vlog_node_t elem = vlog_pattern_elem(v, keys, i, def);
 
-            mir_type_t t_elem = vlog_slice_type(g, ti->type, 1, false);
-            mir_value_t cast = vlog_lower_as_type(g, elem, t_elem);
-            mir_value_t pos = mir_const(g->mu, t_offset, i);
+            mir_value_t cast;
+            if (elem == def)
+               cast = vlog_lower_pattern_fill(g, dt, 1, t_elem, def);
+            else
+               cast = vlog_lower_as_type(g, elem, t_elem);
+
+            mir_value_t pos = mir_const(g->mu, t_offset, i * size);
             result = mir_build_insert(g->mu, cast, result, pos);
          }
       }
       break;
    case V_STRUCT_DECL:
-   case V_UNION_DECL:
       {
          mir_type_t t_offset = mir_offset_type(g->mu);
 
-         const int ndecls = vlog_decls(dt);
-         for (int i = 0, offset = 0; i < ndecls; i++) {
+         for (int i = 0, offset = 0; i < nelems; i++) {
             vlog_node_t elem = vlog_pattern_elem(v, keys, i, def);
             vlog_node_t f = vlog_decl(dt, i);
 
             const type_info_t *fti = vlog_type_info(g, vlog_type(f));
-            mir_value_t cast = vlog_lower_as_type(g, elem, fti->type);
+            mir_value_t cast;
+            if (elem == def)
+               cast = vlog_lower_pattern_fill(g, f, 0, fti->type, def);
+            else
+               cast = vlog_lower_as_type(g, elem, fti->type);
 
             mir_type_t t_part = vlog_slice_type(g, ti->type, fti->size, false);
             mir_value_t uns = mir_build_cast(g->mu, t_part, cast);
@@ -2795,6 +2853,18 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
             mir_value_t p = vlog_lower_trigger(g, vlog_param(v, i));
+            trigger = vlog_or_triggers(g, 2, trigger, p);
+         }
+
+         return trigger;
+      }
+   case V_PATTERN_EXPR:
+      {
+         mir_value_t trigger = MIR_NULL_VALUE;
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t item = vlog_param(v, i);
+            mir_value_t p = vlog_lower_trigger(g, vlog_right(item));
             trigger = vlog_or_triggers(g, 2, trigger, p);
          }
 
@@ -4155,6 +4225,13 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             vlog_lower_sensitivity(g, vlog_param(v, i));
+      }
+      break;
+   case V_PATTERN_EXPR:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_lower_sensitivity(g, vlog_right(vlog_param(v, i)));
       }
       break;
    default:

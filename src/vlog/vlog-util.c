@@ -351,6 +351,8 @@ unsigned vlog_width(vlog_node_t v)
       default:
          CANNOT_HANDLE(v);
       }
+   case V_PATTERN_EXPR:
+      return vlog_size(vlog_type(v));
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
       case V_SYSTF_UNSIGNED:
@@ -914,6 +916,8 @@ vlog_node_t vlog_get_type(vlog_node_t v)
          return NULL;
    case V_HIER_REF:
    case V_MOD_INST:
+   case V_PART_SELECT:
+   case V_CONCAT:
       return NULL;
    case V_BIT_SELECT:
       {

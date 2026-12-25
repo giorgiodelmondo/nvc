@@ -668,8 +668,15 @@ static void vlog_check_dimension(vlog_node_t v)
 
 static void vlog_check_localparam(vlog_node_t v)
 {
-   if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+   if (vlog_has_value(v)) {
+      vlog_node_t value = vlog_value(v);
+      vlog_check_expr(value);
+
+      if (vlog_ranges(v) > 1 || (vlog_ranges(v) == 1
+                                 && vlog_kind(value) != V_CONCAT))
+         error_at(vlog_loc(v), "sorry, only one-dimensional array parameters "
+                  "with a list of elements are supported");
+   }
    else
       error_at(vlog_loc(v), "local parameter declaration must have a "
                "default value");
@@ -1624,7 +1631,31 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
    if (!vlog_has_type(v))
       return TM_ERROR;
 
-   return get_type_mask(vlog_type(v));
+   vlog_node_t dt = vlog_type(v);
+   switch (vlog_kind(dt)) {
+   case V_STRUCT_DECL:
+      break;
+   case V_DATA_TYPE:
+      if (vlog_ranges(dt) > 0)
+         break;
+      // Fall-through
+   default:
+      error_at(vlog_loc(v), "the type of an assignment pattern must be a "
+               "structure or array");
+      return TM_ERROR;
+   }
+
+   type_mask_t cmask = TM_CONST;
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      if (vlog_kind(dt) == V_DATA_TYPE && vlog_has_left(item))
+         vlog_check_expr(vlog_left(item));
+
+      cmask &= vlog_check_expr(vlog_right(item));
+   }
+
+   return get_type_mask(dt) | cmask;
 }
 
 static type_mask_t vlog_check_cast(vlog_node_t v)
