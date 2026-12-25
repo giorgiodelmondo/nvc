@@ -1747,6 +1747,36 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
    return vlog_widen_vector(g, result, context);
 }
 
+static mir_value_t vlog_lower_inc_dec(vlog_gen_t *g, vlog_node_t v)
+{
+   vlog_node_t target = vlog_target(v);
+   const bool minus = vlog_subkind(v) == V_INCDEC_MINUS;
+
+   mir_value_t prev = vlog_lower_rvalue(g, target), next;
+   mir_type_t type = mir_get_type(g->mu, prev);
+
+   if (mir_is(g->mu, prev, MIR_TYPE_REAL)) {
+      mir_value_t one = mir_const_real(g->mu, type, 1.0);
+      if (minus)
+         next = mir_build_sub(g->mu, type, prev, one);
+      else
+         next = mir_build_add(g->mu, type, prev, one);
+   }
+   else {
+      mir_type_t t_bit = mir_vec2_type(g->mu, 1, false);
+      mir_value_t bit = mir_const_vec(g->mu, t_bit, 1, 0);
+      mir_value_t one = mir_build_cast(g->mu, type, bit);
+      mir_vec_op_t op = minus ? MIR_VEC_SUB : MIR_VEC_ADD;
+      next = mir_build_binary(g->mu, op, type, prev, one);
+   }
+
+   vlog_assign_variable(g, target, next, NULL);
+
+   // The value of a postfix expression is that before the operation, see
+   // 1800-2023 section 11.4.2
+   return vlog_kind(v) == V_POSTFIX ? prev : next;
+}
+
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
@@ -1894,33 +1924,8 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
          return vlog_widen_vector(g, result, context);
       }
    case V_PREFIX:
-      {
-         vlog_node_t target = vlog_target(v);
-
-         mir_value_t prev = vlog_lower_rvalue(g, target);
-         mir_type_t type = mir_get_type(g->mu, prev);
-         mir_value_t one = mir_const_vec(g->mu, type, 1, 0);
-         mir_value_t inc =
-            mir_build_binary(g->mu, MIR_VEC_ADD, type, prev, one);
-
-         vlog_assign_variable(g, target, inc, NULL);
-
-         return inc;
-      }
    case V_POSTFIX:
-      {
-         vlog_node_t target = vlog_target(v);
-
-         mir_value_t prev = vlog_lower_rvalue(g, target);
-         mir_type_t type = mir_get_type(g->mu, prev);
-         mir_value_t one = mir_const_vec(g->mu, type, 1, 0);
-         mir_value_t inc =
-            mir_build_binary(g->mu, MIR_VEC_ADD, type, prev, one);
-
-         vlog_assign_variable(g, target, inc, NULL);
-
-         return inc;
-      }
+      return vlog_lower_inc_dec(g, v);
    case V_COND_EXPR:
       {
          // See 1800-2023 section 11.4.11 for semantics
