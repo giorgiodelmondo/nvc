@@ -1896,7 +1896,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
 #ifdef ENABLE_TCL
    if (optind < next_cmd && strpbrk(argv[optind], "./\\") == NULL) {
       ident_t unit_name = to_unit_name(argv[optind]);
-      if (lib_get(state->work, unit_name) != NULL) {
+      if (lib_get_generic(state->work, unit_name, NULL) != NULL) {
          state->top_level_arg = xstrdup(argv[optind]);
          state->top_level = unit_name;
          optind++;
