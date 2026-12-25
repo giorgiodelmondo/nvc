@@ -805,6 +805,24 @@ without arguments lists the forced signals and the values to come, and
 applies the whole list again from time zero.
 .Pp
 The
+.Cm when
+command runs a script each time a condition becomes true, or ends the
+run if no script is given:
+.Bd -literal -offset indent
+when {/tb/state == ERROR and /tb/count > 5}
+when {/tb/en'event and /tb/en = '1'} {puts "$now"; stop}
+breakpoint add -condition {total > 100} -hits 3 tb.vhd:42
+.Ed
+.Pp
+Conditions compare objects with values as
+.Cm examine
+prints them and are checked at the end of each delta cycle.
+.Cm nowhen
+deletes a condition.  In the condition of a source line breakpoint names
+without a slash are first looked up in the process that executes the
+line.
+.Pp
+The
 .Cm run
 command without a time ends when the design has nothing left to do.  A
 repeated force does not count as something to do by itself: the run ends
