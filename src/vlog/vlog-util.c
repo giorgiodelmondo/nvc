@@ -674,6 +674,44 @@ bool vlog_is_element(vlog_node_t v)
    }
 }
 
+bool vlog_is_array(vlog_node_t v)
+{
+   // True for the name of an unpacked array or a slice of one
+
+   vlog_node_t value = v;
+   int nselects = 0;
+   if (vlog_kind(value) == V_PART_SELECT)
+      value = vlog_value(value);
+
+   if (vlog_kind(value) == V_BIT_SELECT) {
+      nselects = vlog_params(value);
+      value = vlog_value(value);
+   }
+
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_HIER_REF:
+      break;
+   default:
+      return false;
+   }
+
+   if (!vlog_has_ref(value))
+      return false;
+
+   vlog_node_t decl = vlog_ref(value);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      return vlog_ranges(decl) > nselects && !vlog_is_unsized(decl);
+   default:
+      return false;
+   }
+}
+
 int vlog_max_selects(vlog_node_t v)
 {
    // The number of index expressions that can follow a reference

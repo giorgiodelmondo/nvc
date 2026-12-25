@@ -2613,6 +2613,43 @@ START_TEST(test_blockvar2)
 }
 END_TEST
 
+START_TEST(test_array2)
+{
+   input_from_file(TESTDIR "/vlog/array2.sv");
+
+   const error_t expect[] = {
+      {  3, "sorry, initial values for unpacked arrays are not supported" },
+      { 11, "sorry, an unpacked array cannot be used as a whole here" },
+      { 11, "sorry, an unpacked array cannot be used as a whole here" },
+      { 13, "sorry, an unpacked array cannot be used as a whole here" },
+      { 13, "sorry, an unpacked array cannot be used as a whole here" },
+      { 14, "sorry, an unpacked array cannot be used as a whole here" },
+      { 14, "sorry, an unpacked array cannot be used as a whole here" },
+      { 15, "sorry, an unpacked array cannot be used as a whole here" },
+      { 15, "sorry, an unpacked array cannot be used as a whole here" },
+      { 16, "sorry, an unpacked array cannot be used as a whole here" },
+      { 16, "sorry, an unpacked array cannot be used as a whole here" },
+      { 17, "sorry, an unpacked array cannot be used as a whole here" },
+      { 18, "sorry, an unpacked array cannot be used as a whole here" },
+      { 19, "sorry, an unpacked array cannot be used as a whole here" },
+      { 19, "sorry, an unpacked array cannot be used as a whole here" },
+      { 20, "sorry, an unpacked array cannot be used as a whole here" },
+      { 20, "sorry, an unpacked array cannot be used as a whole here" },
+      { 23, "the type of an assignment pattern must be a structure or "
+        "array" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2712,6 +2749,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_func4);
    tcase_add_test(tc, test_func5);
    tcase_add_test(tc, test_blockvar2);
+   tcase_add_test(tc, test_array2);
    suite_add_tcase(s, tc);
 
    return s;

@@ -48,6 +48,7 @@ static void vlog_check_decls(vlog_node_t v);
 static void vlog_check_stmts(vlog_node_t v);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
+static type_mask_t vlog_check_expr_or_array(vlog_node_t v);
 static void vlog_check_inside_operand(vlog_node_t v);
 static void vlog_check_inside_items(vlog_node_t v);
 
@@ -289,7 +290,7 @@ static type_mask_t vlog_check_params(vlog_node_t v)
    type_mask_t mask = TM_CONST;
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++)
-      mask &= vlog_check_expr(vlog_param(v, i));
+      mask &= vlog_check_expr_or_array(vlog_param(v, i));
    return mask;
 }
 
@@ -498,8 +499,13 @@ static void vlog_check_var_decl(vlog_node_t v)
    vlog_check_type(v);
    vlog_check_ranges(v);
 
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+
+      if (vlog_ranges(v) > 0 && !vlog_is_unsized(v))
+         error_at(vlog_loc(v), "sorry, initial values for unpacked arrays "
+                  "are not supported");
+   }
    else if (vlog_flags(v) & VLOG_F_CONST)
       error_at(vlog_loc(v), "constant %pQ must have an initial value",
                vlog_ident(v));
@@ -1154,7 +1160,7 @@ static void vlog_check_mod_inst(vlog_node_t v)
 static void vlog_check_port_conn(vlog_node_t v)
 {
    if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+      vlog_check_expr_or_array(vlog_value(v));
 }
 
 static void vlog_check_param_assign(vlog_node_t v)
@@ -1221,7 +1227,7 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
 
 static type_mask_t vlog_check_index(vlog_node_t v)
 {
-   type_mask_t tmask = vlog_check_expr(vlog_value(v));
+   type_mask_t tmask = vlog_check_expr_or_array(vlog_value(v));
    if (tmask == TM_ERROR)
       return TM_ERROR;
    else if (!(tmask & TM_INTEGRAL)) {
@@ -1354,6 +1360,9 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
 
    type_mask_t lmask = vlog_check_expr(left);
    type_mask_t rmask = vlog_check_expr(right);
+
+   if (lmask == TM_ERROR || rmask == TM_ERROR)
+      return TM_ERROR;   // Suppress cascading errors
 
    if ((lmask & TM_REAL) && (rmask & TM_INTEGRAL))
       rmask |= TM_REAL;
@@ -1532,7 +1541,8 @@ static type_mask_t vlog_check_bits(vlog_node_t v)
    }
 
    vlog_node_t p = vlog_param(v, 0);
-   type_mask_t mask = is_data_type(p) ? get_type_mask(p) : vlog_check_expr(p);
+   type_mask_t mask =
+      is_data_type(p) ? get_type_mask(p) : vlog_check_expr_or_array(p);
 
    if (mask == TM_ERROR)
       return TM_ERROR;
@@ -1682,6 +1692,19 @@ static type_mask_t vlog_check_cast(vlog_node_t v)
 }
 
 static type_mask_t vlog_check_expr(vlog_node_t v)
+{
+   type_mask_t tmask = vlog_check_expr_or_array(v);
+
+   if (tmask != TM_ERROR && vlog_is_array(v)) {
+      error_at(vlog_loc(v), "sorry, an unpacked array cannot be used as a "
+               "whole here");
+      return TM_ERROR;
+   }
+
+   return tmask;
+}
+
+static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_BINARY:
