@@ -79,7 +79,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_STMTS),
 
    // V_VAR_DECL
-   (I_IDENT | I_TYPE | I_RANGES | I_VALUE),
+   (I_IDENT | I_TYPE | I_RANGES | I_VALUE | I_FLAGS),
 
    // V_DELAY_CONTROL
    (I_VALUE | I_PARAMS),
@@ -322,7 +322,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_STMTS),
 
    // V_LOCAL_DECL
-   (I_IDENT | I_TYPE | I_RANGES | I_VALUE),
+   (I_IDENT | I_TYPE | I_RANGES | I_VALUE | I_FLAGS),
 
    // V_GEN_BLOCK
    (I_IDENT | I_DECLS | I_STMTS),

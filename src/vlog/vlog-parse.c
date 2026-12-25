@@ -35,6 +35,7 @@
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
 static vlog_net_kind_t  implicit_kind;
+static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
 static vlog_node_t      atom_types[DT_BIT + 1];
@@ -82,6 +83,7 @@ static vlog_node_t  p_drive_strength(void);
 static vlog_strength_t p_strength0(void);
 static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
+static vlog_flags_t p_lifetime(void);
 
 static vlog_node_t peek_reference(void)
 {
@@ -275,7 +277,7 @@ static bool scan_type_declaration(void)
    case tREG:       case tSTRUCT:   case tUNION:   case tTYPEDEF:
    case tENUM:      case tSVINT:    case tINTEGER: case tSVREAL:
    case tSHORTREAL: case tREALTIME: case tBIT:     case tLOGIC:
-   case tSHORTINT:  case tTIME:
+   case tSHORTINT:  case tTIME:     case tLONGINT: case tBYTE:
       return true;
    case tID:
       {
@@ -292,7 +294,7 @@ static bool scan_block_item_declaration(void)
    if (scan_type_declaration())
       return true;
 
-   return scan(tLOCALPARAM, tPARAMETER, tCONST);
+   return scan(tLOCALPARAM, tPARAMETER, tCONST, tVAR, tSTATIC, tAUTOMATIC);
 }
 
 static bool scan_tf_item_declaration(void)
@@ -300,7 +302,8 @@ static bool scan_tf_item_declaration(void)
    if (scan_type_declaration())
       return true;
 
-   return scan(tINPUT, tOUTPUT, tINOUT, tLOCALPARAM, tPARAMETER, tCONST);
+   return scan(tINPUT, tOUTPUT, tINOUT, tLOCALPARAM, tPARAMETER, tCONST,
+               tVAR, tSTATIC, tAUTOMATIC);
 }
 
 static ident_t p_identifier(void)
@@ -4312,6 +4315,54 @@ static void p_package_import_declaration(vlog_node_t parent)
    consume(tSEMI);
 }
 
+static void check_static_init_cb(vlog_node_t v, void *context)
+{
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+      parse_error(vlog_loc(v), "initial value of static variable cannot "
+                  "reference automatic variable %pQ", vlog_ident(v));
+      break;
+   default:
+      break;
+   }
+}
+
+static void p_list_of_static_decl_assignments(vlog_node_t dt,
+                                              vlog_flags_t flags)
+{
+   // variable_decl_assignment { , variable_decl_assignment }
+
+   EXTEND("list of variable declaration assignments");
+
+   // The variable keeps its value between executions of the subroutine or
+   // block so is stored in the enclosing module
+   vlog_node_t scope = vlog_symtab_static_scope(symtab);
+   if (scope == NULL)
+      parse_error(&state.last_loc, "sorry, static variables in the "
+                  "subroutines of a package are not supported");
+
+   do {
+      vlog_node_t v = p_variable_decl_assignment(dt, V_VAR_DECL);
+      vlog_set_flags(v, flags);
+
+      if (vlog_has_value(v))
+         vlog_visit(vlog_value(v), check_static_init_cb, NULL);
+
+      // Must not conflict with other names in the module
+      const loc_t *loc = vlog_loc(v);
+      ident_t unique = ident_sprintf("%s#%d#%d", istr(vlog_ident(v)),
+                                     loc->first_line, loc->first_column);
+      vlog_set_ident(v, unique);
+
+      if (scope != NULL)
+         vlog_add_decl(scope, v);
+   } while (optional(tCOMMA));
+}
+
 static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
 {
    // [ const ] [ var ] [ lifetime ] data_type_or_implicit
@@ -4329,11 +4380,40 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
       break;
    default:
       {
-         optional(tCONST);
+         vlog_flags_t flags = kind == V_LOCAL_DECL ? lifetime : 0;
+         bool is_static = false;
+
+         if (optional(tCONST))
+            flags |= VLOG_F_CONST;
+
          optional(tVAR);
 
+         if (scan(tSTATIC, tAUTOMATIC)) {
+            flags &= ~VLOG_F_AUTOMATIC;
+            flags |= p_lifetime();
+
+            is_static = !(flags & VLOG_F_AUTOMATIC);
+
+            if (kind == V_VAR_DECL && !is_static)
+               parse_error(&state.last_loc, "automatic variables cannot be "
+                           "declared outside a procedural block");
+         }
+
+         const int first = vlog_decls(parent);
+
          vlog_node_t dt = p_data_type_or_implicit();
-         p_list_of_variable_decl_assignments(parent, dt, kind);
+         if (is_static && kind == V_LOCAL_DECL)
+            p_list_of_static_decl_assignments(dt, flags);
+         else {
+            p_list_of_variable_decl_assignments(parent, dt, kind);
+
+            const int ndecls = vlog_decls(parent);
+            for (int i = first; i < ndecls; i++) {
+               vlog_node_t d = vlog_decl(parent, i);
+               if (vlog_kind(d) == kind)
+                  vlog_set_flags(d, flags);
+            }
+         }
 
          consume(tSEMI);
       }
@@ -4547,13 +4627,16 @@ static void p_task_body_declaration(vlog_node_t task)
    param_kind = old_param_kind;
 }
 
-static void p_lifetime(void)
+static vlog_flags_t p_lifetime(void)
 {
    // static | automatic
 
    BEGIN("lifetime");
 
-   one_of(tAUTOMATIC);
+   switch (one_of(tSTATIC, tAUTOMATIC)) {
+   case tAUTOMATIC: return VLOG_F_AUTOMATIC;
+   default:         return 0;
+   }
 }
 
 static vlog_node_t p_task_declaration(void)
@@ -4566,7 +4649,7 @@ static vlog_node_t p_task_declaration(void)
 
    consume(tTASK);
 
-   if (scan(tAUTOMATIC))
+   if (scan(tSTATIC, tAUTOMATIC))
       p_lifetime();
 
    p_task_body_declaration(v);
@@ -4695,7 +4778,7 @@ static vlog_node_t p_function_declaration(void)
 
    consume(tFUNCTION);
 
-   if (scan(tAUTOMATIC))
+   if (scan(tSTATIC, tAUTOMATIC))
       p_lifetime();
 
    p_function_body_declaration(v);
@@ -5026,8 +5109,13 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tBIT:
    case tLOGIC:
    case tSHORTINT:
+   case tLONGINT:
+   case tBYTE:
    case tTIME:
    case tCONST:
+   case tVAR:
+   case tSTATIC:
+   case tAUTOMATIC:
    case tID:
       p_data_declaration(parent, V_LOCAL_DECL);
       break;
@@ -5085,6 +5173,9 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
    case tEVENT:
    case tID:
    case tVAR:
+   case tCONST:
+   case tSTATIC:
+   case tAUTOMATIC:
    case tLOGIC:
    case tBIT:
    case tSHORTINT:
@@ -5116,9 +5207,9 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       one_of(tWIRE, tUWIRE, tSUPPLY0, tSUPPLY1, tTRI, tTRI0, tTRI1, tTRIAND,
              tTRIOR, tTRIREG, tWAND, tWOR, tINTERCONNECT, tREG, tSTRUCT, tUNION,
              tTYPEDEF, tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME,
-             tTIME, tEVENT, tID, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE,
-             tSTRINGK, tIMPORT, tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER,
-             tCLASS, tVIRTUAL);
+             tTIME, tEVENT, tID, tVAR, tCONST, tSTATIC, tAUTOMATIC, tLOGIC,
+             tBIT, tSHORTINT, tLONGINT, tBYTE, tSTRINGK, tIMPORT, tTASK,
+             tFUNCTION, tLOCALPARAM, tPARAMETER, tCLASS, tVIRTUAL);
       drop_tokens_until(&state, tSEMI);
       break;
    }
@@ -5728,6 +5819,9 @@ static void p_module_common_item(vlog_node_t mod)
    case tEVENT:
    case tGENVAR:
    case tVAR:
+   case tCONST:
+   case tSTATIC:
+   case tAUTOMATIC:
    case tLOGIC:
    case tBIT:
    case tSHORTINT:
@@ -7401,6 +7495,9 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tEVENT:
    case tGENVAR:
    case tVAR:
+   case tCONST:
+   case tSTATIC:
+   case tAUTOMATIC:
    case tLOGIC:
    case tBIT:
    case tSHORTINT:
@@ -7587,6 +7684,9 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tFOR:
    case tGENVAR:
    case tVAR:
+   case tCONST:
+   case tSTATIC:
+   case tAUTOMATIC:
    case tLOGIC:
    case tBIT:
    case tSHORTINT:
@@ -7846,6 +7946,10 @@ static vlog_node_t p_module_declaration(void)
    optional_attributes();
 
    consume(tMODULE);
+
+   lifetime = 0;
+   if (scan(tSTATIC, tAUTOMATIC))
+      lifetime = p_lifetime();
 
    ident_t id, ext;
    p_external_identifier(&id, &ext);
@@ -8484,8 +8588,9 @@ static vlog_node_t p_package_declaration(void)
 
    param_kind = V_LOCALPARAM;
 
+   lifetime = 0;
    if (scan(tSTATIC, tAUTOMATIC))
-      p_lifetime();
+      lifetime = p_lifetime();
 
    vlog_node_t v = vlog_new(V_PACKAGE);
 
@@ -8532,6 +8637,10 @@ static vlog_node_t p_program_nonansi_header(void)
    vlog_node_t v = vlog_new(V_PROGRAM);
 
    consume(tPROGRAM);
+
+   lifetime = 0;
+   if (scan(tSTATIC, tAUTOMATIC))
+      lifetime = p_lifetime();
 
    ident_t id, ext;
    p_external_identifier(&id, &ext);
@@ -8872,6 +8981,7 @@ void reset_verilog_parser(void)
    state.error_fn = vlog_parse_error_cb;
 
    implicit_kind = V_NET_WIRE;
+   lifetime = 0;
    last_attr = NULL;
    next_namespace = 1;
    time_scale = 1;

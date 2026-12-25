@@ -4649,8 +4649,34 @@ static void vlog_lower_genvar_decl(vlog_gen_t *g, vlog_node_t v)
    mir_put_object(g->mu, v, var);
 }
 
+static void vlog_lower_static_init(vlog_gen_t *g, mir_value_t var,
+                                   const type_info_t *ti, int nelems)
+{
+   // Variables declared in a block of a procedure are static unless
+   // declared automatic: initialise them once when the process is reset
+   // and keep the value each time the block is entered
+
+   unsigned pos;
+   mir_block_t cur = mir_get_cursor(g->mu, &pos);
+
+   mir_set_cursor(g->mu, mir_get_block(g->mu, 0), 0);
+
+   mir_value_t init = vlog_lower_default_value(g, ti);
+
+   if (nelems > 1) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_build_set(g->mu, var, init, mir_const(g->mu, t_offset, nelems));
+   }
+   else
+      mir_build_store(g->mu, var, init);
+
+   mir_set_cursor(g->mu, cur, pos);
+}
+
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
 {
+   const bool is_process = mir_get_kind(g->mu) == MIR_UNIT_PROCESS;
+
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(v, i);
@@ -4675,6 +4701,8 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
                   vlog_lower_as_type(g, vlog_value(d), ti->type);
                mir_build_store(g->mu, var, init);
             }
+            else if (is_process && !(vlog_flags(d) & VLOG_F_AUTOMATIC))
+               vlog_lower_static_init(g, var, ti, nelems);
             else {
                mir_value_t init = vlog_lower_default_value(g, ti);
 

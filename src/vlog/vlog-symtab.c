@@ -457,6 +457,26 @@ vlog_node_t vlog_symtab_subr(vlog_symtab_t *st)
    return NULL;
 }
 
+vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st)
+{
+   // Innermost module or generate block which stores static variables
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL) {
+         switch (vlog_kind(s->container)) {
+         case V_MODULE:
+         case V_PROGRAM:
+         case V_GEN_BLOCK:
+            return s->container;
+         default:
+            break;
+         }
+      }
+   }
+
+   return NULL;
+}
+
 ident_t vlog_symtab_qualified(vlog_symtab_t *st)
 {
    ident_t qual = NULL;

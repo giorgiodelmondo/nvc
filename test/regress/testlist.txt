@@ -1622,3 +1622,5 @@ vcase1          verilog
 pattern2        verilog
 unbased1        verilog
 unique1         verilog
+lifetime1       verilog
+const1          verilog,fail,gold

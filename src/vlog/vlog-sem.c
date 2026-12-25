@@ -125,16 +125,30 @@ static const char *type_mask_str(type_mask_t tm)
    }
 }
 
+static bool vlog_check_not_const(vlog_node_t decl, vlog_node_t where)
+{
+   if (!(vlog_flags(decl) & VLOG_F_CONST))
+      return true;
+
+   diag_t *d = diag_new(DIAG_ERROR, vlog_loc(where));
+   diag_printf(d, "cannot assign to constant %pQ", vlog_ident(where));
+   diag_hint(d, vlog_loc(decl), "declared here");
+   diag_emit(d);
+   return false;
+}
+
 static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
 {
    switch (vlog_kind(v)) {
    case V_VAR_DECL:
+   case V_LOCAL_DECL:
+      vlog_check_not_const(v, where);
+      return;
    case V_FUNC_DECL:
    case V_STRUCT_DECL:
    case V_ENUM_DECL:
    case V_UNION_DECL:
    case V_GENVAR_DECL:
-   case V_LOCAL_DECL:
    case V_TF_PORT_DECL:
       return;
    case V_REF:
@@ -179,6 +193,8 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
 {
    switch (vlog_kind(v)) {
    case V_VAR_DECL:
+      vlog_check_not_const(v, where);
+      return;
    case V_NET_DECL:
       return;
    case V_PORT_DECL:
@@ -431,6 +447,9 @@ static void vlog_check_var_decl(vlog_node_t v)
 
    if (vlog_has_value(v))
       vlog_check_expr(vlog_value(v));
+   else if (vlog_flags(v) & VLOG_F_CONST)
+      error_at(vlog_loc(v), "constant %pQ must have an initial value",
+               vlog_ident(v));
 }
 
 static void vlog_check_param_decl(vlog_node_t v)

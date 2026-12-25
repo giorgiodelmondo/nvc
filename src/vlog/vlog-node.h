@@ -356,6 +356,7 @@ typedef enum {
    VLOG_F_PACKED = (1 << 1),
    VLOG_F_CONST  = (1 << 2),
    VLOG_F_FOLDED = (1 << 3),
+   VLOG_F_AUTOMATIC = (1 << 4),
 } vlog_flags_t;
 
 typedef enum {
