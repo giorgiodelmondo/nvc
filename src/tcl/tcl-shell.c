@@ -2206,7 +2206,16 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
 
       int64_t left, length;
       bool up;
-      if (!shell_array_bounds(t->type, v, dim, &left, &up, &length)) {
+      if (v != NULL && vlog_kind(v) != V_DATA_TYPE && dim == vlog_ranges(v)) {
+         // Bits of a vector after the unpacked dimensions
+         v = vlog_get_type(vlog_type(v));
+         if (v == NULL || vlog_kind(v) != V_DATA_TYPE)
+            v = NULL;
+         dim = 0;
+      }
+
+      if ((v == NULL && t->type == NULL)
+          || !shell_array_bounds(t->type, v, dim, &left, &up, &length)) {
          tcl_error(sh, "cannot index '%.*s'", (int)(index - name), name);
          return false;
       }

@@ -23,6 +23,9 @@ expect {find objects -json /uut/q} \
     {{"v":1,"objects":[{"name":"q","path":"/uut/q","kind":"signal","mode":"out","type":"logic [3:0]","width":4,"ranges":["3:0"]}]}}
 expect {find objects -json /uut/p} \
     {{"v":1,"objects":[{"name":"p","path":"/uut/p","kind":"parameter","type":"logic [3:0]","ranges":["3:0"]}]}}
+expect {examine {/uut/q[1]} {/uut/mem[1][3]} {/uut/mem[1]}} {1 1 1001}
+expect {examine {/uut/q[4]}} {error: index 4 is out of range for '/uut/q'}
+expect {examine {/uut/q[1][0]}} {error: cannot index '/uut/q[1]'}
 expect {find objects -json /uut/mem} \
     {{"v":1,"objects":[{"name":"mem","path":"/uut/mem","kind":"signal","mode":"internal","type":"logic [3:0] [0:1]","width":8,"ranges":["0:1","3:0"]}]}}
 
