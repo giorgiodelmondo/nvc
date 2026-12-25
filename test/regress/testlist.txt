@@ -1624,3 +1624,4 @@ unbased1        verilog
 unique1         verilog
 lifetime1       verilog
 twostate1       verilog
+vloop1          verilog

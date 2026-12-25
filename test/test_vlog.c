@@ -1662,7 +1662,7 @@ START_TEST(test_pp10)
 
    ck_assert_str_eq(
       tb_get(tb),
-      "// Test `define with trailing // comment (IEEE 1364-2005 Â§19.3.1).\n"
+      "// Test `define with trailing // comment (IEEE 1364-2005 §19.3.1).\n"
       "// The comment is NOT part of the macro text.\n"
       "\n"
       "\n"
@@ -2342,6 +2342,29 @@ START_TEST(test_constvar1)
 }
 END_TEST
 
+START_TEST(test_loop1)
+{
+   input_from_file(TESTDIR "/vlog/loop1.sv");
+
+   const error_t expect[] = {
+      {  5, "break statement can only be used in a loop" },
+      {  6, "continue statement can only be used in a loop" },
+      {  7, "foreach loop has 3 variables but 'a' only has 2 dimensions" },
+      {  8, "cannot assign to constant 'i'" },
+      {  9, "sorry, foreach loops over dynamic arrays are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2430,6 +2453,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_pp18);
    tcase_add_test(tc, test_hiercall1);
    tcase_add_test(tc, test_constvar1);
+   tcase_add_test(tc, test_loop1);
    suite_add_tcase(s, tc);
 
    return s;

@@ -593,5 +593,8 @@ void reset_sdf_parser(void);
 #define tUNIQUE        649
 #define tUNIQUE0       650
 #define tPRIORITY      651
+#define tBREAK         652
+#define tCONTINUE      653
+#define tFOREACH       654
 
 #endif  // _SCAN_H

@@ -748,6 +748,24 @@ static void vlog_dump_repeat(vlog_node_t v, int indent)
    vlog_dump_stmt_or_null(v, indent);
 }
 
+static void vlog_dump_foreach(vlog_node_t v, int indent)
+{
+   print_syntax("#foreach (");
+   vlog_dump(vlog_value(v), indent);
+   print_syntax("[");
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (i > 0) print_syntax(", ");
+      if (vlog_kind(d) != V_EMPTY)
+         print_syntax("%s", istr(vlog_ident(d)));
+   }
+
+   print_syntax("]) ");
+   vlog_dump_stmt_or_null(v, indent);
+}
+
 static void vlog_dump_forever(vlog_node_t v, int indent)
 {
    print_syntax("#forever ");
@@ -1251,6 +1269,15 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_DO_WHILE:
       vlog_dump_do_while(v, indent);
+      break;
+   case V_FOREACH:
+      vlog_dump_foreach(v, indent);
+      break;
+   case V_BREAK:
+      print_syntax("#break;");
+      break;
+   case V_CONTINUE:
+      print_syntax("#continue;");
       break;
    case V_WHILE:
       vlog_dump_while(v, indent);

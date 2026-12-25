@@ -240,12 +240,14 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       break;
    case V_CASE:
    case V_WHILE:
+   case V_DO_WHILE:
    case V_REPEAT:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
       // Fall-through
    case V_CASE_ITEM:
    case V_TIMING:
    case V_FOREVER:
+   case V_FOREACH:
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -322,6 +324,8 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_EMPTY:
    case V_NULL:
    case V_DISABLE:
+   case V_BREAK:
+   case V_CONTINUE:
       break;
    case V_CAST:
    case V_VOID_CALL:

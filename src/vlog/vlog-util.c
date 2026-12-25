@@ -723,6 +723,8 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_CLASS_NEW:
    case V_DYNAMIC_NEW:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
       return vlog_get_type(vlog_type(v));
    case V_REF:
    case V_MEMBER_REF:

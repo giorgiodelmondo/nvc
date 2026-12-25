@@ -901,6 +901,9 @@ PROTECT           ?i:protect
 <VLOG>"unique"           { return KEYWORD_2005(tUNIQUE); }
 <VLOG>"unique0"          { return KEYWORD_2009(tUNIQUE0); }
 <VLOG>"priority"         { return KEYWORD_2005(tPRIORITY); }
+<VLOG>"break"            { return KEYWORD_2005(tBREAK); }
+<VLOG>"continue"         { return KEYWORD_2005(tCONTINUE); }
+<VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }
 
 <VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }

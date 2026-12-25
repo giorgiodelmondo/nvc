@@ -40,6 +40,7 @@ static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
 static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
+static unsigned         loop_depth;
 static uint64_t         time_scale;
 static uint64_t         time_precision;
 
@@ -3194,6 +3195,7 @@ static void p_for_variable_declaration(vlog_node_t parent)
       vlog_node_t v = vlog_new(V_LOCAL_DECL);
       vlog_set_ident(v, p_identifier());
       vlog_set_type(v, dt);
+      vlog_set_flags(v, VLOG_F_AUTOMATIC);
 
       consume(tEQ);
 
@@ -3203,7 +3205,7 @@ static void p_for_variable_declaration(vlog_node_t parent)
       vlog_add_decl(parent, v);
 
       vlog_symtab_put(symtab, v);
-   } while (optional(tCOMMA));
+   } while (peek_nth(2) == tID && peek_nth(3) == tEQ && optional(tCOMMA));
 }
 
 static vlog_node_t p_for_initialization(void)
@@ -3215,8 +3217,7 @@ static vlog_node_t p_for_initialization(void)
 
    vlog_node_t v = vlog_new(V_FOR_INIT);
 
-   if (scan(tREG, tSTRUCT, tUNION, tENUM, tSVINT, tINTEGER, tSVREAL,
-            tSHORTREAL, tREALTIME, tLOGIC, tVAR)) {
+   if (scan_type_declaration() || peek() == tVAR) {
       do {
          p_for_variable_declaration(v);
       } while (optional(tCOMMA));
@@ -3228,19 +3229,16 @@ static vlog_node_t p_for_initialization(void)
    return v;
 }
 
-static vlog_node_t p_for_step(void)
+static vlog_node_t p_for_step_assignment(void)
 {
    // operator_assignment | inc_or_dec_expression | function_subroutine_call
 
-   BEGIN("for step");
-
-   vlog_node_t v = vlog_new(V_FOR_STEP);
+   BEGIN("for step assignment");
 
    switch (peek()) {
    case tPLUSPLUS:
    case tMINUSMINUS:
-      vlog_add_stmt(v, p_inc_or_dec_expression(NULL));
-      break;
+      return p_inc_or_dec_expression(NULL);
    default:
       {
          vlog_node_t head = p_variable_lvalue();
@@ -3248,18 +3246,72 @@ static vlog_node_t p_for_step(void)
          switch (peek()) {
          case tPLUSPLUS:
          case tMINUSMINUS:
-            vlog_add_stmt(v, p_inc_or_dec_expression(head));
-            break;
+            return p_inc_or_dec_expression(head);
          default:
-            vlog_add_stmt(v, p_operator_assignment(head));
-            break;
+            return p_operator_assignment(head);
          }
       }
-      break;
    }
+}
+
+static vlog_node_t p_for_step(void)
+{
+   // for_step_assignment { , for_step_assignment }
+
+   BEGIN("for step");
+
+   vlog_node_t v = vlog_new(V_FOR_STEP);
+
+   do {
+      vlog_add_stmt(v, p_for_step_assignment());
+   } while (optional(tCOMMA));
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
+}
+
+static void p_loop_body(vlog_node_t loop)
+{
+   // statement_or_null
+
+   EXTEND("loop body");
+
+   loop_depth++;
+
+   vlog_node_t s = p_statement_or_null();
+   if (s != NULL)
+      vlog_add_stmt(loop, s);
+
+   loop_depth--;
+}
+
+static void p_loop_variables(vlog_node_t loop)
+{
+   // [ index_variable_identifier ] { , [ index_variable_identifier ] }
+
+   BEGIN("loop variables");
+
+   vlog_node_t dt = make_integer_atom_type(DT_INT);
+   vlog_set_flags(dt, VLOG_F_SIGNED);
+
+   do {
+      vlog_node_t v;
+      if (peek() == tID) {
+         v = vlog_new(V_LOCAL_DECL);
+         vlog_set_ident(v, p_identifier());
+         vlog_set_type(v, dt);
+         vlog_set_flags(v, VLOG_F_AUTOMATIC | VLOG_F_CONST);
+         vlog_set_loc(v, &state.last_loc);
+
+         vlog_symtab_put(symtab, v);
+      }
+      else {
+         v = vlog_new(V_EMPTY);   // Do not iterate over this dimension
+         vlog_set_loc(v, &state.last_loc);
+      }
+
+      vlog_add_decl(loop, v);
+   } while (optional(tCOMMA));
 }
 
 static vlog_node_t p_loop_statement(void)
@@ -3275,14 +3327,12 @@ static vlog_node_t p_loop_statement(void)
 
    BEGIN("loop statement");
 
-   switch (one_of(tFOREVER, tWHILE, tREPEAT, tDO, tFOR)) {
+   switch (one_of(tFOREVER, tWHILE, tREPEAT, tDO, tFOR, tFOREACH)) {
    case tFOREVER:
       {
          vlog_node_t v = vlog_new(V_FOREVER);
 
-         vlog_node_t s = p_statement_or_null();
-         if (s != NULL)
-            vlog_add_stmt(v, s);
+         p_loop_body(v);
 
          vlog_set_loc(v, CURRENT_LOC);
          return v;
@@ -3296,9 +3346,7 @@ static vlog_node_t p_loop_statement(void)
          vlog_set_value(v, p_expression());
          consume(tRPAREN);
 
-         vlog_node_t s = p_statement_or_null();
-         if (s != NULL)
-            vlog_add_stmt(v, s);
+         p_loop_body(v);
 
          vlog_set_loc(v, CURRENT_LOC);
          return v;
@@ -3312,9 +3360,7 @@ static vlog_node_t p_loop_statement(void)
          vlog_set_value(v, p_expression());
          consume(tRPAREN);
 
-         vlog_node_t s = p_statement_or_null();
-         if (s != NULL)
-            vlog_add_stmt(v, s);
+         p_loop_body(v);
 
          vlog_set_loc(v, CURRENT_LOC);
          return v;
@@ -3324,9 +3370,7 @@ static vlog_node_t p_loop_statement(void)
       {
          vlog_node_t v = vlog_new(V_DO_WHILE);
 
-         vlog_node_t s = p_statement_or_null();
-         if (s != NULL)
-            vlog_add_stmt(v, s);
+         p_loop_body(v);
 
          consume(tWHILE);
 
@@ -3366,9 +3410,36 @@ static vlog_node_t p_loop_statement(void)
 
          consume(tRPAREN);
 
-         vlog_node_t s = p_statement_or_null();
-         if (s != NULL)
-            vlog_add_stmt(v, s);
+         p_loop_body(v);
+
+         vlog_symtab_pop(symtab);
+
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+
+   case tFOREACH:
+      {
+         vlog_node_t v = vlog_new(V_FOREACH);
+
+         consume(tLPAREN);
+
+         vlog_node_t ref = vlog_new(V_REF);
+         vlog_set_ident(ref, p_identifier());
+         vlog_set_loc(ref, &state.last_loc);
+         vlog_symtab_lookup(symtab, ref);
+
+         vlog_set_value(v, ref);
+
+         vlog_symtab_push(symtab, v);
+
+         consume(tLSQUARE);
+         p_loop_variables(v);
+         consume(tRSQUARE);
+
+         consume(tRPAREN);
+
+         p_loop_body(v);
 
          vlog_symtab_pop(symtab);
 
@@ -3570,7 +3641,25 @@ static vlog_node_t p_jump_statement(void)
 
    BEGIN("jump statement");
 
-   switch (one_of(tRETURN)) {
+   const token_t token = one_of(tRETURN, tBREAK, tCONTINUE);
+
+   switch (token) {
+   case tBREAK:
+   case tCONTINUE:
+      {
+         const bool is_break = token == tBREAK;
+
+         if (loop_depth == 0)
+            parse_error(&state.last_loc, "%s statement can only be used in "
+                        "a loop", is_break ? "break" : "continue");
+
+         vlog_node_t v = vlog_new(is_break ? V_BREAK : V_CONTINUE);
+
+         consume(tSEMI);
+
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
    case tRETURN:
       {
          vlog_node_t v = vlog_new(V_RETURN);
@@ -3747,6 +3836,7 @@ static vlog_node_t p_statement_item(ident_t id)
    case tREPEAT:
    case tDO:
    case tFOR:
+   case tFOREACH:
       return p_loop_statement();
    case tWAIT:
       return p_wait_statement();
@@ -3766,6 +3856,8 @@ static vlog_node_t p_statement_item(ident_t id)
          return v;
       }
    case tRETURN:
+   case tBREAK:
+   case tCONTINUE:
       return p_jump_statement();
    case tASSERT:
       return p_procedural_assertion_statement();
@@ -3773,7 +3865,7 @@ static vlog_node_t p_statement_item(ident_t id)
       one_of(tID, tAT, tHASH, tBEGIN, tFORK, tSYSTASK, tVOID, tIF, tFOREVER,
              tWHILE, tREPEAT, tDO, tFOR, tWAIT, tCASE, tCASEX, tCASEZ, tIFIMPL,
              tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT, tUNIQUE,
-             tUNIQUE0, tPRIORITY);
+             tUNIQUE0, tPRIORITY, tBREAK, tCONTINUE, tFOREACH);
       drop_tokens_until(&state, tSEMI);
       return vlog_new(V_SEQ_BLOCK);  // Dummy statement
    }
@@ -8983,6 +9075,7 @@ void reset_verilog_parser(void)
    implicit_kind = V_NET_WIRE;
    lifetime = 0;
    last_attr = NULL;
+   loop_depth = 0;
    next_namespace = 1;
    time_scale = 1;
    time_precision = 0;

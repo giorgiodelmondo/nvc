@@ -646,7 +646,8 @@ static void vlog_check_for_loop(vlog_node_t v)
    vlog_check_decls(init);
    vlog_check_stmts(init);
 
-   vlog_check_expr(vlog_value(v));
+   if (vlog_has_value(v))
+      vlog_check_expr(vlog_value(v));
 
    vlog_node_t step = vlog_right(v);
    assert(vlog_kind(step) == V_FOR_STEP);
@@ -665,6 +666,48 @@ static void vlog_check_repeat(vlog_node_t v)
 static void vlog_check_while(vlog_node_t v)
 {
    vlog_check_expr(vlog_value(v));
+
+   vlog_check_stmts(v);
+}
+
+static void vlog_check_foreach(vlog_node_t v)
+{
+   vlog_node_t value = vlog_value(v);
+   if (!vlog_has_ref(value))
+      return;   // Was earlier error
+
+   vlog_node_t decl = vlog_ref(value);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_LOCAL_DECL:
+   case V_PORT_DECL:
+   case V_TF_PORT_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      break;
+   default:
+      error_at(vlog_loc(value), "%pQ is not an array", vlog_ident(value));
+      return;
+   }
+
+   vlog_node_t dt = vlog_get_type(decl);
+   const int nunpacked = vlog_ranges(decl);
+   const int npacked =
+      dt == NULL || vlog_kind(dt) != V_DATA_TYPE ? 1 : vlog_ranges(dt);
+   const int nvars = vlog_decls(v);
+
+   if (nunpacked > 0 && vlog_is_unsized(decl))
+      error_at(vlog_loc(value), "sorry, foreach loops over dynamic arrays "
+               "are not supported");
+   else if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+            && vlog_subkind(dt) == DT_STRING)
+      error_at(vlog_loc(value), "sorry, foreach loops over strings are "
+               "not supported");
+   else if (nvars > nunpacked + npacked)
+      error_at(vlog_loc(value), "foreach loop has %d variables but %pQ only "
+               "has %d dimensions", nvars, vlog_ident(value),
+               nunpacked + npacked);
 
    vlog_check_stmts(v);
 }
@@ -890,8 +933,10 @@ static void vlog_check_no_timing(vlog_node_t v)
    case V_CASE_ITEM:
    case V_FOR_LOOP:
    case V_WHILE:
+   case V_DO_WHILE:
    case V_REPEAT:
    case V_FOREVER:
+   case V_FOREACH:
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -1522,7 +1567,11 @@ void vlog_check(vlog_node_t v)
       vlog_check_repeat(v);
       break;
    case V_WHILE:
+   case V_DO_WHILE:
       vlog_check_while(v);
+      break;
+   case V_FOREACH:
+      vlog_check_foreach(v);
       break;
    case V_BASSIGN:
       vlog_check_bassign(v);
@@ -1590,6 +1639,8 @@ void vlog_check(vlog_node_t v)
       break;
    case V_IMPORT_DECL:
    case V_DISABLE:
+   case V_BREAK:
+   case V_CONTINUE:
    case V_ASSERT:
    case V_ASSUME:
       break;

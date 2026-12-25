@@ -65,8 +65,7 @@ typedef struct {
 } vlog_select_t;
 
 typedef struct {
-   ident_t     name;
-   mir_block_t test_bb;
+   mir_block_t next_bb;   // Target of continue statement
    mir_block_t exit_bb;
 } loop_info_t;
 
@@ -270,6 +269,16 @@ static gen_stack_t vlog_push_block(gen_stack_t *gs, block_info_t *block)
 {
    gen_stack_t this = {
       .block  = block,
+      .cscope = gs->cscope,
+      .up     = gs,
+   };
+   return this;
+}
+
+static gen_stack_t vlog_push_loop(gen_stack_t *gs, loop_info_t *loop)
+{
+   gen_stack_t this = {
+      .loop   = loop,
       .cscope = gs->cscope,
       .up     = gs,
    };
@@ -3019,9 +3028,16 @@ static void vlog_lower_forever(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
-   vlog_lower_stmts(g, v, gs);
+   loop_info_t loop = { .next_bb = body_bb };
+   gen_stack_t this = vlog_push_loop(gs, &loop);
 
-   mir_build_jump(g->mu, body_bb);
+   vlog_lower_stmts(g, v, &this);
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, body_bb);
+
+   if (!mir_is_null(loop.exit_bb))
+      mir_set_cursor(g->mu, loop.exit_bb, MIR_APPEND);
 }
 
 static void vlog_lower_repeat(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -3042,23 +3058,30 @@ static void vlog_lower_repeat(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_value_t enter = mir_build_cmp(g->mu, MIR_CMP_LT, zero, limit);
 
    mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
    mir_block_t cont_bb = mir_add_block(g->mu);
    mir_build_cond(g->mu, enter, body_bb, cont_bb);
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
-   vlog_lower_stmts(g, v, gs);
+   loop_info_t loop = { .next_bb = next_bb, .exit_bb = cont_bb };
+   gen_stack_t this = vlog_push_loop(gs, &loop);
 
-   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
-      mir_value_t i_val = mir_build_load(g->mu, i_var);
-      mir_value_t one = mir_const(g->mu, t_offset, 1);
-      mir_value_t next = mir_build_add(g->mu, t_offset, i_val, one);
-      mir_build_store(g->mu, i_var, next);
+   vlog_lower_stmts(g, v, &this);
 
-      mir_value_t limit_load = mir_build_load(g->mu, limit_var);
-      mir_value_t done = mir_build_cmp(g->mu, MIR_CMP_LT, next, limit_load);
-      mir_build_cond(g->mu, done, body_bb, cont_bb);
-   }
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, next_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+
+   mir_value_t i_val = mir_build_load(g->mu, i_var);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+   mir_value_t next = mir_build_add(g->mu, t_offset, i_val, one);
+   mir_build_store(g->mu, i_var, next);
+
+   mir_value_t limit_load = mir_build_load(g->mu, limit_var);
+   mir_value_t done = mir_build_cmp(g->mu, MIR_CMP_LT, next, limit_load);
+   mir_build_cond(g->mu, done, body_bb, cont_bb);
 
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
 }
@@ -3079,12 +3102,129 @@ static void vlog_lower_while(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
-   vlog_lower_stmts(g, v, gs);
+   loop_info_t loop = { .next_bb = test_bb, .exit_bb = cont_bb };
+   gen_stack_t this = vlog_push_loop(gs, &loop);
+
+   vlog_lower_stmts(g, v, &this);
 
    if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
       mir_build_jump(g->mu, test_bb);
 
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+}
+
+static void vlog_lower_do_while(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
+{
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t cont_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, body_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+
+   loop_info_t loop = { .next_bb = test_bb, .exit_bb = cont_bb };
+   gen_stack_t this = vlog_push_loop(gs, &loop);
+
+   vlog_lower_stmts(g, v, &this);
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+
+   mir_value_t rvalue = vlog_lower_rvalue(g, vlog_value(v));
+   mir_value_t test = vlog_lower_test(g, rvalue);
+   mir_build_cond(g->mu, test, body_bb, cont_bb);
+
+   mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+}
+
+static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
+                                   mir_block_t exit_bb, gen_stack_t *gs)
+{
+   vlog_node_t d = vlog_decl(v, nth);
+   const bool innermost = nth + 1 == vlog_decls(v);
+
+   if (vlog_kind(d) == V_EMPTY) {
+      assert(!innermost);
+      vlog_lower_foreach_dim(g, v, nth + 1, exit_bb, gs);
+      return;
+   }
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+
+   vlog_node_t value = vlog_value(v), dim = vlog_get_dim(value, nth);
+   int64_t left, right;
+   if (dim == NULL) {   // Packed structure
+      left = vlog_width(value) - 1;
+      right = 0;
+   }
+   else if (!vlog_bounds(dim, &left, &right))
+      fatal_at(vlog_loc(dim), "array bounds are not constant");
+
+   mir_value_t var =
+      mir_add_var(g->mu, ti->type, ti->stamp, vlog_ident(d), 0);
+   mir_put_object(g->mu, d, var);
+
+   mir_build_store(g->mu, var, mir_const_vec(g->mu, ti->type, left, 0));
+
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_block_t step_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = nth == 0 ? exit_bb : mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, body_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+
+   if (innermost) {
+      loop_info_t loop = { .next_bb = next_bb, .exit_bb = exit_bb };
+      gen_stack_t this = vlog_push_loop(gs, &loop);
+
+      vlog_lower_stmts(g, v, &this);
+   }
+   else
+      vlog_lower_foreach_dim(g, v, nth + 1, exit_bb, gs);
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, next_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+
+   mir_value_t cur = mir_build_load(g->mu, var);
+   mir_value_t last = mir_const_vec(g->mu, ti->type, right, 0);
+   mir_value_t cmp =
+      mir_build_binary(g->mu, MIR_VEC_LOG_EQ, ti->type, cur, last);
+   mir_build_cond(g->mu, vlog_lower_test(g, cmp), done_bb, step_bb);
+
+   mir_set_cursor(g->mu, step_bb, MIR_APPEND);
+
+   mir_vec_op_t op = left <= right ? MIR_VEC_ADD : MIR_VEC_SUB;
+   mir_value_t one = mir_const_vec(g->mu, ti->type, 1, 0);
+   mir_value_t next = mir_build_binary(g->mu, op, ti->type, cur, one);
+   mir_build_store(g->mu, var, next);
+   mir_build_jump(g->mu, body_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+}
+
+static void vlog_lower_foreach(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
+{
+   // The loop variables correspond to the dimensions from left to right
+   // with the last changing most rapidly, see 1800-2023 section 12.7.3
+
+   mir_block_t exit_bb = mir_add_block(g->mu);
+
+   vlog_lower_foreach_dim(g, v, 0, exit_bb, gs);
+
+   if (mir_equals(mir_get_cursor(g->mu, NULL), exit_bb))
+      return;
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, exit_bb);
+
+   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
 }
 
 static void vlog_lower_for_loop(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -3108,15 +3248,22 @@ static void vlog_lower_for_loop(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_comment(g->mu, "For loop test");
 
-   mir_value_t expr = vlog_lower_rvalue(g, vlog_value(v));
-   mir_value_t test = vlog_lower_test(g, expr);
-   mir_build_cond(g->mu, test, body_bb, exit_bb);
+   if (vlog_has_value(v)) {
+      mir_value_t expr = vlog_lower_rvalue(g, vlog_value(v));
+      mir_value_t test = vlog_lower_test(g, expr);
+      mir_build_cond(g->mu, test, body_bb, exit_bb);
+   }
+   else
+      mir_build_jump(g->mu, body_bb);
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
    mir_comment(g->mu, "For loop body");
 
-   vlog_lower_stmts(g, v, gs);
+   loop_info_t loop = { .next_bb = step_bb, .exit_bb = exit_bb };
+   gen_stack_t this = vlog_push_loop(gs, &loop);
+
+   vlog_lower_stmts(g, v, &this);
 
    if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
       mir_build_jump(g->mu, step_bb);
@@ -3137,6 +3284,25 @@ static void vlog_lower_for_loop(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
 
    mir_comment(g->mu, "End for loop");
+}
+
+static void vlog_lower_jump(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
+{
+   for (gen_stack_t *it = gs; it != NULL; it = it->up) {
+      if (it->loop == NULL)
+         continue;
+      else if (vlog_kind(v) == V_CONTINUE)
+         mir_build_jump(g->mu, it->loop->next_bb);
+      else {
+         if (mir_is_null(it->loop->exit_bb))
+            it->loop->exit_bb = mir_add_block(g->mu);
+
+         mir_build_jump(g->mu, it->loop->exit_bb);
+      }
+      return;
+   }
+
+   should_not_reach_here();
 }
 
 static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -3491,9 +3657,19 @@ static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       case V_WHILE:
          vlog_lower_while(g, s, gs);
          break;
+      case V_DO_WHILE:
+         vlog_lower_do_while(g, s, gs);
+         break;
       case V_FOR_LOOP:
          vlog_lower_for_loop(g, s, gs);
          break;
+      case V_FOREACH:
+         vlog_lower_foreach(g, s, gs);
+         break;
+      case V_BREAK:
+      case V_CONTINUE:
+         vlog_lower_jump(g, s, gs);
+         return;
       case V_CASE:
          vlog_lower_case(g, s, gs);
          break;
@@ -3515,6 +3691,9 @@ static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       default:
          CANNOT_HANDLE(s);
       }
+
+      if (mir_block_finished(g->mu, MIR_NULL_BLOCK))
+         return;   // Following statements are not reachable
    }
 }
 

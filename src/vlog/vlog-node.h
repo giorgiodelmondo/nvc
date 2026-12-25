@@ -185,6 +185,9 @@ typedef enum {
    V_CAST,
    V_TCHECK,
    V_TCHECK_EVENT,
+   V_BREAK,
+   V_CONTINUE,
+   V_FOREACH,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
