@@ -2070,12 +2070,39 @@ static void p_casting_type(vlog_node_t cast, vlog_node_t head)
 
    BEGIN("casting type");
 
-   assert(head != NULL);
+   if (head != NULL) {
+      vlog_set_subkind(cast, V_CAST_WIDTH);
+      vlog_set_left(cast, head);
+      return;
+   }
 
-   vlog_set_subkind(cast, V_CAST_WIDTH);
-   vlog_set_left(cast, head);
+   vlog_set_subkind(cast, V_CAST_TYPE);
+
+   switch (peek()) {
+   case tID:
+      vlog_set_type(cast, get_data_type(p_identifier()));
+      check_no_unpacked_dims(vlog_type(cast), "the type of a cast");
+      break;
+   case tBIT:
+   case tLOGIC:
+   case tREG:
+      vlog_set_type(cast, p_integer_vector_type());
+      break;
+   case tSVREAL:
+   case tSHORTREAL:
+   case tREALTIME:
+      vlog_set_type(cast, p_non_integer_type());
+      break;
+   default:
+      {
+         vlog_node_t dt = p_integer_atom_type();
+         if (vlog_subkind(dt) != DT_TIME)
+            vlog_set_flags(dt, VLOG_F_SIGNED);
+         vlog_set_type(cast, dt);
+      }
+      break;
+   }
 }
-
 
 static vlog_node_t p_cast(vlog_node_t head)
 {
@@ -2083,14 +2110,35 @@ static vlog_node_t p_cast(vlog_node_t head)
 
    BEGIN_WITH_HEAD("cast", head);
 
-   vlog_node_t v = vlog_new(V_CAST);
-
-   p_casting_type(v, head);
+   vlog_node_t v;
+   if (head == NULL && scan(tSIGNED, tUNSIGNED)) {
+      // Same as the $signed and $unsigned system functions, see 1800-2023
+      // section 11.7
+      const bool is_signed = !!(p_signing() & VLOG_F_SIGNED);
+      v = vlog_new(V_SYS_FCALL);
+      vlog_set_subkind(v, is_signed ? V_SYSTF_SIGNED : V_SYSTF_UNSIGNED);
+      vlog_set_ident(v, well_known(is_signed ? W_DLR_SIGNED : W_DLR_UNSIGNED));
+   }
+   else if (head == NULL && scan(tCONST, tSTRINGK)) {
+      const bool is_const = one_of(tCONST, tSTRINGK) == tCONST;
+      parse_error(&state.last_loc, "sorry, %s casts are not supported",
+                  is_const ? "const" : "string");
+      v = vlog_new(V_CAST);
+      vlog_set_subkind(v, V_CAST_TYPE);
+      vlog_set_type(v, logic_type());
+   }
+   else {
+      v = vlog_new(V_CAST);
+      p_casting_type(v, head);
+   }
 
    consume(tTICK);
    consume(tLPAREN);
 
-   vlog_set_value(v, p_expression());
+   if (vlog_kind(v) == V_CAST)
+      vlog_set_value(v, p_expression());
+   else
+      vlog_add_param(v, p_expression());
 
    consume(tRPAREN);
 
@@ -2129,10 +2177,33 @@ static vlog_node_t p_primary(void)
          p_package_scope();
          // Fall-through
       default:
+         if (peek_nth(2) == tTICK) {
+            vlog_node_t d = peek_reference();
+            if (d != NULL && is_data_type(d))
+               return p_cast(NULL);
+         }
+
          head = p_select(p_identifier());
          break;
       }
       break;
+   case tSIGNED:
+   case tUNSIGNED:
+   case tCONST:
+   case tSTRINGK:
+   case tBIT:
+   case tLOGIC:
+   case tREG:
+   case tBYTE:
+   case tSHORTINT:
+   case tSVINT:
+   case tLONGINT:
+   case tINTEGER:
+   case tTIME:
+   case tSVREAL:
+   case tSHORTREAL:
+   case tREALTIME:
+      return p_cast(NULL);
    case tSTRING:
    case tNUMBER:
    case tUNSNUM:
@@ -2291,6 +2362,22 @@ static vlog_node_t p_nonbinary_expression(void)
    case tLBRACE:
    case tNULL:
    case tTICK:
+   case tSIGNED:
+   case tUNSIGNED:
+   case tCONST:
+   case tSTRINGK:
+   case tBIT:
+   case tLOGIC:
+   case tREG:
+   case tBYTE:
+   case tSHORTINT:
+   case tSVINT:
+   case tLONGINT:
+   case tINTEGER:
+   case tTIME:
+   case tSVREAL:
+   case tSHORTREAL:
+   case tREALTIME:
       {
          const token_t token = peek();
          vlog_node_t head = p_primary();

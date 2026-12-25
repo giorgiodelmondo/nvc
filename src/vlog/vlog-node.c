@@ -349,7 +349,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_LEFT | I_RIGHT),
 
    // V_CAST
-   (I_SUBKIND | I_LEFT | I_VALUE),
+   (I_SUBKIND | I_LEFT | I_VALUE | I_TYPE),
 
    // V_TCHECK
    (I_SUBKIND | I_PARAMS),

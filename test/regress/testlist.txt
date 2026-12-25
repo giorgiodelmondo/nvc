@@ -1634,3 +1634,4 @@ vsens1          verilog
 types1          verilog
 udiv64          verilog
 real15          verilog
+cast5           verilog

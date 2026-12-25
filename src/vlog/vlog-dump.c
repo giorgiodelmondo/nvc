@@ -449,6 +449,23 @@ static void vlog_dump_sys_fcall(vlog_node_t v)
    }
 }
 
+static void vlog_dump_cast(vlog_node_t v)
+{
+   if (vlog_subkind(v) == V_CAST_WIDTH)
+      vlog_dump_paren(vlog_left(v), 0);
+   else {
+      vlog_node_t dt = vlog_type(v);
+      if (vlog_kind(dt) == V_TYPE_DECL)
+         print_syntax("%s", istr(vlog_ident(dt)));
+      else
+         vlog_dump(dt, 0);
+   }
+
+   print_syntax("'(");
+   vlog_dump(vlog_value(v), 0);
+   print_syntax(")");
+}
+
 static void vlog_dump_string(vlog_node_t v)
 {
    print_syntax("\"");
@@ -1252,6 +1269,9 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_SYS_FCALL:
       vlog_dump_sys_fcall(v);
+      break;
+   case V_CAST:
+      vlog_dump_cast(v);
       break;
    case V_STRING:
       vlog_dump_string(v);

@@ -154,6 +154,14 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
 
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
+   case V_CAST:
+      {
+         fold_state_t state = get_fold_state(vlog_value(v), ctx);
+         if (vlog_subkind(v) == V_CAST_WIDTH)
+            state = MAX(state, get_fold_state(vlog_left(v), ctx));
+
+         return state == FOLD_CONST ? FOLD_POSSIBLE : state;
+      }
    case V_COND_EXPR:
       {
          fold_state_t value = get_fold_state(vlog_value(v), ctx);
@@ -514,11 +522,18 @@ static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx)
 
 static vlog_node_t fold_cast(vlog_node_t v, fold_ctx_t *ctx)
 {
-   assert(vlog_subkind(v) == V_CAST_WIDTH);
+   if (vlog_subkind(v) != V_CAST_WIDTH)
+      return v;
 
    vlog_node_t width = fold_const_expr(vlog_left(v), ctx);
-   if (width != NULL)
+   if (width != NULL) {
       vlog_set_left(v, width);
+
+      int64_t ival;
+      if (!vlog_get_const(width, &ival) || ival <= 0)
+         error_at(vlog_loc(vlog_left(v)), "the size of a cast must be a "
+                  "positive integer");
+   }
 
    return v;
 }

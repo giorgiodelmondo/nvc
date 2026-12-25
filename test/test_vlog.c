@@ -2455,6 +2455,53 @@ START_TEST(test_types3)
 }
 END_TEST
 
+START_TEST(test_cast1)
+{
+   input_from_file(TESTDIR "/vlog/cast1.sv");
+
+   const error_t expect[] = {
+      {  5, "sorry, const casts are not supported" },
+      {  6, "sorry, string casts are not supported" },
+      {  7, "sorry, unpacked array types are not supported for the type "
+        "of a cast" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_cast2)
+{
+   input_from_file(TESTDIR "/vlog/cast2.sv");
+
+   const error_t expect[] = {
+      { 13, "cannot cast value of type 'struct' to 'int'" },
+      { 14, "cannot cast value of type 'int' to 'struct'" },
+      { 15, "cannot cast value of type 'class' to 'int'" },
+      { 16, "cannot cast value of type 'struct' to 'logic'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t c = do_parse_only(V_NAMESPACE);
+   vlog_check(c);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2548,6 +2595,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_inside2);
    tcase_add_test(tc, test_types2);
    tcase_add_test(tc, test_types3);
+   tcase_add_test(tc, test_cast1);
+   tcase_add_test(tc, test_cast2);
    suite_add_tcase(s, tc);
 
    return s;

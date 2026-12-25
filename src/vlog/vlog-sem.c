@@ -1216,6 +1216,8 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_TIMES:
    case V_BINARY_DIVIDE:
    case V_BINARY_EXP:
+      allow = TM_INTEGRAL | TM_REAL | TM_CONST;
+      break;
    case V_BINARY_LOG_OR:
    case V_BINARY_LOG_AND:
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
@@ -1448,8 +1450,25 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
 
 static type_mask_t vlog_check_cast(vlog_node_t v)
 {
-   vlog_check_expr(vlog_left(v));
-   return vlog_check_expr(vlog_value(v));
+   type_mask_t vmask = vlog_check_expr(vlog_value(v));
+
+   type_mask_t tmask = TM(DT_LOGIC);
+   if (vlog_subkind(v) == V_CAST_WIDTH)
+      vlog_check_expr(vlog_left(v));
+   else
+      tmask = get_type_mask(vlog_type(v));
+
+   if (vmask == TM_ERROR || tmask == TM_ERROR)
+      return TM_ERROR;
+
+   const type_mask_t allow = TM_INTEGRAL | TM_REAL;
+   if (!(tmask & allow) || !(vmask & allow)) {
+      error_at(vlog_loc(v), "cannot cast value of type '%s' to '%s'",
+               type_mask_str(vmask), type_mask_str(tmask));
+      return TM_ERROR;
+   }
+
+   return tmask | (vmask & TM_CONST);
 }
 
 static type_mask_t vlog_check_expr(vlog_node_t v)

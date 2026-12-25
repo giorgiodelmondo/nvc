@@ -2436,15 +2436,19 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
       return vlog_lower_pattern_expr(g, v, context);
    case V_CAST:
       {
-         assert(vlog_subkind(v) == V_CAST_WIDTH);
-
+         // The operand is self-determined
          mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
 
-         bool issigned = mir_get_signed(g->mu, mir_get_type(g->mu, value));
-         int64_t width = vlog_must_be_const(vlog_left(v));
-         mir_type_t type = mir_vec4_type(g->mu, width, issigned);
-         mir_value_t cast = mir_build_cast(g->mu, type, value);
+         mir_type_t type;
+         if (vlog_subkind(v) == V_CAST_TYPE)
+            type = vlog_type_info(g, vlog_type(v))->type;
+         else {
+            const bool issigned = vlog_is_signed(vlog_value(v));
+            const int64_t width = vlog_must_be_const(vlog_left(v));
+            type = mir_vec4_type(g->mu, width, issigned);
+         }
 
+         mir_value_t cast = vlog_lower_cast(g, type, value);
          return vlog_widen_vector(g, cast, context);
       }
    default:

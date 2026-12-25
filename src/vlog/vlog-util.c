@@ -360,7 +360,8 @@ unsigned vlog_width(vlog_node_t v)
       }
    case V_CAST:
       {
-         assert(vlog_subkind(v) == V_CAST_WIDTH);
+         if (vlog_subkind(v) == V_CAST_TYPE)
+            return vlog_size(vlog_type(v));
 
          int64_t width;
          if (vlog_get_const(vlog_left(v), &width))
@@ -449,8 +450,11 @@ bool vlog_is_signed(vlog_node_t v)
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_is_signed(vlog_target(v));
-   case V_MIN_TYP_MAX:
    case V_CAST:
+      if (vlog_subkind(v) == V_CAST_TYPE)
+         return vlog_is_signed(vlog_type(v));
+      // Fall-through
+   case V_MIN_TYP_MAX:
       return vlog_is_signed(vlog_value(v));
    case V_STRUCT_DECL:
    case V_UNION_DECL:
@@ -500,6 +504,8 @@ bool vlog_is_real(vlog_node_t v)
    case V_HIER_REF:
    case V_USER_FCALL:
       return vlog_has_ref(v) && vlog_is_real(vlog_ref(v));
+   case V_CAST:
+      return vlog_subkind(v) == V_CAST_TYPE && vlog_is_real(vlog_type(v));
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_is_real(vlog_target(v));
@@ -798,6 +804,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_LOCAL_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
+   case V_CAST:
       return vlog_get_type(vlog_type(v));
    case V_REF:
    case V_MEMBER_REF:
