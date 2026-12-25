@@ -21,12 +21,14 @@
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit-ffi.h"
+#include "jit/jit-priv.h"
 #include "jit/jit.h"
 #include "option.h"
 #include "rt/fileio.h"
 #include "rt/model.h"
 #include "rt/mspace.h"
 #include "rt/structs.h"
+#include "vlog/vlog-defs.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-util.h"
@@ -56,6 +58,14 @@ typedef struct {
 
 typedef A(vpiHandle) vpiHandleList;
 
+typedef struct {
+   unsigned   slot;      // Index of the first of three argument slots
+   uint64_t  *output;    // Value and unknown bits written by the call
+   unsigned   nwords;
+   bool       written;
+   double     real;
+} c_tfArg;
+
 typedef void (*vpiLazyFn)(c_vpiObject *);
 
 typedef struct {
@@ -72,33 +82,10 @@ typedef struct {
 DEF_CLASS(callback, vpiCallback, refcounted.object);
 
 typedef struct {
-   c_vpiObject  object;
-   vlog_node_t  where;
-   jit_handle_t handle;
-   vpiLazyList  decls;
-} c_abstractScope;
-
-typedef struct {
-   c_abstractScope  scope;
-   tree_t           block;
-   rt_scope_t      *rtscope;
-} c_module;
-
-DEF_CLASS(module, vpiModule, scope.object);
-
-typedef struct {
-   c_abstractScope  scope;
-   tree_t           block;
-   rt_scope_t      *rtscope;
-} c_genScope;
-
-DEF_CLASS(genScope, vpiGenScope, scope.object);
-
-typedef struct {
-   c_vpiObject      object;
-   vpiObjectList    args;
-   vlog_node_t      where;
-   c_abstractScope *scope;
+   c_vpiObject   object;
+   vpiObjectList args;
+   vlog_node_t   where;
+   unsigned      nslots;
 } c_tfCall;
 
 typedef struct {
@@ -136,7 +123,7 @@ DEF_CLASS(constant, vpiConstant, expr.object);
 typedef struct {
    c_expr    expr;
    PLI_INT32 subtype;
-   unsigned  argslot;
+   c_tfArg   arg;
    bool      is_signed;
 } c_operation;
 
@@ -151,10 +138,10 @@ typedef struct {
 DEF_CLASS(iterator, vpiIterator, refcounted.object);
 
 typedef struct {
-   c_vpiObject      object;
-   vlog_node_t      where;
-   c_abstractScope *scope;
-   UNSAFE_MPTR      mptr;
+   c_vpiObject  object;
+   vlog_node_t  where;
+   c_tfArg     *arg;
+   c_tfArg      own;
 } c_abstractDecl;
 
 typedef struct {
@@ -180,13 +167,6 @@ typedef struct {
 } c_regArray;
 
 DEF_CLASS(regArray, vpiRegArray, decl.object);
-
-typedef struct {
-   c_abstractDecl  decl;
-   c_vpiObject    *value;
-} c_parameter;
-
-DEF_CLASS(parameter, vpiParameter, decl.object);
 
 #define HANDLE_BITS      (sizeof(vpiHandle) * 8)
 #define HANDLE_MAX_INDEX ((UINT64_C(1) << (HANDLE_BITS / 2)) - 1)
@@ -215,8 +195,13 @@ typedef struct _vpi_context {
    unsigned       free_hint;
    vpiHandleList  systasks;
    vpiObjectList  syscalls;
+   hash_t        *outputs;
    c_sysTfCall   *call;
-   jit_scalar_t  *args;
+   jit_scalar_t  *args;        // Result of the current call
+   const jit_scalar_t *inputs;       // Arguments of the current call
+   jit_scalar_t  *spill;
+   unsigned       spill_size;
+   bool           returned;
    tlab_t        *tlab;
    text_buf_t    *valuestr;
    mem_pool_t    *pool;
@@ -224,8 +209,7 @@ typedef struct _vpi_context {
    int64_t        precision;   // Simulation time precision in fs
 } vpi_context_t;
 
-static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope);
-static void vpi_lazy_decls(c_vpiObject *obj);
+static c_vpiObject *build_expr(vlog_node_t v);
 static void vpi_lazy_elems(c_vpiObject *obj);
 static c_refcounted *is_refcounted(c_vpiObject *obj);
 
@@ -435,37 +419,31 @@ static c_abstractDecl *is_abstractDecl(c_vpiObject *obj)
    case vpiReg:
    case vpiRegArray:
    case vpiNet:
-   case vpiParameter:
       return container_of(obj, c_abstractDecl, object);
    default:
       return NULL;
    }
 }
 
-static c_abstractScope *is_abstractScope(c_vpiObject *obj)
+static c_tfArg *get_tfArg(c_vpiObject *obj)
 {
-   switch (obj->type) {
-   case vpiModule:
-   case vpiGenScope:
-      return container_of(obj, c_abstractScope, object);
-   default:
-      return NULL;
-   }
+   c_abstractDecl *decl = is_abstractDecl(obj);
+   if (decl != NULL)
+      return decl->arg;
+
+   c_operation *op = is_operation(obj);
+   if (op != NULL && op->arg.slot > 0)
+      return &(op->arg);
+
+   return NULL;
 }
 
-static c_constant *is_constantOrParam(c_vpiObject *obj)
+static const jit_scalar_t *get_input(vpi_context_t *c, c_tfArg *arg)
 {
-   switch (obj->type) {
-   case vpiConstant:
-      return container_of(obj, c_constant, expr.object);
-   case vpiParameter:
-      {
-         c_vpiObject *value = container_of(obj, c_parameter, decl.object)->value;
-         return is_constantOrParam(value);
-      }
-   default:
+   if (arg == NULL || arg->slot == 0 || c->inputs == NULL)
       return NULL;
-   }
+
+   return c->inputs + arg->slot;
 }
 
 static const char *handle_pp(vpiHandle handle)
@@ -568,83 +546,88 @@ static void init_expr(c_expr *expr, vlog_node_t v)
    expr->where = v;
 }
 
-static void init_tfCall(c_tfCall *call, vlog_node_t v, c_abstractScope *scope)
+static void init_tfCall(c_tfCall *call, vlog_node_t v)
 {
    call->where = v;
-   call->scope = scope;
 
    const int nparams = vlog_params(v);
    vpi_list_reserve(&(call->args), nparams);
 
-   for (int i = 0, argslot = 1; i < nparams; i++) {
-      c_vpiObject *obj = build_expr(vlog_param(v, i), scope);
+   // The debug locus is passed before the first argument
+   call->nslots = 1 + VPI_ARG_FIRST;
+
+   vpi_context_t *c = vpi_context();
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      c_vpiObject *obj = build_expr(p);
       vpi_list_add(&(call->args), obj);
 
+      c_tfArg *arg;
       c_operation *op = is_operation(obj);
-      if (op != NULL && op->subtype != vpiNullOp) {
-         op->argslot = argslot;
-         argslot += 3;
-      }
+      if (op != NULL && op->subtype != vpiNullOp)
+         arg = &(op->arg);
+      else if ((arg = get_tfArg(obj)) == NULL)
+         continue;
+
+      arg->slot = call->nslots;
+      call->nslots += 3;
+
+      hash_put(c->outputs, p, arg);
    }
 }
 
 static void init_sysTfCall(c_sysTfCall *call, vlog_node_t v,
-                           c_callback *callback, c_abstractScope *scope)
+                           c_callback *callback)
 {
-   init_tfCall(&call->tfcall, v, scope);
+   init_tfCall(&call->tfcall, v);
    call->callback = callback;
 
    vpi_context_t *c = vpi_context();
    APUSH(c->syscalls, &(call->tfcall.object));
 }
 
-static void init_abstractDecl(c_abstractDecl *decl, vlog_node_t v,
-                              c_abstractScope *scope)
+static void init_abstractDecl(c_abstractDecl *decl, vlog_node_t v)
 {
    decl->object.loc = *vlog_loc(v);
    decl->where = v;
-   decl->scope = scope;
+   decl->arg = &(decl->own);
 }
 
-static void init_abstractScope(c_abstractScope *scope, vlog_node_t v)
-{
-   scope->object.loc = *vlog_loc(v);
-   scope->where      = v;
-   scope->handle     = JIT_HANDLE_INVALID;
-   scope->decls.fn   = vpi_lazy_decls;
-}
-
-static void build_net(vlog_node_t v, c_abstractScope *scope)
+static c_vpiObject *build_net(vlog_node_t v)
 {
    c_net *net = new_object(sizeof(c_net), vpiNet);
-   init_abstractDecl(&(net->decl), v, scope);
+   init_abstractDecl(&(net->decl), v);
    net->size = vlog_size(vlog_type(v));
 
-   vpi_list_add(&scope->decls.list, &(net->decl.object));
+   return &(net->decl.object);
 }
 
-static void build_reg(vlog_node_t v, c_abstractScope *scope)
+static c_vpiObject *build_reg(vlog_node_t v)
 {
    const int nranges = vlog_ranges(v);
    if (nranges > 0) {
       vlog_node_t d0 = vlog_range(v, 0);
-      assert(vlog_subkind(d0) == V_DIM_UNPACKED);
+      assert(vlog_subkind(d0) != V_DIM_PACKED);
 
       c_regArray *arr = new_object(sizeof(c_regArray), vpiRegArray);
-      init_abstractDecl(&(arr->decl), v, scope);
+      init_abstractDecl(&(arr->decl), v);
       arr->elems.fn = vpi_lazy_elems;
-      arr->left = build_expr(vlog_left(d0), scope);
-      arr->right = build_expr(vlog_right(d0), scope);
 
-      vpi_list_add(&scope->decls.list, &(arr->decl.object));
+      if (vlog_subkind(d0) == V_DIM_UNPACKED) {
+         arr->left = build_expr(vlog_left(d0));
+         arr->right = build_expr(vlog_right(d0));
+      }
+
+      return &(arr->decl.object);
    }
    else {
       c_reg *reg = new_object(sizeof(c_reg), vpiReg);
-      init_abstractDecl(&(reg->decl), v, scope);
+      init_abstractDecl(&(reg->decl), v);
       reg->size = vlog_size(vlog_type(v));
       reg->offset = 0;
 
-      vpi_list_add(&scope->decls.list, &(reg->decl.object));
+      return &(reg->decl.object);
    }
 }
 
@@ -702,7 +685,7 @@ static c_operation *build_operation(vlog_node_t v)
    return op;
 }
 
-static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
+static c_vpiObject *build_expr(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_STRING:
@@ -710,32 +693,23 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    case V_REAL:
       return &(build_constant(v)->expr.object);
    case V_REF:
-      {
+   case V_HIER_REF:
+      if (vlog_has_ref(v)) {
          vlog_node_t d = vlog_ref(v);
-         const vlog_kind_t kind = vlog_kind(d);
-         if (kind == V_PORT_DECL)
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
             d = vlog_ref(d);
-         else if (kind == V_TF_PORT_DECL || kind == V_FUNC_DECL)
-            return &(build_operation(v)->expr.object);  /// XXX: hack
-         else if (kind == V_PARAM_DECL || kind == V_LOCALPARAM)
-            return &(build_operation(v)->expr.object);
 
-         vpiObjectList *list =
-            expand_lazy_list(&(scope->object), &(scope->decls));
-         for (int i = 0; i < list->count; i++) {
-            c_abstractDecl *decl = is_abstractDecl(list->items[i]);
-            assert(decl != NULL);
-
-            if (decl->where == d)
-               return &(decl->object);
+         switch (vlog_kind(d)) {
+         case V_NET_DECL:
+            return build_net(d);
+         case V_VAR_DECL:
+         case V_LOCAL_DECL:
+            return build_reg(d);
+         default:
+            break;
          }
-
-         // Task and function locals
-         if (kind == V_VAR_DECL || kind == V_LOCAL_DECL)
-            return &(build_operation(v)->expr.object);
-
-         fatal_trace("cannot find declaration for %s", istr(vlog_ident(d)));
       }
+      return &(build_operation(v)->expr.object);
    case V_BINARY:
    case V_UNARY:
    case V_SYS_FCALL:
@@ -747,7 +721,6 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    case V_PART_SELECT:
    case V_BIT_SELECT:   // XXX: check this
    case V_MEMBER_REF:
-   case V_HIER_REF:
    case V_USER_FCALL:
    case V_CAST:
       return &(build_operation(v)->expr.object);
@@ -759,31 +732,20 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    return NULL;
 }
 
-static c_sysTaskCall *build_sysTaskCall(vlog_node_t where, c_callback *callback,
-                                        c_abstractScope *scope)
+static c_sysTaskCall *build_sysTaskCall(vlog_node_t where, c_callback *callback)
 {
    c_sysTaskCall *call = new_object(sizeof(c_sysTaskCall), vpiSysTaskCall);
-   init_sysTfCall(&call->systfcall, where, callback, scope);
+   init_sysTfCall(&call->systfcall, where, callback);
 
    return call;
 }
 
-static c_sysFuncCall *build_sysFuncCall(vlog_node_t where, c_callback *callback,
-                                        c_abstractScope *scope)
+static c_sysFuncCall *build_sysFuncCall(vlog_node_t where, c_callback *callback)
 {
-   c_sysFuncCall *call = new_object(sizeof(c_sysTaskCall), vpiSysFuncCall);
-   init_sysTfCall(&call->systfcall, where, callback, scope);
+   c_sysFuncCall *call = new_object(sizeof(c_sysFuncCall), vpiSysFuncCall);
+   init_sysTfCall(&call->systfcall, where, callback);
 
    return call;
-}
-
-static void build_parameter(vlog_node_t v, c_abstractScope *scope)
-{
-   c_parameter *param = new_object(sizeof(c_parameter), vpiParameter);
-   init_abstractDecl(&(param->decl), v, scope);
-   param->value = build_expr(vlog_value(v), scope);
-
-   vpi_list_add(&scope->decls.list, &(param->decl.object));
 }
 
 static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
@@ -802,58 +764,6 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
    return false;
 }
 
-static c_module *build_module(vlog_node_t v, tree_t block, rt_scope_t *s)
-{
-   c_module *m = new_object(sizeof(c_module), vpiModule);
-   init_abstractScope(&m->scope, v);
-   m->block = block;
-   m->rtscope = s;
-
-   return m;
-}
-
-static c_genScope *build_genScope(vlog_node_t v, tree_t block, rt_scope_t *s)
-{
-   c_genScope *m = new_object(sizeof(c_genScope), vpiGenScope);
-   init_abstractScope(&m->scope, v);
-   m->block = block;
-   m->rtscope = s;
-
-   return m;
-}
-
-static c_abstractScope *cached_scope(tree_t block, rt_scope_t *s)
-{
-   assert(tree_kind(block) == T_BLOCK);
-
-   hash_t *cache = vpi_context()->objcache;
-   c_abstractScope *as = hash_get(cache, block);
-   if (as == NULL) {
-      tree_t hier = tree_decl(block, 0);
-      assert(tree_kind(hier) == T_HIER);
-
-      tree_t wrap = tree_ref(hier);
-      assert(tree_kind(wrap) == T_VERILOG);
-
-      vlog_node_t v = tree_vlog(wrap);
-
-      switch (vlog_kind(v)) {
-      case V_INST_BODY:
-         as = &(build_module(v, block, s)->scope);
-         break;
-      case V_GEN_BLOCK:
-         as = &(build_genScope(v, block, s)->scope);
-         break;
-      default:
-         should_not_reach_here();
-      }
-
-      hash_put(cache, block, as);
-   }
-
-   return as;
-}
-
 static rt_model_t *vpi_get_model(vpi_context_t *c)
 {
    if (c->model != NULL)
@@ -862,42 +772,54 @@ static rt_model_t *vpi_get_model(vpi_context_t *c)
    return get_model();
 }
 
-static jit_t *vpi_get_jit(vpi_context_t *c)
+static bool vpi_get_signal(vpi_context_t *c, c_vpiObject *obj,
+                           rt_signal_t **s, uint32_t *offset)
 {
-   if (c->jit != NULL)
-      return c->jit;
+   const jit_scalar_t *in = get_input(c, get_tfArg(obj));
+   if (in == NULL || in[0].integer != VPI_ARG_SIGNAL)
+      return false;
 
-   return jit_for_thread();
+   sig_shared_t *ss = in[1].pointer;
+   *s = container_of(ss, rt_signal_t, shared);
+   *offset = in[2].integer;
+
+   c_reg *reg = is_reg(obj);
+   if (reg != NULL)
+      *offset += reg->offset;
+
+   return true;
 }
 
-static void *vpi_get_ptr(c_abstractDecl *decl)
+static bool is_twostate(vlog_node_t decl)
 {
-   if (decl->mptr != NULL)
-      return decl->mptr;
+   vlog_node_t type = vlog_get_type(decl);
+   while (type != NULL && vlog_kind(type) == V_ENUM_DECL)
+      type = vlog_get_type(vlog_type(type));
 
-   jit_t *jit = vpi_get_jit(vpi_context());
+   if (type == NULL || vlog_kind(type) != V_DATA_TYPE)
+      return false;
 
-   if (decl->scope->handle == JIT_HANDLE_INVALID) {
-      c_module *mod = is_module(&(decl->scope->object));
-      if (mod != NULL) {
-         tree_t hier = tree_decl(mod->rtscope->where, 0);
-         assert(tree_kind(hier) == T_HIER);
-
-         decl->scope->handle = jit_lazy_compile(jit, tree_ident2(hier));
-      }
+   switch (vlog_subkind(type)) {
+   case DT_BIT:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      return true;
+   default:
+      return false;
    }
+}
 
-   ident_t name = vlog_ident(decl->where);
-
-   void *ctx = NULL;
-   c_module *mod = is_module(&(decl->scope->object));
-   if (mod != NULL)
-      ctx = *mptr_get(mod->rtscope->privdata);
-
-   if (decl->scope->handle == JIT_HANDLE_INVALID || ctx == NULL)
-      fatal_at(&(decl->object.loc), "cannot get pointer to %s", istr(name));
-
-   return (decl->mptr = jit_get_frame_var(jit, decl->scope->handle, ctx, name));
+static void vpi_unpack_number(int size, bool twostate, const uint64_t *abits,
+                              const uint64_t *bbits, uint8_t *unpacked)
+{
+   for (int i = 0; i < size; i++) {
+      const int pos = size - 1 - i;
+      const uint8_t abit = (abits[pos / 64] >> (pos % 64)) & 1;
+      const uint8_t bbit = (bbits[pos / 64] >> (pos % 64)) & 1;
+      unpacked[i] = twostate ? abit & ~bbit : bbit << 1 | abit;
+   }
 }
 
 static bool vpi_get_range(c_vpiObject *obj, int64_t *ileft, int64_t *iright)
@@ -905,9 +827,9 @@ static bool vpi_get_range(c_vpiObject *obj, int64_t *ileft, int64_t *iright)
    c_constant *left = NULL, *right = NULL;
 
    c_regArray *arr = is_regArray(obj);
-   if (arr != NULL) {
-      left = is_constantOrParam(arr->left);
-      right = is_constantOrParam(arr->right);
+   if (arr != NULL && arr->left != NULL) {
+      left = is_constant(arr->left);
+      right = is_constant(arr->right);
    }
 
    if (right == NULL || left == NULL) {
@@ -919,33 +841,6 @@ static bool vpi_get_range(c_vpiObject *obj, int64_t *ileft, int64_t *iright)
    *iright = number_integer(vlog_number(right->expr.where));
 
    return true;
-}
-
-static void vpi_lazy_decls(c_vpiObject *obj)
-{
-   c_abstractScope *s = is_abstractScope(obj);
-   assert(s != NULL);
-
-   const int ndecls = vlog_decls(s->where);
-
-   vpi_list_reserve(&s->decls.list, ndecls);
-
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t v = vlog_decl(s->where, i);
-      switch (vlog_kind(v)) {
-      case V_NET_DECL:
-         build_net(v, s);
-         break;
-      case V_VAR_DECL:
-         build_reg(v, s);
-         break;
-      case V_LOCALPARAM:
-         build_parameter(v, s);
-         break;
-      default:
-         break;
-      }
-   }
 }
 
 static void vpi_lazy_elems(c_vpiObject *obj)
@@ -965,7 +860,8 @@ static void vpi_lazy_elems(c_vpiObject *obj)
 
    for (int64_t i = 0; i < count; i++) {
       c_reg *reg = new_object(sizeof(c_reg), vpiReg);
-      init_abstractDecl(&(reg->decl), arr->decl.where, arr->decl.scope);
+      init_abstractDecl(&(reg->decl), arr->decl.where);
+      reg->decl.arg = arr->decl.arg;
       reg->size = size;
       reg->offset = left > right ? (count - 1 - i) * size : i * size;
 
@@ -1156,7 +1052,7 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object)
          return time_exponent(vlog_ival(call->tfcall.where));
    }
 
-   c_constant *con = is_constantOrParam(obj);
+   c_constant *con = is_constant(obj);
    if (con != NULL) {
       switch (property) {
       case vpiConstType:
@@ -1178,11 +1074,11 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object)
             if (op->subtype == vpiNullOp)
                return 0;
 
-            vpi_context_t *c = vpi_context();
-            if (c->args != NULL)
-               return c->args[op->argslot].integer;
+            const jit_scalar_t *in = get_input(vpi_context(), &(op->arg));
+            if (in == NULL)
+               goto missing_property;
 
-            goto missing_property;
+            return in[0].integer < 0 ? 1 : in[0].integer;
          }
       case vpiOpType:
          return op->subtype;
@@ -1231,7 +1127,7 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    vpi_context_t *c = vpi_context();
    tb_rewind(c->valuestr);
 
-   c_constant *con = is_constantOrParam(obj);
+   c_constant *con = is_constant(obj);
    if (con != NULL) {
       switch (con->subtype) {
       case vpiStringConst:
@@ -1263,56 +1159,43 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
       }
    }
 
+   c_tfArg *arg = get_tfArg(obj);
+   const jit_scalar_t *in = get_input(c, arg);
+   if (in == NULL)
+      goto fail;
+
+   bool is_signed = false;
    c_operation *op = is_operation(obj);
-   if (op != NULL && c->args != NULL && op->subtype != vpiNullOp) {
-      const int64_t size = c->args[op->argslot].integer;
-      if (size < 0) {
-         vpi_format_real(c->args[op->argslot + 1].real, value_p,
-                         c->valuestr);
-      }
-      else {
-         if (size <= 64) {
-            uint64_t abits[1] = { c->args[op->argslot + 1].integer };
-            uint64_t bbits[1] = { c->args[op->argslot + 2].integer };
-
-            vpi_format_number(size, op->is_signed, abits, bbits, value_p,
-                              c->valuestr);
-         }
-         else {
-            const uint64_t *abits = c->args[op->argslot + 1].pointer;
-            const uint64_t *bbits = c->args[op->argslot + 2].pointer;
-
-            vpi_format_number(size, op->is_signed, abits, bbits, value_p,
-                              c->valuestr);
-         }
-      }
-      return;
-   }
-
    c_abstractDecl *decl = is_abstractDecl(obj);
-   if (decl != NULL) {
-      sig_shared_t **ss = vpi_get_ptr(decl);
-      rt_signal_t *s = container_of(*ss, rt_signal_t, shared);
+   if (op != NULL)
+      is_signed = op->is_signed;
+   else if (decl != NULL)
+      is_signed = vlog_is_signed(decl->where);
 
-      vlog_node_t type = vlog_get_type(decl->where);
-      if (type == NULL)
-         goto fail;
+   rt_signal_t *s;
+   uint32_t offset;
+   if (vpi_get_signal(c, obj, &s, &offset)) {
+      const size_t size = signal_size(s);
+      const uint8_t *vals = signal_value(s) + offset * size;
 
-      if (vlog_kind(type) == V_DATA_TYPE && vlog_subkind(type) == DT_REAL) {
-         vpi_format_real(unaligned_load(signal_value(s), double), value_p,
-                         c->valuestr);
+      if (size == sizeof(double)) {
+         vpi_format_real(unaligned_load(vals, double), value_p, c->valuestr);
          return;
       }
 
-      const int width = signal_width(s);
+      int width;
+      c_reg *reg = is_reg(obj);
+      c_net *net = is_net(obj);
+      if (reg != NULL)
+         width = reg->size;
+      else if (net != NULL)
+         width = net->size;
+      else
+         goto fail;
+
       const int nwords = (width + 63) / 64;
-      uint64_t *mem LOCAL = xmalloc_array(nwords * 2, sizeof(uint64_t));
+      uint64_t *mem LOCAL = xcalloc_array(nwords * 2, sizeof(uint64_t));
       uint64_t *abits = mem, *bbits = mem + nwords;
-
-      for (int i = 0; i < nwords * 2; i++)
-         mem[i] = 0;
-
-      const uint8_t *vals = signal_value(s);
 
       for (int i = 0; i < width; i++) {
          const int pos = width - 1 - i;
@@ -1320,11 +1203,24 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
          bbits[pos / 64] |= (uint64_t)((vals[i] >> 1) & 1) << (pos % 64);
       }
 
-      const bool is_signed = !!(vlog_flags(type) & VLOG_F_SIGNED);
-      vpi_format_number(width, is_signed, abits, bbits, value_p,
-                        c->valuestr);
-      return;
+      vpi_format_number(width, is_signed, abits, bbits, value_p, c->valuestr);
    }
+   else if (in[0].integer == VPI_ARG_REAL)
+      vpi_format_real(in[1].real, value_p, c->valuestr);
+   else if (in[0].integer < 0)
+      goto fail;
+   else if (in[0].integer <= 64) {
+      uint64_t abits[1] = { in[1].integer };
+      uint64_t bbits[1] = { in[2].integer };
+
+      vpi_format_number(in[0].integer, is_signed, abits, bbits, value_p,
+                        c->valuestr);
+   }
+   else
+      vpi_format_number(in[0].integer, is_signed, in[1].pointer,
+                        in[2].pointer, value_p, c->valuestr);
+
+   return;
 
  fail:
    vpi_error(vpiError, &(obj->loc), "cannot evaluate %s", handle_pp(handle));
@@ -1346,6 +1242,8 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
 
    c_sysFuncCall *fcall = is_sysFuncCall(obj);
    if (fcall != NULL && c->args != NULL) {
+      c->returned = true;
+
       switch (fcall->systfcall.callback->systf.sysfunctype) {
       case vpiTimeFunc:
          {
@@ -1388,103 +1286,54 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
       }
    }
 
+   rt_signal_t *s;
+   uint32_t offset;
    c_reg *reg = is_reg(obj);
-   if (reg != NULL) {
-      sig_shared_t **ss = vpi_get_ptr(&reg->decl);
-      rt_signal_t *s = container_of(*ss, rt_signal_t, shared);
-
-      uint8_t *unpacked LOCAL = xcalloc_array(reg->size, sizeof(uint8_t));
-
-      switch (value_p->format) {
-      case vpiIntVal:
-         for (int i = 0; i < reg->size && i < 32; i++)
-            unpacked[reg->size - 1 - i] =
-               !!(value_p->value.integer & (1u << i));
-         break;
-
-      case vpiStringVal:
-         {
-            const char *str = value_p->value.str;
-            const int len = strlen(str);
-            for (int i = 0, bit = 0; i < len && bit < reg->size; i++) {
-               const uint8_t ch = str[len - 1 - i];
-               for (int j = 0; j < 8 && bit < reg->size; j++, bit++)
-                  unpacked[reg->size - 1 - bit] = !!(ch & (1 << j));
-            }
-         }
-         break;
-
-      case vpiDecStrVal:
-         {
-            const uint64_t value = strtoull(value_p->value.str, NULL, 10);
-            for (int i = 0; i < reg->size && i < 64; i++)
-               unpacked[reg->size - 1 - i] = !!(value & (UINT64_C(1) << i));
-         }
-         break;
-
-      case vpiBinStrVal:
-         for (int i = strlen(value_p->value.str) - 1, bit = 0;
-              i >= 0 && bit < reg->size; i--) {
-            switch (value_p->value.str[i]) {
-            case '0':
-            case '1':
-               unpacked[reg->size - 1 - bit++] = value_p->value.str[i] == '1';
-               break;
-            case '_':
-               break;
-            default:
-               vpi_error(vpiError, NULL, "invalid character %c in binary "
-                         "string", value_p->value.str[i]);
-               return NULL;
-            }
-         }
-         break;
-
-      case vpiOctStrVal:
-         for (int i = strlen(value_p->value.str) - 1, bit = 0;
-              i >= 0 && bit < reg->size; i--) {
-            uint8_t digit;
-            switch (value_p->value.str[i]) {
-            case '0'...'7': digit = value_p->value.str[i] - '0'; break;
-            case '_': continue;
-            default:
-               vpi_error(vpiError, NULL, "invalid character %c in octal "
-                         "string", value_p->value.str[i]);
-               return NULL;
-            }
-
-            for (int j = 0; j < 3 && bit < reg->size; j++, bit++)
-               unpacked[reg->size - 1 - bit] = !!(digit & (1 << j));
-         }
-         break;
-
-      case vpiHexStrVal:
-         for (int i = strlen(value_p->value.str) - 1, bit = 0;
-              i >= 0 && bit < reg->size; i--) {
-            uint8_t nibble;
-            switch (value_p->value.str[i]) {
-            case '0'...'9': nibble = value_p->value.str[i] - '0'; break;
-            case 'a'...'f': nibble = 10 + value_p->value.str[i] - 'a'; break;
-            case 'A'...'F': nibble = 10 + value_p->value.str[i] - 'A'; break;
-            case '_': continue;
-            default:
-               vpi_error(vpiError, NULL, "invalid character %c in hex string",
-                         value_p->value.str[i]);
-               return NULL;
-            }
-
-            for (int j = 0; j < 4 && bit < reg->size; j++, bit++)
-               unpacked[reg->size - 1 - bit] = !!(nibble & (1 << j));
-         }
-         break;
-
-      default:
-         vpi_error(vpiError, &(obj->loc), "unsupported format %d",
-                   value_p->format);
+   c_tfArg *arg = get_tfArg(obj);
+   const jit_scalar_t *in = get_input(c, arg);
+   if (reg != NULL && vpi_get_signal(c, obj, &s, &offset)) {
+      if (get_active_proc() == NULL) {
+         vpi_error(vpiError, &(obj->loc), "cannot change value of %s outside "
+                   "of a process", handle_pp(handle));
          return NULL;
       }
 
-      deposit_signal(vpi_get_model(c), s, unpacked, reg->offset, reg->size);
+      if (signal_size(s) == sizeof(double)) {
+         double real;
+         if (vpi_parse_real(value_p, &real))
+            deposit_signal(vpi_get_model(c), s, &real, offset, 1);
+         return NULL;
+      }
+
+      const int nwords = (reg->size + 63) / 64;
+      uint64_t *bits LOCAL = xmalloc_array(nwords * 2, sizeof(uint64_t));
+      if (!vpi_parse_number(value_p, reg->size, bits, bits + nwords))
+         return NULL;
+
+      uint8_t *unpacked LOCAL = xmalloc_array(reg->size, sizeof(uint8_t));
+      vpi_unpack_number(reg->size, is_twostate(reg->decl.where), bits,
+                        bits + nwords, unpacked);
+
+      deposit_signal(vpi_get_model(c), s, unpacked, offset, reg->size);
+      return NULL;
+   }
+   else if (in != NULL && in[0].integer == VPI_ARG_REAL) {
+      // The value is fetched by vpi_fetch_output after the call
+      if (vpi_parse_real(value_p, &(arg->real)))
+         arg->written = true;
+      return NULL;
+   }
+   else if (in != NULL && in[0].integer >= 0) {
+      const int nwords = (in[0].integer + 63) / 64;
+      if (arg->nwords < nwords) {
+         arg->output = pool_malloc_array(c->pool, nwords * 2,
+                                         sizeof(uint64_t));
+         arg->nwords = nwords;
+      }
+
+      if (vpi_parse_number(value_p, in[0].integer, arg->output,
+                           arg->output + nwords))
+         arg->written = true;
       return NULL;
    }
 
@@ -1499,6 +1348,7 @@ vpi_context_t *vpi_context_new(void)
 
    vpi_context_t *c = global_context = xcalloc(sizeof(vpi_context_t));
    c->objcache = hash_new(128);
+   c->outputs  = hash_new(128);
    c->valuestr = tb_new();
    c->pool     = pool_new();
 
@@ -1603,6 +1453,8 @@ void vpi_context_free(vpi_context_t *c)
    pool_free(c->pool);
    tb_free(c->valuestr);
    hash_free(c->objcache);
+   hash_free(c->outputs);
+   free(c->spill);
    free(c->handles);
    free(c);
 }
@@ -1621,14 +1473,6 @@ vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where)
       return call->handle;
    }
 
-   c_abstractScope *scope = NULL;
-   rt_model_t *m = get_model_or_null();
-   if (m != NULL) {
-      rt_scope_t *rs = get_active_scope(m);
-      if (rs != NULL)
-         scope = cached_scope(rs->where, rs);
-   }
-
    for (int i = 0; i < c->systasks.count; i++) {
       c_vpiObject *obj = from_handle(c->systasks.items[i]);
       if (obj == NULL)
@@ -1642,9 +1486,9 @@ vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where)
 
       c_sysTfCall *call;
       if (cb->systf.type == vpiSysTask)
-         call = &(build_sysTaskCall(where, cb, scope)->systfcall);
+         call = &(build_sysTaskCall(where, cb)->systfcall);
       else
-         call = &(build_sysFuncCall(where, cb, scope)->systfcall);
+         call = &(build_sysFuncCall(where, cb)->systfcall);
 
       call->handle = internal_handle_for(&(call->tfcall.object));
 
@@ -1653,6 +1497,48 @@ vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where)
    }
 
    return NULL;
+}
+
+static const jit_scalar_t *vpi_collect_args(vpi_context_t *c,
+                                            const jit_scalar_t *args,
+                                            unsigned nslots)
+{
+   // This must match irgen_send_args which passes the last arguments in
+   // memory if there are too many
+
+   if (nslots < JIT_MAX_ARGS - 1)
+      return args;
+
+   if (nslots > c->spill_size) {
+      c->spill = xrealloc_array(c->spill, nslots, sizeof(jit_scalar_t));
+      c->spill_size = nslots;
+   }
+
+   const int fixed = 1 + VPI_ARG_FIRST;
+   for (int i = 0; i < fixed; i++)
+      c->spill[i] = args[i];
+
+   const jit_scalar_t *src = args;
+   int pos = fixed;
+   for (int i = fixed; i < nslots; i += 3) {
+      // The size is followed by either one value with two slots or a
+      // real number and one padding value
+      int part = 1;
+      for (int done = 0; done < 3; done += part) {
+         if (done == 1 && c->spill[i].integer != VPI_ARG_REAL)
+            part = 2;
+
+         if (src == args && pos + part >= JIT_MAX_ARGS - 1) {
+            src = args[JIT_MAX_ARGS - 1].pointer;
+            pos = 0;
+         }
+
+         for (int j = 0; j < part; j++)
+            c->spill[i + done + j] = src[pos++];
+      }
+   }
+
+   return c->spill;
 }
 
 void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
@@ -1664,24 +1550,75 @@ void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
    c_sysTfCall *call = is_sysTfCall(obj);
    assert(call != NULL);
 
-   void *orig_p0 = args[0].pointer;
-
    vpi_context_t *c = vpi_context();
    assert(c->call == NULL);
    c->call = call;
    c->args = args;
+   c->inputs = vpi_collect_args(c, args, call->tfcall.nslots);
    c->tlab = tlab;
+   c->returned = false;
 
    (*call->callback->systf.calltf)(call->callback->systf.user_data);
 
    assert(c->call == call);
    c->call = NULL;
    c->args = NULL;
+   c->inputs = NULL;
    c->tlab = NULL;
 
-   if (call->callback->systf.type == vpiSysFunc && args[0].pointer == orig_p0)
+   if (call->callback->systf.type == vpiSysFunc && !c->returned)
       jit_msg(NULL, DIAG_FATAL, "system function %s did not return a value",
               call->callback->systf.tfname);
+}
+
+bool vpi_is_real(vpiHandle handle)
+{
+   c_vpiObject *obj = from_handle(handle);
+   if (obj == NULL)
+      return false;
+
+   c_constant *con = is_constant(obj);
+   if (con != NULL)
+      return con->subtype == vpiRealConst;
+
+   vpi_context_t *c = vpi_context();
+
+   rt_signal_t *s;
+   uint32_t offset;
+   if (vpi_get_signal(c, obj, &s, &offset))
+      return signal_size(s) == sizeof(double);
+
+   const jit_scalar_t *in = get_input(c, get_tfArg(obj));
+   return in != NULL && in[0].integer == VPI_ARG_REAL;
+}
+
+void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args)
+{
+   // Return the value written to an argument by the last system task call
+   // or the old value which was passed in if there was none
+
+   c_tfArg *arg = hash_get(vpi_context()->outputs, where);
+   const int64_t size = args[1].integer;
+
+   if (arg == NULL || !arg->written) {
+      args[0] = args[2];
+      args[1] = args[3];
+      return;
+   }
+
+   arg->written = false;
+
+   const int nwords = (size + 63) / 64;
+   if (size == VPI_ARG_REAL)
+      args[0].real = arg->real;
+   else if (size <= 64) {
+      args[0].integer = arg->output[0];
+      args[1].integer = arg->output[nwords];
+   }
+   else {
+      args[0].pointer = arg->output;
+      args[1].pointer = arg->output + nwords;
+   }
 }
 
 PLI_INT32 vpi_func_type(ident_t name)

@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "diag.h"
+#include "ident.h"
 #include "jit/jit.h"
 #include "rt/fileio.h"
 #include "option.h"
@@ -24,6 +25,7 @@
 #include "rt/model.h"
 #include "svrand.h"
 #include "thread.h"
+#include "vpi/vpi-model.h"
 #include "vpi/vpi-priv.h"
 
 #include <assert.h>
@@ -1733,6 +1735,29 @@ static s_vpi_systf_data builtins[] = {
       .calltf      = floor_tf
    }
 };
+
+bool vpi_is_output_arg(ident_t name, int nth)
+{
+   // True if a system task may write to this argument
+
+   static const struct {
+      const char *name;
+      int         first;
+      int         last;
+   } outputs[] = {
+      { "$fgets",  0, 0 },
+      { "$fscanf", 2, INT_MAX },
+      { "$sscanf", 2, INT_MAX },
+      { "$random", 0, 0 },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(outputs); i++) {
+      if (icmp(name, outputs[i].name))
+         return nth >= outputs[i].first && nth <= outputs[i].last;
+   }
+
+   return false;
+}
 
 void vpi_register_builtins(void)
 {

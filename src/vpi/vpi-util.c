@@ -24,6 +24,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -256,6 +257,182 @@ void vpi_format_real(double value, s_vpi_value *val, text_buf_t *tb)
    default:
       vpi_error(vpiError, NULL, "unsupported real format %d", val->format);
       break;
+   }
+}
+
+static bool parse_radix_digits(const char *str, int nbits, int size,
+                               uint64_t *abits, uint64_t *bbits)
+{
+   for (int i = strlen(str) - 1, bit = 0; i >= 0; i--) {
+      unsigned digit = 0;
+      bool aval = false, bval = false;
+      switch (str[i]) {
+      case '0'...'9': digit = str[i] - '0'; break;
+      case 'a'...'f': digit = 10 + str[i] - 'a'; break;
+      case 'A'...'F': digit = 10 + str[i] - 'A'; break;
+      case 'x':
+      case 'X': aval = bval = true; break;
+      case 'z':
+      case 'Z':
+      case '?': bval = true; break;
+      case '_': continue;
+      default: digit = UINT_MAX; break;
+      }
+
+      if (digit >= (1u << nbits)) {
+         vpi_error(vpiError, NULL, "invalid character %c in %s string",
+                   str[i], nbits == 1 ? "binary"
+                   : (nbits == 3 ? "octal" : "hex"));
+         return false;
+      }
+
+      for (int j = 0; j < nbits && bit < size; j++, bit++) {
+         const uint64_t mask = UINT64_C(1) << (bit % 64);
+         if (aval || (digit & (1 << j)))
+            abits[bit / 64] |= mask;
+         if (bval)
+            bbits[bit / 64] |= mask;
+      }
+   }
+
+   return true;
+}
+
+static bool parse_decimal_digits(const char *str, int nwords, uint64_t *abits,
+                                 uint64_t *bbits)
+{
+   const bool negate = *str == '-';
+   if (*str == '-' || *str == '+')
+      str++;
+
+   if (strchr("xXzZ?", *str) != NULL && *str != '\0') {
+      const bool is_x = *str == 'x' || *str == 'X';
+      for (int i = 0; i < nwords; i++) {
+         abits[i] = is_x ? UINT64_MAX : 0;
+         bbits[i] = UINT64_MAX;
+      }
+      return true;
+   }
+
+   for (; *str; str++) {
+      if (*str == '_')
+         continue;
+      else if (!isdigit_iso88591(*str)) {
+         vpi_error(vpiError, NULL, "invalid character %c in decimal string",
+                   *str);
+         return false;
+      }
+
+      // Multiply by ten and add the next digit
+      uint64_t carry = *str - '0';
+      for (int i = 0; i < nwords; i++) {
+         const __uint128_t r = (__uint128_t)abits[i] * 10 + carry;
+         abits[i] = r;
+         carry = r >> 64;
+      }
+   }
+
+   if (negate) {
+      bool carry = true;
+      for (int i = 0; i < nwords; i++) {
+         abits[i] = ~abits[i] + carry;
+         carry = carry && abits[i] == 0;
+      }
+   }
+
+   return true;
+}
+
+bool vpi_parse_number(const s_vpi_value *val, int size, uint64_t *abits,
+                      uint64_t *bbits)
+{
+   const int nwords = (size + 63) / 64;
+   for (int i = 0; i < nwords; i++)
+      abits[i] = bbits[i] = 0;
+
+   bool ok = true;
+   switch (val->format) {
+   case vpiIntVal:
+      abits[0] = (uint32_t)val->value.integer;
+      break;
+
+   case vpiTimeVal:
+      abits[0] = (uint64_t)val->value.time->high << 32 | val->value.time->low;
+      break;
+
+   case vpiRealVal:
+      abits[0] = isfinite(val->value.real) ? llround(val->value.real) : 0;
+      for (int i = 1; i < nwords; i++)
+         abits[i] = val->value.real < 0 ? UINT64_MAX : 0;
+      break;
+
+   case vpiVectorVal:
+      for (int i = 0; i < (size + 31) / 32; i++) {
+         const s_vpi_vecval *v = &(val->value.vector[i]);
+         abits[i / 2] |= (uint64_t)(uint32_t)v->aval << (i % 2 * 32);
+         bbits[i / 2] |= (uint64_t)(uint32_t)v->bval << (i % 2 * 32);
+      }
+      break;
+
+   case vpiStringVal:
+      {
+         const char *str = val->value.str;
+         const size_t len = strlen(str);
+         for (size_t i = 0; i < len && i * 8 < size; i++)
+            abits[i / 8] |= (uint64_t)(uint8_t)str[len - 1 - i] << (i % 8 * 8);
+      }
+      break;
+
+   case vpiDecStrVal:
+      ok = parse_decimal_digits(val->value.str, nwords, abits, bbits);
+      break;
+
+   case vpiBinStrVal:
+      ok = parse_radix_digits(val->value.str, 1, size, abits, bbits);
+      break;
+
+   case vpiOctStrVal:
+      ok = parse_radix_digits(val->value.str, 3, size, abits, bbits);
+      break;
+
+   case vpiHexStrVal:
+      ok = parse_radix_digits(val->value.str, 4, size, abits, bbits);
+      break;
+
+   default:
+      vpi_error(vpiError, NULL, "unsupported format %d", val->format);
+      return false;
+   }
+
+   if (size % 64 != 0) {
+      const uint64_t mask = (UINT64_C(1) << (size % 64)) - 1;
+      abits[nwords - 1] &= mask;
+      bbits[nwords - 1] &= mask;
+   }
+
+   return ok;
+}
+
+bool vpi_parse_real(const s_vpi_value *val, double *real)
+{
+   switch (val->format) {
+   case vpiRealVal:
+      *real = val->value.real;
+      return true;
+
+   case vpiIntVal:
+      *real = val->value.integer;
+      return true;
+
+   default:
+      {
+         uint64_t abits[1], bbits[1];
+         if (!vpi_parse_number(val, 64, abits, bbits))
+            return false;
+
+         *real = bbits[0] == 0 ? (int64_t)abits[0] : 0.0;
+         return true;
+      }
    }
 }
 

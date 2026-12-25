@@ -576,6 +576,12 @@ void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
 void jit_do_syscall(vlog_node_t where, jit_anchor_t *caller, jit_scalar_t *args,
                     tlab_t *tlab)
 {
+   const vlog_kind_t kind = vlog_kind(where);
+   if (kind != V_SYS_TCALL && kind != V_SYS_FCALL) {
+      vpi_fetch_output(where, args);
+      return;
+   }
+
    ident_t name = vlog_ident(where);
    vpiHandle handle = vpi_bind_foreign(name, where);
    if (handle == NULL)

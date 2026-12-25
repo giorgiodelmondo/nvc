@@ -1534,87 +1534,183 @@ static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
    return value;
 }
 
-static mir_value_t vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v)
+static bool vlog_is_systf_object(vlog_gen_t *g, vlog_node_t v)
 {
-   switch (vlog_kind(v)) {
-   case V_REF:
-      switch (vlog_kind(vlog_ref(v))) {
-      case V_TF_PORT_DECL:
-      case V_FUNC_DECL:
-      case V_PARAM_DECL:
-      case V_LOCALPARAM:
-         return vlog_lower_rvalue(g, v);
-      case V_VAR_DECL:
-      case V_LOCAL_DECL:
-         {
-            int hops;
-            mir_value_t var = mir_search_object(g->mu, vlog_ref(v), &hops);
-            if (mir_is_null(var) || hops > 0)
-               return MIR_NULL_VALUE;
+   const vlog_kind_t kind = vlog_kind(v);
+   if (kind != V_REF && kind != V_HIER_REF)
+      return false;
+   else if (!vlog_has_ref(v))
+      return false;
 
-            return vlog_lower_rvalue(g, v);
-         }
-      default:
-         return MIR_NULL_VALUE;
-      }
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) == V_PORT_DECL && kind == V_REF)
+      d = vlog_ref(d);
+
+   switch (vlog_kind(d)) {
+   case V_PORT_DECL:
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      break;
+   default:
+      return false;
+   }
+
+   if (kind == V_HIER_REF)
+      return true;
+
+   int hops;
+   return !mir_is_null(mir_search_object(g->mu, d, &hops)) && hops > 0;
+}
+
+static mir_value_t vlog_lower_systf_context(vlog_gen_t *g)
+{
+   if (mir_get_parent(g->mu) == NULL) {
+      mir_type_t t_context =
+         mir_context_type(g->mu, well_known(W_NVC_VERILOG));
+      return mir_build_null(g->mu, t_context);
+   }
+   else
+      return mir_build_context_upref(g->mu, 1);
+}
+
+static bool vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v,
+                                   mir_value_t args[2])
+{
+   // Constants are read from the syntax tree by the VPI implementation
+   switch (vlog_kind(v)) {
    case V_STRING:
    case V_NUMBER:
    case V_EMPTY:
    case V_REAL:
-      return MIR_NULL_VALUE;
-   case V_UNARY:
-   case V_BINARY:
-   case V_SYS_FCALL:
-   case V_PREFIX:
-   case V_POSTFIX:
+      return false;
+   default:
+      break;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   if (vlog_is_systf_object(g, v)) {
+      vlog_select_t select = vlog_lower_select(g, v);
+      if (mir_is_signal(g->mu, select.obj)) {
+         args[0] = mir_const(g->mu, t_offset, VPI_ARG_SIGNAL);
+         args[1] = select.obj;
+         return true;
+      }
+   }
+
+   // TODO: these should not be evaluated until vpi_get_value is called
+   mir_value_t value = vlog_lower_rvalue(g, v);
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   switch (mir_get_class(g->mu, type)) {
+   case MIR_TYPE_VEC4:
+      args[0] = mir_const(g->mu, t_offset, mir_get_size(g->mu, type));
+      args[1] = value;
+      return true;
+   case MIR_TYPE_VEC2:
+      {
+         const int size = mir_get_size(g->mu, type);
+         mir_type_t t_vec4 = mir_vec4_type(g->mu, size, false);
+         args[0] = mir_const(g->mu, t_offset, size);
+         args[1] = mir_build_cast(g->mu, t_vec4, value);
+      }
+      return true;
+   case MIR_TYPE_REAL:
+      args[0] = mir_const(g->mu, t_offset, VPI_ARG_REAL);
+      args[1] = value;
+      return true;
+   default:
+      fatal_at(vlog_loc(v), "sorry, this kind of system task argument is "
+               "not supported");
+   }
+}
+
+static bool vlog_is_systf_output(vlog_node_t v)
+{
+   // True for an expression that can be the target of an assignment
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+         return true;
+      case V_PORT_DECL:
+         return !vlog_is_net(v);
+      default:
+         return false;
+      }
+   case V_HIER_REF:
+      return vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_VAR_DECL;
    case V_BIT_SELECT:
    case V_PART_SELECT:
-   case V_CONCAT:
-   case V_COND_EXPR:
    case V_MEMBER_REF:
-   case V_HIER_REF:
-   case V_USER_FCALL:
-   case V_CAST:
-      // TODO: these should not be evaluated until vpi_get_value is called
-      return vlog_lower_rvalue(g, v);
+      return vlog_is_systf_output(vlog_value(v));
+   case V_CONCAT:
+      {
+         if (vlog_has_value(v))
+            return false;
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (!vlog_is_systf_output(vlog_param(v, i)))
+               return false;
+         }
+
+         return true;
+      }
    default:
-      CANNOT_HANDLE(v);
+      return false;
    }
+}
+
+static void vlog_lower_systf_output(vlog_gen_t *g, vlog_node_t call,
+                                    vlog_node_t target, mir_value_t args[2])
+{
+   // Assign the value written by a system task to an argument which is
+   // not a whole variable: this is the old value if nothing was written
+
+   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(target));
+   mir_type_t type = mir_get_type(g->mu, args[1]);
+   mir_value_t value = mir_build_syscall(g->mu, vlog_ident(call), type,
+                                         MIR_NULL_STAMP, locus, args, 2);
+
+   vlog_assign_variable(g, target, value, NULL);
 }
 
 static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
 {
    const int nparams = vlog_params(v);
    mir_value_t *args LOCAL =
-      xmalloc_array((nparams * 3) + 1, sizeof(mir_value_t));
-   int actual = 0;
+      xmalloc_array((nparams * 3) + VPI_ARG_FIRST, sizeof(mir_value_t));
+   mir_value_t (*outputs)[2] LOCAL =
+      xcalloc_array(nparams + 1, 2 * sizeof(mir_value_t));
+   ident_t name = vlog_ident(v);
    mir_type_t t_offset = mir_offset_type(g->mu);
+
+   int actual = 0;
+   args[actual++] = vlog_lower_systf_context(g);
+
    for (int i = 0; i < nparams; i++) {
-      mir_value_t arg = vlog_lower_systf_param(g, vlog_param(v, i));
-      if (mir_is_null(arg))
+      vlog_node_t p = vlog_param(v, i);
+
+      mir_value_t group[2];
+      if (!vlog_lower_systf_param(g, p, group))
          continue;
 
-      mir_type_t type = mir_get_type(g->mu, arg);
-      switch (mir_get_class(g->mu, type)) {
-      case MIR_TYPE_VEC4:
-         args[actual++] = mir_const(g->mu, t_offset, mir_get_size(g->mu, type));
-         args[actual++] = arg;
-         break;
-      case MIR_TYPE_VEC2:
-         {
-            const int size = mir_get_size(g->mu, type);
-            mir_type_t t_vec4 = mir_vec4_type(g->mu, size, false);
-            args[actual++] = mir_const(g->mu, t_offset, size);
-            args[actual++] = mir_build_cast(g->mu, t_vec4, arg);
-         }
-         break;
-      case MIR_TYPE_REAL:
-         args[actual++] = mir_const(g->mu, t_offset, -1);
-         args[actual++] = arg;
-         args[actual++] = mir_const(g->mu, t_offset, 0); // Padding
-         break;
-      default:
-         should_not_reach_here();
+      args[actual++] = group[0];
+      args[actual++] = group[1];
+
+      mir_type_t type = mir_get_type(g->mu, group[1]);
+      if (mir_get_class(g->mu, type) == MIR_TYPE_REAL)
+         args[actual++] = mir_const(g->mu, t_offset, 0);   // Padding
+
+      if (!mir_is_signal(g->mu, group[1]) && vpi_is_output_arg(name, i)
+          && vlog_is_systf_output(p)) {
+         outputs[i][0] = group[0];
+         outputs[i][1] = group[1];
       }
    }
 
@@ -1622,7 +1718,7 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
 
    mir_type_t type = MIR_NULL_TYPE;
    if (vlog_kind(v) == V_SYS_FCALL) {
-      switch (vpi_func_type(vlog_ident(v))) {
+      switch (vpi_func_type(name)) {
       case vpiRealFunc:
          type = mir_double_type(g->mu);
          break;
@@ -1631,7 +1727,7 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
          break;
       default:
          warn_at(vlog_loc(v), "result type of system function %pQ is "
-                 "not known", vlog_ident(v));
+                 "not known", name);
          // Fall-through
       case vpiIntFunc:
          type = mir_vec4_type(g->mu, 32, true);
@@ -1639,9 +1735,15 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
       }
    }
 
-   mir_value_t result = mir_build_syscall(g->mu, vlog_ident(v), type,
+   mir_value_t result = mir_build_syscall(g->mu, name, type,
                                           MIR_NULL_STAMP, locus, args, actual);
    mir_build_consume(g->mu, result);
+
+   for (int i = 0; i < nparams; i++) {
+      if (!mir_is_null(outputs[i][1]))
+         vlog_lower_systf_output(g, v, vlog_param(v, i), outputs[i]);
+   }
+
    return result;
 }
 

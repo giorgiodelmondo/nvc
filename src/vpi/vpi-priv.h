@@ -40,5 +40,9 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
                        const uint64_t *bbits, s_vpi_value *val,
                        text_buf_t *tb);
 void vpi_format_real(double value, s_vpi_value *val, text_buf_t *tb);
+bool vpi_parse_number(const s_vpi_value *val, int size, uint64_t *abits,
+                      uint64_t *bbits);
+bool vpi_parse_real(const s_vpi_value *val, double *real);
+bool vpi_is_real(vpiHandle handle);
 
 #endif  // _VPI_PRIV_H

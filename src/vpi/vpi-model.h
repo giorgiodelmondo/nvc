@@ -25,6 +25,17 @@ typedef unsigned int  PLI_UINT32;
 typedef int           PLI_INT32;
 typedef PLI_UINT32   *vpiHandle;
 
+// The arguments of a system task call are passed in groups of three
+// slots each: the size in bits followed by the value and unknown bits,
+// or one of these codes in place of the size
+typedef enum {
+   VPI_ARG_REAL   = -1,
+   VPI_ARG_SIGNAL = -2,   // Followed by the signal and the offset into it
+} vpi_arg_kind_t;
+
+// Slots before the first argument: the context of the caller
+#define VPI_ARG_FIRST 1
+
 vpi_context_t *vpi_context_new(void);
 void vpi_context_initialise(vpi_context_t *c, tree_t top, rt_model_t *model,
                             jit_t *jit, int argc, char **argv);
@@ -32,6 +43,8 @@ void vpi_context_free(vpi_context_t *c);
 
 vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where);
 void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab);
+void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args);
 PLI_INT32 vpi_func_type(ident_t name);
+bool vpi_is_output_arg(ident_t name, int nth);
 
 #endif  // _VPI_MODEL_H
