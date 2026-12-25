@@ -491,7 +491,7 @@ START_TEST(test_pp1)
       "pass\n"
       "\n"
       "\""TESTDIR "/vlog/pp1.v""\"\n"
-      "\"16\"\n"
+      "16\n"
       "\n"
       "\n"
       "\n"

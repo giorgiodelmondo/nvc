@@ -1630,3 +1630,4 @@ urandom1        verilog,gold
 dumpvars1       verilog,gold
 printtimescale1 verilog,gold
 unksys1         verilog,fail,gold
+line1           verilog

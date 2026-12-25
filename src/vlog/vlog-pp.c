@@ -751,7 +751,7 @@ static void p_text_macro_usage(void)
    scan_buf_t span = state.last_lval.span;
 
    if (span.len == 9 && strncmp(span.ptr, "`__LINE__", span.len) == 0) {
-      tb_printf(output, "\"%d\"", yylloc.first_line);
+      tb_printf(output, "%d", yylloc.first_line);
       return;
    }
 
