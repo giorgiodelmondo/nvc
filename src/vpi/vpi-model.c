@@ -1915,7 +1915,7 @@ void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
          defer_call(c, call, defer);
          skip = true;
       }
-      else
+      else if (c->deferred != NULL)
          skip = !resume_deferred(c, call);
    }
 

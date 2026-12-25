@@ -1759,12 +1759,13 @@ static void vlog_lower_defer_group(vlog_gen_t *g, vlog_node_t v,
 
    args[1] = args[2] = mir_const(g->mu, t_offset, 0);
 
-   if (g->deferred) {
+   ident_t parent = mir_get_parent(g->mu);
+
+   if (g->deferred || parent == NULL) {
       args[0] = mir_const(g->mu, t_offset, VPI_ARG_NONE);
       return;
    }
 
-   ident_t parent = mir_get_parent(g->mu);
    ident_t sym = ident_prefix(parent, ident_uniq("%s", istr(vlog_ident(v))),
                               '.');
    mir_defer(g->mir, sym, parent, MIR_UNIT_FUNCTION,
