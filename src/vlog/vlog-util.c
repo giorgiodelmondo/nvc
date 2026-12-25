@@ -249,8 +249,10 @@ unsigned vlog_width(vlog_node_t v)
          unsigned width = vlog_width(value);
 
          const int nparams = vlog_params(v);
-         for (int i = 0; i < nparams; i++)
-            width /= vlog_size(vlog_get_dim(value, i));
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t dim = vlog_get_dim(value, i);
+            width = dim == NULL ? 1 : width / vlog_size(dim);
+         }
 
          return width;
       }
@@ -660,6 +662,8 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    }
 }
 
+// Returns NULL for a packed structure which is treated as a vector
+// with range [size-1:0], see 1800-2023 section 7.2.1
 vlog_node_t vlog_get_dim(vlog_node_t v, int n)
 {
    switch (vlog_kind(v)) {
@@ -669,6 +673,11 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
       {
          vlog_node_t decl = vlog_ref(v), dt = vlog_type(decl);
 
+         while (vlog_kind(dt) == V_TYPE_DECL || vlog_kind(dt) == V_ENUM_DECL)
+            dt = vlog_type(dt);
+
+         const bool is_struct = vlog_kind(dt) != V_DATA_TYPE;
+
          switch (vlog_kind(decl)) {
          case V_NET_DECL:
          case V_VAR_DECL:
@@ -676,15 +685,17 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
          case V_LOCAL_DECL:
             {
                const int nunpacked = vlog_ranges(decl);
-               assert(n <= vlog_ranges(dt) + nunpacked);
+               assert(is_struct || n <= vlog_ranges(dt) + nunpacked);
 
                if (n < nunpacked)
                   return vlog_range(decl, n);
+               else if (is_struct)
+                  return NULL;
                else
                   return vlog_range(dt, n - nunpacked);
             }
          default:
-            return vlog_range(dt, n);
+            return is_struct ? NULL : vlog_range(dt, n);
          }
       }
    case V_BIT_SELECT:

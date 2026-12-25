@@ -1425,6 +1425,8 @@ ivtest52        verilog
 string3         verilog,gold
 tfcall8         verilog
 vtwostate1      verilog
+vstruct1        verilog
+vstruct2        verilog
 ivtest53        verilog
 real12          verilog,gold
 ivtest54        verilog

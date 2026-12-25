@@ -118,6 +118,9 @@ module vtwostate1;
     w[98] = 0;
     check(31, w, {1'b1, 1'b0, {98{1'b1}}});
 
+    {b, v} = 9'b1xx1_1zz1x;
+    check(32, {b, v}, 9'b1_0011_0010);
+
     $display("PASSED");
     $finish;
   end
