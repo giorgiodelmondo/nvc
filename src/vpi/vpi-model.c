@@ -2196,8 +2196,8 @@ void vpi_scope_timescale(rt_scope_t *s, int64_t *unit, int64_t *precision)
       if (*unit == 0)
          vlog_visit(body, find_time_unit_cb, unit);
 
-      ident_t name = vlog_ident2(body);
-      if (ident_rfrom(name, '.') != name) {
+      ident_t name = vlog_ident(body);
+      if (ident_rfrom(name, '%') == name) {
          *precision = vlog_ival(body);
          break;
       }
