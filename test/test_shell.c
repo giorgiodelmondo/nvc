@@ -525,6 +525,75 @@ START_TEST(test_describe1)
 }
 END_TEST
 
+START_TEST(test_objects1)
+{
+   const error_t expect[] = {
+      { LINE_INVALID, "cannot find name '/b1/p1/w'" },
+      { LINE_INVALID, "'/b1/p1/v' has no field 'c'" },
+      { LINE_INVALID, "'/b1/g' is not a signal" },
+      { LINE_INVALID, "syntax error, enter help find for usage" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+
+   input_from_file(TESTDIR "/shell/objects1.vhd");
+
+   tree_t arch = parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { tree_to_object(arch) };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_if(top == NULL);
+
+   tcl_shell_t *sh = shell_new(top, j, m);
+   shell_reset(sh);
+
+   const char *result = NULL;
+
+   const struct {
+      const char *script;
+      const char *result;
+      bool        error;
+   } tests[] = {
+      { "find objects /", "/x /c" },
+      { "find objects /b1", "/b1/y /b1/g /b1/p1/v" },
+      { "find objects -value -r /",
+        "/x 5 /c 42 /b1/y {\"101\"} /b1/g {\"hello\"} "
+        "/b1/p1/v {(a => 1, b => 2)}" },
+      { "find objects -json -kind generic /b1",
+        "{\"v\":1,\"objects\":[{\"name\":\"g\",\"path\":\"/b1/g\","
+        "\"kind\":\"generic\",\"type\":\"STRING\",\"ranges\":[\"1 to 5\"]}]}" },
+      { "run 1 ns", "" },
+      { "examine -all -kind variable /b1", "{(a => 2, b => 2)}" },
+      { "examine /b1/p1/v.a", "2" },
+      { "examine /b1/p1/w", "cannot find name '/b1/p1/w'", true },
+      { "examine /b1/p1/v.c", "'/b1/p1/v' has no field 'c'", true },
+      { "force /b1/g 1", "'/b1/g' is not a signal", true },
+      { "find objects -kind foo /",
+        "syntax error, enter help find for usage", true },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(tests); i++) {
+      const bool ok = shell_eval(sh, tests[i].script, &result);
+      ck_assert_int_eq(ok, !tests[i].error);
+      ck_assert_msg(strcmp(result, tests[i].result) == 0,
+                    "'%s' ==> '%s' (expected '%s')", tests[i].script, result,
+                    tests[i].result);
+   }
+
+   shell_free(sh);
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_shell_tests(void)
 {
    Suite *s = suite_create("shell");
@@ -539,6 +608,7 @@ Suite *get_shell_tests(void)
    tcase_add_exit_test(tc, test_exit, 5);
    tcase_add_test(tc, test_echo);
    tcase_add_test(tc, test_describe1);
+   tcase_add_test(tc, test_objects1);
    suite_add_tcase(s, tc);
 
    return s;

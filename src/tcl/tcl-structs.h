@@ -32,6 +32,7 @@ typedef struct {
 typedef enum {
    SHELL_SIGNAL,
    SHELL_REGION,
+   SHELL_VALUE,
 } object_kind_t;
 
 typedef struct {
@@ -51,9 +52,36 @@ typedef struct {
    tcl_shell_t    *owner;
 } shell_signal_t;
 
+typedef enum {
+   KIND_SIGNAL     = (1 << 0),
+   KIND_PORT       = (1 << 1),
+   KIND_GENERIC    = (1 << 2),
+   KIND_CONSTANT   = (1 << 3),
+   KIND_PARAMETER  = (1 << 4),
+   KIND_LOCALPARAM = (1 << 5),
+   KIND_VARIABLE   = (1 << 6),
+} shell_kind_t;
+
+// Generic, constant, parameter or variable
+typedef struct {
+   shell_object_t  obj;
+   shell_kind_t    kind;
+   rt_scope_t     *scope;
+   rt_proc_t      *proc;     // NULL if declared in a region
+   tree_t          decl;     // NULL for a Verilog declaration
+   vlog_node_t     vlog;
+   ptrdiff_t       offset;   // Location in the frame or negative
+} shell_value_t;
+
 typedef struct {
    shell_object_t  obj;
    rt_scope_t     *scope;
+   unsigned        first;    // Signals declared in this region
+   unsigned        count;
+   unsigned        next;     // Next region that is not inside this one
+   shell_value_t  *values;   // Created when first needed
+   unsigned        nvalues;
+   bool            scanned;
 } shell_region_t;
 
 typedef struct {

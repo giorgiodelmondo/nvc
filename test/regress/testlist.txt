@@ -1617,3 +1617,5 @@ record40        normal,2008
 issue1792       normal,2008
 shortcircuit1   verilog
 tclalias1       tcl
+tclobj1         tcl
+tclobj2         shell,tcl
