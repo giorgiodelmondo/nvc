@@ -1,0 +1,4 @@
+** Warning: 0ms+0: cannot find nothing for $dumpvars
+** Warning: 57300ps+0: ignoring $dumpvars after the dump started
+** Warning: 57300ps+0: stopped writing ars1.vcd after reaching the limit of 100 bytes
+** Fatal: 59300ps+0: invalid file descriptor 0

@@ -54,6 +54,16 @@ void vpi_get_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
 
 const char *vpi_find_plusarg(const char *prefix, size_t len);
 
+rt_scope_t *vpi_find_name(const char *path, tree_t *decl);
+
+void vpi_dump_file(const char *name);
+void vpi_dump_vars(int levels, const char *path);
+void vpi_dump_enable(bool enable);
+void vpi_dump_all(void);
+void vpi_dump_limit(uint64_t limit);
+void vpi_dump_flush(void);
+void vpi_dump_free(void);
+
 void vpi_enable_monitor(bool enable);
 void vpi_close_monitors(PLI_INT32 fd);
 

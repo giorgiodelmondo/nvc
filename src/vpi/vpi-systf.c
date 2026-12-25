@@ -1596,6 +1596,67 @@ static PLI_INT32 value_plusargs_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static PLI_INT32 dumpfile_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle arg;
+   if (scan_args(&arg, 1)) {
+      char *name LOCAL = get_string_arg(arg);
+      if (name != NULL && *name != '\0')
+         vpi_dump_file(name);
+      vpi_release_handle(arg);
+   }
+
+   return 0;
+}
+
+static PLI_INT32 dumpvars_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle argv = iterate_args();
+   vpiHandle arg = argv != NULL ? vpi_scan(argv) : NULL;
+   if (arg == NULL) {
+      vpi_dump_vars(0, NULL);
+      return 0;
+   }
+
+   const int levels = get_int_arg(arg);
+   vpi_release_handle(arg);
+
+   // The parser replaces names by strings
+   int names = 0;
+   for (; (arg = vpi_scan(argv)) != NULL; names++) {
+      char *path LOCAL = get_string_arg(arg);
+      if (path != NULL)
+         vpi_dump_vars(levels, path);
+      vpi_release_handle(arg);
+   }
+
+   if (names == 0)
+      vpi_dump_vars(levels, NULL);
+
+   return 0;
+}
+
+static PLI_INT32 dumpctrl_tf(PLI_BYTE8 *userdata)
+{
+   switch (*userdata) {
+   case '0': vpi_dump_enable(false); break;
+   case '1': vpi_dump_enable(true); break;
+   case 'a': vpi_dump_all(); break;
+   case 'f': vpi_dump_flush(); break;
+   case 'l':
+      {
+         vpiHandle arg;
+         if (scan_args(&arg, 1)) {
+            vpi_dump_limit(get_int_arg(arg));
+            vpi_release_handle(arg);
+         }
+      }
+      break;
+   }
+
+   return 0;
+}
+
 static PLI_INT32 finish_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -2699,6 +2760,46 @@ static s_vpi_systf_data builtins[] = {
    },
    {
       .type   = vpiSysTask,
+      .tfname = "$dumpfile",
+      .calltf = dumpfile_tf
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$dumpvars",
+      .calltf = dumpvars_tf
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$dumpon",
+      .calltf    = dumpctrl_tf,
+      .user_data = "1"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$dumpoff",
+      .calltf    = dumpctrl_tf,
+      .user_data = "0"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$dumpall",
+      .calltf    = dumpctrl_tf,
+      .user_data = "a"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$dumpflush",
+      .calltf    = dumpctrl_tf,
+      .user_data = "f"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$dumplimit",
+      .calltf    = dumpctrl_tf,
+      .user_data = "l"
+   },
+   {
+      .type   = vpiSysTask,
       .tfname = "$fclose",
       .calltf = fclose_tf
    },
@@ -3069,6 +3170,8 @@ void vpi_reset_builtins(void)
    num_fds = 0;
    last_error = 0;
    random_init = false;
+
+   vpi_dump_free();
 
    reset_time_format();
 }

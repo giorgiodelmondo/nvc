@@ -31,6 +31,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <inttypes.h>
 
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
@@ -1436,6 +1437,53 @@ static void p_list_of_arguments(vlog_node_t call)
    } while (optional(tCOMMA));
 }
 
+static vlog_node_t p_scope_name(void)
+{
+   // The name of a module instance or variable is stored as a string as it
+   // is resolved by the system task
+
+   BEGIN("hierarchical name");
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, p_identifier());
+
+   for (;;) {
+      if (optional(tDOT)) {
+         tb_append(tb, '.');
+         tb_istr(tb, p_identifier());
+      }
+      else if (optional(tLSQUARE)) {
+         vlog_node_t index = p_expression();
+         consume(tRSQUARE);
+
+         if (vlog_kind(index) == V_NUMBER)
+            tb_printf(tb, "[%"PRIi64"]", number_integer(vlog_number(index)));
+         else
+            parse_error(vlog_loc(index), "index must be a number");
+      }
+      else
+         break;
+   }
+
+   vlog_node_t v = vlog_new(V_STRING);
+   vlog_set_number(v, number_from_string(tb_get(tb), tb_len(tb)));
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static void p_scope_arguments(vlog_node_t call, int nexprs)
+{
+   // [ expression ] { , hierarchical_identifier }
+
+   BEGIN("list of scopes or variables");
+
+   if (peek() == tRPAREN)
+      return;
+
+   for (int i = 0; i == 0 || optional(tCOMMA); i++)
+      vlog_add_param(call, i < nexprs ? p_expression() : p_scope_name());
+}
+
 static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 {
    // system_tf_identifier [ ( list_of_arguments ) ]
@@ -1477,7 +1525,12 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    }
 
    if (optional(tLPAREN)) {
-      p_list_of_arguments(v);
+      if (icmp(id, "$dumpvars"))
+         p_scope_arguments(v, 1);
+      else if (icmp(id, "$printtimescale"))
+         p_scope_arguments(v, 0);
+      else
+         p_list_of_arguments(v);
       consume(tRPAREN);
    }
 
