@@ -1902,7 +1902,7 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
 
 typedef struct {
    shell_signal_t *ss;
-   type_t          type;     // Element type, NULL for Verilog
+   type_t          type;     // Element type, NULL for Verilog logic
    unsigned        offset;   // First scalar sub-element
    unsigned        width;    // Number of scalar sub-elements
 } shell_target_t;
@@ -1967,7 +1967,9 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
       v = tree_vlog(where);
 
    t->ss     = ss;
-   t->type   = v == NULL ? tree_type(where) : NULL;
+   t->type   = v == NULL ? tree_type(where)
+      : signal_size(ss->signal) == sizeof(double) ? std_type(NULL, STD_REAL)
+      : NULL;
    t->offset = 0;
    t->width  = signal_width(ss->signal);
 
@@ -2149,14 +2151,14 @@ static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
                                 const char *what)
 {
    if (t->type == NULL) {
-      vlog_node_t v = tree_vlog(t->ss->signal->where);
-      if (vlog_kind(v) != V_VAR_DECL) {
-         tcl_error(sh, "cannot %s Verilog net %s", what, name);
-         return NULL;
-      }
-
       uint8_t map[4];
       shell_bit_map(NULL, map);
+
+      if (vlog_is_net(tree_vlog(t->ss->signal->where))) {
+         // Same encoding as a force statement
+         for (int i = 0; i < ARRAY_LEN(map); i++)
+            map[i] |= ST_STRONG;
+      }
 
       LOCAL_TEXT_BUF bits = tb_new();
       uint8_t *buf = xmalloc(t->width);
@@ -2220,9 +2222,32 @@ static bool shell_is_forced(rt_signal_t *s, unsigned offset, unsigned width,
    return all;
 }
 
+static release_mode_t shell_release_mode(rt_signal_t *s)
+{
+   // A Verilog variable with no driver keeps the forced value until it is
+   // next assigned as after a release statement
+   if (tree_kind(s->where) != T_VERILOG || vlog_is_net(tree_vlog(s->where)))
+      return RELEASE_RECOMPUTE;
+
+   rt_nexus_t *n = &(s->nexus);
+   for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
+      if (n->n_sources == 0)
+         continue;
+
+      for (rt_source_t *it = &(n->sources); it; it = it->chain_input) {
+         if (it->tag == SOURCE_DRIVER || it->tag == SOURCE_PORT)
+            return RELEASE_RECOMPUTE;
+      }
+   }
+
+   return RELEASE_RETAIN;
+}
+
 static void shell_release(tcl_shell_t *sh, rt_signal_t *s, unsigned offset,
                           unsigned width)
 {
+   const release_mode_t mode = shell_release_mode(s);
+
    // Release only the forced parts of the range
    rt_nexus_t *n = &(s->nexus);
    for (int i = 0; i < s->n_nexus; i++, n = n->chain) {
@@ -2234,7 +2259,7 @@ static void shell_release(tcl_shell_t *sh, rt_signal_t *s, unsigned offset,
 
       const unsigned lo = MAX(first, offset);
       const unsigned hi = MIN(first + n->width, offset + width);
-      model_release(sh->model, s, lo, hi - lo, RELEASE_RECOMPUTE);
+      model_release(sh->model, s, lo, hi - lo, mode);
    }
 }
 
@@ -2370,7 +2395,8 @@ static const char *shell_examine_value(tcl_shell_t *sh, const char *name,
    shell_target_t t;
    if (!shell_get_target(sh, name, &t))
       return NULL;
-   else if (t.type == NULL || t.type != tree_type(t.ss->signal->where))
+   else if (tree_kind(t.ss->signal->where) == T_VERILOG
+            || t.type != tree_type(t.ss->signal->where))
       return shell_format_target(sh, &t, signal_value(t.ss->signal), flags);
    else if (!shell_get_printer(sh, t.ss))
       return NULL;
@@ -3056,8 +3082,8 @@ static const char force_help[] =
    "\n"
    "The signal may be an element of an array with one index in "
    "parentheses per level such as /uut/mem(5).  The value of a Verilog "
-   "variable or memory word is a bit string such as 0101, X\"A5\" or "
-   "8'hA5.\n"
+   "variable, net or memory word is a bit string such as 0101, X\"A5\" "
+   "or 8'hA5.\n"
    "\n"
    "Examples:\n"
    "  force /uut/foo '1'\n"
@@ -3098,9 +3124,10 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
 
          // Arrays forced in part or that cannot be printed as a whole are
          // listed by element
-         vlog_node_t v = t.type == NULL ? tree_vlog(s->where) : NULL;
+         vlog_node_t v =
+            tree_kind(s->where) == T_VERILOG ? tree_vlog(s->where) : NULL;
          const bool whole = shell_is_forced(s, 0, width, true)
-            && (v != NULL || printer_for(sh->printer, t.type) != NULL);
+            && (t.type == NULL || printer_for(sh->printer, t.type) != NULL);
          int64_t left, length;
          bool up;
          if (!whole
@@ -3108,7 +3135,7 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
              && length > 0) {
             shell_target_t e = t;
             e.width = width / length;
-            e.type  = v == NULL ? type_elem(t.type) : NULL;
+            e.type  = v == NULL ? type_elem(t.type) : t.type;
 
             for (int64_t j = 0; j < length; j++) {
                e.offset = j * e.width;

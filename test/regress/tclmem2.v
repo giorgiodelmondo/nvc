@@ -5,6 +5,7 @@ module tclmem2;
   reg [3:0] d [5:2];
   wire [1:0] w [0:1];
   reg [7:0] r;
+  real x = 0.5;
 
   assign w[0] = 2'b01;
 

@@ -22,6 +22,7 @@
 #include "type.h"
 
 #include <assert.h>
+#include <float.h>
 #include <stdlib.h>
 #include <inttypes.h>
 #include <string.h>
@@ -160,6 +161,27 @@ static void physical_printer(print_func_t *f, const void *data, size_t size,
    tb_cat(f->printer->buf, f->map);
 }
 
+static void real_printer(print_func_t *f, const void *data, size_t size,
+                         print_flags_t flags)
+{
+   assert(size == sizeof(double));
+
+   if (flags & PRINT_F_ENCODE)
+      tb_append(f->printer->buf, 'r');
+
+   double value;
+   memcpy(&value, data, sizeof(value));
+
+   // Fewest digits which give the same value when read back
+   char buf[32];
+   int digits = DBL_DIG;
+   do {
+      checked_sprintf(buf, sizeof(buf), "%.*g", digits, value);
+   } while (digits++ < DBL_DECIMAL_DIG && strtod(buf, NULL) != value);
+
+   tb_cat(f->printer->buf, buf);
+}
+
 static void enum_printer(print_func_t *f, const void *data, size_t size,
                          print_flags_t flags)
 {
@@ -291,6 +313,9 @@ print_func_t *printer_for(printer_t *p, type_t type)
          make_enum_map(f, type);
          break;
       }
+      break;
+   case T_REAL:
+      f->typefn = real_printer;
       break;
    case T_PHYSICAL:
       f->typefn = physical_printer;
