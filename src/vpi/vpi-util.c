@@ -112,6 +112,37 @@ void vpi_clear_error(void)
    last_error.message = 0;
 }
 
+static char format_unknown(uint64_t abits, uint64_t bbits, uint64_t mask)
+{
+   // Upper case means that only some of the bits are unknown, see
+   // 1800-2023 section 21.2.1.4
+   const uint64_t x = abits & bbits, z = ~abits & bbits;
+   if (x == mask)
+      return 'x';
+   else if (z == mask)
+      return 'z';
+   else
+      return x != 0 ? 'X' : 'Z';
+}
+
+static void format_digits(int size, int nbits, const uint64_t *abits,
+                          const uint64_t *bbits, text_buf_t *tb)
+{
+   for (int i = (size + nbits - 1) / nbits - 1; i >= 0; i--) {
+      unsigned a = 0, b = 0, mask = 0;
+      for (int j = 0, bit = i * nbits; j < nbits && bit < size; j++, bit++) {
+         a |= ((abits[bit / 64] >> (bit % 64)) & 1) << j;
+         b |= ((bbits[bit / 64] >> (bit % 64)) & 1) << j;
+         mask |= 1 << j;
+      }
+
+      if (b == 0)
+         tb_append(tb, "0123456789abcdef"[a]);
+      else
+         tb_append(tb, format_unknown(a, b, mask));
+   }
+}
+
 void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
                        const uint64_t *bbits, s_vpi_value *val,
                        text_buf_t *tb)
@@ -136,48 +167,47 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
    case vpiDecStrVal:
       if (is_defined)
          vec2_itoa(size, abits, is_signed, tb);
-      else
-         tb_cat(tb, "x");
+      else {
+         char ch = '\0';
+         for (int i = 0; i < nwords; i++) {
+            const uint64_t mask = i == nwords - 1 && size % 64 != 0
+               ? (UINT64_C(1) << (size % 64)) - 1 : UINT64_MAX;
+            const char word = (bbits[i] & mask) == 0 ? '\0'
+               : format_unknown(abits[i] & mask, bbits[i] & mask, mask);
+
+            if (i == 0)
+               ch = word;
+            else if (word != ch) {
+               // Some of the bits are different
+               const bool is_x = toupper_iso88591(ch) == 'X'
+                  || toupper_iso88591(word) == 'X';
+               ch = is_x ? 'X' : 'Z';
+            }
+         }
+         tb_append(tb, ch);
+      }
       val->value.str = (PLI_BYTE8 *)tb_get(tb);
       break;
 
    case vpiHexStrVal:
-      if (is_defined) {
-         for (int i = nwords - 1, field = ((size % 64) + 3) / 4;
-              i >= 0; i--, field = 16)
-            tb_printf(tb, "%0*"PRIx64, field, abits[i]);
-      }
-      else {
-         for (int i = 0; i < (size + 3) / 4; i++)
-            tb_append(tb, 'x');
-      }
+      format_digits(size, 4, abits, bbits, tb);
       val->value.str = (PLI_BYTE8 *)tb_get(tb);
       break;
 
    case vpiOctStrVal:
-      if (is_defined) {
-         const int padded = ((size + 2) / 3) * 3;
-         for (int i = padded - 1; i >= 0; i -= 3) {
-            unsigned digit = 0;
-            for (int j = i; j >= i - 2; j--) {
-               const bool bit = j < size
-                  && !!(abits[j / 64] & (UINT64_C(1) << (j % 64)));
-               digit = (digit << 1) | bit;
-            }
-            tb_printf(tb, "%o", digit);
-         }
-      }
-      else {
-         for (int i = 0; i < (size + 2) / 3; i++)
-            tb_append(tb, 'x');
-      }
+      format_digits(size, 3, abits, bbits, tb);
       val->value.str = (PLI_BYTE8 *)tb_get(tb);
       break;
 
    case vpiStringVal:
-      if (is_defined) {
-         for (int i = (size - 7) & ~7; i >= 0; i -= 8)
-            tb_append(tb, abits[i / 64] >> (i % 64));
+      for (int i = (size - 1) & ~7, empty = true; i >= 0; i -= 8) {
+         const uint64_t word = abits[i / 64] & ~bbits[i / 64];
+         const uint8_t byte = word >> (i % 64);
+         if (byte != 0)
+            tb_append(tb, byte);
+         else if (!empty)
+            tb_append(tb, ' ');
+         empty &= byte == 0;   // Leading zeros are not part of the string
       }
       val->value.str = (PLI_BYTE8 *)tb_get(tb);
       break;
@@ -202,6 +232,38 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
       vpi_error(vpiError, NULL, "unsupported number format %d", val->format);
       break;
    }
+}
+
+void vpi_format_strength(uint8_t value, s_vpi_value *val)
+{
+   // See T_NET_VALUE in the NVC.VERILOG package for the encoding
+
+   static s_vpi_strengthval st;
+
+   const int strength1 = value >> 5, strength0 = (value >> 2) & 7;
+   const bool is_net = strength0 != 0 || strength1 != 0;
+
+   switch (value & 3) {
+   case 0:
+      st.logic = vpi0;
+      st.s0 = st.s1 = is_net ? strength0 : 6;
+      break;
+   case 1:
+      st.logic = vpi1;
+      st.s0 = st.s1 = is_net ? strength1 : 6;
+      break;
+   case 2:
+      st.logic = vpiZ;
+      st.s0 = st.s1 = 0;
+      break;
+   case 3:
+      st.logic = vpiX;
+      st.s0 = is_net ? strength0 : 6;
+      st.s1 = is_net ? strength1 : 6;
+      break;
+   }
+
+   val->value.strength = &st;
 }
 
 void vpi_format_real(double value, s_vpi_value *val, text_buf_t *tb)

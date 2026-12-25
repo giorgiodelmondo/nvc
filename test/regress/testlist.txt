@@ -1618,3 +1618,4 @@ issue1792       normal,2008
 shortcircuit1   verilog
 systf1          verilog,gold
 systf2          verilog
+display2        verilog,gold

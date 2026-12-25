@@ -86,6 +86,7 @@ typedef struct {
    vpiObjectList args;
    vlog_node_t   where;
    unsigned      nslots;
+   const char   *blocks;    // Path to the call inside the module
 } c_tfCall;
 
 typedef struct {
@@ -1131,16 +1132,15 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    if (con != NULL) {
       switch (con->subtype) {
       case vpiStringConst:
-         {
+         if (value_p->format == vpiStringVal) {
             number_t n = vlog_number(con->expr.where);
             for (int i = con->size/8 - 1; i >= 0; i--)
                tb_append(c->valuestr, number_byte(n, i));
 
-            value_p->format = vpiStringVal;
             value_p->value.str = (PLI_BYTE8 *)tb_get(c->valuestr);
+            return;
          }
-         return;
-
+         // Fall-through
       case vpiBinaryConst:
          {
             number_t n = vlog_number(con->expr.where);
@@ -1180,6 +1180,11 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
 
       if (size == sizeof(double)) {
          vpi_format_real(unaligned_load(vals, double), value_p, c->valuestr);
+         return;
+      }
+      else if (value_p->format == vpiStrengthVal) {
+         vpi_format_strength(vals[(is_net(obj) ? is_net(obj)->size : 1) - 1],
+                             value_p);
          return;
       }
 
@@ -1569,6 +1574,187 @@ void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
    if (call->callback->systf.type == vpiSysFunc && !c->returned)
       jit_msg(NULL, DIAG_FATAL, "system function %s did not return a value",
               call->callback->systf.tfname);
+}
+
+typedef struct {
+   vlog_node_t node;
+   unsigned    count;
+   unsigned    pos;
+} find_node_t;
+
+typedef struct {
+   vlog_node_t scope;
+   unsigned    count;
+} name_scope_t;
+
+typedef A(name_scope_t) name_scopes_t;
+
+static void find_node_cb(vlog_node_t v, void *ctx)
+{
+   find_node_t *f = ctx;
+   f->count++;
+   if (v == f->node)
+      f->pos = f->count;
+}
+
+static void collect_scopes_cb(vlog_node_t v, void *ctx)
+{
+   switch (vlog_kind(v)) {
+   case V_SEQ_BLOCK:
+   case V_FORK:
+      if (!vlog_has_ident(v))
+         return;
+      // Fall-through
+   case V_TASK_DECL:
+   case V_FUNC_DECL:
+      {
+         name_scopes_t *list = ctx;
+         APUSH(*list, ((name_scope_t){ .scope = v }));
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static const char *call_block_path(vpi_context_t *c, c_tfCall *call,
+                                   vlog_node_t body)
+{
+   // Names of the tasks, functions and named blocks around a call
+
+   if (call->blocks != NULL)
+      return call->blocks;
+
+   SCOPED_A(name_scope_t) scopes = AINIT;
+   vlog_visit(body, collect_scopes_cb, &scopes);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   for (int i = 0; i < scopes.count; i++) {
+      find_node_t f = { .node = call->where };
+      vlog_visit(scopes.items[i].scope, find_node_cb, &f);
+      scopes.items[i].count = f.pos > 0 ? f.count : 0;
+   }
+
+   for (;;) {
+      // A scope has more nodes than those inside it
+      name_scope_t *outer = NULL;
+      for (int i = 0; i < scopes.count; i++) {
+         name_scope_t *ns = &(scopes.items[i]);
+         if (ns->count > 0 && (outer == NULL || ns->count > outer->count))
+            outer = ns;
+      }
+
+      if (outer == NULL)
+         break;
+
+      tb_append(tb, '.');
+      tb_istr(tb, vlog_ident(outer->scope));
+      outer->count = 0;
+   }
+
+   char *copy = pool_malloc(c->pool, tb_len(tb) + 1);
+   memcpy(copy, tb_get(tb), tb_len(tb) + 1);
+
+   return (call->blocks = copy);
+}
+
+static rt_scope_t *scope_for_context(rt_scope_t *s, void *context)
+{
+   if (s->kind == SCOPE_INSTANCE && *mptr_get(s->privdata) == context)
+      return s;
+
+   for (int i = 0; i < s->children.count; i++) {
+      rt_scope_t *r = scope_for_context(s->children.items[i], context);
+      if (r != NULL)
+         return r;
+   }
+
+   return NULL;
+}
+
+rt_scope_t *vpi_calling_scope(void)
+{
+   // A task may be called from another instance than its own
+
+   vpi_context_t *c = vpi_context();
+   rt_model_t *m = vpi_get_model(c);
+
+   if (c->inputs == NULL)
+      return NULL;
+
+   void *context = c->inputs[1].pointer;
+   rt_scope_t *active = get_active_scope(m);
+   if (active != NULL && *mptr_get(active->privdata) == context)
+      return active;
+
+   return scope_for_context(root_scope(m), context) ?: active;
+}
+
+static void scope_name(rt_scope_t *s, text_buf_t *tb)
+{
+   if (s->kind == SCOPE_ROOT)
+      return;
+
+   scope_name(s->parent, tb);
+
+   if (s->parent->kind != SCOPE_ROOT) {
+      tree_t hier = tree_decl(s->parent->where, 0);
+      if (tree_subkind(hier) == T_COMPONENT)
+         return;   // Skip implicit block for components
+
+      tb_append(tb, '.');
+   }
+
+   tb_istr(tb, tree_ident(s->where));
+}
+
+vlog_node_t vpi_scope_body(rt_scope_t *s)
+{
+   if (s->kind != SCOPE_INSTANCE || tree_decls(s->where) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(s->where, 0);
+   if (tree_kind(hier) != T_HIER)
+      return NULL;
+
+   tree_t wrap = tree_ref(hier);
+   return tree_kind(wrap) == T_VERILOG ? tree_vlog(wrap) : NULL;
+}
+
+void vpi_format_scope(rt_scope_t *s, text_buf_t *tb)
+{
+   scope_name(s, tb);
+
+   vpi_context_t *c = vpi_context();
+   vlog_node_t body = vpi_scope_body(s);
+   if (body != NULL && c->call != NULL && s == vpi_calling_scope())
+      tb_cat(tb, call_block_path(c, &(c->call->tfcall), body));
+}
+
+bool vpi_is_string(vpiHandle handle)
+{
+   // True for a string literal or a concatenation of string literals
+
+   c_vpiObject *obj = from_handle(handle);
+   if (obj == NULL)
+      return false;
+
+   c_constant *con = is_constant(obj);
+   if (con != NULL)
+      return con->subtype == vpiStringConst;
+
+   c_operation *op = is_operation(obj);
+   if (op == NULL || op->subtype != vpiConcatOp)
+      return false;
+
+   const int nparams = vlog_params(op->expr.where);
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_kind(vlog_param(op->expr.where, i)) != V_STRING)
+         return false;
+   }
+
+   return true;
 }
 
 bool vpi_is_real(vpiHandle handle)

@@ -60,19 +60,52 @@ static time_format_t time_format = {
    .min_width = 20,
 };
 
-static void format_string(ostream_t *out, vpiHandle it, int fwidth)
+typedef struct {
+   int  width;       // Or -1 if not given
+   int  precision;   // Or -1 if not given
+   bool left;        // Left justify
+   char pad;
+} format_spec_t;
+
+static const format_spec_t default_spec = { -1, -1, false, ' ' };
+
+static void format_padded(ostream_t *out, const char *str, size_t len,
+                          int width, const format_spec_t *spec)
+{
+   // Shorter strings are padded to the minimum width
+
+   for (int i = len; !spec->left && i < width; i++)
+      ostream_putc(out, spec->pad);
+
+   ostream_write(out, str, len);
+
+   for (int i = len; spec->left && i < width; i++)
+      ostream_putc(out, ' ');
+}
+
+static void format_string(ostream_t *out, vpiHandle it,
+                          const format_spec_t *spec)
 {
    vpiHandle arg = vpi_scan(it);
    if (arg == NULL)
       return;
 
    s_vpi_value argval = { .format = vpiStringVal };
+   if (vpi_is_real(arg))
+      argval.format = vpiDecStrVal;
+
    vpi_get_value(arg, &argval);
 
-   if (fwidth >= 0)
-      nvc_fprintf(out, "%*s", fwidth, argval.value.str);
-   else
-      ostream_puts(out, argval.value.str);
+   if (!vpi_chk_error(NULL)) {
+      const char *str = argval.value.str;
+
+      // Without a width the leading zeros are replaced by spaces
+      int width = spec->width;
+      if (width < 0 && !vpi_is_real(arg))
+         width = vpi_get(vpiSize, arg) / 8;
+
+      format_padded(out, str, strlen(str), width, spec);
+   }
 
    vpi_release_handle(arg);
 }
@@ -86,17 +119,44 @@ static int calc_dec_size(int nr_bits, bool is_signed)
    return r;
 }
 
-static void format_radix_string(ostream_t *out, const char *str, int fwidth)
+static void format_radix_string(ostream_t *out, const char *str,
+                                const format_spec_t *spec)
 {
-   if (fwidth == 0) {
+   // The number of digits only depends on the size of the argument
+   // unless there is a width, see 1800-2023 section 21.2.1.3
+
+   if (spec->width >= 0) {
       while (str[0] == '0' && str[1] != '\0')
          str++;
    }
 
-   if (fwidth > 0)
-      nvc_fprintf(out, "%*s", fwidth, str);
-   else
-      ostream_puts(out, str);
+   const format_spec_t zeros = {
+      .width = spec->width,
+      .left  = spec->left,
+      .pad   = '0'
+   };
+   format_padded(out, str, strlen(str), spec->width, &zeros);
+}
+
+static void format_real(ostream_t *out, vpiHandle arg, char conv,
+                        const format_spec_t *spec)
+{
+   s_vpi_value argval = { .format = vpiRealVal };
+   vpi_get_value(arg, &argval);
+
+   if (vpi_chk_error(NULL))
+      return;
+
+   char fmt[16];
+   checked_sprintf(fmt, sizeof(fmt), "%%%s%s*%s%c", spec->left ? "-" : "",
+                   spec->pad == '0' ? "0" : "",
+                   spec->precision >= 0 ? ".*" : "", conv);
+
+   const int width = MAX(spec->width, 0);
+   char *str LOCAL = spec->precision >= 0
+      ? xasprintf(fmt, width, spec->precision, argval.value.real)
+      : xasprintf(fmt, width, argval.value.real);
+   ostream_puts(out, str);
 }
 
 static int64_t time_pow10(int n)
@@ -211,12 +271,52 @@ static void format_time(ostream_t *out, vpiHandle arg, int fwidth)
    tb_free(tb);
 }
 
-static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
-                         int precision, char pad)
+static void format_strength(ostream_t *out, vpiHandle arg)
+{
+   // See 1800-2023 section 21.2.1.5
+
+   s_vpi_value argval = { .format = vpiStrengthVal };
+   vpi_get_value(arg, &argval);
+
+   if (vpi_chk_error(NULL)) {
+      jit_msg(NULL, DIAG_WARN, "argument of format specifier '%%v' must be "
+              "a net or variable");
+      return;
+   }
+
+   static const char *names[] = {
+      "Hi", "Sm", "Me", "We", "La", "Pu", "St", "Su"
+   };
+
+   const s_vpi_strengthval *st = argval.value.strength;
+   switch (st->logic) {
+   case vpi0:
+   case vpi1:
+      ostream_puts(out, names[st->s0 & 7]);
+      ostream_putc(out, st->logic == vpi0 ? '0' : '1');
+      break;
+   case vpiZ:
+      ostream_puts(out, "HiZ");
+      break;
+   default:
+      if (st->s0 == st->s1)
+         nvc_fprintf(out, "%sX", names[st->s0 & 7]);
+      else if (st->s1 == 0)
+         nvc_fprintf(out, "%sL", names[st->s0 & 7]);
+      else if (st->s0 == 0)
+         nvc_fprintf(out, "%sH", names[st->s1 & 7]);
+      else
+         nvc_fprintf(out, "%d%dX", st->s0, st->s1);
+      break;
+   }
+}
+
+static void format_radix(ostream_t *out, vpiHandle arg, char radix,
+                         const format_spec_t *spec)
 {
    switch (radix) {
    case 't':
-      format_time(out, arg, fwidth);
+      format_time(out, arg, spec->width);
       break;
    case 'd':
       {
@@ -226,99 +326,65 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
          if (!vpi_chk_error(NULL)) {
             const int nbits = vpi_get(vpiSize, arg);
             const bool is_signed = vpi_get(vpiSigned, arg);
-            const int dmax = calc_dec_size(nbits, is_signed);
-            const int len = strlen(argval.value.str);
+            const int width = spec->width >= 0
+               ? spec->width : calc_dec_size(nbits, is_signed);
 
-            if (fwidth >= 0) {
-               for (int i = 0; i < fwidth - len; i++)
-                  ostream_putc(out, pad);
-               ostream_puts(out, argval.value.str);
-            }
-            else if (dmax > len)
-               nvc_fprintf(out, "%*s", dmax, argval.value.str);
-            else
-               ostream_puts(out, argval.value.str);
+            format_padded(out, argval.value.str, strlen(argval.value.str),
+                          width, spec);
          }
       }
       break;
    case 'x':
    case 'h':
-      {
-         s_vpi_value argval = { .format = vpiHexStrVal };
-         vpi_get_value(arg, &argval);
-
-         if (!vpi_chk_error(NULL))
-            format_radix_string(out, argval.value.str, fwidth);
-      }
-      break;
    case 'b':
-      {
-         s_vpi_value argval = { .format = vpiBinStrVal };
-         vpi_get_value(arg, &argval);
-
-         if (!vpi_chk_error(NULL))
-            format_radix_string(out, argval.value.str, fwidth);
-      }
-      break;
    case 'o':
       {
-         s_vpi_value argval = { .format = vpiOctStrVal };
+         s_vpi_value argval = {
+            .format = radix == 'b' ? vpiBinStrVal
+               : (radix == 'o' ? vpiOctStrVal : vpiHexStrVal)
+         };
          vpi_get_value(arg, &argval);
 
          if (!vpi_chk_error(NULL))
-            format_radix_string(out, argval.value.str, fwidth);
+            format_radix_string(out, argval.value.str, spec);
       }
       break;
+   case 'e':
    case 'f':
    case 'g':
-      {
-         s_vpi_value argval = { .format = vpiRealVal };
-         vpi_get_value(arg, &argval);
-
-         if (!vpi_chk_error(NULL)) {
-            if (precision >= 0)
-               nvc_fprintf(out, radix == 'f' ? "%*.*f" : "%*.*g",
-                           fwidth < 0 ? 0 : fwidth, precision,
-                           argval.value.real);
-            else if (fwidth >= 0)
-               nvc_fprintf(out, radix == 'f' ? "%*f" : "%*g", fwidth,
-                           argval.value.real);
-            else
-               nvc_fprintf(out, radix == 'f' ? "%f" : "%g",
-                           argval.value.real);
-         }
-      }
+      format_real(out, arg, radix, spec);
+      break;
+   case 'v':
+      format_strength(out, arg);
       break;
    }
 }
 
-static void format_number(ostream_t *out, vpiHandle it, char radix, int fwidth,
-                          int precision, char pad)
+static void format_number(ostream_t *out, vpiHandle it, char radix,
+                          const format_spec_t *spec)
 {
    vpiHandle arg = vpi_scan(it);
    if (arg == NULL)
       return;
 
-   format_radix(out, arg, radix, fwidth, precision, pad);
+   format_radix(out, arg, radix, spec);
    vpi_release_handle(arg);
 }
 
-static void format_char(ostream_t *out, vpiHandle it, int fwidth)
+static void format_char(ostream_t *out, vpiHandle it,
+                        const format_spec_t *spec)
 {
    vpiHandle arg = vpi_scan(it);
    if (arg == NULL)
       return;
 
-   s_vpi_value argval = { .format = vpiDecStrVal };
+   s_vpi_value argval = { .format = vpiIntVal };
    vpi_get_value(arg, &argval);
 
-   s_vpi_error_info ei;
-   vpi_chk_error(&ei);
-   const char ch = atoi(argval.value.str);
-   if (fwidth >= 0)
-      nvc_fprintf(out, "%*c", fwidth, ch);
-   else
-      ostream_putc(out, ch);
+   if (!vpi_chk_error(NULL)) {
+      const char ch = argval.value.integer;
+      format_padded(out, &ch, 1, spec->width, spec);
+   }
 
    vpi_release_handle(arg);
 }
@@ -334,39 +400,72 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
 
          p++;   // Skip over '%'
 
-         char pad = ' ';
-         if (*p == '0' && isdigit_iso88591(*(p + 1)))
-            pad = *p++;
+         format_spec_t spec = default_spec;
 
-         int fwidth = -1;
-         if (isdigit_iso88591(*p))
-            fwidth = strtol(p, (char **)&p, 10);
-
-         int precision = -1;
-         if (*p == '.') {
+         if (*p == '-') {
+            spec.left = true;
             p++;
-            precision = strtol(p, (char **)&p, 10);
          }
 
-         switch (*p) {
+         if (*p == '0' && isdigit_iso88591(*(p + 1)))
+            spec.pad = *p++;
+
+         if (isdigit_iso88591(*p))
+            spec.width = strtol(p, (char **)&p, 10);
+
+         if (*p == '.') {
+            p++;
+            spec.precision = strtol(p, (char **)&p, 10);
+         }
+
+         const char conv = tolower_iso88591(*p);
+         switch (conv) {
          case 's':
-            format_string(out, it, fwidth);
+            format_string(out, it, &spec);
             break;
          case 'd':
          case 'b':
+         case 'o':
          case 'x':
          case 'h':
          case 't':
+         case 'e':
          case 'f':
          case 'g':
-            format_number(out, it, *p, fwidth, precision, pad);
+         case 'v':
+            format_number(out, it, conv, &spec);
             break;
          case 'c':
-            format_char(out, it, fwidth);
+            format_char(out, it, &spec);
+            break;
+         case 'm':
+            {
+               LOCAL_TEXT_BUF tb = tb_new();
+               rt_scope_t *scope = vpi_calling_scope();
+               if (scope != NULL)
+                  vpi_format_scope(scope, tb);
+
+               format_padded(out, tb_get(tb), tb_len(tb), spec.width, &spec);
+            }
             break;
          case '%':
             ostream_putc(out, '%');
             break;
+         case 'p':
+         case 'u':
+         case 'z':
+            {
+               jit_msg(NULL, DIAG_WARN, "format specifier '%%%c' is not "
+                       "supported", *p);
+
+               vpiHandle arg = vpi_scan(it);
+               if (arg != NULL)
+                  vpi_release_handle(arg);
+            }
+            break;
+         case '\0':
+            jit_msg(NULL, DIAG_WARN, "missing format specifier after '%%'");
+            return;
          default:
             jit_msg(NULL, DIAG_WARN, "unknown format specifier '%c'", *p);
          }
@@ -385,22 +484,20 @@ static void verilog_printf(ostream_t *out, char default_radix, vpiHandle it)
    while (arg != NULL) {
       const bool is_null = vpi_get(vpiType, arg) == vpiOperation
          && vpi_get(vpiOpType, arg) == vpiNullOp;
-      const bool has_format =
-         vpi_get(vpiType, arg) == vpiConstant
-         && vpi_get(vpiConstType, arg) == vpiStringConst;
 
       if (is_null)
          ostream_putc(out, ' ');
-      else if (has_format) {
+      else if (vpi_is_string(arg)) {
          s_vpi_value argval = { .format = vpiStringVal };
          vpi_get_value(arg, &argval);
 
-         char *copy = xstrdup(argval.value.str);
+         char *copy LOCAL = xstrdup(argval.value.str);
          interpret_format(out, copy, it);
-         free(copy);
       }
+      else if (vpi_is_real(arg))
+         format_real(out, arg, 'g', &default_spec);
       else
-         format_radix(out, arg, default_radix, -1, -1, ' ');
+         format_radix(out, arg, default_radix, &default_spec);
 
       vpi_release_handle(arg);
       arg = vpi_scan(it);
