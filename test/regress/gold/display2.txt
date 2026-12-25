@@ -1,31 +1,6 @@
-[      ab] [ab] [        ab] [ab        ]
-<AB|  abc|abc|abc  >
-4142  65
-concat 5
-<0000b|b    |7    |00007|ab|001|0|11>
-ab 171 10101011 253 s
-<1.500|   1.500|1.500   |0001.500|1.500000e+00|   1.500e+00|1.5|1e-10>
-1.5    x
-3.000000 1.000000e+02
-<ax|2Xx|  X|1010xxxx>
-<aX|2XX|  X|1010xx00>
-<zX|zX1|  X|zzzzx001>
-<ZZ|zZ1|  Z|zz01z001>
-<zz|zzz|  z|z>
-<xx|xxx|  x|x>
-<  -5|-5|    -5|-5    |fb>
-<1163456645111165542128|176110642547423257157360|3f123456789abcdef0>
-<                     X|17X1106425474232571573Z0|3X123456789abcdefZ>
-We1 Pu1 St0 StX HiZ St1
-display2
-display2.U2.Named
-display2.U2.Named.inner
-display2.u1.Named
-display2.u1.Named.inner
-display2.Gen[0].l.Named
-display2.Gen[0].l.Named.inner
-display2.u1.tsk.blk
-display2.U2.tsk.blk
-display2.U2.fn
-6ns+0: format specifier '%u' is not supported
-|2
+b: 1 10100101 101010111100
+o: 1 245 5274
+h: 1 a5 abc
+w: 000100100011010001010110011110001001101010111100110111101111000000010010
+w: 044321263611527467570022
+w: 123456789abcdef012

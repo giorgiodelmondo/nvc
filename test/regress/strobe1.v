@@ -36,7 +36,7 @@ module strobe1;
     #5 $monitoroff; a = 7;
     #5 $monitoron;
     #5 b = 0; $monitoroff;
-    #5 a = 1; $monitoron; $strobe("last"); 
+    #5 a = 1; $monitoron; $strobe("last");
     #1 $fclose(fd);
     b = 3;
     #1 fd = $fopen("strobe1.out", "r");

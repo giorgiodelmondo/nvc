@@ -37,7 +37,7 @@ module fileio1;
     $fclose(fd);
     fd = $fopen("nodir/none.txt", "r"); r = $ferror(fd, msg); $display("%0d %0d %0s", fd, r, msg);
     $fdisplay(fd, "nothing");
-    $fdisplay(32'h8000_0001, "stdout"); 
+    $fdisplay(32'h8000_0001, "stdout");
     r = $sscanf("10 0x20 zz", "%d 0x%h %d", a, b, c); $display("%0d %0d %h", r, a, b);
     r = $sscanf("abc", "%d", a); $display("%0d", r);
     r = $sscanf("", "%d", a); $display("%0d", r);
