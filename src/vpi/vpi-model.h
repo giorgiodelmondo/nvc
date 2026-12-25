@@ -31,7 +31,20 @@ typedef PLI_UINT32   *vpiHandle;
 typedef enum {
    VPI_ARG_REAL   = -1,
    VPI_ARG_SIGNAL = -2,   // Followed by the signal and the offset into it
+   VPI_ARG_NONE   = -3,   // Not evaluated by this call
+   VPI_ARG_DEFER  = -4,   // Followed by a closure which makes the call again
 } vpi_arg_kind_t;
+
+// Tasks such as $strobe which run at the end of the time step are called
+// twice.  The first call passes a closure in an extra group before the
+// other arguments, and the value of any argument that depends on local
+// variables.  The closure evaluates the others and makes the second call.
+typedef enum {
+   VPI_DEFER_NONE,
+   VPI_DEFER_STROBE,
+   VPI_DEFER_MONITOR,        // Only one of these is active
+   VPI_DEFER_FILE_MONITOR,
+} vpi_defer_t;
 
 // Slots before the first argument: the context of the caller
 #define VPI_ARG_FIRST 1
@@ -47,5 +60,6 @@ void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args);
 PLI_INT32 vpi_func_type(ident_t name);
 unsigned vpi_func_size(ident_t name);
 bool vpi_is_output_arg(ident_t name, int nth);
+vpi_defer_t vpi_get_defer(ident_t name);
 
 #endif  // _VPI_MODEL_H

@@ -52,6 +52,9 @@ void vpi_put_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
 void vpi_get_word(vpi_memory_t *mem, int64_t addr, unsigned nth,
                   uint64_t *abits, uint64_t *bbits);
 
+void vpi_enable_monitor(bool enable);
+void vpi_close_monitors(PLI_INT32 fd);
+
 void vpi_register_builtins(void);
 void vpi_clear_error(void);
 void vpi_format_number(int size, bool is_signed, const uint64_t *abits,

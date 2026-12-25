@@ -2774,6 +2774,28 @@ static bool heap_delete_proc_cb(uint64_t key, void *value, void *search)
    return untag_pointer(value, rt_proc_t) == search;
 }
 
+bool model_call_closure(rt_model_t *m, rt_scope_t *scope,
+                        ffi_closure_t *closure)
+{
+   // Call a function from a phase callback on behalf of a scope
+
+   model_thread_t *thread = model_thread(m);
+   assert(thread->active_obj == NULL);
+   assert(thread->tlab->alloc == 0);
+
+   thread->active_scope = scope;
+
+   jit_scalar_t arg = { .integer = 0 }, result;
+   const bool ok =
+      jit_call_closure(m->jit, closure, &result, arg, thread->tlab);
+   if (!ok)
+      m->force_stop = true;
+
+   tlab_reset(thread->tlab);
+   thread->active_scope = NULL;
+   return ok;
+}
+
 static bool run_trigger(rt_model_t *m, rt_trigger_t *t)
 {
    if (t->epoch == m->trigger_epoch)

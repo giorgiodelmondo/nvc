@@ -693,6 +693,7 @@ static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
    vpiHandle fd_arg = vpi_scan(argv);
    if (fd_arg != NULL) {
       const PLI_INT32 fd = get_int_arg(fd_arg);
+      vpi_close_monitors(fd);
       if (fd != 1 && fd != 2 && !file_close(fd))
          jit_msg(NULL, DIAG_FATAL, "$fclose called with invalid file "
                  "descriptor %d", fd);
@@ -1107,9 +1108,9 @@ static PLI_INT32 fatal_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
-static PLI_INT32 monitor_tf(PLI_BYTE8 *userdata)
+static PLI_INT32 monitoron_tf(PLI_BYTE8 *userdata)
 {
-   // TODO
+   vpi_enable_monitor(userdata != NULL);
    return 0;
 }
 
@@ -1812,9 +1813,111 @@ static s_vpi_systf_data builtins[] = {
       .calltf = timeformat_tf
    },
    {
+      .type      = vpiSysTask,
+      .tfname    = "$strobe",
+      .calltf    = display_tf,
+      .user_data = "d"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$strobeb",
+      .calltf    = display_tf,
+      .user_data = "b"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$strobeh",
+      .calltf    = display_tf,
+      .user_data = "h"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$strobeo",
+      .calltf    = display_tf,
+      .user_data = "o"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$monitor",
+      .calltf    = display_tf,
+      .user_data = "d"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$monitorb",
+      .calltf    = display_tf,
+      .user_data = "b"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$monitorh",
+      .calltf    = display_tf,
+      .user_data = "h"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$monitoro",
+      .calltf    = display_tf,
+      .user_data = "o"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fstrobe",
+      .calltf    = fdisplay_tf,
+      .user_data = "dn"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fstrobeb",
+      .calltf    = fdisplay_tf,
+      .user_data = "bn"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fstrobeh",
+      .calltf    = fdisplay_tf,
+      .user_data = "hn"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fstrobeo",
+      .calltf    = fdisplay_tf,
+      .user_data = "on"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fmonitor",
+      .calltf    = fdisplay_tf,
+      .user_data = "dn"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fmonitorb",
+      .calltf    = fdisplay_tf,
+      .user_data = "bn"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fmonitorh",
+      .calltf    = fdisplay_tf,
+      .user_data = "hn"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$fmonitoro",
+      .calltf    = fdisplay_tf,
+      .user_data = "on"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$monitoron",
+      .calltf    = monitoron_tf,
+      .user_data = "1"
+   },
+   {
       .type   = vpiSysTask,
-      .tfname = "$monitor",
-      .calltf = monitor_tf
+      .tfname = "$monitoroff",
+      .calltf = monitoron_tf
    },
    {
       .type   = vpiSysTask,
@@ -2065,6 +2168,38 @@ bool vpi_is_output_arg(ident_t name, int nth)
    }
 
    return false;
+}
+
+vpi_defer_t vpi_get_defer(ident_t name)
+{
+   static const struct {
+      const char *name;
+      vpi_defer_t kind;
+   } tasks[] = {
+      { "$strobe",    VPI_DEFER_STROBE },
+      { "$strobeb",   VPI_DEFER_STROBE },
+      { "$strobeh",   VPI_DEFER_STROBE },
+      { "$strobeo",   VPI_DEFER_STROBE },
+      { "$fstrobe",   VPI_DEFER_STROBE },
+      { "$fstrobeb",  VPI_DEFER_STROBE },
+      { "$fstrobeh",  VPI_DEFER_STROBE },
+      { "$fstrobeo",  VPI_DEFER_STROBE },
+      { "$monitor",   VPI_DEFER_MONITOR },
+      { "$monitorb",  VPI_DEFER_MONITOR },
+      { "$monitorh",  VPI_DEFER_MONITOR },
+      { "$monitoro",  VPI_DEFER_MONITOR },
+      { "$fmonitor",  VPI_DEFER_FILE_MONITOR },
+      { "$fmonitorb", VPI_DEFER_FILE_MONITOR },
+      { "$fmonitorh", VPI_DEFER_FILE_MONITOR },
+      { "$fmonitoro", VPI_DEFER_FILE_MONITOR },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(tasks); i++) {
+      if (icmp(name, tasks[i].name))
+         return tasks[i].kind;
+   }
+
+   return VPI_DEFER_NONE;
 }
 
 void vpi_register_builtins(void)

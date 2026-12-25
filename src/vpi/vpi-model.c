@@ -185,6 +185,18 @@ typedef struct {
 
 STATIC_ASSERT(sizeof(handle_slot_t) <= 16);
 
+typedef struct _deferred_call deferred_call_t;
+
+struct _deferred_call {
+   deferred_call_t *next;
+   c_sysTfCall     *call;
+   vpi_defer_t      kind;
+   rt_scope_t      *scope;
+   jit_scalar_t    *inputs;    // Arguments evaluated by the first call
+   text_buf_t      *last;      // Values last printed by a monitor
+   ffi_closure_t    closure;   // Must be last
+};
+
 typedef struct _vpi_context {
    shash_t       *strtab;
    rt_model_t    *model;
@@ -208,6 +220,12 @@ typedef struct _vpi_context {
    mem_pool_t    *pool;
    vpiObjectList  recycle;
    int64_t        precision;   // Simulation time precision in fs
+   deferred_call_t *strobes;
+   deferred_call_t *monitors;
+   deferred_call_t *deferred;  // Making its second call
+   bool           monitor_off;
+   bool           monitor_now;    // Print even if nothing changed
+   bool           monitor_event;  // Will be called at end of time step
 } vpi_context_t;
 
 static c_vpiObject *build_expr(vlog_node_t v);
@@ -556,6 +574,9 @@ static void init_tfCall(c_tfCall *call, vlog_node_t v)
 
    // The debug locus is passed before the first argument
    call->nslots = 1 + VPI_ARG_FIRST;
+
+   if (vpi_get_defer(vlog_ident(v)) != VPI_DEFER_NONE)
+      call->nslots += 3;
 
    vpi_context_t *c = vpi_context();
 
@@ -1454,6 +1475,34 @@ static void vpi_check_leaks(vpi_context_t *c)
 #endif
 }
 
+static void free_deferred(deferred_call_t *d)
+{
+   if (d->inputs != NULL) {
+      const unsigned nslots = d->call->tfcall.nslots;
+      for (int i = 1 + VPI_ARG_FIRST; i < nslots; i += 3) {
+         if (d->inputs[i].integer > 64)
+            free(d->inputs[i + 1].pointer);
+      }
+
+      free(d->inputs);
+   }
+
+   if (d->last != NULL)
+      tb_free(d->last);
+
+   free(d);
+}
+
+static void free_deferred_list(deferred_call_t **list)
+{
+   for (deferred_call_t *it = *list, *next; it; it = next) {
+      next = it->next;
+      free_deferred(it);
+   }
+
+   *list = NULL;
+}
+
 void vpi_context_free(vpi_context_t *c)
 {
    if (opt_get_int(OPT_PLI_DEBUG)) {
@@ -1474,6 +1523,9 @@ void vpi_context_free(vpi_context_t *c)
 
    assert(c == global_context);
    global_context = NULL;
+
+   free_deferred_list(&(c->strobes));
+   free_deferred_list(&(c->monitors));
 
    if (c->strtab != NULL)
       shash_free(c->strtab);
@@ -1564,7 +1616,8 @@ static const jit_scalar_t *vpi_collect_args(vpi_context_t *c,
       // real number and one padding value
       int part = 1;
       for (int done = 0; done < 3; done += part) {
-         if (done == 1 && c->spill[i].integer != VPI_ARG_REAL)
+         if (done == 1 && c->spill[i].integer != VPI_ARG_REAL
+             && c->spill[i].integer != VPI_ARG_NONE)
             part = 2;
 
          if (src == args && pos + part >= JIT_MAX_ARGS - 1) {
@@ -1578,6 +1631,229 @@ static const jit_scalar_t *vpi_collect_args(vpi_context_t *c,
    }
 
    return c->spill;
+}
+
+static bool is_time_function(vlog_node_t v)
+{
+   // The parser scales the result of these to the units of the module
+
+   switch (vlog_kind(v)) {
+   case V_BINARY:
+      return is_time_function(vlog_left(v));
+   case V_SYS_FCALL:
+      {
+         ident_t name = vlog_ident(v);
+         return icmp(name, "$time") || icmp(name, "$stime")
+            || icmp(name, "$realtime");
+      }
+   default:
+      return false;
+   }
+}
+
+static void snapshot_inputs(vpi_context_t *c, c_tfCall *call, text_buf_t *tb)
+{
+   // Copy the values of all the arguments of a monitor except those which
+   // only depend on time, see 1800-2023 section 21.2.3
+
+   for (int i = 0; i < call->args.count; i++) {
+      c_vpiObject *obj = call->args.items[i];
+      const jit_scalar_t *in = get_input(c, get_tfArg(obj));
+      if (in == NULL || is_time_function(vlog_param(call->where, i)))
+         continue;
+
+      rt_signal_t *s;
+      uint32_t offset;
+      if (vpi_get_signal(c, obj, &s, &offset)) {
+         size_t width = 1;
+         c_reg *reg = is_reg(obj);
+         c_net *net = is_net(obj);
+         if (signal_size(s) == 1 && reg != NULL)
+            width = reg->size;
+         else if (signal_size(s) == 1 && net != NULL)
+            width = net->size;
+
+         const char *value = signal_value(s);
+         tb_catn(tb, value + offset * signal_size(s),
+                 width * signal_size(s));
+      }
+      else if (in[0].integer > 64) {
+         const size_t nbytes = (in[0].integer + 63) / 64 * sizeof(uint64_t);
+         tb_catn(tb, in[1].pointer, nbytes);
+         tb_catn(tb, in[2].pointer, nbytes);
+      }
+      else
+         tb_catn(tb, (const char *)(in + 1), 2 * sizeof(jit_scalar_t));
+   }
+}
+
+static bool monitor_changed(vpi_context_t *c, deferred_call_t *d)
+{
+   text_buf_t *tb = tb_new();
+   snapshot_inputs(c, &(d->call->tfcall), tb);
+
+   if (d->last != NULL && tb_len(d->last) == tb_len(tb)
+       && memcmp(tb_get(d->last), tb_get(tb), tb_len(tb)) == 0) {
+      tb_free(tb);
+      return false;
+   }
+
+   if (d->last != NULL)
+      tb_free(d->last);
+
+   d->last = tb;
+   return true;
+}
+
+static void run_deferred(vpi_context_t *c, deferred_call_t *d)
+{
+   assert(c->deferred == NULL);
+   c->deferred = d;
+   model_call_closure(vpi_get_model(c), d->scope, &(d->closure));
+   c->deferred = NULL;
+}
+
+static void end_of_step_cb(rt_model_t *m, void *user)
+{
+   vpi_context_t *c = user;
+   c->monitor_event = false;
+
+   if (c->call != NULL)
+      return;    // Stopped by an error in a system task
+
+   deferred_call_t *strobes = c->strobes;
+   c->strobes = NULL;
+
+   for (deferred_call_t *it = strobes; it && c->call == NULL; it = it->next)
+      run_deferred(c, it);
+
+   free_deferred_list(&strobes);
+
+   for (deferred_call_t *it = c->monitors; it && c->call == NULL;
+        it = it->next) {
+      if (it->kind != VPI_DEFER_MONITOR || !c->monitor_off)
+         run_deferred(c, it);
+   }
+
+   c->monitor_now = false;
+
+   if (c->monitors != NULL && !c->monitor_event) {
+      model_set_phase_cb(m, END_TIME_STEP, end_of_step_cb, c);
+      c->monitor_event = true;
+   }
+}
+
+static void defer_call(vpi_context_t *c, c_sysTfCall *call, vpi_defer_t kind)
+{
+   const ffi_closure_t *closure = c->inputs[2 + VPI_ARG_FIRST].pointer;
+   const size_t extra = (closure->nargs - 1) * sizeof(jit_scalar_t);
+
+   deferred_call_t *d = xcalloc(sizeof(deferred_call_t) + extra);
+   d->call  = call;
+   d->kind  = kind;
+   d->scope = vpi_calling_scope();
+   ffi_copy_closure(&(d->closure), closure);
+
+   const unsigned nslots = call->tfcall.nslots;
+   d->inputs = xmalloc_array(nslots, sizeof(jit_scalar_t));
+   memcpy(d->inputs, c->inputs, nslots * sizeof(jit_scalar_t));
+
+   for (int i = 1 + VPI_ARG_FIRST; i < nslots; i += 3) {
+      const int64_t size = d->inputs[i].integer;
+      if (size > 64) {
+         // This memory belongs to the caller
+         const size_t nwords = (size + 63) / 64;
+         uint64_t *copy = xmalloc_array(nwords * 2, sizeof(uint64_t));
+         memcpy(copy, d->inputs[i + 1].pointer, nwords * sizeof(uint64_t));
+         memcpy(copy + nwords, d->inputs[i + 2].pointer,
+                nwords * sizeof(uint64_t));
+         d->inputs[i + 1].pointer = copy;
+         d->inputs[i + 2].pointer = copy + nwords;
+      }
+   }
+
+   deferred_call_t **p;
+   if (kind == VPI_DEFER_STROBE)
+      p = &(c->strobes);
+   else {
+      p = &(c->monitors);
+
+      for (deferred_call_t **it = p; kind == VPI_DEFER_MONITOR && *it; ) {
+         deferred_call_t *old = *it;
+         if (old->kind == VPI_DEFER_MONITOR) {
+            *it = old->next;
+            free_deferred(old);
+         }
+         else
+            it = &(old->next);
+      }
+   }
+
+   for (; *p; p = &((*p)->next));
+   *p = d;
+
+   if (!c->monitor_event) {
+      model_set_phase_cb(vpi_get_model(c), END_TIME_STEP, end_of_step_cb, c);
+      c->monitor_event = true;
+   }
+}
+
+static bool resume_deferred(vpi_context_t *c, c_sysTfCall *call)
+{
+   // Merge the arguments evaluated by the first call, returns false if
+   // there is nothing to print
+
+   deferred_call_t *d = c->deferred;
+   assert(d != NULL && d->call == call);
+
+   const unsigned nslots = call->tfcall.nslots;
+   if (c->inputs != c->spill) {
+      if (nslots > c->spill_size) {
+         c->spill = xrealloc_array(c->spill, nslots, sizeof(jit_scalar_t));
+         c->spill_size = nslots;
+      }
+
+      memcpy(c->spill, c->inputs, nslots * sizeof(jit_scalar_t));
+      c->inputs = c->spill;
+   }
+
+   for (int i = 1 + VPI_ARG_FIRST; i < nslots; i += 3) {
+      if (c->spill[i].integer == VPI_ARG_NONE)
+         memcpy(c->spill + i, d->inputs + i, 3 * sizeof(jit_scalar_t));
+   }
+
+   if (d->kind == VPI_DEFER_STROBE)
+      return true;
+
+   const bool changed = monitor_changed(c, d);
+   return changed || (d->kind == VPI_DEFER_MONITOR && c->monitor_now);
+}
+
+void vpi_enable_monitor(bool enable)
+{
+   vpi_context_t *c = vpi_context();
+   c->monitor_off = !enable;
+   c->monitor_now = enable;
+}
+
+void vpi_close_monitors(PLI_INT32 fd)
+{
+   // Remove any $fmonitor which writes to a file that is being closed
+
+   vpi_context_t *c = vpi_context();
+
+   for (deferred_call_t **p = &(c->monitors); *p; ) {
+      deferred_call_t *d = *p;
+      const unsigned slot = 4 + VPI_ARG_FIRST;
+      if (d->kind == VPI_DEFER_FILE_MONITOR
+          && slot < d->call->tfcall.nslots
+          && (PLI_INT32)d->inputs[slot + 1].integer == fd) {
+         *p = d->next;
+         free_deferred(d);
+      }
+      else
+         p = &(d->next);
+   }
 }
 
 void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
@@ -1597,7 +1873,19 @@ void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
    c->tlab = tlab;
    c->returned = false;
 
-   (*call->callback->systf.calltf)(call->callback->systf.user_data);
+   bool skip = false;
+   const vpi_defer_t defer = vpi_get_defer(call->callback->name);
+   if (defer != VPI_DEFER_NONE) {
+      if (c->inputs[1 + VPI_ARG_FIRST].integer == VPI_ARG_DEFER) {
+         defer_call(c, call, defer);
+         skip = true;
+      }
+      else
+         skip = !resume_deferred(c, call);
+   }
+
+   if (!skip)
+      (*call->callback->systf.calltf)(call->callback->systf.user_data);
 
    assert(c->call == call);
    c->call = NULL;

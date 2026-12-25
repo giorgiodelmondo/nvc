@@ -78,6 +78,8 @@ rt_model_t *get_model(void);
 rt_model_t *get_model_or_null(void);
 rt_proc_t *get_active_proc(void);
 rt_scope_t *get_active_scope(rt_model_t *m);
+bool model_call_closure(rt_model_t *m, rt_scope_t *scope,
+                        ffi_closure_t *closure);
 cover_data_t *get_coverage(rt_model_t *m);
 
 rt_scope_t *find_scope(rt_model_t *m, tree_t container);

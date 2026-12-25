@@ -88,7 +88,13 @@ typedef struct {
    ihash_t       *temps;
    mir_block_t    exit;
    bool           constfunc;
+   bool           deferred;
 } vlog_gen_t;
+
+typedef struct {
+   vlog_gen_t *g;
+   bool        found;
+} captured_arg_t;
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
 
@@ -108,6 +114,8 @@ static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context);
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj);
+static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v);
+static void vlog_lower_cleanup(vlog_gen_t *g);
 
 static mir_type_t vlog_twostate_type(vlog_gen_t *g, unsigned size,
                                      bool issigned)
@@ -1573,23 +1581,29 @@ static mir_value_t vlog_lower_systf_context(vlog_gen_t *g)
       return mir_build_context_upref(g->mu, 1);
 }
 
-static bool vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v,
-                                   mir_value_t args[2])
+static bool vlog_is_systf_constant(vlog_node_t v)
 {
-   // Constants are read from the syntax tree by the VPI implementation
+   // These are read from the syntax tree by the VPI implementation
    switch (vlog_kind(v)) {
    case V_STRING:
    case V_NUMBER:
    case V_EMPTY:
    case V_REAL:
-      return false;
+      return true;
    default:
-      break;
+      return false;
    }
+}
+
+static bool vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v,
+                                   bool capture, mir_value_t args[2])
+{
+   if (vlog_is_systf_constant(v))
+      return false;
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   if (vlog_is_systf_object(g, v)) {
+   if (!capture && vlog_is_systf_object(g, v)) {
       vlog_select_t select = vlog_lower_select(g, v);
       if (mir_is_signal(g->mu, select.obj)) {
          args[0] = mir_const(g->mu, t_offset, VPI_ARG_SIGNAL);
@@ -1680,11 +1694,91 @@ static void vlog_lower_systf_output(vlog_gen_t *g, vlog_node_t call,
    vlog_assign_variable(g, target, value, NULL);
 }
 
+static void vlog_find_local_cb(vlog_node_t v, void *context)
+{
+   captured_arg_t *ca = context;
+
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) == V_PORT_DECL)
+      d = vlog_ref(d);
+
+   // Variables of the calling process or task are not visible in the
+   // function which makes the deferred call
+   int hops;
+   mir_value_t var = mir_search_object(ca->g->mu, d, &hops);
+   if (mir_is_null(var) || hops == 0)
+      ca->found = true;
+}
+
+static bool vlog_is_captured_arg(vlog_gen_t *g, vlog_node_t call, int nth)
+{
+   // True if an argument must be evaluated before a deferred call
+
+   if (nth == 0 && ident_starts_with(vlog_ident(call), ident_new("$f")))
+      return true;   // File descriptor
+
+   captured_arg_t ca = { .g = g };
+   vlog_visit(vlog_param(call, nth), vlog_find_local_cb, &ca);
+   return ca.found;
+}
+
+static void vlog_lower_deferred_tcall(mir_unit_t *mu, object_t *obj)
+{
+   vlog_node_t v = vlog_from_object(obj);
+   assert(vlog_kind(v) == V_SYS_TCALL);
+
+   vlog_gen_t g = {
+      .mu       = mu,
+      .mir      = mir_get_context(mu),
+      .deferred = true,
+   };
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_set_result(mu, t_offset);
+
+   mir_type_t t_context = mir_context_type(mu, mir_get_parent(mu));
+   mir_add_param(mu, t_context, MIR_NULL_STAMP, ident_new("context"));
+
+   PUSH_DEBUG_INFO(mu, v);
+
+   vlog_lower_sys_tfcall(&g, v);
+
+   mir_build_return(mu, mir_const(mu, t_offset, 0));
+
+   mir_optimise(mu, MIR_PASS_O1);
+   vlog_lower_cleanup(&g);
+}
+
+static void vlog_lower_defer_group(vlog_gen_t *g, vlog_node_t v,
+                                   mir_value_t context, mir_value_t args[3])
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   args[1] = args[2] = mir_const(g->mu, t_offset, 0);
+
+   if (g->deferred) {
+      args[0] = mir_const(g->mu, t_offset, VPI_ARG_NONE);
+      return;
+   }
+
+   ident_t parent = mir_get_parent(g->mu);
+   ident_t sym = ident_prefix(parent, ident_uniq("%s", istr(vlog_ident(v))),
+                              '.');
+   mir_defer(g->mir, sym, parent, MIR_UNIT_FUNCTION,
+             vlog_lower_deferred_tcall, vlog_to_object(v));
+
+   args[0] = mir_const(g->mu, t_offset, VPI_ARG_DEFER);
+   args[1] = mir_build_closure(g->mu, sym, t_offset, &context, 1);
+}
+
 static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
 {
    const int nparams = vlog_params(v);
    mir_value_t *args LOCAL =
-      xmalloc_array((nparams * 3) + VPI_ARG_FIRST, sizeof(mir_value_t));
+      xmalloc_array((nparams + 1) * 3 + VPI_ARG_FIRST, sizeof(mir_value_t));
    mir_value_t (*outputs)[2] LOCAL =
       xcalloc_array(nparams + 1, 2 * sizeof(mir_value_t));
    ident_t name = vlog_ident(v);
@@ -1693,11 +1787,25 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
    int actual = 0;
    args[actual++] = vlog_lower_systf_context(g);
 
+   const bool defer = vpi_get_defer(name) != VPI_DEFER_NONE;
+   if (defer) {
+      vlog_lower_defer_group(g, v, args[0], args + actual);
+      actual += 3;
+   }
+
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
 
+      if (defer && !vlog_is_systf_constant(p)
+          && vlog_is_captured_arg(g, v, i) == g->deferred) {
+         args[actual++] = mir_const(g->mu, t_offset, VPI_ARG_NONE);
+         args[actual++] = mir_const(g->mu, t_offset, 0);
+         args[actual++] = mir_const(g->mu, t_offset, 0);
+         continue;
+      }
+
       mir_value_t group[2];
-      if (!vlog_lower_systf_param(g, p, group))
+      if (!vlog_lower_systf_param(g, p, defer && !g->deferred, group))
          continue;
 
       args[actual++] = group[0];
