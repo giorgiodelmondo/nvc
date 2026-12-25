@@ -1468,13 +1468,18 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       default:
          CANNOT_HANDLE(v);
       }
+
+      // Comparisons and logical operators always have a one bit result
+      if (mir_equals(mir_get_type(g->mu, result), mir_bool_type(g->mu))) {
+         mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+         result = mir_build_cast(g->mu, t_logic, result);
+      }
    }
 
    mir_value_t loaded;
    if (mir_is_null(var))
       loaded = result;
    else {
-      // The result is a scalar if either operand is not a vector
       mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
       mir_build_store(g->mu, var, mir_build_cast(g->mu, t_logic, result));
       mir_build_jump(g->mu, skip_bb);

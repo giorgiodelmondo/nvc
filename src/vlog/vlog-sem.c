@@ -1219,6 +1219,15 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_LOG_OR:
    case V_BINARY_LOG_AND:
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
+      result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
+      break;
+   case V_BINARY_LT:
+   case V_BINARY_LEQ:
+   case V_BINARY_GT:
+   case V_BINARY_GEQ:
+   case V_BINARY_LOG_EQ:
+   case V_BINARY_LOG_NEQ:
+      result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
       break;
    case V_BINARY_MOD:
    case V_BINARY_OR:

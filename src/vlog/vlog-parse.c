@@ -956,7 +956,7 @@ static vlog_node_t p_non_integer_type(void)
    switch (one_of(tSVREAL, tSHORTREAL, tREALTIME)) {
    case tSVREAL:    dt = DT_REAL; break;
    case tSHORTREAL: dt = DT_SHORTREAL; break;
-   case tREALTIME:  dt = DT_REALTIME; break;
+   case tREALTIME:  dt = DT_REAL; break;   // Synonym for real
    }
 
    vlog_node_t v = vlog_new(V_DATA_TYPE);
@@ -1016,7 +1016,7 @@ static vlog_node_t p_enum_base_type(void)
 
          if (scan(tSIGNED, tUNSIGNED))
             vlog_set_flags(v, p_signing());
-         else
+         else if (vlog_subkind(v) != DT_TIME)
             vlog_set_flags(v, VLOG_F_SIGNED);
 
          return v;
@@ -1085,7 +1085,7 @@ static vlog_node_t p_data_type(void)
 
          if (scan(tSIGNED, tUNSIGNED))
             vlog_set_flags(v, p_signing());
-         else
+         else if (vlog_subkind(v) != DT_TIME)
             vlog_set_flags(v, VLOG_F_SIGNED);
 
          return v;
