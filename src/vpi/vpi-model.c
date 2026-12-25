@@ -2170,6 +2170,42 @@ vlog_node_t vpi_scope_body(rt_scope_t *s)
    return tree_kind(wrap) == T_VERILOG ? tree_vlog(wrap) : NULL;
 }
 
+static void find_time_unit_cb(vlog_node_t v, void *context)
+{
+   int64_t *unit = context;
+   if (vlog_kind(v) == V_SYS_TCALL)
+      *unit = vlog_ival(v);
+}
+
+void vpi_scope_timescale(rt_scope_t *s, int64_t *unit, int64_t *precision)
+{
+   // Only the calls of system tasks store the time unit so it is zero for
+   // a module without any
+
+   vpi_context_t *c = vpi_context();
+   *unit = *precision = 0;
+
+   if (c->call != NULL && s == vpi_calling_scope())
+      *unit = vlog_ival(c->call->tfcall.where);
+
+   for (; s != NULL; s = s->parent) {
+      vlog_node_t body = vpi_scope_body(s);
+      if (body == NULL)
+         break;
+
+      if (*unit == 0)
+         vlog_visit(body, find_time_unit_cb, unit);
+
+      ident_t name = vlog_ident2(body);
+      if (ident_rfrom(name, '.') != name) {
+         *precision = vlog_ival(body);
+         break;
+      }
+
+      // A generate block has the time scale of the module around it
+   }
+}
+
 void vpi_format_scope(rt_scope_t *s, text_buf_t *tb)
 {
    scope_name(s, tb);

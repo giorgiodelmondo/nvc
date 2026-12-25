@@ -83,6 +83,7 @@ bool vpi_is_string(vpiHandle handle);
 bool vpi_is_formatted(vpiHandle handle);
 rt_scope_t *vpi_calling_scope(void);
 vlog_node_t vpi_scope_body(rt_scope_t *s);
+void vpi_scope_timescale(rt_scope_t *s, int64_t *unit, int64_t *precision);
 void vpi_format_scope(rt_scope_t *s, text_buf_t *tb);
 
 #endif  // _VPI_PRIV_H

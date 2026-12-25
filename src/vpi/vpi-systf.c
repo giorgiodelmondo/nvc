@@ -1596,6 +1596,54 @@ static PLI_INT32 value_plusargs_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static void format_time_scale(text_buf_t *tb, int64_t scale)
+{
+   static const char *units[] = { "fs", "ps", "ns", "us", "ms", "s" };
+
+   int pos = 0;
+   for (; scale >= 1000 && pos + 1 < ARRAY_LEN(units); scale /= 1000, pos++);
+
+   if (scale == 0)
+      tb_cat(tb, "unknown");
+   else
+      tb_printf(tb, "%d%s", (int)scale, units[pos]);
+}
+
+static PLI_INT32 printtimescale_tf(PLI_BYTE8 *userdata)
+{
+   rt_scope_t *s = vpi_calling_scope();
+
+   // The parser replaces the name by a string
+   vpiHandle arg;
+   if (scan_args(&arg, 1)) {
+      char *path LOCAL = get_string_arg(arg);
+      vpi_release_handle(arg);
+
+      if (path != NULL && (s = vpi_find_name(path, NULL)) == NULL) {
+         jit_msg(NULL, DIAG_WARN, "cannot find %s for $printtimescale", path);
+         return 0;
+      }
+   }
+
+   if (s == NULL)
+      return 0;
+
+   int64_t unit, precision;
+   vpi_scope_timescale(s, &unit, &precision);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_cat(tb, "Time scale of (");
+   vpi_format_scope(s, tb);
+   tb_cat(tb, ") is ");
+   format_time_scale(tb, unit);
+   tb_cat(tb, " / ");
+   format_time_scale(tb, precision ?: unit);
+   tb_append(tb, '\n');
+
+   ostream_puts(nvc_stdout(), tb_get(tb));
+   return 0;
+}
+
 static PLI_INT32 dumpfile_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle arg;
@@ -2757,6 +2805,11 @@ static s_vpi_systf_data builtins[] = {
       .sysfunctype = vpiSizedFunc,
       .calltf      = sformatf_tf,
       .sizetf      = sformatf_size
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$printtimescale",
+      .calltf = printtimescale_tf
    },
    {
       .type   = vpiSysTask,
