@@ -1622,3 +1622,4 @@ display2        verilog,gold
 readmem1        verilog,gold
 stime1          verilog
 strobe1         verilog,gold
+fileio1         verilog,gold

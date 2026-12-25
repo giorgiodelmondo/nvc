@@ -1521,6 +1521,8 @@ void vpi_context_free(vpi_context_t *c)
       vpi_check_leaks(c);
    }
 
+   vpi_reset_builtins();
+
    assert(c == global_context);
    global_context = NULL;
 

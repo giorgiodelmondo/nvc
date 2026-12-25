@@ -56,6 +56,7 @@ void vpi_enable_monitor(bool enable);
 void vpi_close_monitors(PLI_INT32 fd);
 
 void vpi_register_builtins(void);
+void vpi_reset_builtins(void);
 void vpi_clear_error(void);
 void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
                        const uint64_t *bbits, s_vpi_value *val,

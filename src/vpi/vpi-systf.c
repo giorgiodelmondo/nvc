@@ -37,6 +37,33 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef __MINGW32__
+#include <share.h>
+#endif
+
+// A descriptor with this bit set is one file opened with a mode, the
+// others are a set of files with one bit each
+#define FD_FLAG UINT32_C(0x80000000)
+
+#define FD_STDIN  (FD_FLAG | 0)
+#define FD_STDOUT (FD_FLAG | 1)
+#define FD_STDERR (FD_FLAG | 2)
+
+#define MCD_STDOUT 1
+#define MCD_STDERR 2
+#define MCD_FIRST  2      // Number of the first bit used for files
+#define MCD_BITS   31
+
+typedef struct {
+   FILE *file;
+   bool  writing;    // The last operation was a write
+} open_file_t;
+
+static open_file_t *fd_files;
+static unsigned     num_fds;
+static FILE        *mcd_files[MCD_BITS];
+static int          last_error;
+
 typedef struct {
    FILE       *file;
    const char *str;
@@ -549,6 +576,17 @@ static PLI_INT32 get_int_arg(vpiHandle arg)
    return value.value.integer;
 }
 
+static void reset_time_format(void)
+{
+   free(time_format.suffix);
+   time_format = (time_format_t){
+      .units     = INT_MIN,
+      .precision = 0,
+      .suffix    = NULL,
+      .min_width = 20,
+   };
+}
+
 static PLI_INT32 timeformat_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -600,148 +638,380 @@ static PLI_INT32 timeformat_tf(PLI_BYTE8 *userdata)
       vpi_release_handle(arg);
    }
 
-   if (nargs == 0) {
-      // Without arguments restore the defaults
-      free(time_format.suffix);
-      time_format = (time_format_t){
-         .units     = INT_MIN,
-         .precision = 0,
-         .suffix    = NULL,
-         .min_width = 20,
-      };
-   }
+   if (nargs == 0)
+      reset_time_format();
 
    return 0;
 }
 
-static FILE *get_file_stream(vpiHandle arg)
+static void put_string(vpiHandle arg, const char *str)
 {
-   s_vpi_value value = { .format = vpiIntVal };
-   vpi_get_value(arg, &value);
-
-   PLI_INT32 fd = value.value.integer;
-
-   switch (fd) {
-   case 0: return stdin;
-   case 1: return stdout;
-   case 2: return stderr;
-   default:
-      {
-         FILE *f = file_stream(fd);
-         if (f == NULL)
-            jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", fd);
-
-         return f;
-      }
-   }
+   s_vpi_value value = {
+      .format = vpiStringVal,
+      .value = { .str = (PLI_BYTE8 *)str },
+   };
+   vpi_put_value(arg, &value, NULL, vpiNoDelay);
 }
 
-static PLI_INT32 fopen_tf(PLI_BYTE8 *userdata)
+static void put_bytes(vpiHandle arg, const unsigned char *bytes, size_t len)
+{
+   // Unlike a string this may contain NUL characters
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   for (size_t i = 0; i < len; i++)
+      tb_printf(tb, "%02x", bytes[i]);
+
+   s_vpi_value value = {
+      .format = vpiHexStrVal,
+      .value = { .str = (PLI_BYTE8 *)(len > 0 ? tb_get(tb) : "0") },
+   };
+   vpi_put_value(arg, &value, NULL, vpiNoDelay);
+}
+
+static char *get_string_arg(vpiHandle arg)
+{
+   s_vpi_value value = { .format = vpiStringVal };
+   vpi_get_value(arg, &value);
+
+   if (vpi_chk_error(NULL))
+      return NULL;
+
+   return xstrdup(value.value.str);
+}
+
+static vpiHandle iterate_args(void)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
    assert(call != NULL);
 
    vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle file_arg = vpi_scan(argv);
-   if (file_arg == NULL) {
-      put_int_result(0);
+   vpi_release_handle(call);
+   return argv;
+}
+
+static bool scan_args(vpiHandle *args, int count)
+{
+   // Get the first arguments of a task which takes a fixed number,
+   // returns false if there are too few
+
+   vpiHandle argv = iterate_args();
+
+   int nargs = 0;
+   for (int i = 0; i < count; i++) {
+      if (argv != NULL && (args[i] = vpi_scan(argv)) != NULL)
+         nargs++;
+      else {
+         args[i] = NULL;
+         argv = NULL;
+      }
+   }
+
+   if (argv != NULL)
       vpi_release_handle(argv);
-      vpi_release_handle(call);
+
+   return nargs == count;
+}
+
+static void release_args(vpiHandle *args, int count)
+{
+   for (int i = 0; i < count; i++) {
+      if (args[i] != NULL)
+         vpi_release_handle(args[i]);
+   }
+}
+
+static open_file_t *find_file(uint32_t fd)
+{
+   const uint32_t index = fd & ~FD_FLAG;
+   if (!(fd & FD_FLAG) || index >= num_fds || fd_files[index].file == NULL)
+      return NULL;
+
+   return &(fd_files[index]);
+}
+
+static FILE *get_file_stream(vpiHandle arg)
+{
+   // Get a file that can be read or positioned
+
+   const uint32_t fd = get_int_arg(arg);
+   if (fd == FD_STDIN)
+      return stdin;
+
+   open_file_t *of = find_file(fd);
+   if (of == NULL)
+      jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", (int)fd);
+
+   if (of->writing) {
+      // Required by C between a write and a read
+      fseek(of->file, 0, SEEK_CUR);
+      of->writing = false;
+   }
+
+   return of->file;
+}
+
+static void write_file(uint32_t fd, const char *buf, size_t len)
+{
+   if (fd & FD_FLAG) {
+      if (fd == FD_STDOUT)
+         ostream_write(nvc_stdout(), buf, len);
+      else if (fd == FD_STDERR)
+         fwrite(buf, 1, len, stderr);
+      else {
+         open_file_t *of = find_file(fd);
+         if (of == NULL)
+            jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", (int)fd);
+
+         if (!of->writing) {
+            fseek(of->file, 0, SEEK_CUR);
+            of->writing = true;
+         }
+
+         fwrite(buf, 1, len, of->file);
+      }
+
+      return;
+   }
+
+   if (fd & MCD_STDOUT)
+      ostream_write(nvc_stdout(), buf, len);
+
+   if (fd & MCD_STDERR)
+      fwrite(buf, 1, len, stderr);
+
+   for (int i = MCD_FIRST; i < MCD_BITS; i++) {
+      if (!(fd & (UINT32_C(1) << i)))
+         continue;
+      else if (mcd_files[i] == NULL)
+         jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", (int)fd);
+      else
+         fwrite(buf, 1, len, mcd_files[i]);
+   }
+}
+
+static void file_ostream_write(const char *buf, size_t len, void *ctx)
+{
+   write_file(*(uint32_t *)ctx, buf, len);
+}
+
+static uint32_t open_file(const char *name, const char *mode)
+{
+   // Without a mode the result is a multichannel descriptor
+   char osmode[4] = "wb";
+   if (mode != NULL)
+      checked_sprintf(osmode, sizeof(osmode), "%c%sb", mode[0],
+                      strchr(mode, '+') ? "+" : "");
+
+#ifdef __MINGW32__
+   FILE *f = _fsopen(name, osmode, _SH_DENYNO);
+#else
+   FILE *f = fopen(name, osmode);
+#endif
+
+   if (f == NULL) {
+      last_error = errno;
       return 0;
    }
 
-   s_vpi_value file = { .format = vpiStringVal };
-   vpi_get_value(file_arg, &file);
-   char *file_name LOCAL = xstrdup(file.value.str);
+   if (mode == NULL) {
+      for (int i = MCD_FIRST; i < MCD_BITS; i++) {
+         if (mcd_files[i] == NULL) {
+            mcd_files[i] = f;
+            return UINT32_C(1) << i;
+         }
+      }
 
-   const char *mode_str = "w";
-   char *mode_copy LOCAL = NULL;
-   vpiHandle mode_arg = vpi_scan(argv);
-   if (mode_arg != NULL) {
-      s_vpi_value mode = { .format = vpiStringVal };
-      vpi_get_value(mode_arg, &mode);
-      mode_copy = xstrdup(mode.value.str);
-      mode_str = mode_copy;
-      vpi_release_handle(mode_arg);
+      fclose(f);
+      last_error = EMFILE;
+      return 0;
    }
 
-   const bool has_plus = strchr(mode_str, '+') != NULL;
-   file_mode_t fmode = FILE_READ;
-   switch (mode_str[0]) {
-   case 'r': fmode = has_plus ? FILE_READ_WRITE : FILE_READ; break;
-   case 'w': fmode = has_plus ? FILE_READ_WRITE : FILE_WRITE; break;
-   case 'a': fmode = has_plus ? FILE_READ_WRITE : FILE_APPEND; break;
-   default:
-      jit_msg(NULL, DIAG_FATAL, "invalid file mode \"%s\"", mode_str);
+   unsigned index = 3;   // After the standard files
+   for (; index < num_fds && fd_files[index].file != NULL; index++);
+
+   if (index >= num_fds) {
+      const unsigned count = MAX(16, num_fds * 2);
+      fd_files = xrealloc_array(fd_files, count, sizeof(open_file_t));
+      memset(fd_files + num_fds, '\0',
+             (count - num_fds) * sizeof(open_file_t));
+      num_fds = count;
    }
 
-   file_handle_t fh = file_open(file_name, fmode);
-   put_int_result(fh);
+   fd_files[index] = (open_file_t){ .file = f, .writing = mode[0] != 'r' };
+   return FD_FLAG | index;
+}
 
-   vpi_release_handle(file_arg);
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
+static bool close_file(uint32_t fd)
+{
+   if (fd & FD_FLAG) {
+      open_file_t *of = find_file(fd);
+      if (of == NULL)
+         return (fd & ~FD_FLAG) < 3;
+
+      fclose(of->file);
+      of->file = NULL;
+      return true;
+   }
+
+   for (int i = MCD_FIRST; i < MCD_BITS; i++) {
+      if (!(fd & (UINT32_C(1) << i)))
+         continue;
+      else if (mcd_files[i] == NULL)
+         return false;
+
+      fclose(mcd_files[i]);
+      mcd_files[i] = NULL;
+   }
+
+   return true;
+}
+
+static PLI_INT32 fopen_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle args[2];
+   scan_args(args, 2);
+
+   char *file_name LOCAL = args[0] != NULL ? get_string_arg(args[0]) : NULL;
+   char *mode LOCAL = args[1] != NULL ? get_string_arg(args[1]) : NULL;
+
+   release_args(args, 2);
+
+   if (mode != NULL && mode[0] != 'r' && mode[0] != 'w' && mode[0] != 'a')
+      jit_msg(NULL, DIAG_FATAL, "invalid file mode \"%s\"", mode);
+
+   if (file_name == NULL || *file_name == '\0')
+      put_int_result(0);
+   else
+      put_int_result(open_file(file_name, mode));
+
    return 0;
 }
 
 static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
 {
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
-
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle fd_arg = vpi_scan(argv);
-   if (fd_arg != NULL) {
+   vpiHandle fd_arg;
+   if (scan_args(&fd_arg, 1)) {
       const PLI_INT32 fd = get_int_arg(fd_arg);
       vpi_close_monitors(fd);
-      if (fd != 1 && fd != 2 && !file_close(fd))
+      if (!close_file(fd))
          jit_msg(NULL, DIAG_FATAL, "$fclose called with invalid file "
                  "descriptor %d", fd);
       vpi_release_handle(fd_arg);
    }
 
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
    return 0;
 }
 
 static PLI_INT32 fflush_tf(PLI_BYTE8 *userdata)
 {
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
-
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle fd_arg = vpi_scan(argv);
-   if (fd_arg == NULL)
-      fflush(NULL);
-   else {
-      FILE *f = get_file_stream(fd_arg);
-      fflush(f);
-      vpi_release_handle(fd_arg);
-   }
-
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
+   // There is no need to find the files in a multichannel descriptor as
+   // it does no harm to flush the others
+   fflush(NULL);
    return 0;
 }
 
 static PLI_INT32 feof_tf(PLI_BYTE8 *userdata)
 {
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
-
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle fd_arg = vpi_scan(argv);
    PLI_INT32 result = 1;
-   if (fd_arg != NULL) {
-      FILE *f = get_file_stream(fd_arg);
-      result = feof(f);
+   vpiHandle fd_arg;
+   if (scan_args(&fd_arg, 1)) {
+      result = !!feof(get_file_stream(fd_arg));
       vpi_release_handle(fd_arg);
    }
 
    put_int_result(result);
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
+   return 0;
+}
+
+static PLI_INT32 ferror_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle args[2];
+   scan_args(args, 2);
+
+   int error = last_error;
+   if (args[0] != NULL && get_int_arg(args[0]) != 0) {
+      // Any error in opening a file is reported for descriptor zero
+      open_file_t *of = find_file(get_int_arg(args[0]));
+      error = of != NULL && ferror(of->file) ? EIO : 0;
+   }
+
+   if (args[1] != NULL)
+      put_string(args[1], error != 0 ? strerror(error) : "");
+
+   release_args(args, 2);
+   put_int_result(error);
+   return 0;
+}
+
+static PLI_INT32 fseek_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle args[3];
+   PLI_INT32 result = -1;
+   if (scan_args(args, 3)) {
+      static const int whence[] = { SEEK_SET, SEEK_CUR, SEEK_END };
+      FILE *f = get_file_stream(args[0]);
+      const PLI_INT32 op = get_int_arg(args[2]);
+      if (op >= 0 && op < ARRAY_LEN(whence)
+          && fseek(f, get_int_arg(args[1]), whence[op]) == 0)
+         result = 0;
+   }
+
+   release_args(args, 3);
+   put_int_result(result);
+   return 0;
+}
+
+static PLI_INT32 rewind_tf(PLI_BYTE8 *userdata)
+{
+   PLI_INT32 result = -1;
+   vpiHandle fd_arg;
+   if (scan_args(&fd_arg, 1)) {
+      result = fseek(get_file_stream(fd_arg), 0, SEEK_SET) == 0 ? 0 : -1;
+      vpi_release_handle(fd_arg);
+   }
+
+   put_int_result(result);
+   return 0;
+}
+
+static PLI_INT32 ftell_tf(PLI_BYTE8 *userdata)
+{
+   PLI_INT32 result = -1;
+   vpiHandle fd_arg;
+   if (scan_args(&fd_arg, 1)) {
+      result = ftell(get_file_stream(fd_arg));
+      vpi_release_handle(fd_arg);
+   }
+
+   put_int_result(result);
+   return 0;
+}
+
+static PLI_INT32 fgetc_tf(PLI_BYTE8 *userdata)
+{
+   PLI_INT32 result = EOF;
+   vpiHandle fd_arg;
+   if (scan_args(&fd_arg, 1)) {
+      result = fgetc(get_file_stream(fd_arg));
+      vpi_release_handle(fd_arg);
+   }
+
+   put_int_result(result);
+   return 0;
+}
+
+static PLI_INT32 ungetc_tf(PLI_BYTE8 *userdata)
+{
+   PLI_INT32 result = EOF;
+   vpiHandle args[2];
+   if (scan_args(args, 2)) {
+      const PLI_INT32 ch = get_int_arg(args[0]);
+      if (ungetc(ch, get_file_stream(args[1])) != EOF)
+         result = 0;
+   }
+
+   release_args(args, 2);
+   put_int_result(result);
    return 0;
 }
 
@@ -750,25 +1020,132 @@ static PLI_INT32 fdisplay_tf(PLI_BYTE8 *userdata)
    const char *fmt = (const char *)userdata;
    const bool newline = fmt[1] == 'n';
 
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
-
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle fd_arg = vpi_scan(argv);
+   vpiHandle argv = iterate_args();
+   vpiHandle fd_arg = argv != NULL ? vpi_scan(argv) : NULL;
    if (fd_arg != NULL) {
-      FILE *out = get_file_stream(fd_arg);
+      uint32_t fd = get_int_arg(fd_arg);
       ostream_t os = {
-         .context = out,
-         .callback = stdio_ostream_write,
+         .context = &fd,
+         .callback = file_ostream_write,
       };
       verilog_printf(&os, fmt[0], argv);
       if (newline)
-         fputc('\n', out);
+         ostream_putc(&os, '\n');
       vpi_release_handle(fd_arg);
    }
 
+   return 0;
+}
+
+static size_t read_word(FILE *f, unsigned width, uint64_t *abits)
+{
+   // The first byte is the most significant
+
+   const int nbytes = (width + 7) / 8;
+   size_t nread = 0;
+   for (int i = nbytes - 1; i >= 0; i--, nread++) {
+      const int ch = fgetc(f);
+      if (ch == EOF)
+         break;
+
+      const uint64_t mask = UINT64_C(0xff) << (i % 8 * 8);
+      abits[i / 8] &= ~mask;
+      abits[i / 8] |= (uint64_t)ch << (i % 8 * 8);
+   }
+
+   return nread;
+}
+
+static PLI_INT32 fread_memory(FILE *f, vpi_memory_t *mem, vpiHandle argv)
+{
+   int64_t start = mem->low, count = INT64_MAX;
+
+   vpiHandle arg = vpi_scan(argv);
+   if (arg != NULL) {
+      const bool is_null = vpi_get(vpiType, arg) == vpiOperation
+         && vpi_get(vpiOpType, arg) == vpiNullOp;
+      if (!is_null)
+         start = get_int_arg(arg);
+      vpi_release_handle(arg);
+
+      if ((arg = vpi_scan(argv)) != NULL) {
+         count = get_int_arg(arg);
+         vpi_release_handle(arg);
+      }
+   }
+
+   if (start < mem->low || start > mem->high) {
+      jit_msg(NULL, DIAG_WARN, "$fread address %"PRIi64" is outside the "
+              "range of the memory [%"PRIi64":%"PRIi64"]", start,
+              mem->low, mem->high);
+      return 0;
+   }
+
+   const int nwords = (mem->width + 63) / 64;
+   uint64_t *bits LOCAL = xmalloc_array(nwords * 2, sizeof(uint64_t));
+
+   PLI_INT32 result = 0;
+   for (int64_t addr = start; addr <= mem->high && count > 0;
+        addr++, count--) {
+      for (int i = 0; i < mem->per_addr; i++) {
+         vpi_get_word(mem, addr, i, bits, bits + nwords);
+
+         const size_t nread = read_word(f, mem->width, bits);
+         if (nread == 0)
+            return result;
+
+         memset(bits + nwords, '\0', nwords * sizeof(uint64_t));
+         vpi_put_word(mem, addr, i, bits, bits + nwords);
+         result += nread;
+      }
+   }
+
+   return result;
+}
+
+static PLI_INT32 fread_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle argv = iterate_args();
+   vpiHandle dest = argv != NULL ? vpi_scan(argv) : NULL;
+   vpiHandle fd_arg = dest != NULL ? vpi_scan(argv) : NULL;
+   if (fd_arg == NULL)
+      jit_msg(NULL, DIAG_FATAL, "missing argument for $fread");
+
+   FILE *f = get_file_stream(fd_arg);
+   vpi_release_handle(fd_arg);
+
+   PLI_INT32 result = 0;
+   vpi_memory_t mem;
+   if (vpi_open_memory(dest, &mem)) {
+      result = fread_memory(f, &mem, argv);
+      vpi_close_memory(&mem, true);
+   }
+   else {
+      const PLI_INT32 size = vpi_get(vpiSize, dest);
+      if (size <= 0)
+         jit_msg(NULL, DIAG_FATAL, "cannot read into this argument "
+                 "of $fread");
+
+      const int nwords = (size + 63) / 64;
+      uint64_t *bits LOCAL = xcalloc_array(nwords, sizeof(uint64_t));
+      result = read_word(f, size, bits);
+
+      if (result > 0) {
+         LOCAL_TEXT_BUF tb = tb_new();
+         for (int i = nwords - 1; i >= 0; i--)
+            tb_printf(tb, "%016"PRIx64, bits[i]);
+
+         s_vpi_value value = {
+            .format = vpiHexStrVal,
+            .value = { .str = (PLI_BYTE8 *)tb_get(tb) },
+         };
+         vpi_put_value(dest, &value, NULL, vpiNoDelay);
+      }
+   }
+
+   vpi_release_handle(dest);
    vpi_release_handle(argv);
-   vpi_release_handle(call);
+   put_int_result(result);
    return 0;
 }
 
@@ -778,7 +1155,7 @@ static int scan_getc(scan_src_t *src)
    if (src->file != NULL)
       ch = fgetc(src->file);
    else
-      ch = src->str[src->pos] ? src->str[src->pos++] : EOF;
+      ch = src->str[src->pos] ? (unsigned char)src->str[src->pos++] : EOF;
 
    if (ch == EOF)
       src->eof = true;
@@ -809,23 +1186,28 @@ static void scan_skip_ws(scan_src_t *src)
    }
 }
 
-static bool scan_token(scan_src_t *src, char *buf, size_t size)
+static bool scan_token(scan_src_t *src, const char *accept, int width,
+                       text_buf_t *tb)
 {
+   // Read characters from the set or any except spaces if it is NULL
+
    scan_skip_ws(src);
 
-   size_t len = 0;
    int ch;
-   while ((ch = scan_getc(src)) != EOF) {
-      if (isspace_iso88591(ch)) {
+   while (width-- > 0 && (ch = scan_getc(src)) != EOF) {
+      const bool sign = (ch == '+' || ch == '-') && tb_len(tb) > 0
+         && toupper_iso88591(tb_get(tb)[tb_len(tb) - 1]) != 'E';
+
+      if (accept == NULL ? isspace_iso88591(ch)
+          : (strchr(accept, ch) == NULL || sign)) {
          scan_ungetc(src, ch);
          break;
       }
-      else if (len + 1 < size)
-         buf[len++] = ch;
+
+      tb_append(tb, ch);
    }
 
-   buf[len] = '\0';
-   return len > 0;
+   return tb_len(tb) > 0;
 }
 
 static bool scan_assign(vpiHandle arg, char conv, const char *tok)
@@ -836,15 +1218,21 @@ static bool scan_assign(vpiHandle arg, char conv, const char *tok)
    case 'd': value.format = vpiDecStrVal; break;
    case 'b': value.format = vpiBinStrVal; break;
    case 'o': value.format = vpiOctStrVal; break;
-   case 'h':
-   case 'x': value.format = vpiHexStrVal; break;
+   case 'h': value.format = vpiHexStrVal; break;
    case 's': value.format = vpiStringVal; break;
    case 'c':
       value.format = vpiIntVal;
       value.value.integer = (unsigned char)tok[0];
       break;
-   default:
-      return false;
+   case 'f':
+      {
+         char *end;
+         value.format = vpiRealVal;
+         value.value.real = strtod(tok, &end);
+         if (end == tok)
+            return false;
+      }
+      break;
    }
 
    vpi_put_value(arg, &value, NULL, vpiNoDelay);
@@ -853,7 +1241,9 @@ static bool scan_assign(vpiHandle arg, char conv, const char *tok)
 
 static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
 {
+   LOCAL_TEXT_BUF tb = tb_new();
    int assigned = 0;
+   bool converted = false;
 
    for (const char *p = fmt; *p; p++) {
       if (isspace_iso88591(*p)) {
@@ -861,150 +1251,164 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
          continue;
       }
 
-      if (*p != '%') {
+      if (*p != '%' || p[1] == '%') {
+         if (*p == '%') {
+            scan_skip_ws(src);
+            p++;
+         }
+
          const int ch = scan_getc(src);
-         if (ch == EOF)
-            break;
-         else if (ch != *p) {
+         if (ch != (unsigned char)*p) {
             scan_ungetc(src, ch);
             break;
          }
          continue;
       }
 
-      p++;
-      if (*p == '%') {
-         const int ch = scan_getc(src);
-         if (ch != '%') {
-            scan_ungetc(src, ch);
-            break;
-         }
-         continue;
-      }
-
-      while (isdigit_iso88591(*p))
+      const bool suppress = *++p == '*';
+      if (suppress)
          p++;
 
-      char tok[1024];
-      if (*p == 'c') {
-         const int ch = scan_getc(src);
-         if (ch == EOF)
-            break;
-         tok[0] = ch;
-         tok[1] = '\0';
-      }
-      else if (*p == 'd' || *p == 'b' || *p == 'o' || *p == 'h'
-               || *p == 'x' || *p == 's') {
-         if (!scan_token(src, tok, sizeof(tok)))
-            break;
-      }
-      else
-         jit_msg(NULL, DIAG_WARN, "unknown scanf format specifier '%c'", *p);
+      int width = 0;
+      for (; isdigit_iso88591(*p); p++)
+         width = MIN(width * 10 + *p - '0', INT_MAX / 20);
 
-      vpiHandle arg = vpi_scan(argv);
-      if (arg == NULL)
+      if (width == 0)
+         width = INT_MAX;
+
+      tb_rewind(tb);
+
+      char conv = tolower_iso88591(*p);
+      bool ok = false;
+      switch (conv) {
+      case 'c':
+         {
+            const int ch = scan_getc(src);
+            if (ch != EOF) {
+               tb_append(tb, ch);
+               ok = true;
+            }
+         }
+         break;
+      case 'd':
+         ok = scan_token(src, "+-0123456789_xXzZ?", width, tb);
+         break;
+      case 'b':
+         ok = scan_token(src, "01_xXzZ?", width, tb);
+         break;
+      case 'o':
+         ok = scan_token(src, "01234567_xXzZ?", width, tb);
+         break;
+      case 'x':
+         conv = 'h';
+         // Fall-through
+      case 'h':
+         ok = scan_token(src, "0123456789abcdefABCDEF_xXzZ?", width, tb);
+         break;
+      case 'e':
+      case 'f':
+      case 'g':
+      case 't':
+         conv = 'f';
+         ok = scan_token(src, "+-0123456789.eE", width, tb);
+         break;
+      case 's':
+         ok = scan_token(src, NULL, width, tb);
+         break;
+      default:
+         if (*p == '\0')
+            jit_msg(NULL, DIAG_WARN, "missing scanf format specifier");
+         else
+            jit_msg(NULL, DIAG_WARN, "unknown scanf format specifier '%c'",
+                    *p);
+         goto out;
+      }
+
+      if (!ok)
          break;
 
-      if (scan_assign(arg, *p, tok))
-         assigned++;
+      converted = true;
 
+      if (suppress)
+         continue;
+
+      vpiHandle arg = argv != NULL ? vpi_scan(argv) : NULL;
+      if (arg == NULL)
+         return assigned;
+
+      ok = scan_assign(arg, conv, tb_get(tb));
       vpi_release_handle(arg);
+
+      if (!ok)
+         break;
+
+      assigned++;
    }
 
-   return assigned == 0 && src->eof ? -1 : assigned;
+   if (!converted && src->eof)
+      assigned = -1;
+
+ out:
+   if (argv != NULL)
+      vpi_release_handle(argv);
+
+   return assigned;
 }
 
 static PLI_INT32 fscanf_tf(PLI_BYTE8 *userdata)
 {
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
+   const bool is_file = userdata != NULL;
 
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle fd_arg = vpi_scan(argv);
-   vpiHandle fmt_arg = vpi_scan(argv);
-
-   PLI_INT32 result = -1;
-   if (fd_arg != NULL && fmt_arg != NULL) {
-      FILE *f = get_file_stream(fd_arg);
-
-      s_vpi_value fmt = { .format = vpiStringVal };
-      vpi_get_value(fmt_arg, &fmt);
-
-      scan_src_t src = { .file = f };
-      result = scan_format(&src, fmt.value.str, argv);
-   }
-
-   put_int_result(result);
-
-   if (fmt_arg != NULL) vpi_release_handle(fmt_arg);
-   if (fd_arg != NULL) vpi_release_handle(fd_arg);
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
-   return 0;
-}
-
-static PLI_INT32 sscanf_tf(PLI_BYTE8 *userdata)
-{
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
-
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle str_arg = vpi_scan(argv);
-   vpiHandle fmt_arg = vpi_scan(argv);
+   vpiHandle argv = iterate_args();
+   vpiHandle src_arg = argv != NULL ? vpi_scan(argv) : NULL;
+   vpiHandle fmt_arg = src_arg != NULL ? vpi_scan(argv) : NULL;
 
    PLI_INT32 result = -1;
-   if (str_arg != NULL && fmt_arg != NULL) {
-      s_vpi_value str = { .format = vpiStringVal };
-      s_vpi_value fmt = { .format = vpiStringVal };
-      vpi_get_value(str_arg, &str);
-      char *copy LOCAL = xstrdup(str.value.str);
-      vpi_get_value(fmt_arg, &fmt);
+   if (fmt_arg != NULL) {
+      char *fmt LOCAL = get_string_arg(fmt_arg);
+      char *str LOCAL = NULL;
+      scan_src_t src = {};
+      if (is_file)
+         src.file = get_file_stream(src_arg);
+      else
+         src.str = str = get_string_arg(src_arg);
 
-      scan_src_t src = { .str = copy };
-      result = scan_format(&src, fmt.value.str, argv);
+      if (fmt != NULL && (src.file != NULL || src.str != NULL))
+         result = scan_format(&src, fmt, argv);
+
+      vpi_release_handle(fmt_arg);
    }
 
-   put_int_result(result);
+   if (src_arg != NULL)
+      vpi_release_handle(src_arg);
 
-   if (fmt_arg != NULL) vpi_release_handle(fmt_arg);
-   if (str_arg != NULL) vpi_release_handle(str_arg);
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
+   put_int_result(result);
    return 0;
 }
 
 static PLI_INT32 fgets_tf(PLI_BYTE8 *userdata)
 {
-   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
-   assert(call != NULL);
-
-   vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle str_arg = vpi_scan(argv);
-   vpiHandle fd_arg = vpi_scan(argv);
-
    PLI_INT32 result = 0;
-   if (str_arg != NULL && fd_arg != NULL) {
-      FILE *f = get_file_stream(fd_arg);
+   vpiHandle args[2];
+   if (scan_args(args, 2)) {
+      FILE *f = get_file_stream(args[1]);
 
-      char *line LOCAL = NULL;
-      size_t line_len = 0;
-      ssize_t nread = getline(&line, &line_len, f);
-      if (nread != -1) {
-         result = nread;
-         s_vpi_value value = {
-            .format = vpiStringVal,
-            .value = { .str = (PLI_BYTE8 *)line },
-         };
-         vpi_put_value(str_arg, &value, NULL, vpiNoDelay);
+      // Characters which do not fit are left for the next call
+      const PLI_INT32 limit = vpi_get(vpiSize, args[0]) / 8;
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      int ch = 0;
+      while (result < limit && ch != '\n' && (ch = fgetc(f)) != EOF) {
+         tb_append(tb, ch);
+         result++;
       }
+
+      if (result > 0)
+         put_bytes(args[0], (const unsigned char *)tb_get(tb), result);
    }
 
+   release_args(args, 2);
    put_int_result(result);
-
-   if (fd_arg != NULL) vpi_release_handle(fd_arg);
-   if (str_arg != NULL) vpi_release_handle(str_arg);
-   vpi_release_handle(argv);
-   vpi_release_handle(call);
    return 0;
 }
 
@@ -2017,19 +2421,62 @@ static s_vpi_systf_data builtins[] = {
       .type        = vpiSysFunc,
       .tfname      = "$fscanf",
       .sysfunctype = vpiIntFunc,
-      .calltf      = fscanf_tf
+      .calltf      = fscanf_tf,
+      .user_data   = "f"
    },
    {
       .type        = vpiSysFunc,
       .tfname      = "$sscanf",
       .sysfunctype = vpiIntFunc,
-      .calltf      = sscanf_tf
+      .calltf      = fscanf_tf
    },
    {
       .type        = vpiSysFunc,
       .tfname      = "$fgets",
       .sysfunctype = vpiIntFunc,
       .calltf      = fgets_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$fgetc",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = fgetc_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$ungetc",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = ungetc_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$fread",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = fread_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$fseek",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = fseek_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$ftell",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = ftell_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$rewind",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = rewind_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$ferror",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = ferror_tf
    },
    {
       .type        = vpiSysFunc,
@@ -2159,6 +2606,8 @@ bool vpi_is_output_arg(ident_t name, int nth)
       { "$fgets",  0, 0 },
       { "$fscanf", 2, INT_MAX },
       { "$sscanf", 2, INT_MAX },
+      { "$fread",  0, 0 },
+      { "$ferror", 1, 1 },
       { "$random", 0, 0 },
    };
 
@@ -2209,4 +2658,28 @@ void vpi_register_builtins(void)
       if (handle == NULL)
          fatal("failed to register system task %s", builtins[i].tfname);
    }
+}
+
+void vpi_reset_builtins(void)
+{
+   // Called at the end of simulation
+
+   for (int i = 0; i < num_fds; i++) {
+      if (fd_files[i].file != NULL)
+         fclose(fd_files[i].file);
+   }
+
+   for (int i = MCD_FIRST; i < MCD_BITS; i++) {
+      if (mcd_files[i] != NULL) {
+         fclose(mcd_files[i]);
+         mcd_files[i] = NULL;
+      }
+   }
+
+   free(fd_files);
+   fd_files = NULL;
+   num_fds = 0;
+   last_error = 0;
+
+   reset_time_format();
 }
