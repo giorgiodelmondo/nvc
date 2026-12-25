@@ -1441,6 +1441,7 @@ always1         verilog
 timing1         verilog
 ivtest57        verilog
 tfcall9         verilog,gold
+vshiftx1        verilog
 cmdline20       shell
 issue1559       normal,2008
 signed5         verilog

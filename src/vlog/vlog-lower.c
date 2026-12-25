@@ -1050,6 +1050,13 @@ static mir_value_t vlog_lower_vector_shift(vlog_gen_t *g, vlog_binary_t binop,
    mir_value_t lcast = mir_build_cast(g->mu, type, left);
    mir_value_t rcast = mir_build_cast(g->mu, type, zext);
 
+   if (rsize > lsize && rclass == MIR_TYPE_VEC4) {
+      // The X and Z bits of the shift amount may be lost in the cast
+      mir_value_t known = mir_build_defined(g->mu, right);
+      rcast = mir_build_select(g->mu, type, known, rcast,
+                               vlog_lower_x(g, type));
+   }
+
    mir_vec_op_t mop;
    switch (binop) {
    case V_BINARY_SHIFT_LL:
