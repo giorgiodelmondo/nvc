@@ -1057,6 +1057,11 @@ vpiHandle vpi_scan(vpiHandle iterator)
    return NULL;
 }
 
+static bool is_sformatf(vlog_node_t v)
+{
+   return vlog_kind(v) == V_SYS_FCALL && icmp(vlog_ident(v), "$sformatf");
+}
+
 DLLEXPORT
 PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object)
 {
@@ -1086,6 +1091,10 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object)
       c_sysTfCall *call = is_sysTfCall(obj);
       if (call != NULL && vlog_kind(call->tfcall.where) == V_SYS_TCALL)
          return time_exponent(vlog_ival(call->tfcall.where));
+      else if (call != NULL && is_sformatf(call->tfcall.where)) {
+         vlog_node_t unit = vlog_param(call->tfcall.where, 0);
+         return time_exponent(number_integer(vlog_number(unit)));
+      }
    }
 
    c_constant *con = is_constant(obj);
@@ -2170,6 +2179,16 @@ bool vpi_is_string(vpiHandle handle)
    }
 
    return true;
+}
+
+bool vpi_is_formatted(vpiHandle handle)
+{
+   // True for the result of $sformatf
+
+   c_vpiObject *obj = from_handle(handle);
+   c_operation *op = obj != NULL ? is_operation(obj) : NULL;
+   return op != NULL && op->subtype != vpiNullOp
+      && is_sformatf(op->expr.where);
 }
 
 bool vpi_is_real(vpiHandle handle)

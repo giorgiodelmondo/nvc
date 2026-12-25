@@ -79,6 +79,7 @@ typedef struct {
 } time_format_t;
 
 #define MAX_TIME_PRECISION 100
+#define MAX_FORMAT_CHARS   512
 
 static time_format_t time_format = {
    .units     = INT_MIN,
@@ -128,7 +129,7 @@ static void format_string(ostream_t *out, vpiHandle it,
 
       // Without a width the leading zeros are replaced by spaces
       int width = spec->width;
-      if (width < 0 && !vpi_is_real(arg))
+      if (width < 0 && !vpi_is_real(arg) && !vpi_is_formatted(arg))
          width = vpi_get(vpiSize, arg) / 8;
 
       format_padded(out, str, strlen(str), width, spec);
@@ -521,6 +522,11 @@ static void verilog_printf(ostream_t *out, char default_radix, vpiHandle it)
          char *copy LOCAL = xstrdup(argval.value.str);
          interpret_format(out, copy, it);
       }
+      else if (vpi_is_formatted(arg)) {
+         s_vpi_value argval = { .format = vpiStringVal };
+         vpi_get_value(arg, &argval);
+         ostream_puts(out, argval.value.str);
+      }
       else if (vpi_is_real(arg))
          format_real(out, arg, 'g', &default_spec);
       else
@@ -718,6 +724,91 @@ static void release_args(vpiHandle *args, int count)
       if (args[i] != NULL)
          vpi_release_handle(args[i]);
    }
+}
+
+static PLI_INT32 swrite_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle argv = iterate_args();
+   vpiHandle dest = argv != NULL ? vpi_scan(argv) : NULL;
+   if (dest != NULL) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      ostream_t os = { .context = tb, .callback = tb_ostream_write };
+      verilog_printf(&os, *(char *)userdata, argv);
+      put_string(dest, tb_get(tb));
+      vpi_release_handle(dest);
+   }
+
+   return 0;
+}
+
+static void sformat_args(text_buf_t *tb, vpiHandle argv)
+{
+   // The first argument is always the format even if it is a variable
+
+   vpiHandle arg = argv != NULL ? vpi_scan(argv) : NULL;
+   if (arg == NULL)
+      return;
+
+   ostream_t os = { .context = tb, .callback = tb_ostream_write };
+   char *fmt LOCAL = get_string_arg(arg);
+   if (fmt != NULL)
+      interpret_format(&os, fmt, argv);
+
+   vpi_release_handle(arg);
+
+   int extra = 0;
+   while ((arg = vpi_scan(argv)) != NULL) {
+      vpi_release_handle(arg);
+      extra++;
+   }
+
+   if (extra > 0)
+      jit_msg(NULL, DIAG_WARN, "%d argument%s not used by the format string",
+              extra, extra > 1 ? "s" : "");
+}
+
+static PLI_INT32 sformat_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle argv = iterate_args();
+   vpiHandle dest = argv != NULL ? vpi_scan(argv) : NULL;
+   if (dest != NULL) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      sformat_args(tb, argv);
+      put_string(dest, tb_get(tb));
+      vpi_release_handle(dest);
+   }
+
+   return 0;
+}
+
+static PLI_INT32 sformatf_size(PLI_BYTE8 *userdata)
+{
+   // Without a string type the result is a vector that is long enough
+   // for most messages
+   return MAX_FORMAT_CHARS * 8;
+}
+
+static PLI_INT32 sformatf_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+   vpiHandle argv = vpi_iterate(vpiArgument, call);
+
+   // The parser adds the length of the time unit as the first argument
+   vpiHandle unit = vpi_scan(argv);
+   vpi_release_handle(unit);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   sformat_args(tb, argv);
+
+   if (tb_len(tb) > MAX_FORMAT_CHARS) {
+      jit_msg(NULL, DIAG_WARN, "result of $sformatf is longer than %d "
+              "characters", MAX_FORMAT_CHARS);
+      tb_trim(tb, MAX_FORMAT_CHARS);
+   }
+
+   put_string(call, tb_get(tb));
+   vpi_release_handle(call);
+   return 0;
 }
 
 static open_file_t *find_file(uint32_t fd)
@@ -2396,6 +2487,42 @@ static s_vpi_systf_data builtins[] = {
       .user_data = "o"
    },
    {
+      .type      = vpiSysTask,
+      .tfname    = "$swrite",
+      .calltf    = swrite_tf,
+      .user_data = "d"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$swriteb",
+      .calltf    = swrite_tf,
+      .user_data = "b"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$swriteh",
+      .calltf    = swrite_tf,
+      .user_data = "h"
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$swriteo",
+      .calltf    = swrite_tf,
+      .user_data = "o"
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$sformat",
+      .calltf = sformat_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$sformatf",
+      .sysfunctype = vpiSizedFunc,
+      .calltf      = sformatf_tf,
+      .sizetf      = sformatf_size
+   },
+   {
       .type   = vpiSysTask,
       .tfname = "$fclose",
       .calltf = fclose_tf
@@ -2609,6 +2736,11 @@ bool vpi_is_output_arg(ident_t name, int nth)
       { "$fread",  0, 0 },
       { "$ferror", 1, 1 },
       { "$random", 0, 0 },
+      { "$sformat", 0, 0 },
+      { "$swrite",  0, 0 },
+      { "$swriteb", 0, 0 },
+      { "$swriteh", 0, 0 },
+      { "$swriteo", 0, 0 },
    };
 
    for (int i = 0; i < ARRAY_LEN(outputs); i++) {

@@ -1464,6 +1464,17 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 
    if (kind == V_SYS_TCALL)
       vlog_set_ival(v, time_scale);
+   else if (icmp(id, "$sformatf")) {
+      // Needed to format times but a function call cannot store it
+      const jit_scalar_t scale = { .integer = time_scale };
+      const jit_scalar_t zero = { .integer = 0 };
+
+      vlog_node_t k = vlog_new(V_NUMBER);
+      vlog_set_number(k, number_from_jit(64, false, scale, zero));
+      vlog_set_loc(k, CURRENT_LOC);
+
+      vlog_add_param(v, k);
+   }
 
    if (optional(tLPAREN)) {
       p_list_of_arguments(v);

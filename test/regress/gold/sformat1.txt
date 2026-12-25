@@ -1,0 +1,17 @@
+<            42-f0-ab> <42-f0-ab>
+<v=7,1x>
+<a          5 6>
+<1fz>
+< 101>
+<efgh>
+<x3y>
+l77
+<00|sformat1|1.500000>
+q3|1500|
+in %d 4 more x
+1+2
+A1
+eq
+** Note: 1500ps+0: info 9
+** Warning: 1500ps+0: err e8
+** Warning: 1500ps+0: 1 argument not used by the format string

@@ -1623,3 +1623,4 @@ readmem1        verilog,gold
 stime1          verilog
 strobe1         verilog,gold
 fileio1         verilog,gold
+sformat1        verilog,gold
