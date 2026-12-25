@@ -1428,6 +1428,7 @@ vtwostate1      verilog
 vstruct1        verilog
 vstruct2        verilog
 vcond1          verilog
+vunsup1         shell
 ivtest53        verilog
 real12          verilog,gold
 ivtest54        verilog

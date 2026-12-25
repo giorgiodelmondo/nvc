@@ -146,7 +146,9 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case V_STRUCT_DECL:
    case V_UNION_DECL:
       {
-         assert(vlog_flags(v) & VLOG_F_PACKED);
+         if (!(vlog_flags(v) & VLOG_F_PACKED))
+            fatal_at(vlog_loc(v), "sorry, unpacked %s types are not supported",
+                     kind == V_STRUCT_DECL ? "struct" : "union");
 
          mir_type_t t_unpacked_logic = mir_int_type(g->mu, 0, 3);
          mir_type_t t_logic_signal = mir_signal_type(g->mu, t_unpacked_logic);
@@ -496,6 +498,12 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          vlog_select_t prefix = vlog_lower_select(g, value);
 
          vlog_node_t decl = vlog_ref(value);
+         const bool is_var =
+            vlog_kind(decl) == V_VAR_DECL || vlog_kind(decl) == V_LOCAL_DECL;
+         if (is_var && vlog_is_unsized(decl))
+            fatal_at(vlog_loc(v), "sorry, selecting an element of a dynamic "
+                     "array is not supported");
+
          const int nunpacked =
             vlog_kind(decl) == V_LOCAL_DECL ? vlog_ranges(decl) : 0;
          const int nparams = vlog_params(v);
