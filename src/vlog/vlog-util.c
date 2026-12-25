@@ -902,10 +902,12 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_LOCAL_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
+   case V_FUNC_DECL:
    case V_CAST:
       return vlog_get_type(vlog_type(v));
    case V_REF:
    case V_MEMBER_REF:
+   case V_USER_FCALL:
       if (vlog_has_ref(v))
          return vlog_get_type(vlog_ref(v));
       else

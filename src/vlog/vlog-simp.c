@@ -285,6 +285,22 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          build_sensitivity(ctrl, vlog_ref(v), set, is_comb);
       // Fall-through
    case V_CONCAT:
+      {
+         vlog_node_t sub = NULL;
+         if (is_comb && vlog_kind(v) != V_CONCAT && vlog_has_ref(v))
+            sub = vlog_ref(v);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(v, i);
+            if (sub != NULL
+                && vlog_subkind(vlog_port(sub, i)) == V_PORT_OUTPUT)
+               build_index_sensitivity(ctrl, p, set, is_comb);
+            else
+               build_sensitivity(ctrl, p, set, is_comb);
+         }
+      }
+      break;
    case V_SYS_FCALL:
    case V_SYS_TCALL:
       if (vlog_subkind(v) == V_SYSTF_BITS)

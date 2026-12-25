@@ -331,10 +331,33 @@ static void inc_dec_in_target_cb(vlog_node_t v, void *context)
             "target of another assignment operator are not supported");
 }
 
+static bool has_output_ports(vlog_node_t sub)
+{
+   const int nports = vlog_ports(sub);
+   for (int i = 0; i < nports; i++) {
+      if (vlog_subkind(vlog_port(sub, i)) != V_PORT_INPUT)
+         return true;
+   }
+
+   return false;
+}
+
+static void output_args_not_procedural_cb(vlog_node_t v, void *context)
+{
+   if (vlog_has_value(v) || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t sub = vlog_ref(v);
+   if (vlog_kind(sub) == V_FUNC_DECL && has_output_ports(sub))
+      error_at(vlog_loc(v), "function %pQ with output arguments cannot be "
+               "called outside a procedural statement", vlog_ident(v));
+}
+
 static void vlog_check_no_inc_dec(vlog_node_t v)
 {
    vlog_visit_only(v, inc_dec_not_procedural_cb, NULL, V_PREFIX);
    vlog_visit_only(v, inc_dec_not_procedural_cb, NULL, V_POSTFIX);
+   vlog_visit_only(v, output_args_not_procedural_cb, NULL, V_USER_FCALL);
 }
 
 static void vlog_check_assign_op_target(vlog_node_t v)
@@ -540,6 +563,13 @@ static void vlog_const_func_cb(vlog_node_t v, void *ctx)
          }
       }
       break;
+   case V_USER_TCALL:
+      if (!vlog_has_value(v) && vlog_kind(vlog_ref(v)) == V_TASK_DECL) {
+         error_at(vlog_loc(v), "task %pQ cannot be called from a function",
+                  vlog_ident(v));
+         break;
+      }
+      // Fall-through
    case V_USER_FCALL:
       if (vlog_has_value(v) || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST))
          vlog_clear_flags(ctx, VLOG_F_CONST);
@@ -752,8 +782,85 @@ static void vlog_check_foreach(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
-static void vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
+static bool vlog_order_named_args(vlog_node_t v, vlog_node_t sub)
 {
+   // Replace arguments associated by name with the equivalent positional
+   // arguments, see 1800-2023 section 13.5.4
+
+   const int nparams = vlog_params(v);
+   const int nports = vlog_ports(sub);
+
+   int named = 0;
+   while (named < nparams && vlog_kind(vlog_param(v, named)) != V_PORT_CONN)
+      named++;
+
+   if (named == nparams)
+      return true;
+
+   vlog_node_t *args LOCAL =
+      xcalloc_array(MAX(nparams, nports), sizeof(vlog_node_t));
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (i < named) {
+         args[i] = p;
+         continue;
+      }
+      else if (vlog_kind(p) != V_PORT_CONN) {
+         error_at(vlog_loc(p), "positional argument cannot follow an argument "
+                  "associated by name");
+         return false;
+      }
+
+      int pos = 0;
+      for (; pos < nports; pos++) {
+         vlog_node_t port = vlog_port(sub, pos);
+         if (vlog_has_ident(port) && vlog_ident(port) == vlog_ident(p))
+            break;
+      }
+
+      if (pos == nports) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(p));
+         diag_printf(d, "%pQ does not have an argument named %pQ",
+                     vlog_ident(sub), vlog_ident(p));
+         diag_hint(d, vlog_loc(sub), "%pQ declared here", vlog_ident(sub));
+         diag_emit(d);
+         return false;
+      }
+      else if (args[pos] != NULL) {
+         error_at(vlog_loc(p), "argument %pQ already has a value",
+                  vlog_ident(p));
+         return false;
+      }
+
+      if (vlog_has_value(p))
+         args[pos] = vlog_value(p);
+      else {
+         args[pos] = vlog_new(V_EMPTY);
+         vlog_set_loc(args[pos], vlog_loc(p));
+      }
+   }
+
+   for (int i = 0; i < MAX(nparams, nports); i++) {
+      if (args[i] == NULL) {
+         args[i] = vlog_new(V_EMPTY);
+         vlog_set_loc(args[i], vlog_loc(v));
+      }
+
+      if (i < nparams)
+         vlog_set_param(v, i, args[i]);
+      else
+         vlog_add_param(v, args[i]);
+   }
+
+   return true;
+}
+
+static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
+{
+   if (!vlog_order_named_args(v, sub))
+      return false;
+
    const int nparams = vlog_params(v);
    const int nports = vlog_ports(sub);
 
@@ -780,7 +887,7 @@ static void vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
                   minargs != 1 ? "s" : "", vlog_ident(sub), nparams);
       diag_hint(d, vlog_loc(sub), "%pQ declared here", vlog_ident(sub));
       diag_emit(d);
-      return;
+      return true;
    }
 
    for (int i = 0; i < nports; i++) {
@@ -799,6 +906,9 @@ static void vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
                       vlog_ident(port));
             diag_emit(d);
          }
+         else if (vlog_kind(p) != V_EMPTY
+                  && vlog_subkind(port) != V_PORT_INPUT)
+            vlog_check_variable_lvalue(p, p);
       }
       else if (!mask_test(&optmask, i)) {
          diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
@@ -808,6 +918,8 @@ static void vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
          diag_emit(d);
       }
    }
+
+   return true;
 }
 
 static void vlog_check_user_tcall(vlog_node_t v)
@@ -820,7 +932,13 @@ static void vlog_check_user_tcall(vlog_node_t v)
    }
 
    vlog_node_t func = vlog_ref(v);
-   if (vlog_kind(func) != V_TASK_DECL) {
+   if (vlog_kind(func) == V_FUNC_DECL) {
+      // See 1800-2023 section 13.4.1
+      if (vlog_has_type(func))
+         warn_at(vlog_loc(v), "ignoring result of function %pQ called as a "
+                 "statement", vlog_ident(func));
+   }
+   else if (vlog_kind(func) != V_TASK_DECL) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "%pQ is not a task", vlog_ident(func));
       diag_hint(d, vlog_loc(func), "%pQ declared here", vlog_ident(func));
@@ -852,7 +970,12 @@ static void vlog_check_return(vlog_node_t v)
    vlog_node_t subr = vlog_ref(v);
    const vlog_kind_t kind = vlog_kind(subr);
 
-   if (kind == V_FUNC_DECL && !vlog_has_value(v))
+   if (kind == V_FUNC_DECL && !vlog_has_type(subr)) {
+      if (vlog_has_value(v))
+         error_at(vlog_loc(v), "return statement in a void function cannot "
+                  "have an expression");
+   }
+   else if (kind == V_FUNC_DECL && !vlog_has_value(v))
       error_at(vlog_loc(v), "return statement in a non-void function must "
                "have an expression");
    else if (kind == V_TASK_DECL && vlog_has_value(v))
@@ -1069,7 +1192,14 @@ static type_mask_t vlog_check_member_ref(vlog_node_t v)
 
 static type_mask_t vlog_check_ref(vlog_node_t v)
 {
-   return get_type_mask(vlog_ref(v));
+   vlog_node_t decl = vlog_ref(v);
+   if (vlog_kind(decl) == V_FUNC_DECL && !vlog_has_type(decl)) {
+      error_at(vlog_loc(v), "void function %pQ does not have a result",
+               vlog_ident(decl));
+      return TM_ERROR;
+   }
+
+   return get_type_mask(decl);
 }
 
 static type_mask_t vlog_check_index(vlog_node_t v)
@@ -1147,7 +1277,17 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
       return TM_ERROR;
    }
 
-   vlog_check_call_args(v, func);
+   if (!vlog_has_type(func)) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "void function %pQ cannot be used in an expression",
+                  vlog_ident(func));
+      diag_hint(d, vlog_loc(func), "%pQ declared here", vlog_ident(func));
+      diag_emit(d);
+      return TM_ERROR;
+   }
+
+   if (!vlog_check_call_args(v, func))
+      return TM_ERROR;
 
    type_mask_t tmask = get_type_mask(func);
 
@@ -1553,6 +1693,10 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
       return TM(DT_LOGIC) | TM_CONST;
    case V_EMPTY:
       return TM_EMPTY;
+   case V_PORT_CONN:
+      error_at(vlog_loc(v), "sorry, arguments associated by name are not "
+               "supported here");
+      return TM_ERROR;
    case V_NULL:
       return TM_CLASS | TM_CONST;
    default:

@@ -1022,8 +1022,10 @@ static void vlog_dump_func_decl(vlog_node_t v, int indent)
 {
    print_syntax("#function");
 
-   vlog_node_t dt = vlog_type(v);
-   if (!is_implicit_data_type(dt) || vlog_ranges(dt) > 0) {
+   vlog_node_t dt = vlog_has_type(v) ? vlog_type(v) : NULL;
+   if (dt == NULL)
+      print_syntax(" #void");
+   else if (!is_implicit_data_type(dt) || vlog_ranges(dt) > 0) {
       print_syntax(" ");
       vlog_dump(dt, 0);
    }

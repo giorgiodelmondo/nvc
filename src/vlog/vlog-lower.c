@@ -108,6 +108,8 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context);
 static mir_value_t vlog_lower_as_type(vlog_gen_t *g, vlog_node_t v,
                                       mir_type_t type);
+static mir_value_t vlog_lower_default_value(vlog_gen_t *g,
+                                            const type_info_t *ti);
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj);
 
 static mir_type_t vlog_twostate_type(vlog_gen_t *g, unsigned size,
@@ -2145,6 +2147,75 @@ static mir_value_t vlog_lower_inc_dec(vlog_gen_t *g, vlog_node_t v)
    return vlog_kind(v) == V_POSTFIX ? prev : next;
 }
 
+static mir_value_t vlog_lower_output_arg(vlog_gen_t *g, vlog_node_t port,
+                                         vlog_node_t arg)
+{
+   // Copy the actual into a temporary and return a pointer to it
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(port));
+
+   ident_t name = ident_uniq("%s.tmp", istr(vlog_ident(port)));
+   mir_value_t tmp = mir_add_var(g->mu, ti->type, ti->stamp, name, 0);
+
+   mir_value_t init;
+   if (vlog_subkind(port) == V_PORT_OUTPUT)
+      init = vlog_lower_default_value(g, ti);
+   else
+      init = vlog_lower_as_type(g, arg, ti->type);
+
+   mir_build_store(g->mu, tmp, init);
+   return tmp;
+}
+
+static mir_value_t vlog_lower_func_call(vlog_gen_t *g, vlog_node_t v)
+{
+   vlog_node_t decl = vlog_ref(v);
+   ident_t func = ident_prefix(vlog_ident2(decl), vlog_ident(decl), '.');
+   if (mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc)
+      func = ident_sprintf("%s@const", istr(func));
+
+   const int nparams = vlog_params(v);
+   mir_value_t *args LOCAL =
+      xmalloc_array(nparams + 1, sizeof(mir_value_t));
+
+   mir_value_t context = vlog_context_for_call(g, v);
+
+   int pos = 0;
+   if (!mir_is_null(context))
+      args[pos++] = context;
+
+   const int first = pos;
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t port = vlog_port(decl, i);
+      if (vlog_subkind(port) == V_PORT_INPUT) {
+         const type_info_t *ti = vlog_type_info(g, vlog_type(port));
+         args[pos++] = vlog_lower_as_type(g, vlog_param(v, i), ti->type);
+      }
+      else
+         args[pos++] = vlog_lower_output_arg(g, port, vlog_param(v, i));
+   }
+
+   mir_type_t type = MIR_NULL_TYPE;
+   if (vlog_has_type(decl))
+      type = vlog_type_info(g, vlog_type(decl))->type;
+
+   mir_value_t result = mir_build_fcall(g->mu, func, type, MIR_NULL_STAMP,
+                                        args, pos);
+
+   if (vlog_has_type(decl))
+      mir_build_consume(g->mu, result);
+
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_subkind(vlog_port(decl, i)) != V_PORT_INPUT) {
+         mir_value_t value = mir_build_load(g->mu, args[first + i]);
+         vlog_assign_variable(g, vlog_param(v, i), value, NULL);
+      }
+   }
+
+   return result;
+}
+
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
@@ -2357,35 +2428,7 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
             return mir_build_select(g->mu, type, cmp, left, right);
       }
    case V_USER_FCALL:
-      {
-         const mir_type_t outer = context;
-         vlog_node_t decl = vlog_ref(v);
-         ident_t func = ident_prefix(vlog_ident2(decl), vlog_ident(decl), '.');
-         if (mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc)
-            func = ident_sprintf("%s@const", istr(func));
-
-         const int nparams = vlog_params(v);
-         mir_value_t *args LOCAL =
-            xmalloc_array(nparams + 1, sizeof(mir_value_t));
-
-         mir_value_t context = vlog_context_for_call(g, v);
-
-         int pos = 0;
-         if (!mir_is_null(context))
-            args[pos++] = context;
-
-         for (int i = 0; i < nparams; i++) {
-            vlog_node_t dt = vlog_type(vlog_port(decl, i));
-            const type_info_t *ti = vlog_type_info(g, dt);
-            args[pos++] = vlog_lower_as_type(g, vlog_param(v, i), ti->type);
-         }
-
-         const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
-         mir_value_t result = mir_build_fcall(g->mu, func, ti->type,
-                                              MIR_NULL_STAMP, args, pos);
-         mir_build_consume(g->mu, result);
-         return vlog_widen_vector(g, result, outer);
-      }
+      return vlog_widen_vector(g, vlog_lower_func_call(g, v), context);
    case V_REAL:
       {
          mir_type_t t_double = mir_double_type(g->mu);
@@ -3733,8 +3776,16 @@ static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
 
    if (mir_is_null(g->exit))
       mir_build_return(g->mu, result);
-   else
+   else {
+      if (!mir_is_null(result)) {
+         int hops;
+         mir_value_t var = mir_search_object(g->mu, vlog_ref(v), &hops);
+         assert(hops == 0);
+         mir_build_store(g->mu, var, result);
+      }
+
       mir_build_jump(g->mu, g->exit);
+   }
 }
 
 static void vlog_lower_user_tcall(vlog_gen_t *g, vlog_node_t v)
@@ -3753,21 +3804,9 @@ static void vlog_lower_user_tcall(vlog_gen_t *g, vlog_node_t v)
       vlog_node_t port = vlog_port(decl, i);
       const type_info_t *ti = vlog_type_info(g, vlog_type(port));
 
-      const v_port_kind_t dir = vlog_subkind(port);
-      if (dir == V_PORT_OUTPUT || dir == V_PORT_INOUT) {
-         ident_t name = ident_uniq("%s.tmp", istr(vlog_ident(port)));
-         mir_value_t tmp = mir_add_var(g->mu, ti->type, ti->stamp, name, 0);
-
-         mir_value_t init;
-         if (dir == V_PORT_OUTPUT)
-            init = vlog_lower_default_value(g, ti);
-         else
-            init = vlog_lower_as_type(g, vlog_param(v, i), ti->type);
-
-         mir_build_store(g->mu, tmp, init);
-
-         args[i + 1] = tmp;
-         APUSH(temps, tmp);
+      if (vlog_subkind(port) != V_PORT_INPUT) {
+         args[i + 1] = vlog_lower_output_arg(g, port, vlog_param(v, i));
+         APUSH(temps, args[i + 1]);
       }
       else
          args[i + 1] = vlog_lower_as_type(g, vlog_param(v, i), ti->type);
@@ -3888,7 +3927,13 @@ static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          vlog_lower_return(g, s);
          return;
       case V_USER_TCALL:
-         vlog_lower_user_tcall(g, s);
+         if (vlog_kind(vlog_ref(s)) == V_FUNC_DECL)
+            vlog_lower_func_call(g, s);
+         else
+            vlog_lower_user_tcall(g, s);
+         break;
+      case V_VOID_CALL:
+         vlog_lower_rvalue(g, vlog_value(s));
          break;
       case V_DISABLE:
          vlog_lower_disable(g, s, gs);
@@ -5156,8 +5201,11 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       .mir = mir_get_context(mu),
    };
 
-   const type_info_t *ti = vlog_type_info(&g, vlog_type(v));
-   mir_set_result(mu, ti->type);
+   const type_info_t *ti = NULL;
+   if (vlog_has_type(v)) {
+      ti = vlog_type_info(&g, vlog_type(v));
+      mir_set_result(mu, ti->type);
+   }
 
    ident_t parent = mir_get_parent(mu);
    if (parent == NULL)
@@ -5168,32 +5216,64 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
    }
 
    const int nports = vlog_ports(v);
+   mir_value_t *ptrs LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
+   mir_value_t *locals LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = vlog_port(v, i);
       const type_info_t *pti = vlog_type_info(&g, vlog_type(port));
       ident_t name = vlog_ident(port);
 
-      mir_value_t param = mir_add_param(mu, pti->type, pti->stamp,
-                                        vlog_ident(port));
+      ptrs[i] = MIR_NULL_VALUE;
+      locals[i] = mir_add_var(mu, pti->type, pti->stamp, name, 0);
 
-      mir_value_t local = mir_add_var(mu, pti->type, pti->stamp, name, 0);
-      mir_build_store(mu, local, param);
+      if (vlog_subkind(port) == V_PORT_INPUT) {
+         mir_value_t param = mir_add_param(mu, pti->type, pti->stamp, name);
+         mir_build_store(mu, locals[i], param);
+      }
+      else {
+         mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
+         ptrs[i] = mir_add_param(mu, t_pointer, pti->stamp, name);
+         mir_build_store(mu, locals[i], mir_build_load(mu, ptrs[i]));
 
-      mir_put_object(mu, port, local);
+         if (mir_is_null(g.exit))
+            g.exit = mir_add_block(mu);   // Copy out before returning
+      }
+
+      mir_put_object(mu, port, locals[i]);
    }
 
-   mir_value_t result = mir_add_var(mu, ti->type, ti->stamp, vlog_ident(v), 0);
-   mir_put_object(mu, v, result);
+   mir_value_t result = MIR_NULL_VALUE;
+   if (ti != NULL) {
+      result = mir_add_var(mu, ti->type, ti->stamp, vlog_ident(v), 0);
+      mir_put_object(mu, v, result);
 
-   mir_build_store(mu, result, vlog_lower_default_value(&g, ti));
+      mir_build_store(mu, result, vlog_lower_default_value(&g, ti));
+   }
 
    gen_stack_t gs = {};
 
    vlog_lower_locals(&g, v);
    vlog_lower_stmts(&g, v, &gs);
 
-   if (!mir_block_finished(mu, MIR_NULL_BLOCK))
-      mir_build_return(mu, mir_build_load(mu, result));
+   if (!mir_is_null(g.exit)) {
+      if (!mir_block_finished(mu, MIR_NULL_BLOCK))
+         mir_build_jump(mu, g.exit);
+
+      mir_set_cursor(mu, g.exit, MIR_APPEND);
+
+      for (int i = 0; i < nports; i++) {
+         if (!mir_is_null(ptrs[i]))
+            mir_build_store(mu, ptrs[i], mir_build_load(mu, locals[i]));
+      }
+   }
+
+   if (!mir_block_finished(mu, MIR_NULL_BLOCK)) {
+      mir_value_t value = MIR_NULL_VALUE;
+      if (ti != NULL)
+         value = mir_build_load(mu, result);
+
+      mir_build_return(mu, value);
+   }
 
    mir_optimise(mu, MIR_PASS_O1);
    vlog_lower_cleanup(&g);

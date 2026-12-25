@@ -1639,6 +1639,20 @@ static void p_list_of_arguments(vlog_node_t call)
          vlog_set_loc(v, &state.last_loc);
          vlog_add_param(call, v);
       }
+      else if (optional(tDOT)) {
+         vlog_node_t v = vlog_new(V_PORT_CONN);
+         vlog_set_ident(v, p_identifier());
+
+         consume(tLPAREN);
+
+         if (peek() != tRPAREN)
+            vlog_set_value(v, p_expression());
+
+         consume(tRPAREN);
+
+         vlog_set_loc(v, &state.last_loc);
+         vlog_add_param(call, v);
+      }
       else
          vlog_add_param(call, p_expression());
    } while (optional(tCOMMA));
@@ -4982,6 +4996,21 @@ static v_port_kind_t p_tf_port_direction(void)
    return p_port_direction();
 }
 
+static void p_tf_port_dimensions(vlog_node_t port)
+{
+   // { variable_dimension }
+
+   if (peek() != tLSQUARE && !has_unpacked_dims(vlog_type(port)))
+      return;
+
+   const loc_t loc = state.last_loc;
+
+   while (peek() == tLSQUARE)
+      (void)p_variable_dimension();
+
+   parse_error(&loc, "sorry, unpacked array arguments are not supported");
+}
+
 static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
 {
    // { attribute_instance } [ tf_port_direction ] [ var ]
@@ -4996,9 +5025,10 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
 
    if (scan(tINPUT, tOUTPUT, tINOUT)) {
       *kind = p_tf_port_direction();
+      optional(tVAR);
       *dt = p_data_type_or_implicit();
    }
-   else if (peek() != tID)
+   else if (optional(tVAR) || peek() != tID || scan_type_identifier())
       *dt = p_data_type_or_implicit();
    else if (*dt == NULL)
       *dt = p_implicit_data_type();
@@ -5008,6 +5038,8 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
 
    if (peek() == tID) {
       vlog_set_ident(v, p_identifier());
+
+      p_tf_port_dimensions(v);
 
       if (optional(tEQ))
          vlog_set_value(v, p_expression());
@@ -5049,6 +5081,8 @@ static void p_list_of_tf_variable_identifiers(vlog_node_t tf,
       vlog_set_type(v, dt);
       vlog_set_ident(v, p_identifier());
       vlog_set_loc(v, &state.last_loc);
+
+      p_tf_port_dimensions(v);
 
       if (optional(tEQ))
          vlog_set_value(v, p_expression());
@@ -5247,8 +5281,11 @@ static void p_function_body_declaration(vlog_node_t func)
 
    BEGIN("function body declaration");
 
-   vlog_set_type(func, p_function_data_type_or_implicit());
-   check_no_unpacked_dims(vlog_type(func), "the result of a function");
+   vlog_node_t dt = p_function_data_type_or_implicit();
+   if (dt != NULL) {   // Otherwise void
+      vlog_set_type(func, dt);
+      check_no_unpacked_dims(dt, "the result of a function");
+   }
 
    ident_t id = p_identifier();
    vlog_set_ident(func, id);

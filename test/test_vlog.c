@@ -1071,7 +1071,7 @@ START_TEST(test_tfcall2)
       {  9, "expected 2 arguments for 'sum' but have 1" },
       { 10, "expected 2 arguments for 'sum' but have 3" },
       { 13, "'x4' is not a function" },
-      { 27, "'no_args' is not a task" },
+      { 27, "ignoring result of function 'no_args' called as a statement" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2527,6 +2527,67 @@ START_TEST(test_bits2)
 }
 END_TEST
 
+START_TEST(test_func4)
+{
+   input_from_file(TESTDIR "/vlog/func4.sv");
+
+   const error_t expect[] = {
+      {  6, "return statement in a void function cannot have an expression" },
+      { 13, "return statement in a non-void function must have an expression" },
+      { 31, "task 't' cannot be called from a function" },
+      { 17, "function 'f' with output arguments cannot be called "
+        "outside a procedural statement" },
+      { 19, "void function 'v' cannot be used in an expression" },
+      {  0, "'v' declared here" },
+      { 20, "target cannot be assigned in a procedural block" },
+      { 21, "'w' cannot be assigned in a procedural block" },
+      { 22, "positional argument cannot follow an argument "
+        "associated by name" },
+      { 23, "'g' does not have an argument named 'y'" },
+      {  0, "'g' declared here" },
+      { 24, "argument 'x' already has a value" },
+      { 25, "'g' argument 'z' cannot be empty as it does not "
+        "have a default value" },
+      {  0, "'z' declared here" },
+      { 26, "ignoring result of function 'g' called as a statement" },
+      { 27, "'t' is not a function" },
+      {  0, "'t' declared here" },
+      { 28, "sorry, arguments associated by name are not supported here" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_func5)
+{
+   input_from_file(TESTDIR "/vlog/func5.sv");
+
+   const error_t expect[] = {
+      {  3, "sorry, unpacked array arguments are not supported" },
+      {  6, "sorry, unpacked array arguments are not supported" },
+      {  9, "sorry, unpacked array arguments are not supported" },
+      { 10, "sorry, unpacked array arguments are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2623,6 +2684,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_cast1);
    tcase_add_test(tc, test_cast2);
    tcase_add_test(tc, test_bits2);
+   tcase_add_test(tc, test_func4);
+   tcase_add_test(tc, test_func5);
    suite_add_tcase(s, tc);
 
    return s;

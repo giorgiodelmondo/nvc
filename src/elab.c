@@ -4022,7 +4022,10 @@ static void elab_bind_hier_call(vlog_node_t v)
    vlog_node_t decl = vlog_ref(href);
 
    const bool is_func = vlog_kind(v) == V_USER_FCALL;
-   if (vlog_kind(decl) != (is_func ? V_FUNC_DECL : V_TASK_DECL)) {
+   if (!is_func && vlog_kind(decl) == V_FUNC_DECL && !vlog_has_type(decl))
+      ;   // Void function called as a statement
+   else if (vlog_kind(decl) != (is_func ? V_FUNC_DECL : V_TASK_DECL)
+            || (is_func && !vlog_has_type(decl))) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "%pQ is not a %s", vlog_ident(decl),
                   is_func ? "function" : "task");
