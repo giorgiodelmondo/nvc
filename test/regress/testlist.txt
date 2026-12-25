@@ -1630,3 +1630,4 @@ vreturn1        verilog
 wildeq1         verilog
 inside1         verilog
 signed10        verilog
+vsens1          verilog

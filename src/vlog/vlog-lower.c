@@ -2554,6 +2554,18 @@ static void vlog_lower_negedge_fn(mir_unit_t *mu, object_t *obj)
    vlog_lower_edge_fn(mu, NEGEDGE);
 }
 
+static bool is_select(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -2607,16 +2619,27 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          else if (prefix != NULL)
             trigger = vlog_lower_trigger(g, prefix);
 
-         if (kind == V_BIT_SELECT) {
-            const int nparams = vlog_params(v);
-            for (int i = 0; i < nparams; i++) {
-               mir_value_t p = vlog_lower_trigger(g, vlog_param(v, i));
-               trigger = vlog_or_triggers(g, 2, trigger, p);
+         // The prefix may also be a select with variable indexes
+         for (vlog_node_t it = v; is_select(it); it = vlog_value(it)) {
+            switch (vlog_kind(it)) {
+            case V_BIT_SELECT:
+               {
+                  const int nparams = vlog_params(it);
+                  for (int i = 0; i < nparams; i++) {
+                     mir_value_t p = vlog_lower_trigger(g, vlog_param(it, i));
+                     trigger = vlog_or_triggers(g, 2, trigger, p);
+                  }
+               }
+               break;
+            case V_PART_SELECT:
+               {
+                  mir_value_t left = vlog_lower_trigger(g, vlog_left(it));
+                  trigger = vlog_or_triggers(g, 2, trigger, left);
+               }
+               break;
+            default:
+               break;
             }
-         }
-         else if (kind == V_PART_SELECT) {
-            mir_value_t left = vlog_lower_trigger(g, vlog_left(v));
-            trigger = vlog_or_triggers(g, 2, trigger, left);
          }
 
          return trigger;
@@ -4018,13 +4041,23 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          else if (prefix != NULL)
             vlog_lower_sensitivity(g, prefix);
 
-         if (kind == V_BIT_SELECT) {
-            const int nparams = vlog_params(v);
-            for (int i = 0; i < nparams; i++)
-               vlog_lower_sensitivity(g, vlog_param(v, i));
+         // The prefix may also be a select with variable indexes
+         for (vlog_node_t it = v; is_select(it); it = vlog_value(it)) {
+            switch (vlog_kind(it)) {
+            case V_BIT_SELECT:
+               {
+                  const int nparams = vlog_params(it);
+                  for (int i = 0; i < nparams; i++)
+                     vlog_lower_sensitivity(g, vlog_param(it, i));
+               }
+               break;
+            case V_PART_SELECT:
+               vlog_lower_sensitivity(g, vlog_left(it));
+               break;
+            default:
+               break;
+            }
          }
-         else if (kind == V_PART_SELECT)
-            vlog_lower_sensitivity(g, vlog_left(v));
       }
       break;
    case V_NUMBER:
