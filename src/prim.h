@@ -77,6 +77,7 @@ typedef struct _rt_nexus      rt_nexus_t;
 typedef struct _rt_source     rt_source_t;
 typedef struct _rt_proc       rt_proc_t;
 typedef struct _rt_alias      rt_alias_t;
+typedef struct _rt_stimulus   rt_stimulus_t;
 typedef struct _rt_implicit   rt_implicit_t;
 typedef struct _rt_resolution rt_resolution_t;
 typedef struct _rt_trigger    rt_trigger_t;
