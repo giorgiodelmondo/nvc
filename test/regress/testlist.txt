@@ -1427,6 +1427,7 @@ tfcall8         verilog
 vtwostate1      verilog
 vstruct1        verilog
 vstruct2        verilog
+vcond1          verilog
 ivtest53        verilog
 real12          verilog,gold
 ivtest54        verilog

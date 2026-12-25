@@ -1049,15 +1049,35 @@ static bool vlog_has_side_effects(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_REF:
-   case V_BIT_SELECT:
-   case V_PART_SELECT:
+   case V_HIER_REF:
    case V_NUMBER:
+   case V_REAL:
+   case V_STRING:
       return false;
    case V_UNARY:
+   case V_MEMBER_REF:
       return vlog_has_side_effects(vlog_value(v));
    case V_BINARY:
       return vlog_has_side_effects(vlog_left(v))
          || vlog_has_side_effects(vlog_right(v));
+   case V_PART_SELECT:
+      return vlog_has_side_effects(vlog_value(v))
+         || vlog_has_side_effects(vlog_left(v));
+   case V_COND_EXPR:
+      return vlog_has_side_effects(vlog_value(v))
+         || vlog_has_side_effects(vlog_left(v))
+         || vlog_has_side_effects(vlog_right(v));
+   case V_BIT_SELECT:
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_has_side_effects(vlog_param(v, i)))
+               return true;
+         }
+
+         return false;
+      }
    default:
       return true;
    }
@@ -1760,6 +1780,59 @@ static mir_value_t vlog_lower_partial_select(vlog_gen_t *g,
    return mir_build_pack(g->mu, select->type, tmp);
 }
 
+static mir_value_t vlog_lower_cond_arm(vlog_gen_t *g, vlog_node_t v,
+                                       mir_type_t type, bool is_signed,
+                                       mir_value_t cond, bool is_left)
+{
+   // The arm that is not selected must not be evaluated if it can have
+   // side effects such as calling a recursive function
+
+   const mir_class_t class = mir_get_class(g->mu, type);
+   const bool guard = vlog_has_side_effects(v)
+      && (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4
+          || class == MIR_TYPE_REAL);
+
+   mir_block_t guard_bb = MIR_NULL_BLOCK, skip_bb = MIR_NULL_BLOCK;
+   mir_value_t var = MIR_NULL_VALUE;
+   if (guard) {
+      guard_bb = mir_add_block(g->mu);
+      skip_bb = mir_add_block(g->mu);
+
+      // TODO: use a phi
+      var = mir_add_var(g->mu, type, MIR_NULL_STAMP, ident_uniq("arm"),
+                        MIR_VAR_TEMP);
+      mir_build_store(g->mu, var, vlog_lower_zero(g, type));
+
+      mir_value_t skip = cond;
+      if (is_left && mir_is_vector(g->mu, cond))
+         skip = mir_build_unary(g->mu, MIR_VEC_LOG_NOT,
+                                mir_get_type(g->mu, cond), cond);
+      else if (is_left)
+         skip = mir_build_not(g->mu, cond);
+
+      mir_build_cond(g->mu, vlog_lower_test(g, skip), skip_bb, guard_bb);
+
+      mir_set_cursor(g->mu, guard_bb, MIR_APPEND);
+   }
+
+   mir_value_t value = vlog_lower_with_context(g, v, type);
+
+   if (!is_signed)
+      value = vlog_cast_unsigned(g, value);
+
+   value = vlog_lower_cast(g, type, value);
+
+   if (!guard)
+      return value;
+
+   mir_build_store(g->mu, var, value);
+   mir_build_jump(g->mu, skip_bb);
+
+   mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+
+   return mir_build_load(g->mu, var);
+}
+
 static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_select_t select = vlog_lower_select(g, v);
@@ -2114,32 +2187,28 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                type = context;
          }
 
-         mir_value_t left = vlog_lower_with_context(g, left_expr, type);
-         mir_value_t right = vlog_lower_with_context(g, right_expr, type);
-
-         if (!is_signed) {
-            left = vlog_cast_unsigned(g, left);
-            right = vlog_cast_unsigned(g, right);
-         }
-
-         mir_value_t lcast = vlog_lower_cast(g, type, left);
-         mir_value_t rcast = vlog_lower_cast(g, type, right);
-
+         const mir_class_t class = mir_get_class(g->mu, type);
          const bool merge_x = mir_is(g->mu, value, MIR_TYPE_VEC4)
-            && mir_is_vector(g->mu, lcast)
-            && mir_is_vector(g->mu, rcast);
+            && (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4);
 
+         mir_value_t cmp;
          if (merge_x) {
             mir_type_t t_test = mir_get_type(g->mu, value);
             mir_value_t zero = vlog_lower_zero(g, t_test);
-            mir_value_t cmp = mir_build_binary(g->mu, MIR_VEC_LOG_NEQ, t_test,
-                                               value, zero);
-            return mir_build_ternary(g->mu, type, cmp, lcast, rcast);
+            cmp = mir_build_binary(g->mu, MIR_VEC_LOG_NEQ, t_test, value, zero);
          }
-         else {
-            mir_value_t cmp = vlog_lower_test(g, value);
-            return mir_build_select(g->mu, type, cmp, lcast, rcast);
-         }
+         else
+            cmp = vlog_lower_test(g, value);
+
+         mir_value_t left =
+            vlog_lower_cond_arm(g, left_expr, type, is_signed, cmp, true);
+         mir_value_t right =
+            vlog_lower_cond_arm(g, right_expr, type, is_signed, cmp, false);
+
+         if (merge_x)
+            return mir_build_ternary(g->mu, type, cmp, left, right);
+         else
+            return mir_build_select(g->mu, type, cmp, left, right);
       }
    case V_USER_FCALL:
       {
