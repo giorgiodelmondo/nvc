@@ -32,6 +32,7 @@ typedef struct {
 typedef enum {
    SHELL_SIGNAL,
    SHELL_REGION,
+   SHELL_VALUE,
 } object_kind_t;
 
 typedef struct {
@@ -43,15 +44,45 @@ typedef struct {
 typedef struct {
    shell_object_t  obj;
    rt_signal_t    *signal;
+   tree_t          where;     // Differs from the signal for an alias
+   rt_scope_t     *scope;
+   unsigned        offset;    // Part of the signal an alias stands for
    tree_t          port;
-   print_func_t   *printer;
+   vlog_node_t     vport;     // Port of a Verilog instance
    rt_watch_t     *watch;
    tcl_shell_t    *owner;
 } shell_signal_t;
 
+typedef enum {
+   KIND_SIGNAL     = (1 << 0),
+   KIND_PORT       = (1 << 1),
+   KIND_GENERIC    = (1 << 2),
+   KIND_CONSTANT   = (1 << 3),
+   KIND_PARAMETER  = (1 << 4),
+   KIND_LOCALPARAM = (1 << 5),
+   KIND_VARIABLE   = (1 << 6),
+} shell_kind_t;
+
+// Generic, constant, parameter or variable
+typedef struct {
+   shell_object_t  obj;
+   shell_kind_t    kind;
+   rt_scope_t     *scope;
+   rt_proc_t      *proc;     // NULL if declared in a region
+   tree_t          decl;     // NULL for a Verilog declaration
+   vlog_node_t     vlog;
+   ptrdiff_t       offset;   // Location in the frame or negative
+} shell_value_t;
+
 typedef struct {
    shell_object_t  obj;
    rt_scope_t     *scope;
+   unsigned        first;    // Signals declared in this region
+   unsigned        count;
+   unsigned        next;     // Next region that is not inside this one
+   shell_value_t  *values;   // Created when first needed
+   unsigned        nvalues;
+   bool            scanned;
 } shell_region_t;
 
 typedef struct {
@@ -65,7 +96,21 @@ typedef struct {
    unsigned  line;
    unsigned  hits;
    Tcl_Obj  *command;
+   cond_t   *cond;       // NULL to stop every time
+   char     *text;       // Source text of the condition
+   unsigned  stop_hits;  // Stop from this hit on
 } shell_line_break_t;
+
+typedef struct {
+   unsigned  id;
+   char     *label;
+   char     *text;
+   cond_t   *cond;
+   Tcl_Obj  *script;     // NULL to end the run
+   unsigned  hits;
+   bool      last;       // Value after the previous cycle
+   bool      fired;
+} shell_when_t;
 
 typedef enum {
    STEP_NONE,
@@ -146,6 +191,13 @@ typedef struct _tcl_shell {
    bool                debugging;
    bool                breakable;
    unsigned            break_requests;
+   shell_when_t       *whens;
+   unsigned            nwhens;
+   unsigned            whenalloc;
+   unsigned            in_script;     // Condition that runs its script
+   unsigned            when_stop;     // Condition that ended the run
+   char               *when_text;
+   const char         *script_text;
 } tcl_shell_t;
 
 #endif  // _TCL_STRUCTS_H

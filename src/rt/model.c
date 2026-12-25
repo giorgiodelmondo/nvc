@@ -145,6 +145,8 @@ typedef struct _rt_model {
    rt_callback_t     *phase_cbs[END_OF_SIMULATION + 1];
    rt_pause_fn_t      pause_fn;
    void              *pause_user;
+   rt_cycle_fn_t      cycle_fn;
+   void              *cycle_user;
    cover_data_t      *cover;
    nvc_rusage_t       ready_rusage;
    nvc_lock_t         memlock;
@@ -3463,6 +3465,21 @@ static void model_cycle(rt_model_t *m)
       reached_iteration_limit(m);
 }
 
+static bool run_cycle_callback(rt_model_t *m)
+{
+   // Called between two simulation cycles so may force signals which
+   // creates a new delta cycle
+
+   const bool was_delta = m->next_is_delta;
+   const bool result = (*m->cycle_fn)(m, m->cycle_user);
+
+   if (!was_delta && m->next_is_delta && m->stop_delta > 0
+       && m->iteration == m->stop_delta)
+      reached_iteration_limit(m);
+
+   return result;
+}
+
 static bool should_stop_now(rt_model_t *m, uint64_t stop_time)
 {
    if (m->force_stop) {
@@ -3549,6 +3566,11 @@ void model_run(rt_model_t *m, uint64_t stop_time)
       }
 
       model_cycle(m);
+
+      if (m->cycle_fn != NULL && !run_cycle_callback(m)) {
+         m->interrupted = true;
+         break;
+      }
    }
 
    atomic_store(&m->break_request, false);
@@ -3596,6 +3618,9 @@ bool model_step_cycle(rt_model_t *m, bool finish_time_step)
          break;
 
       model_cycle(m);
+
+      if (m->cycle_fn != NULL && !run_cycle_callback(m))
+         break;
    } while (finish_time_step && m->next_is_delta);
 
    run_callbacks(m, END_OF_SIMULATION);
@@ -4131,6 +4156,31 @@ void model_set_pause_cb(rt_model_t *m, rt_pause_fn_t fn, void *user)
 {
    m->pause_fn   = fn;
    m->pause_user = user;
+}
+
+void model_set_cycle_cb(rt_model_t *m, rt_cycle_fn_t fn, void *user)
+{
+   // Function called after each simulation cycle when it cannot change
+   // the result of the cycle, returns false to end the run
+   m->cycle_fn   = fn;
+   m->cycle_user = user;
+}
+
+bool model_signal_event(rt_model_t *m, rt_signal_t *s, int offset,
+                        size_t count)
+{
+   // True if part of the signal had an event in the last cycle
+
+   rt_nexus_t *n = &(s->nexus);
+   for (int first = 0; n != NULL && first < offset + count; n = n->chain) {
+      if (first + n->width > offset && n->last_event == m->now
+          && n->event_delta == m->iteration)
+         return true;
+
+      first += n->width;
+   }
+
+   return false;
 }
 
 void model_set_phase_cb(rt_model_t *m, model_phase_t phase, rt_event_fn_t fn,

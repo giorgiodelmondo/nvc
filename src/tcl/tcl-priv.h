@@ -30,6 +30,9 @@ typedef int Tcl_Size;
 void shell_add_cmd(tcl_shell_t *sh, const char *name, Tcl_ObjCmdProc fn,
                    const char *help);
 
+int tcl_error(tcl_shell_t *sh, const char *fmt, ...)
+   __attribute__((format(printf, 2, 3)));
+
 void shell_add_vhpi_cmds(tcl_shell_t *sh);
 
 #endif  // _TCL_PRIV_H

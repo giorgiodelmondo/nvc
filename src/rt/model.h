@@ -40,6 +40,7 @@ typedef enum {
 } model_phase_t;
 
 typedef bool (*rt_pause_fn_t)(rt_model_t *, void *);
+typedef bool (*rt_cycle_fn_t)(rt_model_t *, void *);
 
 rt_model_t *model_new(jit_t *jit, cover_data_t *cover);
 void model_free(rt_model_t *m);
@@ -71,6 +72,9 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset, int count,
 void model_set_timeout_cb(rt_model_t *m, uint64_t when, rt_event_fn_t fn,
                           void *user);
 void model_set_pause_cb(rt_model_t *m, rt_pause_fn_t fn, void *user);
+void model_set_cycle_cb(rt_model_t *m, rt_cycle_fn_t fn, void *user);
+bool model_signal_event(rt_model_t *m, rt_signal_t *s, int offset,
+                        size_t count);
 
 void call_with_model(rt_model_t *m, void (*cb)(void *), void *arg);
 

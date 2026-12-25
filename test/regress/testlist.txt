@@ -1631,3 +1631,10 @@ dumpvars1       verilog,gold
 printtimescale1 verilog,gold
 unksys1         verilog,fail,gold
 line1           verilog
+tclalias1       tcl
+tclobj1         tcl
+tclobj2         shell,tcl
+tclwhen1        tcl
+tclwhen2        shell,tcl
+tclcond1        tcl
+tclwhen3        shell,tcl

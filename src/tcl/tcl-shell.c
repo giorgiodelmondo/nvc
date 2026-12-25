@@ -21,10 +21,12 @@
 #include "hash.h"
 #include "jit/jit-ffi.h"
 #include "jit/jit-layout.h"
+#include "lib.h"
 #include "printf.h"
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "tcl/tcl-cond.h"
 #include "tcl/tcl-priv.h"
 #include "tcl/tcl-shell.h"
 #include "tcl/tcl-structs.h"
@@ -32,9 +34,11 @@
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
+#include <float.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdarg.h>
@@ -51,7 +55,7 @@
 static __thread tcl_shell_t *rl_shell = NULL;
 
 __attribute__((format(printf, 2, 3)))
-static int tcl_error(tcl_shell_t *sh, const char *fmt, ...)
+int tcl_error(tcl_shell_t *sh, const char *fmt, ...)
 {
    va_list ap;
    va_start(ap, fmt);
@@ -115,6 +119,12 @@ static void json_key(text_buf_t *tb, const char *key)
    tb_append(tb, ',');
    json_string(tb, key, strlen(key));
    tb_append(tb, ':');
+}
+
+static void json_now(tcl_shell_t *sh, text_buf_t *tb)
+{
+   tb_printf(tb, ",\"now\":%"PRIi64",\"delta\":%u", sh->now_var,
+             sh->deltas_var);
 }
 
 static int json_reply(tcl_shell_t *sh, text_buf_t *tb)
@@ -206,20 +216,6 @@ static void shell_update_now(tcl_shell_t *sh)
    Tcl_UpdateLinkedVar(sh->interp, "deltas");
 }
 
-static bool shell_get_printer(tcl_shell_t *sh, shell_signal_t *ss)
-{
-   if (ss->printer == NULL)
-      ss->printer = printer_for(sh->printer, tree_type(ss->signal->where));
-
-   if (ss->printer == NULL) {
-      tcl_error(sh, "cannot display type %s",
-                type_pp(tree_type(ss->signal->where)));
-      return false;
-   }
-
-   return true;
-}
-
 void shell_add_cmd(tcl_shell_t *sh, const char *name, Tcl_ObjCmdProc fn,
                    const char *help)
 {
@@ -248,9 +244,11 @@ const char *next_option(int *pos, int objc, Tcl_Obj *const objv[])
    return opt;
 }
 
+static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name);
+
 static shell_object_t *get_object(tcl_shell_t *sh, const char *name)
 {
-   shell_object_t *obj = hash_get(sh->namemap, ident_new(name));
+   shell_object_t *obj = shell_find_object(sh, name);
    if (obj == NULL)
       tcl_error(sh, "cannot find name '%s'", name);
 
@@ -417,11 +415,16 @@ static uint64_t shell_run_limit(tcl_shell_t *sh)
    return stop_time;
 }
 
+static void shell_update_debug_hook(tcl_shell_t *sh);
+
 static void shell_breaks_changed(tcl_shell_t *sh)
 {
    // The run suspended in a process stops at the new first breakpoint
-   if (sh->stopped != NULL)
+   if (sh->stopped != NULL || sh->in_script)
       model_set_run_limit(sh->model, shell_run_limit(sh));
+
+   if (sh->in_script)
+      shell_update_debug_hook(sh);   // No process is running
 }
 
 static int shell_restart(tcl_shell_t *sh, bool json);
@@ -439,7 +442,18 @@ static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
 
    unsigned id = 0;
    uint64_t when = 0;
-   const bool hit = shell_check_breaks(sh, stop_time, &id, &when);
+   const char *text = NULL;
+   bool hit;
+   if (sh->when_stop != 0) {
+      // Time breakpoints are left for the next run
+      hit = true;
+      id = sh->when_stop;
+      when = sh->now_var;
+      text = sh->when_text;
+      sh->when_stop = 0;
+   }
+   else
+      hit = shell_check_breaks(sh, stop_time, &id, &when);
 
    if (json) {
       LOCAL_TEXT_BUF tb = tb_new();
@@ -449,13 +463,20 @@ static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
       tb_printf(tb, ",\"status\":\"%s\"",
                 hit ? "breakpoint" : finished ? "finished"
                 : interrupted ? "interrupted" : "paused");
-      if (hit)
-         tb_printf(tb, ",\"breakpoint\":{\"id\":%u,\"time\":%"PRIu64"}",
+      if (hit) {
+         tb_printf(tb, ",\"breakpoint\":{\"id\":%u,\"time\":%"PRIu64,
                    id, when);
+         if (text != NULL) {
+            json_key(tb, "when");
+            json_string(tb, text, strlen(text));
+         }
+         tb_append(tb, '}');
+      }
       return json_reply(sh, tb);
    }
    else if (hit) {
-      char *msg = nvc_asprintf("breakpoint %u at %"PRIu64" fs", id, when);
+      char *msg = nvc_asprintf("breakpoint %u at %"PRIu64" fs%s%s", id, when,
+                               text ? " when " : "", text ?: "");
       Tcl_SetObjResult(sh->interp, Tcl_NewStringObj(msg, -1));
       free(msg);
    }
@@ -505,6 +526,8 @@ static void shell_free_line_break(shell_line_break_t *b)
    if (b->command != NULL)
       Tcl_DecrRefCount(b->command);
 
+   cond_free(b->cond);
+   free(b->text);
    free(b->file);
 }
 
@@ -557,11 +580,17 @@ static rt_proc_t *shell_frame_proc(tcl_shell_t *sh, const jit_frame_t *frame)
    return get_active_proc();
 }
 
+static const char *shell_proc_name(rt_proc_t *proc)
+{
+   // The process name is its full hierarchical path
+   const char *full = istr(ident_downcase(proc->name));
+   const char *last = strrchr(full, ':');
+   return last != NULL ? last + 1 : full;
+}
+
 static void shell_proc_path(tcl_shell_t *sh, rt_proc_t *proc, text_buf_t *tb)
 {
    // Same path as the processes command
-   const char *full = istr(ident_downcase(proc->name));
-   const char *last = strrchr(full, ':');
 
    for (int i = 0; i < sh->nregions; i++) {
       if (sh->regions[i].scope == proc->scope) {
@@ -570,7 +599,7 @@ static void shell_proc_path(tcl_shell_t *sh, rt_proc_t *proc, text_buf_t *tb)
       }
    }
 
-   tb_cat(tb, last != NULL ? last + 1 : full);
+   tb_cat(tb, shell_proc_name(proc));
 }
 
 static const char *shell_frame_kind(tcl_shell_t *sh, int level,
@@ -670,6 +699,10 @@ static void shell_cancel_step(tcl_shell_t *sh);
 static void shell_stop_process(tcl_shell_t *sh, shell_stop_t *stop,
                                Tcl_Obj *command);
 
+static shell_line_break_t *shell_hit_line(tcl_shell_t *sh, const loc_t *loc,
+                                          rt_proc_t *proc,
+                                          const jit_stack_trace_t *stack);
+
 static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
 {
    tcl_shell_t *sh = ctx;
@@ -677,13 +710,10 @@ static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
    if (sh->stopped != NULL || sh->quit || sh->restart)
       return;   // Code run by commands while stopped never stops
 
-   shell_line_break_t *hit = NULL;
-   for (unsigned i = 0; i < sh->nlbreaks; i++) {
-      shell_line_break_t *b = &(sh->lbreaks[i]);
-      if (b->line == loc->first_line && shell_match_file(b->file, loc)) {
-         hit = b;
-         break;
-      }
+   bool matched = false;
+   for (unsigned i = 0; !matched && i < sh->nlbreaks; i++) {
+      const shell_line_break_t *b = &(sh->lbreaks[i]);
+      matched = b->line == loc->first_line && shell_match_file(b->file, loc);
    }
 
    bool step = false;
@@ -694,7 +724,7 @@ static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
    case STEP_NONE: break;
    }
 
-   if (hit == NULL && !step)
+   if (!matched && !step)
       return;
 
    // Only stop in processes and the subprograms they call
@@ -703,14 +733,16 @@ static void shell_debug_cb(jit_t *j, const loc_t *loc, int depth, void *ctx)
    if (stack->count > 0)
       proc = shell_frame_proc(sh, &(stack->frames[stack->count - 1]));
 
-   if (proc == NULL || (hit == NULL && sh->step != STEP_INTO
-                        && proc != sh->step_proc)) {
+   shell_line_break_t *hit = NULL;
+   if (matched && proc != NULL)
+      hit = shell_hit_line(sh, loc, proc, stack);
+
+   if (proc == NULL || (hit == NULL
+                        && (!step || (sh->step != STEP_INTO
+                                      && proc != sh->step_proc)))) {
       free(stack);
       return;
    }
-
-   if (hit != NULL)
-      hit->hits++;
 
    Tcl_Obj *command = hit != NULL ? hit->command : sh->step_command;
    if (command != NULL)
@@ -858,14 +890,15 @@ static const char restart_help[] =
    "  restart [options]\n"
    "\n"
    "Options:\n"
-   "  -nobreakpoint\tDelete all breakpoints.\n"
+   "  -nobreakpoint\tDelete all breakpoints and conditions.\n"
    "  -noforce\tDo not force again the signals forced with the force\n"
    "\t\tcommand.\n"
    "  -json\t\tReply with a single line JSON object.\n"
    "\n"
    "The design is initialised again without leaving the shell. Tcl "
    "procedures and variables are kept, and so are time breakpoints "
-   "that have not been reached, source line breakpoints, and the "
+   "that have not been reached, source line breakpoints, conditions "
+   "given with the when command, and the "
    "values forced with the force command that are still in effect. "
    "Values given for later times are forced again from time zero. "
    "Deposited values are not kept. A waveform dump starts again at "
@@ -873,7 +906,8 @@ static const char restart_help[] =
    "\n"
    "When a process is stopped at a source line, the current cycle is "
    "first finished without stopping again and the run or step command "
-   "that was interrupted gives the reply of the restart.\n";
+   "that was interrupted gives the reply of the restart. The same "
+   "happens in the script of a condition.\n";
 
 static int shell_cmd_restart(ClientData cd, Tcl_Interp *interp,
                              int objc, Tcl_Obj *const objv[])
@@ -904,7 +938,11 @@ static int shell_cmd_restart(ClientData cd, Tcl_Interp *interp,
 
    sh->restart = flags;
 
-   if (sh->stopped != NULL) {
+   if (sh->in_script) {
+      // The run ends when the script returns and gives the reply
+      return TCL_OK;
+   }
+   else if (sh->stopped != NULL) {
       // The model cannot be replaced while a process is running: finish
       // the cycle and restart when the interrupted command returns
       sh->json_result = json;
@@ -966,6 +1004,8 @@ static int shell_cmd_run(ClientData cd, Tcl_Interp *interp,
       sh->resume = true;
       return TCL_OK;
    }
+   else if (sh->in_script)
+      return tcl_error(sh, "not allowed in the script of a condition");
    else if (sim_running)
       return tcl_error(sh, "simulation already running");
 
@@ -1058,6 +1098,8 @@ static int shell_cmd_step(ClientData cd, Tcl_Interp *interp,
 
    if (pos != objc || (cycle && mode != STEP_NONE))
       return syntax_error(sh, objv);
+   else if (sh->in_script)
+      return tcl_error(sh, "not allowed in the script of a condition");
 
    if (sh->stopped != NULL) {
       if (cycle)
@@ -1134,6 +1176,8 @@ static const char breakpoint_help[] =
    "Options:\n"
    "  -command <script>\tEvaluate the script when a process stops at\n"
    "\t\t\tthe source line.\n"
+   "  -condition <cond>\tOnly count and stop when the condition is true.\n"
+   "  -hits <n>\t\tStop from the given number of hits on.\n"
    "  -json\t\t\tReply with a single line JSON object.\n"
    "\n"
    "The time is absolute simulation time and must be after the current "
@@ -1149,9 +1193,14 @@ static const char breakpoint_help[] =
    "While a source line breakpoint exists all code runs in the "
    "interpreter.\n"
    "\n"
+   "A condition is written as for the when command. Names without a "
+   "slash are looked up in the subprogram and process that execute the "
+   "line and then in the regions around the process.\n"
+   "\n"
    "Examples:\n"
    "  breakpoint add 250 ns\n"
    "  breakpoint add counter.vhd:42\n"
+   "  breakpoint add -condition {count > 5} -hits 3 counter.vhd:42\n"
    "  breakpoint delete all\n";
 
 typedef struct {
@@ -1283,6 +1332,720 @@ static bool shell_parse_line(const char *str, char **file, unsigned *line)
    return true;
 }
 
+typedef struct {
+   rt_proc_t               *proc;
+   const jit_stack_trace_t *stack;   // NULL if not stopped in the process
+   unsigned                 line;
+} shell_place_t;
+
+typedef struct {
+   ident_t  name;
+   unsigned line;
+   tree_t   found;
+} shell_loop_search_t;
+
+static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
+                                      const char **suffix);
+static const void *shell_value_data(const shell_value_t *sv);
+static bool shell_select(tcl_shell_t *sh, const char *name,
+                         const char *suffix, type_t *type, const void **ptr);
+static bool shell_cond_value(tcl_shell_t *sh, const char *name,
+                             const shell_value_t *sv, type_t type,
+                             const void *ptr, cond_object_t *obj);
+static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
+                              cond_object_t *obj);
+static tree_t shell_find_local(tree_t container, ident_t name,
+                               const char **kind);
+static const void *shell_param_data(tree_t port, const void *ptr);
+
+static bool shell_cond_path(tcl_shell_t *sh, const char *path,
+                            cond_object_t *obj, bool *found)
+{
+   // Look up the absolute path of an object or an element of one
+   const char *slash = strrchr(path, '/');
+   const char *elem = strpbrk(slash ?: path, "([.");
+   *found = shell_find_object(sh, path) != NULL;
+   if (!*found && elem != NULL) {
+      char *base LOCAL = xstrndup(path, elem - path);
+      *found = shell_find_object(sh, base) != NULL;
+   }
+
+   if (!*found) {
+      tcl_error(sh, "cannot find name '%s'", path);
+      return false;
+   }
+
+   const char *suffix;
+   shell_value_t *sv = shell_get_value(sh, path, &suffix);
+   if (sv == NULL)
+      return shell_cond_signal(sh, path, obj);
+
+   type_t type = sv->decl != NULL ? tree_type(sv->decl) : NULL;
+   const void *ptr = shell_value_data(sv);
+   return shell_select(sh, path, suffix, &type, &ptr)
+      && shell_cond_value(sh, path, sv, type, ptr, obj);
+}
+
+static char *shell_downcase(const char *name)
+{
+   char *copy = xstrdup(name);
+   for (char *p = copy; *p; p++)
+      *p = tolower_iso88591(*p);
+
+   return copy;
+}
+
+static bool shell_cond_resolve(tcl_shell_t *sh, const char *name,
+                               cond_object_t *obj, void *ctx)
+{
+   char *lower LOCAL = shell_downcase(name);
+   char *path LOCAL = xasprintf("%s%s", *name == '/' ? "" : "/", lower);
+
+   bool found;
+   if (shell_cond_path(sh, path, obj, &found))
+      return true;
+   else if (!found)
+      tcl_error(sh, "cannot find name '%s'", name);
+
+   return false;
+}
+
+static void shell_search_loop_cb(tree_t t, void *ctx)
+{
+   // Innermost loop around the line with this parameter
+   shell_loop_search_t *search = ctx;
+
+   if (tree_kind(t) != T_FOR || tree_ident(tree_decl(t, 0)) != search->name)
+      return;
+
+   const loc_t *loc = tree_loc(t);
+   if (search->line < loc->first_line
+       || search->line > loc->first_line + loc->line_delta)
+      return;
+   else if (search->found == NULL
+            || tree_loc(search->found)->first_line <= loc->first_line)
+      search->found = t;
+}
+
+static bool shell_cond_local(tcl_shell_t *sh, const char *name,
+                             const shell_place_t *place, tree_t container,
+                             jit_handle_t handle, const void *context,
+                             cond_object_t *obj, bool *found)
+{
+   // Variable of a subprogram or parameter of a loop
+   const char *suffix = name + strcspn(name, "([.");
+   char *base LOCAL = xstrndup(name, suffix - name);
+   for (char *p = base; *p; p++)
+      *p = toupper_iso88591(*p);
+
+   *found = false;
+
+   if (*base == '\0')
+      return false;
+
+   ident_t id = ident_new(base), var = id;
+   shell_loop_search_t search = { .name = id, .line = place->line };
+   tree_visit(container, shell_search_loop_cb, &search);
+
+   const char *kind;
+   tree_t decl;
+   if (search.found != NULL) {
+      decl = tree_decl(search.found, 0);
+      var = ident_prefix(id, tree_ident(search.found), '.');
+   }
+   else if ((decl = shell_find_local(container, id, &kind)) == NULL)
+      return false;
+
+   ident_t it;
+   ptrdiff_t offset;
+   for (int nth = 0; context != NULL
+           && jit_get_frame_var_info(sh->jit, handle, nth, &it, &offset);
+        nth++) {
+      if (it != var)
+         continue;
+
+      type_t type = tree_type(decl);
+      const void *ptr = context + offset;
+      if (tree_kind(decl) == T_PARAM_DECL)
+         ptr = shell_param_data(decl, ptr);
+
+      *found = true;
+      return shell_select(sh, name, suffix, &type, &ptr)
+         && shell_cond_value(sh, name, NULL, type, ptr, obj);
+   }
+
+   // Variables of a function are kept in registers
+   *found = true;
+   tcl_error(sh, "the value of '%s' is not known here", name);
+   return false;
+}
+
+static bool shell_cond_place(tcl_shell_t *sh, const char *name,
+                             cond_object_t *obj, void *ctx)
+{
+   // Names in the condition of a line breakpoint
+   const shell_place_t *place = ctx;
+   if (*name == '/')
+      return shell_cond_resolve(sh, name, obj, NULL);
+
+   rt_proc_t *proc = place->proc;
+   bool found;
+
+   if (place->stack != NULL && place->stack->count > 1) {
+      const jit_frame_t *frame = &(place->stack->frames[0]);
+      if (frame->object != NULL) {
+         tree_t container = tree_from_object(frame->object);
+         const bool ok = shell_cond_local(sh, name, place, container,
+                                          frame->handle, frame->context,
+                                          obj, &found);
+         if (found)
+            return ok;
+      }
+   }
+   else if (tree_kind(proc->where) == T_PROCESS
+            && proc->privdata != MPTR_INVALID) {
+      const bool ok = shell_cond_local(sh, name, place, proc->where,
+                                       proc->closure.handle,
+                                       *mptr_get(proc->privdata), obj, &found);
+      if (found)
+         return ok;
+   }
+
+   // Then the process and the regions around it
+   char *lower LOCAL = shell_downcase(name);
+   LOCAL_TEXT_BUF path = tb_new();
+   shell_proc_path(sh, proc, path);
+   tb_append(path, '/');
+
+   for (;;) {
+      const size_t base = tb_len(path);
+      tb_cat(path, lower);
+
+      const bool ok = shell_cond_path(sh, tb_get(path), obj, &found);
+      if (found)
+         return ok;
+
+      tb_trim(path, base);
+
+      const char *str = tb_get(path);
+      size_t len = base - 1;
+      while (len > 0 && str[len - 1] != '/')
+         len--;
+
+      if (len == 0) {
+         tcl_error(sh, "cannot find name '%s'", name);
+         return false;
+      }
+
+      tb_trim(path, len);
+   }
+}
+
+static bool shell_check_line(tcl_shell_t *sh, const char *file, unsigned line,
+                             cond_t *cond)
+{
+   // Check the names in the condition in one process with a statement at
+   // this line.  The variables of a subprogram are only known when it runs.
+   for (unsigned i = 0; i < sh->nregions; i++) {
+      rt_scope_t *scope = sh->regions[i].scope;
+      for (int j = 0; j < scope->procs.count; j++) {
+         rt_proc_t *proc = scope->procs.items[j];
+         shell_line_search_t search = {
+            .file  = file,
+            .line  = line,
+            .found = LINE_INVALID,
+         };
+
+         if (tree_kind(proc->where) == T_PROCESS) {
+            const int nstmts = tree_stmts(proc->where);
+            for (int k = 0; k < nstmts; k++)
+               tree_visit(tree_stmt(proc->where, k), shell_search_tree_cb,
+                          &search);
+         }
+         else if (tree_kind(proc->where) == T_VERILOG)
+            vlog_visit(tree_vlog(proc->where), shell_search_vlog_cb, &search);
+
+         if (search.found == line) {
+            shell_place_t place = { .proc = proc, .line = line };
+            return cond_bind(sh, cond, shell_cond_place, &place);
+         }
+      }
+   }
+
+   return true;
+}
+
+static shell_line_break_t *shell_hit_line(tcl_shell_t *sh, const loc_t *loc,
+                                          rt_proc_t *proc,
+                                          const jit_stack_trace_t *stack)
+{
+   // Count all breakpoints at this line and return the first that stops
+   shell_line_break_t *hit = NULL;
+   for (unsigned i = 0; i < sh->nlbreaks; i++) {
+      shell_line_break_t *b = &(sh->lbreaks[i]);
+      if (b->line != loc->first_line || !shell_match_file(b->file, loc))
+         continue;
+
+      if (b->cond != NULL) {
+         shell_place_t place = {
+            .proc  = proc,
+            .stack = stack,
+            .line  = loc->first_line,
+         };
+
+         const bool valid = cond_bind(sh, b->cond, shell_cond_place, &place);
+         if (!valid)
+            warnf("condition of breakpoint %u: %s", b->id,
+                  Tcl_GetStringResult(sh->interp));
+
+         Tcl_ResetResult(sh->interp);
+
+         if (valid && !cond_eval(b->cond, sh->model, true))
+            continue;
+      }
+
+      b->hits++;
+
+      if (hit == NULL && b->hits >= b->stop_hits)
+         hit = b;
+   }
+
+   return hit;
+}
+
+static void shell_json_condition(text_buf_t *tb, const shell_line_break_t *b)
+{
+   if (b->text != NULL) {
+      json_key(tb, "condition");
+      json_string(tb, b->text, strlen(b->text));
+   }
+
+   if (b->stop_hits > 0)
+      tb_printf(tb, ",\"stop_hits\":%u", b->stop_hits);
+}
+
+static void shell_free_when(shell_when_t *w)
+{
+   if (w->script != NULL)
+      Tcl_DecrRefCount(w->script);
+
+   cond_free(w->cond);
+   free(w->label);
+   free(w->text);
+}
+
+static void shell_stop_run(tcl_shell_t *sh, unsigned id, const char *text)
+{
+   if (sh->when_stop == 0) {
+      free(sh->when_text);
+      sh->when_text = xstrdup(text);
+      sh->when_stop = id;
+   }
+}
+
+static void shell_run_script(tcl_shell_t *sh, const shell_when_t *w)
+{
+   // The script may delete the condition
+   const unsigned id = w->id;
+   char *text LOCAL = xstrdup(w->text);
+   Tcl_Obj *script = w->script;
+   Tcl_IncrRefCount(script);
+
+   Tcl_InterpState state = Tcl_SaveInterpState(sh->interp, TCL_OK);
+
+   sh->in_script = id;
+   sh->script_text = text;
+   const int code = Tcl_EvalObjEx(sh->interp, script, TCL_EVAL_GLOBAL);
+   sh->in_script = 0;
+   sh->script_text = NULL;
+
+   if (code == TCL_ERROR) {
+      const char *info =
+         Tcl_GetVar(sh->interp, "::errorInfo", TCL_GLOBAL_ONLY);
+      errorf("%s", info ?: Tcl_GetStringResult(sh->interp));
+      notef("the script of condition %u failed", id);
+      shell_stop_run(sh, id, text);
+   }
+
+   Tcl_RestoreInterpState(sh->interp, state);
+   Tcl_DecrRefCount(script);
+}
+
+static bool shell_cycle_cb(rt_model_t *m, void *ctx)
+{
+   // Runs between two simulation cycles so the commands in a script
+   // behave as if entered at the prompt
+   tcl_shell_t *sh = ctx;
+
+   if (sh->quit || sh->restart)
+      return true;   // Already ending
+
+   bool fired = false;
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      shell_when_t *w = &(sh->whens[i]);
+      const bool value = cond_eval(w->cond, m, true);
+      w->fired = value && !w->last;
+      w->last = value && (!cond_has_event(w->cond)
+                          || cond_eval(w->cond, m, false));
+      fired |= w->fired;
+   }
+
+   if (!fired)
+      return true;
+
+   shell_update_now(sh);
+
+   // A script may add or delete conditions
+   for (unsigned next = 0; next < sh->nwhens && !sh->quit && !sh->restart; ) {
+      shell_when_t *w = &(sh->whens[next]);
+      if (!w->fired) {
+         next++;
+         continue;
+      }
+
+      w->fired = false;
+      w->hits++;
+
+      if (w->script == NULL)
+         shell_stop_run(sh, w->id, w->text);
+      else {
+         shell_run_script(sh, w);
+         next = 0;
+      }
+   }
+
+   return sh->when_stop == 0 && !sh->quit && !sh->restart;
+}
+
+static void shell_whens_changed(tcl_shell_t *sh)
+{
+   // No cost for the simulation if there are no conditions
+   if (sh->nwhens > 0)
+      model_set_cycle_cb(sh->model, shell_cycle_cb, sh);
+   else
+      model_set_cycle_cb(sh->model, NULL, NULL);
+}
+
+static void shell_delete_when(tcl_shell_t *sh, unsigned pos)
+{
+   shell_free_when(&(sh->whens[pos]));
+   memmove(sh->whens + pos, sh->whens + pos + 1,
+           (sh->nwhens - pos - 1) * sizeof(shell_when_t));
+   sh->nwhens--;
+
+   shell_whens_changed(sh);
+}
+
+static unsigned shell_delete_whens(tcl_shell_t *sh)
+{
+   const unsigned count = sh->nwhens;
+   while (sh->nwhens > 0)
+      shell_delete_when(sh, sh->nwhens - 1);
+
+   return count;
+}
+
+static void shell_bind_whens(tcl_shell_t *sh)
+{
+   // Find the objects in the new model after a restart
+   for (unsigned i = 0; i < sh->nwhens; ) {
+      shell_when_t *w = &(sh->whens[i]);
+      if (cond_bind(sh, w->cond, shell_cond_resolve, NULL)) {
+         w->last = cond_eval(w->cond, sh->model, false);
+         w->hits = 0;
+         i++;
+      }
+      else {
+         warnf("condition %u deleted: %s", w->id,
+               Tcl_GetStringResult(sh->interp));
+         shell_delete_when(sh, i);
+      }
+   }
+
+   sh->when_stop = 0;
+   shell_whens_changed(sh);
+}
+
+static void shell_json_whens(tcl_shell_t *sh, text_buf_t *tb)
+{
+   json_key(tb, "whens");
+   tb_append(tb, '[');
+
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      const shell_when_t *w = &(sh->whens[i]);
+      if (i > 0)
+         tb_append(tb, ',');
+      tb_printf(tb, "{\"id\":%u", w->id);
+      if (w->label != NULL) {
+         json_key(tb, "label");
+         json_string(tb, w->label, strlen(w->label));
+      }
+      json_key(tb, "condition");
+      json_string(tb, w->text, strlen(w->text));
+      if (w->script != NULL) {
+         Tcl_Size len;
+         const char *str = Tcl_GetStringFromObj(w->script, &len);
+         json_key(tb, "script");
+         json_string(tb, str, len);
+      }
+      tb_printf(tb, ",\"hits\":%u}", w->hits);
+   }
+
+   tb_append(tb, ']');
+}
+
+static void shell_list_whens(tcl_shell_t *sh, Tcl_Obj *list)
+{
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      const shell_when_t *w = &(sh->whens[i]);
+      Tcl_Obj *d = Tcl_NewDictObj();
+      tcl_dict_put(sh, d, "id", Tcl_NewIntObj(w->id));
+      if (w->label != NULL)
+         tcl_dict_put(sh, d, "label", Tcl_NewStringObj(w->label, -1));
+      tcl_dict_put(sh, d, "condition", Tcl_NewStringObj(w->text, -1));
+      if (w->script != NULL)
+         tcl_dict_put(sh, d, "script", w->script);
+      tcl_dict_put(sh, d, "hits", Tcl_NewIntObj(w->hits));
+      Tcl_ListObjAppendElement(sh->interp, list, d);
+   }
+}
+
+static const char when_help[] =
+   "Run a script when a condition becomes true\n"
+   "\n"
+   "Syntax:\n"
+   "  when [options] <condition> [<script>]\n"
+   "  when [-json]\n"
+   "\n"
+   "Options:\n"
+   "  -label <name>\tName for the nowhen command.\n"
+   "  -json\t\tReply with a single line JSON object.\n"
+   "\n"
+   "Without a script the condition ends the run like a breakpoint and "
+   "without arguments the command lists all conditions.\n"
+   "\n"
+   "A condition compares objects named as for the examine command with "
+   "values as printed by that command, or with other objects. The "
+   "operators are == = != /= < <= > >= and the comparisons can be "
+   "joined with and, or, not and parentheses. The name of an object "
+   "alone is true if it is not zero or false, and <signal>'event is "
+   "true in the delta cycle where the signal changes. A decimal number "
+   "is compared with the numeric value of a vector.\n"
+   "\n"
+   "Conditions are checked at the end of each delta cycle. The script "
+   "runs before the next one and only when the condition was not true "
+   "already. It may use the commands stop, force, examine and others but "
+   "not run or step.\n"
+   "\n"
+   "Examples:\n"
+   "  when {/uut/state == ERROR and /uut/count > 5}\n"
+   "  when -label w {/uut/en'event and /uut/en = '1'} {puts \"$now\"}\n"
+   "  nowhen w\n";
+
+static bool shell_check_label(tcl_shell_t *sh, const char *label)
+{
+   if (*label == '\0' || strcmp(label, "all") == 0
+       || strspn(label, "0123456789") == strlen(label)) {
+      tcl_error(sh, "invalid label '%s'", label);
+      return false;
+   }
+
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      const char *other = sh->whens[i].label;
+      if (other != NULL && strcmp(other, label) == 0) {
+         tcl_error(sh, "label '%s' is already used by condition %u", label,
+                   sh->whens[i].id);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static int shell_cmd_when(ClientData cd, Tcl_Interp *interp,
+                          int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   bool json = false;
+   const char *label = NULL;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-label") == 0 && pos < objc)
+         label = Tcl_GetString(objv[pos++]);
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos == objc && label == NULL) {
+      if (json) {
+         LOCAL_TEXT_BUF tb = tb_new();
+         json_begin(tb);
+         shell_json_whens(sh, tb);
+         return json_reply(sh, tb);
+      }
+
+      Tcl_Obj *list = Tcl_NewListObj(0, NULL);
+      shell_list_whens(sh, list);
+      Tcl_SetObjResult(interp, list);
+      return TCL_OK;
+   }
+   else if (pos == objc || objc - pos > 2)
+      return syntax_error(sh, objv);
+   else if (label != NULL && !shell_check_label(sh, label))
+      return TCL_ERROR;
+
+   const char *text = Tcl_GetString(objv[pos]);
+   cond_t *cond = cond_parse(sh, text);
+   if (cond == NULL)
+      return TCL_ERROR;
+   else if (!cond_bind(sh, cond, shell_cond_resolve, NULL)) {
+      cond_free(cond);
+      return TCL_ERROR;
+   }
+
+   if (sh->nwhens == sh->whenalloc) {
+      sh->whenalloc = MAX(sh->whenalloc * 2, 8);
+      sh->whens = xrealloc_array(sh->whens, sh->whenalloc,
+                                 sizeof(shell_when_t));
+   }
+
+   shell_when_t *w = &(sh->whens[sh->nwhens++]);
+   *w = (shell_when_t){
+      .id     = ++(sh->nextbreak),
+      .label  = label != NULL ? xstrdup(label) : NULL,
+      .text   = xstrdup(text),
+      .cond   = cond,
+      .script = pos + 1 < objc ? objv[pos + 1] : NULL,
+      .last   = cond_eval(cond, sh->model, false),
+   };
+
+   if (w->script != NULL)
+      Tcl_IncrRefCount(w->script);
+
+   shell_whens_changed(sh);
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      tb_printf(tb, ",\"id\":%u", w->id);
+      if (label != NULL) {
+         json_key(tb, "label");
+         json_string(tb, label, strlen(label));
+      }
+      json_key(tb, "condition");
+      json_string(tb, text, strlen(text));
+      tb_printf(tb, ",\"true\":%s", w->last ? "true" : "false");
+      return json_reply(sh, tb);
+   }
+   else if (w->last)
+      notef("condition %u is true now, it takes effect when it becomes true "
+            "again", w->id);
+
+   Tcl_SetObjResult(interp, Tcl_NewIntObj(w->id));
+   return TCL_OK;
+}
+
+static const char nowhen_help[] =
+   "Delete a condition made with the when command\n"
+   "\n"
+   "Syntax:\n"
+   "  nowhen [options] <id>|<label>|all\n"
+   "\n"
+   "Options:\n"
+   "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "Examples:\n"
+   "  nowhen 3\n"
+   "  nowhen all\n";
+
+static int shell_cmd_nowhen(ClientData cd, Tcl_Interp *interp,
+                            int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   bool json = false;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos + 1 != objc)
+      return syntax_error(sh, objv);
+
+   unsigned deleted = 0;
+   const char *arg = Tcl_GetString(objv[pos]);
+   if (strcmp(arg, "all") == 0)
+      deleted = shell_delete_whens(sh);
+   else {
+      int id = 0;
+      if (Tcl_GetIntFromObj(NULL, objv[pos], &id) != TCL_OK)
+         id = 0;
+
+      for (unsigned i = 0; i < sh->nwhens; i++) {
+         const shell_when_t *w = &(sh->whens[i]);
+         if ((int)w->id == id
+             || (w->label != NULL && strcmp(w->label, arg) == 0)) {
+            shell_delete_when(sh, i);
+            deleted++;
+            break;
+         }
+      }
+
+      if (deleted == 0)
+         return tcl_error(sh, "no condition '%s'", arg);
+   }
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      tb_printf(tb, ",\"deleted\":%u", deleted);
+      return json_reply(sh, tb);
+   }
+
+   return TCL_OK;
+}
+
+static const char stop_help[] =
+   "End the run from the script of a condition\n"
+   "\n"
+   "Syntax:\n"
+   "  stop\n"
+   "\n"
+   "The run ends when the script returns. The next run command goes on "
+   "from there. In the script of a source line breakpoint, where the "
+   "process is stopped already, the command has no effect.\n"
+   "\n"
+   "Examples:\n"
+   "  when {/uut/count > 5} {puts [examine /uut/state]; stop}\n";
+
+static int shell_cmd_stop(ClientData cd, Tcl_Interp *interp,
+                          int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (objc != 1)
+      return syntax_error(sh, objv);
+   else if (sh->stopped != NULL)
+      return TCL_OK;
+   else if (!sh->in_script)
+      return tcl_error(sh, "only allowed in the script of a condition");
+
+   shell_stop_run(sh, sh->in_script, sh->script_text);
+   return TCL_OK;
+}
+
 static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                                 int objc, Tcl_Obj *const objv[])
 {
@@ -1297,13 +2060,25 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
 
    bool json = false;
    Tcl_Obj *command = NULL;
-   int pos = 2;
+   const char *condition = NULL;
+   int pos = 2, stop_hits = 0;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-json") == 0)
          json = true;
       else if (strcmp(opt, "-command") == 0 && pos < objc
                && strcmp(cmd, "add") == 0)
          command = objv[pos++];
+      else if (strcmp(opt, "-condition") == 0 && pos < objc
+               && strcmp(cmd, "add") == 0)
+         condition = Tcl_GetString(objv[pos++]);
+      else if (strcmp(opt, "-hits") == 0 && pos < objc
+               && strcmp(cmd, "add") == 0) {
+         if (Tcl_GetIntFromObj(NULL, objv[pos], &stop_hits) != TCL_OK
+             || stop_hits <= 0)
+            return tcl_error(sh, "invalid number of hits '%s'",
+                             Tcl_GetString(objv[pos]));
+         pos++;
+      }
       else
          return syntax_error(sh, objv);
    }
@@ -1326,6 +2101,16 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
          return TCL_ERROR;
       }
 
+      cond_t *cond = NULL;
+      if (condition != NULL) {
+         if ((cond = cond_parse(sh, condition)) == NULL
+             || !shell_check_line(sh, file, line, cond)) {
+            cond_free(cond);
+            free(file);
+            return TCL_ERROR;
+         }
+      }
+
       if (sh->nlbreaks == sh->lbreakalloc) {
          sh->lbreakalloc = MAX(sh->lbreakalloc * 2, 8);
          sh->lbreaks = xrealloc_array(sh->lbreaks, sh->lbreakalloc,
@@ -1337,11 +2122,17 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
 
       const unsigned id = ++(sh->nextbreak);
       sh->lbreaks[sh->nlbreaks++] = (shell_line_break_t){
-         .id      = id,
-         .file    = file,
-         .line    = line,
-         .command = command,
+         .id        = id,
+         .file      = file,
+         .line      = line,
+         .command   = command,
+         .cond      = cond,
+         .text      = condition != NULL ? xstrdup(condition) : NULL,
+         .stop_hits = stop_hits,
       };
+
+      if (sh->in_script)
+         shell_update_debug_hook(sh);
 
       if (sh->stopped != NULL && !sh->debugging)
          notef("breakpoint %u takes effect from the next run: this run "
@@ -1353,6 +2144,7 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
          tb_printf(tb, ",\"line\":%u", line);
          if (line != requested)
             tb_printf(tb, ",\"requested\":%u", requested);
+         shell_json_condition(tb, &(sh->lbreaks[sh->nlbreaks - 1]));
          return json_reply(sh, tb);
       }
       else if (line != requested)
@@ -1366,9 +2158,10 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       uint64_t when;
       if (objc - pos != 2)
          return syntax_error(sh, objv);
-      else if (command != NULL)
-         return tcl_error(sh, "the $bold$-command$$ option needs a source "
-                          "line breakpoint");
+      else if (command != NULL || condition != NULL || stop_hits > 0)
+         return tcl_error(sh, "the $bold$%s$$ option needs a source line "
+                          "breakpoint", command != NULL ? "-command"
+                          : condition != NULL ? "-condition" : "-hits");
       else if (!shell_parse_time(sh, objv[pos], objv[pos + 1], &when))
          return TCL_ERROR;
       else if (when <= model_now(sh->model, NULL))
@@ -1438,7 +2231,9 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                tb_append(tb, ',');
             tb_printf(tb, "{\"id\":%u,\"file\":", b->id);
             json_string(tb, b->file, strlen(b->file));
-            tb_printf(tb, ",\"line\":%u,\"hits\":%u}", b->line, b->hits);
+            tb_printf(tb, ",\"line\":%u,\"hits\":%u", b->line, b->hits);
+            shell_json_condition(tb, b);
+            tb_append(tb, '}');
          }
          else {
             Tcl_Obj *d = Tcl_NewDictObj();
@@ -1446,6 +2241,10 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "file", Tcl_NewStringObj(b->file, -1));
             tcl_dict_put(sh, d, "line", Tcl_NewIntObj(b->line));
             tcl_dict_put(sh, d, "hits", Tcl_NewIntObj(b->hits));
+            if (b->text != NULL)
+               tcl_dict_put(sh, d, "condition", Tcl_NewStringObj(b->text, -1));
+            if (b->stop_hits > 0)
+               tcl_dict_put(sh, d, "stop_hits", Tcl_NewIntObj(b->stop_hits));
             Tcl_ListObjAppendElement(interp, list, d);
          }
       }
@@ -1453,8 +2252,12 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       if (json) {
          Tcl_DecrRefCount(list);
          tb_append(tb, ']');
+         if (sh->nwhens > 0)
+            shell_json_whens(sh, tb);
          return json_reply(sh, tb);
       }
+
+      shell_list_whens(sh, list);
 
       Tcl_SetObjResult(interp, list);
       return TCL_OK;
@@ -1466,7 +2269,7 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       unsigned deleted = 0;
       const char *arg = Tcl_GetString(objv[pos]);
       if (strcmp(arg, "all") == 0) {
-         deleted = sh->nbreaks + sh->nlbreaks;
+         deleted = sh->nbreaks + sh->nlbreaks + shell_delete_whens(sh);
          sh->nbreaks = 0;
 
          while (sh->nlbreaks > 0)
@@ -1493,6 +2296,13 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                memmove(sh->lbreaks + i, sh->lbreaks + i + 1,
                        (sh->nlbreaks - i - 1) * sizeof(shell_line_break_t));
                sh->nlbreaks--;
+               deleted++;
+            }
+         }
+
+         for (unsigned i = 0; deleted == 0 && i < sh->nwhens; i++) {
+            if ((int)sh->whens[i].id == id) {
+               shell_delete_when(sh, i);
                deleted++;
             }
          }
@@ -1694,86 +2504,130 @@ static bool shell_has_layout(type_t type)
       return false;
 }
 
+typedef struct {
+   print_flags_t flags;
+   size_t        limit;   // Characters before a value is cut or zero
+   int64_t       elems;   // Elements shown one by one or zero for all
+} shell_format_t;
+
+static bool shell_cut_value(const shell_format_t *fmt, text_buf_t *tb)
+{
+   if (fmt->limit == 0 || tb_len(tb) < fmt->limit)
+      return false;
+
+   tb_cat(tb, "...");
+   return true;
+}
+
 static bool shell_format_value(tcl_shell_t *sh, type_t type, const void *ptr,
+                               const shell_format_t *fmt, text_buf_t *tb);
+
+static bool shell_format_array(tcl_shell_t *sh, type_t type, const void *data,
+                               int64_t length, const shell_format_t *fmt,
                                text_buf_t *tb)
+{
+   type_t elem = type_elem(type);
+   const jit_layout_t *el = layout_of(elem);
+
+   print_func_t *fn = printer_for(sh->printer, type);
+   if (fn != NULL) {
+      int64_t count = length;
+      if (fmt->limit > 0)
+         count = MIN(count, fmt->limit);
+
+      tb_cat(tb, print_raw(fn, data, count * el->size, fmt->flags));
+      if (count < length)
+         tb_cat(tb, "...");
+      return true;
+   }
+
+   // Element by element when the printer does not know the array type
+   tb_append(tb, '(');
+   for (int64_t i = 0; i < length; i++) {
+      if (i > 0)
+         tb_cat(tb, ", ");
+      if (fmt->elems > 0 && i == fmt->elems) {
+         tb_cat(tb, "...");
+         break;
+      }
+      else if (shell_cut_value(fmt, tb))
+         return true;
+
+      const void *eptr = (const char *)data + i * el->size;
+      if (!shell_format_value(sh, elem, eptr, fmt, tb))
+         return false;
+   }
+   tb_append(tb, ')');
+   return true;
+}
+
+static bool shell_array_data(type_t type, const void *ptr, const void **data,
+                             const ffi_dim_t **dims, int64_t *length)
+{
+   // Location of the elements of an array variable, the bounds are only
+   // stored with the variable if they are not part of the type
+   if (dimension_of(type) != 1)
+      return false;
+
+   const jit_layout_t *l = layout_of(type);
+   if (l->nparts == 1 && l->parts[0].class == LC_DATA) {
+      const int size = layout_of(type_elem(type))->size;
+      *data = ptr;
+      *dims = NULL;
+      *length = size > 0 ? l->size / size : 0;
+      return true;
+   }
+   else if (l->nparts == 2 && l->parts[1].class == LC_BOUNDS) {
+      *data = *(void *const *)ptr;
+      *dims = ptr + l->parts[1].offset;
+      *length = ffi_array_length((*dims)[0].length);
+      return *data != NULL || *length == 0;
+   }
+   else
+      return false;
+}
+
+static bool shell_format_value(tcl_shell_t *sh, type_t type, const void *ptr,
+                               const shell_format_t *fmt, text_buf_t *tb)
 {
    if (!shell_has_layout(type))
       return false;
 
    const jit_layout_t *l = layout_of(type);
 
-   if (type_is_real(type)) {
-      tb_printf(tb, "%.17g", *(const double *)ptr);
-      return true;
-   }
-   else if (type_is_record(type)) {
+   if (type_is_record(type)) {
       tb_append(tb, '(');
       const int nfields = type_fields(type);
       for (int i = 0; i < nfields; i++) {
          tree_t f = type_field(type, i);
          if (i > 0)
             tb_cat(tb, ", ");
+         if (shell_cut_value(fmt, tb))
+            return true;
          tb_istr(tb, ident_downcase(tree_ident(f)));
          tb_cat(tb, " => ");
          const void *fptr = (const char *)ptr + l->parts[i].offset;
-         if (!shell_format_value(sh, tree_type(f), fptr, tb))
+         if (!shell_format_value(sh, tree_type(f), fptr, fmt, tb))
             return false;
       }
       tb_append(tb, ')');
       return true;
    }
+   else if (type_is_array(type)) {
+      const void *data;
+      const ffi_dim_t *dims;
+      int64_t length;
+      if (!shell_array_data(type, ptr, &data, &dims, &length))
+         return false;
+
+      return shell_format_array(sh, type, data, length, fmt, tb);
+   }
 
    print_func_t *fn = printer_for(sh->printer, type);
-
-   if (!type_is_array(type)) {
-      if (fn == NULL)
-         return false;
-
-      tb_cat(tb, print_raw(fn, ptr, l->size, 0));
-      return true;
-   }
-   else if (dimension_of(type) != 1)
+   if (fn == NULL)
       return false;
 
-   type_t elem = type_elem(type);
-   const jit_layout_t *el = layout_of(elem);
-
-   const void *data;
-   int64_t length;
-   if (l->nparts == 1 && l->parts[0].class == LC_DATA) {
-      data = ptr;
-      length = l->size / el->size;
-   }
-   else if (l->nparts == 2 && l->parts[1].class == LC_BOUNDS) {
-      // Pointer to the elements followed by the left bound and length
-      const int64_t *dims =
-         (const int64_t *)((const char *)ptr + l->parts[1].offset);
-      data = *(void *const *)ptr;
-      length = ffi_array_length(dims[1]);
-      if (data == NULL && length > 0)
-         return false;
-   }
-   else
-      return false;
-
-   if (fn != NULL) {
-      tb_cat(tb, print_raw(fn, data, length * el->size, 0));
-      return true;
-   }
-
-   // Element by element when the printer does not know the array type
-   const int64_t max = 256;
-   tb_append(tb, '(');
-   for (int64_t i = 0; i < MIN(length, max); i++) {
-      if (i > 0)
-         tb_cat(tb, ", ");
-      const void *eptr = (const char *)data + i * el->size;
-      if (!shell_format_value(sh, elem, eptr, tb))
-         return false;
-   }
-   if (length > max)
-      tb_cat(tb, ", ...");
-   tb_append(tb, ')');
+   tb_cat(tb, print_raw(fn, ptr, l->size, fmt->flags));
    return true;
 }
 
@@ -1819,6 +2673,8 @@ static int shell_cmd_locals(ClientData cd, Tcl_Interp *interp,
       tb_append(tb, '[');
    }
 
+   const shell_format_t format = { .elems = 256 };
+
    // Only variables stored in the frame's context have a known address
    const unsigned char *context = frame->context;
    ident_t name;
@@ -1838,7 +2694,7 @@ static int shell_cmd_locals(ClientData cd, Tcl_Interp *interp,
 
       tb_rewind(value);
       const bool valid =
-         data != NULL && shell_format_value(sh, type, data, value);
+         data != NULL && shell_format_value(sh, type, data, &format, value);
 
       ident_t lname = ident_downcase(name);
 
@@ -1884,15 +2740,32 @@ static const char find_help[] =
    "Syntax:\n"
    "  find signals [options] <pattern>\n"
    "  find regions [options] <pattern>\n"
+   "  find objects [options] <region or pattern>\n"
    "\n"
    "Options:\n"
    "  -r, -recursive\tInclude subregions in wildcard search.\n"
    "  -json\t\tReply with a single line JSON object.\n"
    "\n"
+   "Options for objects:\n"
+   "  -kind <list>\tOnly these kinds, separated by commas: signal, port, "
+   "generic, constant, parameter, localparam, variable.\n"
+   "  -value\t\tAdd the present values.\n"
+   "  -radix <type>\tFormat of the values as for examine.\n"
+   "  -limit <n>\tCut values after this number of characters, 0 for no "
+   "limit.  The default is 1024.\n"
+   "\n"
+   "Objects are signals, generics, constants, parameters and variables, "
+   "including those of the processes.  The name of a region stands for "
+   "everything declared in it.\n"
+   "\n"
    "Examples:\n"
    "  find signals -r /*\tList all signals in the design\n"
    "  find signals /uut/x*\tAll signals in instance UUT that start with X\n"
-   "  find regions -r *\tList all regions in the design\n";
+   "  find regions -r *\tList all regions in the design\n"
+   "  find objects -value /uut\tNames and values of all objects of UUT\n";
+
+static int shell_find_objects(tcl_shell_t *sh, int objc,
+                              Tcl_Obj *const objv[]);
 
 static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
                           int objc, Tcl_Obj *const objv[])
@@ -1908,6 +2781,8 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
       what = SIGNALS;
    else if (strcmp(Tcl_GetString(objv[1]), "regions") == 0)
       what = REGIONS;
+   else if (strcmp(Tcl_GetString(objv[1]), "objects") == 0)
+      return shell_find_objects(sh, objc, objv);
    else
       goto usage;
 
@@ -2027,6 +2902,71 @@ static bool shell_array_bounds(type_t type, vlog_node_t v, int dim,
    return true;
 }
 
+static const ffi_dim_t *shell_signal_dims(tcl_shell_t *sh,
+                                          const shell_signal_t *ss)
+{
+   // Bounds stored with an array signal when they are not part of the type
+   if (ss->scope->kind != SCOPE_INSTANCE
+       || ss->scope->privdata == MPTR_INVALID)
+      return NULL;
+
+   type_t type = tree_type(ss->where);
+   const unsigned char *context = *mptr_get(ss->scope->privdata);
+   if (context == NULL || !type_is_array(type) || type_const_bounds(type))
+      return NULL;
+
+   const jit_layout_t *l = signal_layout_of(type);
+   const layout_part_t *p = &(l->parts[l->nparts - 1]);
+   if (p->class != LC_BOUNDS)
+      return NULL;
+
+   jit_handle_t handle = jit_lazy_compile(sh->jit, ss->scope->name);
+   ident_t name;
+   ptrdiff_t offset;
+   for (int nth = 0; jit_get_frame_var_info(sh->jit, handle, nth, &name,
+                                            &offset); nth++) {
+      if (name == tree_ident(ss->where))
+         return (const ffi_dim_t *)(context + offset + p->offset);
+   }
+
+   return NULL;
+}
+
+static unsigned shell_signal_width(tcl_shell_t *sh, const shell_signal_t *ss)
+{
+   // Number of scalars in the part of the signal the name stands for
+   const unsigned full = signal_width(ss->signal);
+   if (ss->where == ss->signal->where)
+      return full;
+
+   int64_t width;
+   if (tree_kind(ss->where) == T_VERILOG) {
+      vlog_node_t v = tree_vlog(ss->where);
+      width = (int64_t)vlog_width(v) * vlog_size(v);
+   }
+   else {
+      type_t type = tree_type(ss->where);
+      const ffi_dim_t *dims;
+      if (!type_is_array(type))
+         width = 1;
+      else if (type_const_bounds(type))
+         width = layout_of(type)->size / layout_of(type_elem_recur(type))->size;
+      else if ((dims = shell_signal_dims(sh, ss)) != NULL) {
+         int ndims = 0;
+         for (type_t t = type; type_is_array(t); t = type_elem(t))
+            ndims += dimension_of(t);
+
+         width = 1;
+         for (int i = 0; i < ndims; i++)
+            width *= ffi_array_length(dims[i].length);
+      }
+      else
+         width = full - ss->offset;
+   }
+
+   return width <= full - ss->offset ? width : full - ss->offset;
+}
+
 static bool shell_get_target(tcl_shell_t *sh, const char *name,
                              shell_target_t *t)
 {
@@ -2049,6 +2989,9 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
       return false;
 
    tree_t where = ss->signal->where;
+   if ((tree_kind(where) == T_VERILOG) == (tree_kind(ss->where) == T_VERILOG))
+      where = ss->where;
+
    vlog_node_t v = NULL;
    if (tree_kind(where) == T_VERILOG)
       v = tree_vlog(where);
@@ -2057,8 +3000,8 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
    t->type   = v == NULL ? tree_type(where)
       : signal_size(ss->signal) == sizeof(double) ? std_type(NULL, STD_REAL)
       : NULL;
-   t->offset = 0;
-   t->width  = signal_width(ss->signal);
+   t->offset = ss->offset;
+   t->width  = shell_signal_width(sh, ss);
 
    for (int dim = 0; index != NULL && *index != '\0'; dim++) {
       const char close = *index == '(' ? ')' : *index == '[' ? ']' : '\0';
@@ -2072,7 +3015,16 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
 
       int64_t left, length;
       bool up;
-      if (!shell_array_bounds(t->type, v, dim, &left, &up, &length)) {
+      if (v != NULL && vlog_kind(v) != V_DATA_TYPE && dim == vlog_ranges(v)) {
+         // Bits of a vector after the unpacked dimensions
+         v = vlog_get_type(vlog_type(v));
+         if (v == NULL || vlog_kind(v) != V_DATA_TYPE)
+            v = NULL;
+         dim = 0;
+      }
+
+      if ((v == NULL && t->type == NULL)
+          || !shell_array_bounds(t->type, v, dim, &left, &up, &length)) {
          tcl_error(sh, "cannot index '%.*s'", (int)(index - name), name);
          return false;
       }
@@ -2488,36 +3440,75 @@ static void shell_add_force(tcl_shell_t *sh, const shell_target_t *t,
    shell_append_force(sh, t->ss - sh->signals, t->offset, t->width, value);
 }
 
-static const char *shell_format_target(tcl_shell_t *sh,
-                                       const shell_target_t *t,
-                                       const uint8_t *value,
-                                       print_flags_t flags)
+static bool shell_print_target(tcl_shell_t *sh, const shell_target_t *t,
+                               const uint8_t *value, const shell_format_t *fmt,
+                               text_buf_t *tb)
 {
    if (t->type == NULL) {
       // Verilog logic as a binary string
-      static __thread char *buf = NULL;
-      buf = xrealloc(buf, t->width + 1);
-      for (unsigned i = 0; i < t->width; i++)
-         buf[i] = "01zx"[value[t->offset + i] & 3];
-      buf[t->width] = '\0';
-      return buf;
-   }
-
-   print_func_t *fn = printer_for(sh->printer, t->type);
-   if (fn == NULL) {
-      tcl_error(sh, "cannot display type %s", type_pp(t->type));
-      return NULL;
+      const unsigned count =
+         fmt->limit > 0 ? MIN(t->width, fmt->limit) : t->width;
+      for (unsigned i = 0; i < count; i++)
+         tb_append(tb, "01zx"[value[t->offset + i] & 3]);
+      if (count < t->width)
+         tb_cat(tb, "...");
+      return true;
    }
 
    const size_t size = signal_size(t->ss->signal);
-   return print_raw(fn, value + t->offset * size, t->width * size, flags);
+   const uint8_t *data = value + t->offset * size;
+
+   if (type_is_array(t->type)) {
+      // Same layout as the elements of a variable
+      type_t elem = type_elem(t->type);
+      if (dimension_of(t->type) == 1 && shell_has_layout(elem)
+          && type_const_bounds(elem) && layout_of(elem)->size > 0) {
+         const int64_t length = t->width * size / layout_of(elem)->size;
+         return shell_format_array(sh, t->type, data, length, fmt, tb);
+      }
+   }
+   else {
+      print_func_t *fn = printer_for(sh->printer, t->type);
+      if (fn != NULL) {
+         tb_cat(tb, print_raw(fn, data, t->width * size, fmt->flags));
+         return true;
+      }
+   }
+
+   tcl_error(sh, "cannot display type %s", type_pp(t->type));
+   return false;
+}
+
+static shell_region_t *shell_find_region(tcl_shell_t *sh, const char *path,
+                                         size_t len);
+static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r);
+static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
+                              type_t type, const void *ptr,
+                              const shell_format_t *fmt, text_buf_t *tb);
+
+static const char *shell_format_target(tcl_shell_t *sh,
+                                       const shell_target_t *t,
+                                       const uint8_t *value)
+{
+   static __thread text_buf_t *tb = NULL;
+   if (tb == NULL)
+      tb = tb_new();
+   else
+      tb_rewind(tb);
+
+   const shell_format_t fmt = { .elems = 256 };
+   if (!shell_print_target(sh, t, value, &fmt, tb))
+      return NULL;
+
+   return tb_get(tb);
 }
 
 static const char examine_help[] =
-   "Display current value of one of more signals\n"
+   "Display current value of signals and other objects\n"
    "\n"
    "Syntax:\n"
    "  examine [options] <name>...\n"
+   "  examine -all [options] <region or pattern>\n"
    "\n"
    "Note \"exa\" is an alias of this command.\n"
    "\n"
@@ -2525,13 +3516,20 @@ static const char examine_help[] =
    "  -radix <type>\tFormat as hexadecimal, decimal, or binary.\n"
    "  -json\tReply with a single line JSON object.\n"
    "  -<radix>\tAlias of \"-radix <radix>\".\n"
+   "  -limit <n>\tCut values after this number of characters.\n"
+   "  -all\tList of the values of all objects in a region.  The options -r "
+   "and -kind and the order are those of \"find objects\".\n"
    "\n"
    "The name may be an element of an array such as /uut/mem(5).  Verilog "
-   "variables are shown as binary strings.\n"
+   "variables are shown as binary strings.  Generics, constants, "
+   "parameters and shared variables are named like signals and the "
+   "constants and variables of a process as /uut/proc/count, with "
+   "elements such as /uut/proc/rec.field(3).\n"
    "\n"
    "Examples:\n"
    "  examine /uut/foo\n"
-   "  exa -hex sig\n";
+   "  exa -hex sig\n"
+   "  examine /uut/width /uut/proc/count\n";
 
 static bool parse_radix(const char *str, print_flags_t *flags)
 {
@@ -2551,19 +3549,288 @@ static bool parse_radix(const char *str, print_flags_t *flags)
       return false;
 }
 
-static const char *shell_examine_value(tcl_shell_t *sh, const char *name,
-                                       print_flags_t flags)
+static const char *shell_kind_str(shell_kind_t kind)
 {
+   switch (kind) {
+   case KIND_SIGNAL:     return "signal";
+   case KIND_PORT:       return "port";
+   case KIND_GENERIC:    return "generic";
+   case KIND_CONSTANT:   return "constant";
+   case KIND_PARAMETER:  return "parameter";
+   case KIND_LOCALPARAM: return "localparam";
+   case KIND_VARIABLE:   return "variable";
+   default:              return "?";
+   }
+}
+
+typedef struct {
+   shell_format_t fmt;
+   unsigned       kinds;
+   bool           recursive;
+} shell_select_t;
+
+typedef A(shell_object_t *) object_list_t;
+
+static bool shell_parse_kinds(const char *str, unsigned *kinds)
+{
+   *kinds = 0;
+
+   for (;;) {
+      const size_t len = strcspn(str, ",");
+      shell_kind_t kind = KIND_SIGNAL;
+      for (; kind <= KIND_VARIABLE; kind <<= 1) {
+         const char *name = shell_kind_str(kind);
+         if (strlen(name) == len && strncmp(name, str, len) == 0)
+            break;
+      }
+
+      if (kind > KIND_VARIABLE)
+         return false;
+
+      *kinds |= kind;
+
+      if (str[len] == '\0')
+         return true;
+
+      str += len + 1;
+   }
+}
+
+static bool shell_select_option(const char *opt, int *pos, int objc,
+                                Tcl_Obj *const objv[], shell_select_t *sel)
+{
+   // Options that select objects and the format of their values
+   if (strcmp(opt, "-r") == 0 || strcmp(opt, "-recursive") == 0) {
+      sel->recursive = true;
+      return true;
+   }
+   else if (*pos + 1 >= objc)
+      return false;
+
+   const char *arg = Tcl_GetString(objv[*pos]);
+   if (strcmp(opt, "-kind") == 0) {
+      if (!shell_parse_kinds(arg, &sel->kinds))
+         return false;
+   }
+   else if (strcmp(opt, "-limit") == 0) {
+      int limit;
+      if (Tcl_GetIntFromObj(NULL, objv[*pos], &limit) != TCL_OK || limit < 0)
+         return false;
+
+      sel->fmt.limit = limit;
+   }
+   else if (strcmp(opt, "-radix") != 0 || !parse_radix(arg, &sel->fmt.flags))
+      return false;
+
+   (*pos)++;
+   return true;
+}
+
+static void shell_select_object(shell_object_t *obj, const shell_select_t *sel,
+                                const char *glob, object_list_t *list)
+{
+   unsigned kind;
+   if (obj->kind == SHELL_VALUE)
+      kind = container_of(obj, shell_value_t, obj)->kind;
+   else {
+      kind = KIND_SIGNAL;
+      const shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+      if (ss->port != NULL || ss->vport != NULL)
+         kind |= KIND_PORT;
+   }
+
+   if ((kind & sel->kinds) && (glob == NULL || ident_glob(obj->path, glob, -1)))
+      APUSH(*list, obj);
+}
+
+static void shell_select_region(tcl_shell_t *sh, shell_region_t *r,
+                                const shell_select_t *sel, const char *glob,
+                                object_list_t *list)
+{
+   if (glob != NULL) {
+      // Skip regions where nothing can match
+      const size_t fixed = strcspn(glob, "*");
+      const size_t plen = MIN(ident_len(r->obj.path), fixed);
+      if (strncmp(istr(r->obj.path), glob, plen) != 0)
+         return;
+   }
+
+   for (unsigned i = r->first; i < r->first + r->count; i++)
+      shell_select_object(&(sh->signals[i].obj), sel, glob, list);
+
+   // The elements of a record signal are in a region of their own
+   for (unsigned i = r - sh->regions + 1; i < r->next;
+        i = sh->regions[i].next) {
+      if (is_signal_scope(sh->regions[i].scope))
+         shell_select_region(sh, &(sh->regions[i]), sel, glob, list);
+   }
+
+   if (sel->kinds & ~(KIND_SIGNAL | KIND_PORT)) {
+      shell_scan_region(sh, r);
+
+      for (unsigned i = 0; i < r->nvalues; i++)
+         shell_select_object(&(r->values[i].obj), sel, glob, list);
+   }
+
+   if (!sel->recursive && glob == NULL)
+      return;
+
+   for (unsigned i = r - sh->regions + 1; i < r->next;
+        i = sh->regions[i].next) {
+      if (!is_signal_scope(sh->regions[i].scope))
+         shell_select_region(sh, &(sh->regions[i]), sel, glob, list);
+   }
+}
+
+static bool shell_select_objects(tcl_shell_t *sh, const char *name,
+                                 const shell_select_t *sel,
+                                 object_list_t *list)
+{
+   if (strchr(name, '*') != NULL) {
+      shell_select_region(sh, &(sh->regions[0]), sel, name, list);
+      return true;
+   }
+
+   const size_t len = strlen(name);
+   shell_region_t *r = shell_find_region(sh, name, len);
+   if (r == NULL && len > 0) {
+      char *path LOCAL = xasprintf("%s/", name);
+      r = shell_find_region(sh, path, len + 1);
+   }
+
+   if (r != NULL) {
+      shell_select_region(sh, r, sel, NULL, list);
+      return true;
+   }
+
+   // Constants and variables of one process
+   const char *slash = strrchr(name, '/');
+   if (slash != NULL
+       && (r = shell_find_region(sh, name, slash - name + 1)) != NULL) {
+      bool found = false;
+      for (int i = 0; i < r->scope->procs.count; i++) {
+         rt_proc_t *proc = r->scope->procs.items[i];
+         if (strcmp(shell_proc_name(proc), slash + 1) != 0)
+            continue;
+
+         found = true;
+         shell_scan_region(sh, r);
+
+         for (unsigned j = 0; j < r->nvalues; j++) {
+            if (r->values[j].proc == proc)
+               shell_select_object(&(r->values[j].obj), sel, NULL, list);
+         }
+      }
+
+      if (found)
+         return true;
+   }
+
+   shell_object_t *obj = get_object(sh, name);
+   if (obj == NULL)
+      return false;
+
+   shell_select_object(obj, sel, NULL, list);
+   return true;
+}
+
+static bool shell_print_object(tcl_shell_t *sh, shell_object_t *obj,
+                               const shell_format_t *fmt, text_buf_t *tb)
+{
+   tb_rewind(tb);
+
+   if (obj->kind == SHELL_VALUE) {
+      shell_value_t *sv = container_of(obj, shell_value_t, obj);
+      type_t type = sv->decl != NULL ? tree_type(sv->decl) : NULL;
+      return shell_print_value(sh, sv, type, shell_value_data(sv), fmt, tb);
+   }
+
+   shell_target_t t;
+   return shell_get_target(sh, istr(obj->path), &t)
+      && shell_print_target(sh, &t, signal_value(t.ss->signal), fmt, tb);
+}
+
+static void shell_json_value(tcl_shell_t *sh, shell_object_t *obj,
+                             const shell_format_t *fmt, text_buf_t *value,
+                             text_buf_t *tb)
+{
+   if (shell_print_object(sh, obj, fmt, value))
+      json_string(tb, tb_get(value), tb_len(value));
+   else
+      tb_cat(tb, "null");
+}
+
+static int shell_examine_all(tcl_shell_t *sh, const char *name,
+                             const shell_select_t *sel, bool json)
+{
+   object_list_t list = AINIT;
+   if (!shell_select_objects(sh, name, sel, &list))
+      return TCL_ERROR;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   LOCAL_TEXT_BUF value = tb_new();
+   Tcl_Obj *result = Tcl_NewListObj(0, NULL);
+
+   if (json) {
+      json_begin(tb);
+      json_now(sh, tb);
+      json_key(tb, "values");
+      tb_append(tb, '[');
+   }
+
+   for (int i = 0; i < list.count; i++) {
+      if (json) {
+         if (i > 0)
+            tb_append(tb, ',');
+         shell_json_value(sh, list.items[i], &sel->fmt, value, tb);
+      }
+      else {
+         if (!shell_print_object(sh, list.items[i], &sel->fmt, value))
+            tb_rewind(value);
+
+         Tcl_Obj *str = Tcl_NewStringObj(tb_get(value), tb_len(value));
+         Tcl_ListObjAppendElement(sh->interp, result, str);
+      }
+   }
+
+   ACLEAR(list);
+
+   if (json) {
+      Tcl_DecrRefCount(result);
+      tb_append(tb, ']');
+      return json_reply(sh, tb);
+   }
+
+   Tcl_SetObjResult(sh->interp, result);
+   return TCL_OK;
+}
+
+static bool shell_examine_value(tcl_shell_t *sh, const char *name,
+                                const shell_format_t *fmt, text_buf_t *tb)
+{
+   shell_value_t *sv;
+   const char *suffix;
+   if ((sv = shell_get_value(sh, name, &suffix)) != NULL) {
+      type_t type = sv->decl != NULL ? tree_type(sv->decl) : NULL;
+      const void *ptr = shell_value_data(sv);
+      if (!shell_select(sh, name, suffix, &type, &ptr))
+         return false;
+      else if (!shell_print_value(sh, sv, type, ptr, fmt, tb)) {
+         if (type != NULL)
+            tcl_error(sh, "cannot display type %s", type_pp(type));
+         else
+            tcl_error(sh, "cannot display '%s'", name);
+         return false;
+      }
+
+      return true;
+   }
+
    shell_target_t t;
    if (!shell_get_target(sh, name, &t))
-      return NULL;
-   else if (tree_kind(t.ss->signal->where) == T_VERILOG
-            || t.type != tree_type(t.ss->signal->where))
-      return shell_format_target(sh, &t, signal_value(t.ss->signal), flags);
-   else if (!shell_get_printer(sh, t.ss))
-      return NULL;
-   else
-      return print_signal(t.ss->printer, t.ss->signal, flags);
+      return false;
+
+   return shell_print_target(sh, &t, signal_value(t.ss->signal), fmt, tb);
 }
 
 static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
@@ -2574,24 +3841,27 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
    if (!shell_has_model(sh))
       return TCL_ERROR;
 
-   print_flags_t flags = 0;
-   bool json = false;
+   LOCAL_TEXT_BUF value = tb_new();
+   shell_select_t sel = { .kinds = ~0, .fmt = { .limit = SIZE_MAX } };
+   bool json = false, all = false;
    int pos = 1;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
-      if (parse_radix(opt + 1, &flags))
+      if (parse_radix(opt + 1, &sel.fmt.flags))
          continue;
       else if (strcmp(opt, "-json") == 0)
          json = true;
-      else if (strcmp(opt, "-radix") == 0 && pos + 1 < objc) {
-         const char *arg = Tcl_GetString(objv[pos++]);
-         if (!parse_radix(arg, &flags))
-            goto usage;
-      }
-      else
+      else if (strcmp(opt, "-all") == 0)
+         all = true;
+      else if (!shell_select_option(opt, &pos, objc, objv, &sel))
          goto usage;
    }
 
-   if (pos == objc)
+   if (sel.fmt.limit == SIZE_MAX)
+      sel.fmt.limit = all ? 1024 : 0;   // As for find objects
+
+   if (all && pos + 1 == objc)
+      return shell_examine_all(sh, Tcl_GetString(objv[pos]), &sel, json);
+   else if (all || sel.recursive || sel.kinds != ~0 || pos == objc)
       goto usage;
 
    if (json) {
@@ -2602,8 +3872,8 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
 
       for (int i = 0; pos < objc; pos++, i++) {
          const char *name = Tcl_GetString(objv[pos]);
-         const char *str = shell_examine_value(sh, name, flags);
-         if (str == NULL)
+         tb_rewind(value);
+         if (!shell_examine_value(sh, name, &sel.fmt, value))
             return TCL_ERROR;
 
          if (i > 0)
@@ -2611,7 +3881,7 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
          tb_cat(tb, "{\"name\":");
          json_string(tb, name, strlen(name));
          tb_cat(tb, ",\"value\":");
-         json_string(tb, str, strlen(str));
+         json_string(tb, tb_get(value), tb_len(value));
          tb_append(tb, '}');
       }
 
@@ -2620,28 +3890,25 @@ static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
    }
 
    const int count = objc - pos;
-   Tcl_Obj *single[1], **result = single;
+   Tcl_Obj *list = Tcl_NewListObj(0, NULL);
 
-   if (count > 1)
-      result = xmalloc_array(count, sizeof(Tcl_Obj *));
-
-   for (int i = 0; pos < objc; pos++, i++) {
-      const char *name = Tcl_GetString(objv[pos]);
-      const char *str = shell_examine_value(sh, name, flags);
-      if (str == NULL)
+   for (; pos < objc; pos++) {
+      tb_rewind(value);
+      if (!shell_examine_value(sh, Tcl_GetString(objv[pos]), &sel.fmt, value)) {
+         Tcl_DecrRefCount(list);
          return TCL_ERROR;
+      }
 
-      result[i] = Tcl_NewStringObj(str, -1);
+      Tcl_Obj *str = Tcl_NewStringObj(tb_get(value), tb_len(value));
+      if (count == 1) {
+         Tcl_DecrRefCount(list);
+         list = str;
+      }
+      else
+         Tcl_ListObjAppendElement(interp, list, str);
    }
 
-   if (count > 1) {
-      Tcl_Obj *list = Tcl_NewListObj(count, result);
-      Tcl_SetObjResult(interp, list);
-      free(result);
-   }
-   else
-      Tcl_SetObjResult(interp, result[0]);
-
+   Tcl_SetObjResult(interp, list);
    return TCL_OK;
 
  usage:
@@ -2717,6 +3984,12 @@ static void shell_describe_location(tcl_shell_t *sh, Tcl_Obj *d,
       shell_put_loc(sh, d, "", tree_loc(decl), true);
       return;
    }
+   else if (obj->kind == SHELL_VALUE) {
+      shell_value_t *sv = container_of(obj, shell_value_t, obj);
+      const loc_t *loc = sv->decl ? tree_loc(sv->decl) : vlog_loc(sv->vlog);
+      shell_put_loc(sh, d, "", loc, true);
+      return;
+   }
 
    rt_scope_t *scope = container_of(obj, shell_region_t, obj)->scope;
    if (is_signal_scope(scope)) {
@@ -2763,98 +4036,636 @@ static void shell_describe_location(tcl_shell_t *sh, Tcl_Obj *d,
       shell_put_loc(sh, d, "inst_", tree_loc(block), false);
 }
 
-static tree_t shell_find_named(tree_t container, ident_t name, bool generics)
+static shell_region_t *shell_find_region(tcl_shell_t *sh, const char *path,
+                                         size_t len)
 {
-   if (generics) {
-      const int ngenerics = tree_generics(container);
-      for (int i = 0; i < ngenerics; i++) {
-         tree_t g = tree_generic(container, i);
-         if (tree_class(g) == C_CONSTANT
-             && ident_downcase(tree_ident(g)) == name)
-            return g;
-      }
+   if (len == 0)
+      return NULL;
+
+   shell_object_t *obj = hash_get(sh->namemap, ident_new_n(path, len));
+   if (obj == NULL || obj->kind != SHELL_REGION)
+      return NULL;
+
+   return container_of(obj, shell_region_t, obj);
+}
+
+static shell_value_t *shell_add_value(shell_region_t *r, rt_proc_t *proc,
+                                      const char *name, shell_kind_t kind)
+{
+   if (r->nvalues % 16 == 0)
+      r->values = xrealloc_array(r->values, r->nvalues + 16,
+                                 sizeof(shell_value_t));
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, r->obj.path);
+   if (proc != NULL)
+      tb_printf(tb, "%s/", shell_proc_name(proc));
+   tb_cat(tb, name);
+
+   shell_value_t *sv = &(r->values[r->nvalues++]);
+   *sv = (shell_value_t){
+      .obj = {
+         .kind = SHELL_VALUE,
+         .name = ident_new(name),
+         .path = ident_new(tb_get(tb)),
+      },
+      .kind   = kind,
+      .scope  = r->scope,
+      .proc   = proc,
+      .offset = -1,
+   };
+   return sv;
+}
+
+static bool shell_is_localparam(tree_t block, vlog_node_t v)
+{
+   // Parameters are replaced by local parameters when a module is
+   // instantiated: look at the declaration in the library
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER)
+      return false;
+
+   ident_t qual = tree_ident(tree_ref(hier));
+   ident_t lib_i = ident_runtil(qual, '.');
+   if (lib_i == qual)
+      return true;    // Generate block
+
+   lib_t lib = lib_find(lib_i);
+   object_t *obj = lib != NULL ? lib_get_generic(lib, qual, NULL) : NULL;
+   vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+   if (mod == NULL || vlog_kind(mod) != V_MODULE)
+      return false;
+
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_kind(d) == V_LOCALPARAM && vlog_ident(d) == vlog_ident(v))
+         return true;
    }
 
+   return false;
+}
+
+static void shell_scan_decls(tcl_shell_t *sh, shell_region_t *r,
+                             rt_proc_t *proc, tree_t container)
+{
    const int ndecls = tree_decls(container);
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(container, i);
       switch (tree_kind(d)) {
       case T_CONST_DECL:
       case T_VAR_DECL:
-         if (ident_downcase(tree_ident(d)) == name)
-            return d;
+         {
+            const char *name = istr(ident_downcase(tree_ident(d)));
+            const shell_kind_t kind =
+               tree_kind(d) == T_CONST_DECL ? KIND_CONSTANT : KIND_VARIABLE;
+            shell_add_value(r, proc, name, kind)->decl = d;
+         }
+         break;
+      case T_VERILOG:
+         {
+            vlog_node_t v = tree_vlog(d);
+            if (vlog_kind(v) != V_LOCALPARAM)
+               break;
+
+            const char *name = istr(ident_downcase(vlog_ident(v)));
+            const shell_kind_t kind =
+               shell_is_localparam(container, v)
+               ? KIND_LOCALPARAM : KIND_PARAMETER;
+            shell_add_value(r, proc, name, kind)->vlog = v;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+typedef A(vlog_node_t) vlog_list_t;
+
+static void shell_vlog_local_cb(vlog_node_t v, void *ctx)
+{
+   vlog_list_t *list = ctx;
+   switch (vlog_kind(v)) {
+   case V_LOCAL_DECL:
+   case V_VAR_DECL:
+      APUSH(*list, v);
+      break;
+   default:
+      break;
+   }
+}
+
+static int shell_compare_loc(const void *a, const void *b)
+{
+   const loc_t *la = vlog_loc(*(vlog_node_t *)a);
+   const loc_t *lb = vlog_loc(*(vlog_node_t *)b);
+   if (la->first_line != lb->first_line)
+      return la->first_line < lb->first_line ? -1 : 1;
+   else
+      return la->first_column < lb->first_column ? -1
+         : la->first_column > lb->first_column;
+}
+
+static void shell_scan_vlog_locals(tcl_shell_t *sh, shell_region_t *r,
+                                   rt_proc_t *proc)
+{
+   // Variables declared in the blocks and loops of a procedure: the same
+   // name may be declared several times
+   vlog_list_t list = AINIT;
+   vlog_visit(tree_vlog(proc->where), shell_vlog_local_cb, &list);
+   qsort(list.items, list.count, sizeof(vlog_node_t), shell_compare_loc);
+
+   for (int i = 0; i < list.count; i++) {
+      ident_t id = vlog_ident(list.items[i]);
+
+      int nth = 0, total = 0;
+      for (int j = 0; j < list.count; j++) {
+         if (vlog_ident(list.items[j]) == id) {
+            nth += j < i;
+            total++;
+         }
+      }
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      tb_istr(tb, ident_downcase(id));
+      if (nth > 0)
+         tb_printf(tb, "#%d", nth + 1);
+
+      shell_value_t *sv = shell_add_value(r, proc, tb_get(tb), KIND_VARIABLE);
+      sv->vlog = list.items[i];
+
+      int found = 0;
+      ident_t name;
+      ptrdiff_t offset;
+      for (int j = 0; jit_get_frame_var_info(sh->jit, proc->closure.handle, j,
+                                             &name, &offset); j++) {
+         if (name == id && found++ == nth)
+            sv->offset = offset;
+      }
+
+      if (found != total)
+         sv->offset = -1;
+   }
+
+   ACLEAR(list);
+}
+
+static void shell_find_offsets(tcl_shell_t *sh, shell_value_t *values,
+                               unsigned count, jit_handle_t handle)
+{
+   // Location of the variables in the frame of the block or process
+   if (count == 0)
+      return;
+
+   hash_t *map = hash_new(count * 2);
+   for (unsigned i = 0; i < count; i++) {
+      if (values[i].decl != NULL)
+         hash_put(map, tree_ident(values[i].decl), &(values[i]));
+   }
+
+   ident_t name;
+   ptrdiff_t offset;
+   for (int nth = 0; jit_get_frame_var_info(sh->jit, handle, nth, &name,
+                                            &offset); nth++) {
+      shell_value_t *sv = name != NULL ? hash_get(map, name) : NULL;
+      if (sv != NULL)
+         sv->offset = offset;
+   }
+
+   hash_free(map);
+}
+
+static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r)
+{
+   // Generics, constants, parameters and variables are only looked up when
+   // a command first needs those of the region
+   if (r->scanned)
+      return;
+
+   r->scanned = true;
+
+   tree_t block = r->scope->where;
+   if (is_signal_scope(r->scope) || tree_kind(block) != T_BLOCK)
+      return;
+
+   const int ngenerics = tree_generics(block);
+   for (int i = 0; i < ngenerics; i++) {
+      tree_t g = tree_generic(block, i);
+      if (tree_class(g) == C_CONSTANT) {
+         const char *name = istr(ident_downcase(tree_ident(g)));
+         shell_add_value(r, NULL, name, KIND_GENERIC)->decl = g;
+      }
+   }
+
+   shell_scan_decls(sh, r, NULL, block);
+
+   bool stored = false;
+   for (unsigned i = 0; i < r->nvalues; i++)
+      stored |= r->values[i].decl != NULL;
+
+   if (stored)
+      shell_find_offsets(sh, r->values, r->nvalues,
+                         jit_lazy_compile(sh->jit, r->scope->name));
+
+   for (int i = 0; i < r->scope->procs.count; i++) {
+      rt_proc_t *proc = r->scope->procs.items[i];
+      const unsigned first = r->nvalues;
+      switch (tree_kind(proc->where)) {
+      case T_PROCESS:
+         shell_scan_decls(sh, r, proc, proc->where);
+         shell_find_offsets(sh, r->values + first, r->nvalues - first,
+                            proc->closure.handle);
+         break;
+      case T_VERILOG:
+         shell_scan_vlog_locals(sh, r, proc);
          break;
       default:
          break;
       }
    }
 
-   return NULL;
+   for (unsigned i = 0; i < r->nvalues; i++) {
+      shell_object_t *obj = &(r->values[i].obj);
+      if (hash_get(sh->namemap, obj->path) == NULL)
+         hash_put(sh->namemap, obj->path, obj);
+   }
 }
 
-static tree_t shell_find_decl(tcl_shell_t *sh, const char *name)
+static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name)
 {
-   // Generics, constants and variables have no shell object: look for
-   // <region>/<name> and <region>/<process>/<name> in the design
-   if (hash_get(sh->namemap, ident_new(name)) != NULL)
+   if (*name == '\0')
       return NULL;
 
+   ident_t id = ident_new(name);
+   shell_object_t *obj = hash_get(sh->namemap, id);
+   if (obj != NULL)
+      return obj;
+
+   // Look for <region>/<name> and <region>/<process>/<name>
    const char *slash = strrchr(name, '/');
    if (slash == NULL || slash[1] == '\0')
       return NULL;
 
-   ident_t id = ident_new(slash + 1);
+   shell_region_t *r = shell_find_region(sh, name, slash - name + 1);
+   if (r == NULL) {
+      while (slash > name && *--slash != '/')
+         ;
 
-   rt_scope_t *scope = shell_parent_scope(sh, name, slash);
-   if (scope != NULL) {
-      if (tree_kind(scope->where) != T_BLOCK)
+      if ((r = shell_find_region(sh, name, slash - name + 1)) == NULL)
          return NULL;
-      return shell_find_named(scope->where, id, true);
    }
 
-   const char *pslash = slash;
-   while (pslash > name && *--pslash != '/')
-      ;
-
-   if (pslash == slash || *pslash != '/'
-       || (scope = shell_parent_scope(sh, name, pslash)) == NULL)
-      return NULL;
-
-   ident_t label = ident_new_n(pslash + 1, slash - pslash - 1);
-
-   for (int i = 0; i < scope->procs.count; i++) {
-      rt_proc_t *proc = scope->procs.items[i];
-      const char *full = istr(ident_downcase(proc->name));
-      const char *last = strrchr(full, ':');
-      if (ident_new(last != NULL ? last + 1 : full) != label)
-         continue;
-      else if (tree_kind(proc->where) != T_PROCESS)
-         return NULL;
-
-      return shell_find_named(proc->where, id, false);
-   }
-
-   return NULL;
+   shell_scan_region(sh, r);
+   return hash_get(sh->namemap, id);
 }
 
-static void shell_describe_decl(tcl_shell_t *sh, Tcl_Obj *d,
-                                const char *name, tree_t decl, bool location)
+static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
+                                      const char **suffix)
 {
-   const char *kind = "variable";
-   switch (tree_kind(decl)) {
-   case T_GENERIC_DECL: kind = "generic"; break;
-   case T_CONST_DECL: kind = "constant"; break;
-   default: break;
+   // Object that is not a signal and the element of it that is selected
+   shell_object_t *obj = shell_find_object(sh, name);
+   *suffix = name + strlen(name);
+
+   if (obj == NULL) {
+      const char *slash = strrchr(name, '/');
+      const char *elem = strpbrk(slash ?: name, "([.");
+      if (elem == NULL)
+         return NULL;
+
+      char *base LOCAL = xstrndup(name, elem - name);
+      obj = shell_find_object(sh, base);
+      *suffix = elem;
    }
 
-   ident_t id = ident_downcase(tree_ident(decl));
-   tcl_dict_put(sh, d, "name", tcl_ident_string(id));
-   tcl_dict_put(sh, d, "path", Tcl_NewStringObj(name, -1));
-   tcl_dict_put(sh, d, "kind", Tcl_NewStringObj(kind, -1));
-   tcl_dict_put(sh, d, "type", Tcl_NewStringObj(type_pp(tree_type(decl)), -1));
+   if (obj == NULL || obj->kind != SHELL_VALUE)
+      return NULL;
 
-   if (location)
-      shell_put_loc(sh, d, "", tree_loc(decl), true);
+   return container_of(obj, shell_value_t, obj);
+}
+
+static const void *shell_value_data(const shell_value_t *sv)
+{
+   mptr_t ptr = sv->proc != NULL ? sv->proc->privdata : sv->scope->privdata;
+   if (sv->offset < 0 || ptr == MPTR_INVALID)
+      return NULL;
+
+   const void *context = *mptr_get(ptr);
+   return context != NULL ? context + sv->offset : NULL;
+}
+
+static bool shell_select(tcl_shell_t *sh, const char *name,
+                         const char *suffix, type_t *type, const void **ptr)
+{
+   // Follow the indexes and record fields after the name of a variable
+   while (*suffix != '\0') {
+      const int plen = suffix - name;
+      if (*type == NULL || *ptr == NULL || !shell_has_layout(*type)) {
+         tcl_error(sh, "cannot select an element of '%.*s'", plen, name);
+         return false;
+      }
+      else if (*suffix == '.') {
+         const size_t len = strcspn(++suffix, "([.");
+         tree_t field = NULL;
+         const int nfields = type_is_record(*type) ? type_fields(*type) : 0;
+         int pos = 0;
+         for (; pos < nfields; pos++) {
+            tree_t f = type_field(*type, pos);
+            if (ident_len(tree_ident(f)) == len
+                && strncasecmp(istr(tree_ident(f)), suffix, len) == 0) {
+               field = f;
+               break;
+            }
+         }
+
+         if (field == NULL) {
+            tcl_error(sh, "'%.*s' has no field '%.*s'", plen, name,
+                      (int)len, suffix);
+            return false;
+         }
+
+         *ptr += layout_of(*type)->parts[pos].offset;
+         *type = tree_type(field);
+         suffix += len;
+         continue;
+      }
+
+      const char close = *suffix == '(' ? ')' : ']';
+      char *eptr;
+      const long long index = strtoll(suffix + 1, &eptr, 10);
+      if (eptr == suffix + 1 || *eptr != close) {
+         tcl_error(sh, "invalid index in '%s'", name);
+         return false;
+      }
+
+      const void *data;
+      const ffi_dim_t *dims;
+      int64_t length, left;
+      bool up;
+      if (!type_is_array(*type) || !type_const_bounds(type_elem(*type))
+          || !shell_array_data(*type, *ptr, &data, &dims, &length)
+          || (dims == NULL && !shell_array_bounds(*type, NULL, 0, &left, &up,
+                                                  &length))) {
+         tcl_error(sh, "cannot index '%.*s'", plen, name);
+         return false;
+      }
+      else if (dims != NULL) {
+         left = dims[0].left;
+         up = ffi_array_dir(dims[0].length) == RANGE_TO;
+      }
+
+      const int64_t pos = up ? index - left : left - index;
+      if (pos < 0 || pos >= length) {
+         tcl_error(sh, "index %lld is out of range for '%.*s'", index, plen,
+                   name);
+         return false;
+      }
+
+      *type = type_elem(*type);
+      *ptr = data + pos * layout_of(*type)->size;
+      suffix = eptr + 1;
+   }
+
+   return true;
+}
+
+static bool shell_vlog_is_twostate(vlog_node_t dt)
+{
+   // Same as in the code generator
+   switch (vlog_kind(dt)) {
+   case V_ENUM_DECL:
+      return shell_vlog_is_twostate(vlog_get_type(vlog_type(dt)));
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t t = vlog_get_type(vlog_type(vlog_decl(dt, i)));
+            if (!shell_vlog_is_twostate(t))
+               return false;
+         }
+
+         return ndecls > 0;
+      }
+   case V_DATA_TYPE:
+      switch (vlog_subkind(dt)) {
+      case DT_BIT:
+      case DT_BYTE:
+      case DT_SHORTINT:
+      case DT_INT:
+      case DT_LONGINT:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool shell_vlog_is_integer(vlog_node_t v)
+{
+   vlog_node_t dt = vlog_get_type(vlog_type(v));
+   if (dt == NULL || vlog_kind(dt) != V_DATA_TYPE)
+      return false;
+
+   switch (vlog_subkind(dt)) {
+   case DT_INTEGER:
+   case DT_BYTE:
+   case DT_SHORTINT:
+   case DT_INT:
+   case DT_LONGINT:
+   case DT_TIME:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool shell_print_param(vlog_node_t v, vlog_node_t value,
+                              const shell_format_t *fmt, text_buf_t *tb)
+{
+   switch (vlog_kind(value)) {
+   case V_REF:
+      {
+         vlog_node_t d = vlog_ref(value);
+         switch (vlog_kind(d)) {
+         case V_LOCALPARAM:
+         case V_ENUM_NAME:
+            return vlog_has_value(d)
+               && shell_print_param(v, vlog_value(d), fmt, tb);
+         default:
+            return false;
+         }
+      }
+   case V_REAL:
+      tb_printf(tb, "%.*g", DBL_DIG, vlog_dval(value));
+      return true;
+   case V_STRING:
+      {
+         number_t n = vlog_number(value);
+         tb_append(tb, '"');
+         for (int i = number_width(n) / 8 - 1; i >= 0; i--)
+            tb_append(tb, number_byte(n, i));
+         tb_append(tb, '"');
+         return true;
+      }
+   case V_NUMBER:
+      break;
+   default:
+      return false;
+   }
+
+   number_t n = vlog_number(value);
+   const print_flags_t radix = fmt->flags & PRINT_F_RADIX;
+   const bool defined = number_is_defined(n) && number_width(n) <= 64;
+
+   if (defined && radix == PRINT_F_HEX)
+      tb_printf(tb, "0x%"PRIx64, (uint64_t)number_integer(n));
+   else if (defined && radix != PRINT_F_BIN && shell_vlog_is_integer(v))
+      tb_printf(tb, "%"PRIi64, number_integer(n));
+   else {
+      // Extended or truncated to the declared width
+      const int have = number_width(n), width = vlog_width(v) ?: have;
+      const bool issigned = number_signed(n);
+      for (int i = width - 1; i >= 0; i--) {
+         vlog_logic_t bit = LOGIC_0;
+         if (i < have)
+            bit = number_bit(n, i);
+         else if (issigned && have > 0)
+            bit = number_bit(n, have - 1);
+         tb_append(tb, "01zx"[bit]);
+         if (shell_cut_value(fmt, tb))
+            break;
+      }
+   }
+
+   return true;
+}
+
+static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
+                              type_t type, const void *ptr,
+                              const shell_format_t *fmt, text_buf_t *tb)
+{
+   if (type != NULL)
+      return ptr != NULL && shell_format_value(sh, type, ptr, fmt, tb);
+   else if (sv->kind != KIND_VARIABLE)
+      return shell_print_param(sv->vlog, vlog_value(sv->vlog), fmt, tb);
+   else if (ptr == NULL || vlog_size(sv->vlog) != 1)
+      return false;
+
+   vlog_node_t dt = vlog_get_type(vlog_type(sv->vlog));
+   if (dt == NULL)
+      return false;
+   else if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_REAL) {
+      print_func_t *fn = printer_for(sh->printer, std_type(NULL, STD_REAL));
+      tb_cat(tb, print_raw(fn, ptr, sizeof(double), 0));
+      return true;
+   }
+
+   // Longer vectors are not stored in the frame
+   const unsigned width = vlog_size(dt);
+   if (width == 0 || width > 64)
+      return false;
+
+   const uint64_t abits = *(const uint64_t *)ptr;
+   uint64_t bbits = 0;
+   if (!shell_vlog_is_twostate(dt))
+      bbits = ((const uint64_t *)ptr)[1];
+
+   for (int i = width - 1; i >= 0; i--)
+      tb_append(tb, "01zx"[((abits >> i) & 1) | ((bbits >> i) & 1) << 1]);
+
+   return true;
+}
+
+static bool shell_cond_value(tcl_shell_t *sh, const char *name,
+                             const shell_value_t *sv, type_t type,
+                             const void *ptr, cond_object_t *obj)
+{
+   *obj = (cond_object_t){ .type = type, .ptr = ptr, .width = 1 };
+
+   if (type != NULL) {
+      if (ptr == NULL) {
+         tcl_error(sh, "the value of '%s' is not known", name);
+         return false;
+      }
+      else if (type_is_array(type) && shell_has_layout(type)) {
+         const void *data;
+         const ffi_dim_t *dims;
+         int64_t length;
+         if (dimension_of(type) == 1 && type_const_bounds(type_elem(type))
+             && shell_array_data(type, ptr, &data, &dims, &length)) {
+            obj->width = length;
+            obj->size = layout_of(type_elem(type))->size;
+            obj->indirect = dims != NULL;
+         }
+      }
+      else if (!type_is_array(type) && shell_has_layout(type))
+         obj->size = layout_of(type)->size;
+
+      return true;   // Other types are refused by cond_bind
+   }
+
+   vlog_node_t v = sv->vlog;
+   obj->vtype = vlog_get_type(vlog_type(v));
+
+   if (sv->kind != KIND_VARIABLE) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      const shell_format_t fmt = { .flags = PRINT_F_BIN };
+      vlog_node_t value = vlog_value(v);
+      if (vlog_kind(value) == V_REAL) {
+         obj->storage = COND_REAL;
+         obj->real = vlog_dval(value);
+         return true;
+      }
+      else if (shell_print_param(v, value, &fmt, tb)
+               && strspn(tb_get(tb), "01xz") == tb_len(tb)) {
+         obj->storage = COND_DIGITS;
+         obj->digits = tb_claim(tb);
+         return true;
+      }
+   }
+   else if (ptr != NULL && obj->vtype != NULL && vlog_size(v) == 1) {
+      vlog_node_t dt = obj->vtype;
+      if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_REAL) {
+         obj->type = std_type(NULL, STD_REAL);
+         obj->size = sizeof(double);
+         return true;
+      }
+
+      obj->width = vlog_size(dt);
+      obj->storage =
+         shell_vlog_is_twostate(dt) ? COND_TWOSTATE : COND_FOURSTATE;
+      if (obj->width > 0 && obj->width <= 64)
+         return true;
+   }
+
+   tcl_error(sh, "cannot use '%s' in a condition", name);
+   return false;
+}
+
+static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
+                              cond_object_t *obj)
+{
+   shell_target_t t;
+   if (!shell_get_target(sh, name, &t))
+      return false;
+
+   rt_signal_t *s = t.ss->signal;
+   *obj = (cond_object_t){
+      .type   = t.type,
+      .size   = signal_size(s),
+      .ptr    = signal_value(s) + t.offset * signal_size(s),
+      .width  = t.width,
+      .signal = s,
+      .offset = t.offset,
+   };
+
+   if (t.type == NULL && tree_kind(t.ss->where) == T_VERILOG)
+      obj->vtype = vlog_get_type(vlog_type(tree_vlog(t.ss->where)));
+
+   return true;
 }
 
 static const char describe_help[] =
@@ -2871,12 +4682,20 @@ static const char describe_help[] =
    "  describe /uut/foo\n"
    "  describe /uut\n";
 
-static const char *shell_mode_str(tree_t port)
+static const char *shell_mode_str(const shell_signal_t *ss)
 {
-   if (port == NULL)
+   if (ss->vport != NULL) {
+      switch (vlog_subkind(ss->vport)) {
+      case V_PORT_INPUT:  return "in";
+      case V_PORT_OUTPUT: return "out";
+      case V_PORT_INOUT:  return "inout";
+      default:            return "internal";
+      }
+   }
+   else if (ss->port == NULL)
       return "internal";
 
-   switch (tree_subkind(port)) {
+   switch (tree_subkind(ss->port)) {
    case PORT_IN:      return "in";
    case PORT_OUT:     return "out";
    case PORT_INOUT:   return "inout";
@@ -2901,16 +4720,10 @@ static void shell_vlog_dims(vlog_node_t v, text_buf_t *tb)
    }
 }
 
-static Tcl_Obj *shell_type_name(tree_t where)
+static void shell_vlog_type_name(vlog_node_t v, text_buf_t *tb)
 {
-   if (tree_kind(where) != T_VERILOG)
-      return Tcl_NewStringObj(type_pp(tree_type(where)), -1);
-
    // Verilog nets and variables have no VHDL type: give the keyword
    // and the bounds as in the declaration
-   vlog_node_t v = tree_vlog(where);
-   LOCAL_TEXT_BUF tb = tb_new();
-
    if (vlog_kind(v) == V_NET_DECL) {
       switch (vlog_subkind(v)) {
       case V_NET_UWIRE:   tb_cat(tb, "uwire"); break;
@@ -2932,7 +4745,9 @@ static Tcl_Obj *shell_type_name(tree_t where)
    switch (vlog_kind(v)) {
    case V_NET_DECL:
    case V_VAR_DECL:
-      dt = vlog_get_type(v);
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      dt = vlog_get_type(vlog_type(v));
       break;
    default:
       break;
@@ -2955,7 +4770,10 @@ static Tcl_Obj *shell_type_name(tree_t where)
       case DT_REALTIME:  what = "realtime"; break;
       case DT_EVENT:     what = "event"; break;
       case DT_STRING:    what = "string"; break;
-      default:           vector = true; break;
+      default:
+         what = tb_len(tb) == 0 ? "logic" : NULL;
+         vector = true;
+         break;
       }
 
       if (what != NULL) {
@@ -2986,13 +4804,276 @@ static Tcl_Obj *shell_type_name(tree_t where)
    switch (vlog_kind(v)) {
    case V_NET_DECL:
    case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
       shell_vlog_dims(v, tb);
       break;
    default:
       break;
    }
+}
 
-   return Tcl_NewStringObj(tb_get(tb), -1);
+static Tcl_Obj *shell_type_name(const shell_object_t *obj)
+{
+   vlog_node_t v = NULL;
+   type_t type = NULL;
+   if (obj->kind == SHELL_VALUE) {
+      const shell_value_t *sv = container_of(obj, shell_value_t, obj);
+      if (sv->decl != NULL)
+         type = tree_type(sv->decl);
+      else
+         v = sv->vlog;
+   }
+   else {
+      const shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+      if (tree_kind(ss->where) == T_VERILOG)
+         v = tree_vlog(ss->where);
+      else
+         type = tree_type(ss->where);
+   }
+
+   if (type != NULL)
+      return Tcl_NewStringObj(type_pp(type), -1);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   shell_vlog_type_name(v, tb);
+   return Tcl_NewStringObj(tb_get(tb), tb_len(tb));
+}
+
+static void shell_put_range(text_buf_t *tb, type_t index, int64_t left,
+                            int64_t right, bool up)
+{
+   type_t base = type_base_recur(index);
+   const bool isenum = type_is_enum(base);
+   const char *dir = up ? "to" : "downto";
+
+   tb_cat(tb, tb_len(tb) > 0 ? ",\"" : "\"");
+   if (isenum && left >= 0 && left < type_enum_literals(base)
+       && right >= 0 && right < type_enum_literals(base))
+      tb_printf(tb, "%s %s %s",
+                istr(ident_downcase(tree_ident(type_enum_literal(base, left)))),
+                dir,
+                istr(ident_downcase(tree_ident(type_enum_literal(base,
+                                                                 right)))));
+   else
+      tb_printf(tb, "%"PRIi64" %s %"PRIi64, left, dir, right);
+   tb_append(tb, '"');
+}
+
+static bool shell_type_ranges(type_t type, const ffi_dim_t *dims,
+                              text_buf_t *tb)
+{
+   for (int nth = 0; type_is_array(type); type = type_elem(type)) {
+      const int ndims = dimension_of(type);
+      for (int i = 0; i < ndims; i++, nth++) {
+         type_t index = index_type_of(type, i);
+         tree_t r = type_is_unconstrained(type) ? NULL : range_of(type, i);
+         int64_t low, high;
+         if (r != NULL && folded_bounds(r, &low, &high)) {
+            const bool up = tree_subkind(r) == RANGE_TO;
+            shell_put_range(tb, index, up ? low : high, up ? high : low, up);
+         }
+         else if (dims != NULL) {
+            const ffi_dim_t *d = &(dims[nth]);
+            shell_put_range(tb, index, d->left,
+                            ffi_array_right(d->left, d->length),
+                            ffi_array_dir(d->length) == RANGE_TO);
+         }
+         else
+            return false;
+      }
+   }
+
+   return tb_len(tb) > 0;
+}
+
+static bool shell_vlog_ranges(vlog_node_t v, text_buf_t *tb)
+{
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++) {
+      int64_t left, right;
+      vlog_node_t r = vlog_range(v, i);
+      if ((vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_UNSIZED)
+          || !vlog_bounds(r, &left, &right))
+         return false;
+
+      tb_cat(tb, tb_len(tb) > 0 ? ",\"" : "\"");
+      tb_printf(tb, "%"PRIi64":%"PRIi64"\"", left, right);
+   }
+
+   return true;
+}
+
+static bool shell_object_ranges(tcl_shell_t *sh, shell_object_t *obj,
+                                text_buf_t *tb)
+{
+   // Bounds of all dimensions of an array
+   type_t type = NULL;
+   const ffi_dim_t *dims = NULL;
+   vlog_node_t v = NULL;
+
+   if (obj->kind == SHELL_VALUE) {
+      shell_value_t *sv = container_of(obj, shell_value_t, obj);
+      if (sv->decl != NULL) {
+         type = tree_type(sv->decl);
+
+         const void *ptr = shell_value_data(sv), *data;
+         int64_t length;
+         if (ptr != NULL && type_is_array(type) && shell_has_layout(type)
+             && !shell_array_data(type, ptr, &data, &dims, &length))
+            dims = NULL;
+      }
+      else
+         v = sv->vlog;
+   }
+   else {
+      shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+      if (tree_kind(ss->where) == T_VERILOG)
+         v = tree_vlog(ss->where);
+      else {
+         type = tree_type(ss->where);
+         dims = shell_signal_dims(sh, ss);
+      }
+   }
+
+   if (type != NULL)
+      return shell_type_ranges(type, dims, tb);
+
+   switch (vlog_kind(v)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      break;
+   default:
+      return false;
+   }
+
+   if (!shell_vlog_ranges(v, tb))
+      return false;
+
+   vlog_node_t dt = vlog_get_type(vlog_type(v));
+   if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+       && (vlog_subkind(dt) == DT_LOGIC || vlog_subkind(dt) == DT_BIT
+           || vlog_subkind(dt) == DT_IMPLICIT)
+       && !shell_vlog_ranges(dt, tb))
+      return false;
+
+   return tb_len(tb) > 0;
+}
+
+static void shell_json_object(tcl_shell_t *sh, shell_object_t *obj,
+                              text_buf_t *tb)
+{
+   shell_value_t *sv = NULL;
+   shell_signal_t *ss = NULL;
+   if (obj->kind == SHELL_VALUE)
+      sv = container_of(obj, shell_value_t, obj);
+   else
+      ss = container_of(obj, shell_signal_t, obj);
+
+   tb_cat(tb, "{\"name\":");
+   json_string(tb, istr(obj->name), ident_len(obj->name));
+   json_key(tb, "path");
+   json_string(tb, istr(obj->path), ident_len(obj->path));
+   json_key(tb, "kind");
+   tb_printf(tb, "\"%s\"", shell_kind_str(sv != NULL ? sv->kind : KIND_SIGNAL));
+
+   const char *mode = ss != NULL ? shell_mode_str(ss) : NULL;
+   if (mode != NULL)
+      tb_printf(tb, ",\"mode\":\"%s\"", mode);
+
+   Tcl_Obj *type = shell_type_name(obj);
+   Tcl_Size len;
+   const char *str = Tcl_GetStringFromObj(type, &len);
+   json_key(tb, "type");
+   json_string(tb, str, len);
+   Tcl_DecrRefCount(type);
+
+   if (ss != NULL)
+      tb_printf(tb, ",\"width\":%u", shell_signal_width(sh, ss));
+
+   LOCAL_TEXT_BUF ranges = tb_new();
+   if (shell_object_ranges(sh, obj, ranges))
+      tb_printf(tb, ",\"ranges\":[%s]", tb_get(ranges));
+
+   if (sv != NULL && sv->proc != NULL) {
+      const char *proc = shell_proc_name(sv->proc);
+      json_key(tb, "process");
+      json_string(tb, proc, strlen(proc));
+   }
+   else if (sv != NULL && sv->kind == KIND_VARIABLE)
+      tb_cat(tb, ",\"shared\":true");
+}
+
+static int shell_find_objects(tcl_shell_t *sh, int objc,
+                              Tcl_Obj *const objv[])
+{
+   shell_select_t sel = { .kinds = ~0, .fmt = { .limit = 1024 } };
+   bool json = false, values = false;
+   int pos = 2;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-value") == 0)
+         values = true;
+      else if (!shell_select_option(opt, &pos, objc, objv, &sel))
+         return syntax_error(sh, objv);
+   }
+
+   if (pos + 1 != objc)
+      return syntax_error(sh, objv);
+
+   object_list_t list = AINIT;
+   if (!shell_select_objects(sh, Tcl_GetString(objv[pos]), &sel, &list))
+      return TCL_ERROR;
+
+   LOCAL_TEXT_BUF value = tb_new();
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      if (values)
+         json_now(sh, tb);
+      json_key(tb, "objects");
+      tb_append(tb, '[');
+
+      for (int i = 0; i < list.count; i++) {
+         if (i > 0)
+            tb_append(tb, ',');
+
+         shell_json_object(sh, list.items[i], tb);
+
+         if (values) {
+            json_key(tb, "value");
+            shell_json_value(sh, list.items[i], &sel.fmt, value, tb);
+         }
+
+         tb_append(tb, '}');
+      }
+
+      tb_append(tb, ']');
+      ACLEAR(list);
+      return json_reply(sh, tb);
+   }
+
+   Tcl_Obj *result = Tcl_NewListObj(0, NULL);
+   for (int i = 0; i < list.count; i++) {
+      Tcl_Obj *path = tcl_ident_string(list.items[i]->path);
+      Tcl_ListObjAppendElement(sh->interp, result, path);
+
+      if (values) {
+         if (!shell_print_object(sh, list.items[i], &sel.fmt, value))
+            tb_rewind(value);
+
+         Tcl_Obj *str = Tcl_NewStringObj(tb_get(value), tb_len(value));
+         Tcl_ListObjAppendElement(sh->interp, result, str);
+      }
+   }
+
+   ACLEAR(list);
+   Tcl_SetObjResult(sh->interp, result);
+   return TCL_OK;
 }
 
 static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
@@ -3025,17 +5106,11 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
 
    for (int i = 0; pos < objc; pos++, i++) {
       const char *name = Tcl_GetString(objv[pos]);
-      tree_t decl = shell_find_decl(sh, name);
-      shell_object_t *obj = decl != NULL ? NULL : get_object(sh, name);
-      if (obj == NULL && decl == NULL)
+      shell_object_t *obj = get_object(sh, name);
+      if (obj == NULL)
          return TCL_ERROR;
 
       Tcl_Obj *d = result[i] = Tcl_NewDictObj();
-
-      if (decl != NULL) {
-         shell_describe_decl(sh, d, name, decl, location);
-         continue;
-      }
 
       tcl_dict_put(sh, d, "name", tcl_ident_string(obj->name));
       tcl_dict_put(sh, d, "path", tcl_ident_string(obj->path));
@@ -3046,16 +5121,24 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "kind", Tcl_NewStringObj("signal", -1));
 
             shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
-            tcl_dict_put(sh, d, "type", shell_type_name(ss->signal->where));
+            tcl_dict_put(sh, d, "type", shell_type_name(obj));
 
             // Only in the JSON reply so the plain reply is unchanged
-            const char *mode = shell_mode_str(ss->port);
+            const char *mode = shell_mode_str(ss);
             if (json && mode != NULL)
                tcl_dict_put(sh, d, "mode", Tcl_NewStringObj(mode, -1));
          }
          break;
       case SHELL_REGION:
          tcl_dict_put(sh, d, "kind", Tcl_NewStringObj("region", -1));
+         break;
+      case SHELL_VALUE:
+         {
+            shell_value_t *sv = container_of(obj, shell_value_t, obj);
+            const char *kind = shell_kind_str(sv->kind);
+            tcl_dict_put(sh, d, "kind", Tcl_NewStringObj(kind, -1));
+            tcl_dict_put(sh, d, "type", shell_type_name(obj));
+         }
          break;
       }
 
@@ -3303,7 +5386,7 @@ static bool shell_list_pending(tcl_shell_t *sh, const shell_target_t *t,
       shell_target_t e = *t;
       e.offset = pos * t->width;
 
-      const char *str = shell_format_target(sh, &e, st->values, 0);
+      const char *str = shell_format_target(sh, &e, st->values);
       if (str == NULL)
          return false;
 
@@ -3366,7 +5449,7 @@ static bool shell_list_force(tcl_shell_t *sh, const char *name,
 {
    // The value is NULL if the signal is only forced at a later time
    const char *str = NULL;
-   if (value != NULL && (str = shell_format_target(sh, t, value, 0)) == NULL)
+   if (value != NULL && (str = shell_format_target(sh, t, value)) == NULL)
       return false;
 
    LOCAL_TEXT_BUF tb = tb_new();
@@ -3405,13 +5488,14 @@ static bool shell_list_force(tcl_shell_t *sh, const char *name,
    return true;
 }
 
-static bool shell_partly_pending(tcl_shell_t *sh, rt_signal_t *s)
+static bool shell_partly_pending(tcl_shell_t *sh, const shell_target_t *t)
 {
    // True if there is a list of values for an element of the signal
    for (unsigned i = 0; i < sh->nforces; i++) {
       const shell_force_t *f = &(sh->forces[i]);
-      if (f->stimulus != NULL && f->stimulus->signal == s
-          && f->width != signal_width(s))
+      if (f->stimulus != NULL && f->stimulus->signal == t->ss->signal
+          && f->width < t->width && f->offset >= t->offset
+          && f->offset < t->offset + t->width)
          return true;
    }
 
@@ -3434,13 +5518,14 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
    for (int i = 0; i < sh->nsignals; i++) {
       shell_signal_t *ss = &(sh->signals[i]);
       rt_signal_t *s = ss->signal;
-      const unsigned width = signal_width(s);
-      if (!shell_is_forced(s, 0, width, false))
+      if (!shell_is_forced(s, 0, signal_width(s), false))
          continue;
 
       shell_target_t t;
       if (!shell_get_target(sh, istr(ss->obj.path), &t))
          return TCL_ERROR;
+      else if (!shell_is_forced(s, t.offset, t.width, false))
+         continue;   // Another part of the same signal
 
       uint8_t *value LOCAL = xmalloc(s->shared.size);
       get_forcing_value(s, value);
@@ -3449,8 +5534,8 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
       // listed by element
       vlog_node_t v =
          tree_kind(s->where) == T_VERILOG ? tree_vlog(s->where) : NULL;
-      const bool whole = shell_is_forced(s, 0, width, true)
-         && !shell_partly_pending(sh, s)
+      const bool whole = shell_is_forced(s, t.offset, t.width, true)
+         && !shell_partly_pending(sh, &t)
          && (t.type == NULL || printer_for(sh->printer, t.type) != NULL);
       int64_t left, length;
       bool up;
@@ -3458,11 +5543,11 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
           && shell_array_bounds(t.type, v, 0, &left, &up, &length)
           && length > 0) {
          shell_target_t e = t;
-         e.width = width / length;
+         e.width = t.width / length;
          e.type  = v == NULL ? type_elem(t.type) : t.type;
 
          for (int64_t j = 0; j < length; j++) {
-            e.offset = j * e.width;
+            e.offset = t.offset + j * e.width;
             if (!shell_is_forced(s, e.offset, e.width, true))
                continue;
 
@@ -4373,6 +6458,9 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    shell_add_cmd(sh, "run", shell_cmd_run, run_help);
    shell_add_cmd(sh, "step", shell_cmd_step, step_help);
    shell_add_cmd(sh, "breakpoint", shell_cmd_breakpoint, breakpoint_help);
+   shell_add_cmd(sh, "when", shell_cmd_when, when_help);
+   shell_add_cmd(sh, "nowhen", shell_cmd_nowhen, nowhen_help);
+   shell_add_cmd(sh, "stop", shell_cmd_stop, stop_help);
    shell_add_cmd(sh, "stack", shell_cmd_stack, stack_help);
    shell_add_cmd(sh, "locals", shell_cmd_locals, locals_help);
    shell_add_cmd(sh, "restart", shell_cmd_restart, restart_help);
@@ -4394,9 +6482,11 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    return sh;
 }
 
+static void shell_free_objects(tcl_shell_t *sh);
+static void shell_free_when(shell_when_t *w);
+
 void shell_free(tcl_shell_t *sh)
 {
-   hash_free(sh->namemap);
    printer_free(sh->printer);
    Tcl_DeleteInterp(sh->interp);
 
@@ -4412,9 +6502,13 @@ void shell_free(tcl_shell_t *sh)
    while (sh->nforces > 0)
       shell_remove_force(sh, sh->nforces - 1);
 
+   while (sh->nwhens > 0)
+      shell_free_when(&(sh->whens[--sh->nwhens]));
+
+   shell_free_objects(sh);
+   free(sh->whens);
+   free(sh->when_text);
    free(sh->forces);
-   free(sh->signals);
-   free(sh->regions);
    free(sh->breaks);
    free(sh->lbreaks);
    free(sh->datadir);
@@ -4481,6 +6575,36 @@ static tree_t find_port_decl(rt_scope_t *scope, tree_t where)
    return NULL;
 }
 
+static vlog_node_t find_vlog_port(rt_scope_t *scope, tree_t where)
+{
+   // An instance in a Verilog module has no VHDL port declarations
+   tree_t block = scope->where;
+   if (tree_kind(where) != T_VERILOG || tree_kind(block) != T_BLOCK
+       || tree_decls(block) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER || !tree_has_ref(hier))
+      return NULL;
+
+   tree_t wrap = tree_ref(hier);
+   if (tree_kind(wrap) != T_VERILOG)
+      return NULL;
+
+   vlog_node_t body = tree_vlog(wrap);
+   if (vlog_kind(body) != V_INST_BODY)
+      return NULL;
+
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_ref(vlog_port(body, i));
+      if (vlog_ident(p) == tree_ident(where))
+         return p;
+   }
+
+   return NULL;
+}
+
 static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
                             text_buf_t *path, shell_signal_t **sptr,
                             shell_region_t **rptr)
@@ -4489,6 +6613,8 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
 
    shell_region_t *r = (*rptr)++;
    r->scope = scope;
+   r->first = *sptr - sh->signals;
+   r->count = scope->signals.count + scope->aliases.count;
    r->obj.kind = SHELL_REGION;
    r->obj.name = ident_downcase(tree_ident(scope->where));
    r->obj.path = ident_new(tb_get(path));
@@ -4498,7 +6624,10 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
    for (int i = 0; i < scope->signals.count; i++) {
       shell_signal_t *ss = (*sptr)++;
       ss->signal = scope->signals.items[i];
+      ss->where = ss->signal->where;
+      ss->scope = scope;
       ss->port = find_port_decl(scope, ss->signal->where);
+      ss->vport = find_vlog_port(scope, ss->signal->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(ss->signal->where));
       ss->owner = sh;
@@ -4515,7 +6644,11 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
 
       shell_signal_t *ss = (*sptr)++;
       ss->signal = a->signal;
+      ss->where = a->where;
+      ss->scope = scope;
+      ss->offset = a->offset;
       ss->port = find_port_decl(scope, a->where);
+      ss->vport = find_vlog_port(scope, a->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(a->where));
       ss->owner = sh;
@@ -4535,6 +6668,18 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
       recurse_objects(sh, child, path, sptr, rptr);
       tb_trim(path, base);
    }
+
+   r->next = *rptr - sh->regions;
+}
+
+static void shell_free_objects(tcl_shell_t *sh)
+{
+   for (unsigned i = 0; i < sh->nregions; i++)
+      free(sh->regions[i].values);
+
+   hash_free(sh->namemap);
+   free(sh->signals);
+   free(sh->regions);
 }
 
 static void shell_create_objects(tcl_shell_t *sh)
@@ -4643,6 +6788,7 @@ static int shell_restart(tcl_shell_t *sh, bool json)
          shell_free_line_break(&(sh->lbreaks[i]));
 
       sh->nlbreaks = sh->nbreaks = 0;
+      shell_delete_whens(sh);
    }
 
    for (unsigned i = 0; i < sh->nlbreaks; i++)
@@ -4658,9 +6804,7 @@ static int shell_restart(tcl_shell_t *sh, bool json)
       sh->prochandles = NULL;
    }
 
-   hash_free(sh->namemap);
-   free(sh->signals);
-   free(sh->regions);
+   shell_free_objects(sh);
 
    // The host replaces the model with a new one that has been reset
    sh->model = (*sh->handler.restart)(sh->handler.context);
@@ -4679,6 +6823,7 @@ static int shell_restart(tcl_shell_t *sh, bool json)
          model_force(sh->model, s, f->value, f->offset, f->width);
    }
 
+   shell_bind_whens(sh);
    shell_update_now(sh);
 
    if (json) {
@@ -4687,7 +6832,8 @@ static int shell_restart(tcl_shell_t *sh, bool json)
       tb_printf(tb, ",\"now\":%"PRIi64",\"delta\":%u", sh->now_var,
                 sh->deltas_var);
       tb_printf(tb, ",\"status\":\"restarted\",\"breakpoints\":%u,"
-                "\"forces\":%u", sh->nbreaks + sh->nlbreaks, sh->nforces);
+                "\"forces\":%u", sh->nbreaks + sh->nlbreaks + sh->nwhens,
+                sh->nforces);
       return json_reply(sh, tb);
    }
 

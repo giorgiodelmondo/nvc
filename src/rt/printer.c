@@ -34,6 +34,7 @@ typedef struct _print_func {
    type_fn_t     typefn;
    char         *map;
    size_t        stride;
+   bool          positive;   // No negative values in the base type
    print_func_t *elem;
 } print_func_t;
 
@@ -87,7 +88,15 @@ static void int_printer(print_func_t *f, const void *data, size_t size,
    }
    else {
       int64_t wide = 0;
-      switch (size) {
+      if (f->positive) {
+         switch (size) {
+         case 1: wide = *(uint8_t *)data; break;
+         case 2: wide = *(uint16_t *)data; break;
+         case 4: wide = *(uint32_t *)data; break;
+         case 8: wide = *(int64_t *)data; break;
+         }
+      }
+      else switch (size) {
       case 1: wide = *(int8_t *)data; break;
       case 2: wide = *(int16_t *)data; break;
       case 4: wide = *(int32_t *)data; break;
@@ -297,7 +306,12 @@ print_func_t *printer_for(printer_t *p, type_t type)
 
    switch (type_kind(base)) {
    case T_INTEGER:
-      f->typefn = int_printer;
+      {
+         int64_t low, high;
+         f->typefn = int_printer;
+         f->positive =
+            folded_bounds(type_dim(base, 0), &low, &high) && low >= 0;
+      }
       break;
    case T_ENUM:
       switch (is_well_known(type_ident(base))) {
@@ -339,7 +353,13 @@ print_func_t *printer_for(printer_t *p, type_t type)
       default:
          {
             type_t elem = type_elem(type);
-            if (type_is_enum(elem)) {
+            if (is_well_known(type_ident(type_base_recur(elem)))
+                == W_IEEE_ULOGIC) {
+               // Includes the unresolved types of NUMERIC_STD
+               f->typefn = std_logic_vector_printer;
+               break;
+            }
+            else if (type_is_enum(elem)) {
                f->typefn = enum_vector_printer;
                f->elem = printer_for(p, type_elem(base));
                break;
