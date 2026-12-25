@@ -2363,6 +2363,41 @@ static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
    return NULL;
 }
 
+static bool elab_can_drive_from_port(vlog_node_t v)
+{
+   // An output port can be connected to a variable as well as to a net,
+   // see 1800-2023 section 23.3.3.2
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      else {
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+
+         return vlog_kind(d) == V_VAR_DECL || vlog_is_net(d);
+      }
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return elab_can_drive_from_port(vlog_value(v));
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (!elab_can_drive_from_port(vlog_param(v, i)))
+               return false;
+         }
+
+         return true;
+      }
+   default:
+      return vlog_is_net(v);
+   }
+}
+
 static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                                const elab_ctx_t *ctx)
 {
@@ -2441,7 +2476,9 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 
       const loc_t *loc = vlog_loc(conn ?: star ?: inst);
 
-      if (vlog_subkind(port) != V_PORT_INPUT && !vlog_is_net(value)) {
+      const v_port_kind_t kind = vlog_subkind(port);
+      if (kind != V_PORT_INPUT && !vlog_is_net(value)
+          && (kind != V_PORT_OUTPUT || !elab_can_drive_from_port(value))) {
          diag_t *d = diag_new(DIAG_ERROR, loc);
          if (vlog_kind(value) == V_REF)
             diag_printf(d, "%pQ", vlog_ident(value));

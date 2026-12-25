@@ -5321,6 +5321,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             else if (mir_get_class(mu, lvalue.type)
                      != mir_get_class(mu, ti->type))
                break;    // Convert between two-state and four-state
+            else if (vlog_subkind(port) == V_PORT_OUTPUT
+                     && !vlog_is_net(value) && vlog_is_net(port))
+               break;    // Variable is assigned from the resolved net
 
             // Cannot collapse port if select not in range
             int64_t count_const;
