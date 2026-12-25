@@ -3747,7 +3747,6 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
    mir_type_t context = vlog_assign_context(g, type, rhs);
    mir_value_t value = vlog_lower_with_context(g, rhs, context);
    mir_value_t resize = vlog_lower_assign_cast(g, target, type, value);
-   assert(mir_is_vector(g->mu, resize));
 
    mir_value_t tmp = MIR_NULL_VALUE;
    if (targetsz != 1) {
@@ -3765,7 +3764,9 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
       strength = vlog_subkind(p);
    }
 
-   mir_value_t unpacked = mir_build_unpack(g->mu, resize, strength, tmp);
+   mir_value_t unpacked = resize;
+   if (mir_is_vector(g->mu, resize))
+      unpacked = mir_build_unpack(g->mu, resize, strength, tmp);
 
    mir_value_t after = MIR_NULL_VALUE;
    if (vlog_has_delay(v)) {
@@ -4131,18 +4132,20 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
             t_vec = mir_vec4_type(g->mu, targetsz, false);
 
          mir_value_t resolved = mir_build_resolved(g->mu, signal);
-         mir_value_t value = mir_build_pack(g->mu, ti->type, resolved);
 
-         assert(mir_is_vector(g->mu, value));
+         mir_value_t value;
+         if (mir_get_class(g->mu, ti->type) == MIR_TYPE_REAL)
+            value = mir_build_load(g->mu, resolved);
+         else
+            value = mir_build_pack(g->mu, ti->type, resolved);
 
-         resize = mir_build_cast(g->mu, t_vec, value);
+         resize = vlog_lower_cast(g, t_vec, value);
       }
       break;
 
    case V_PORT_INPUT:
       {
          resize = vlog_lower_as_type(g, vlog_value(v), ti->type);
-         assert(mir_is_vector(g->mu, resize));
 
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
 
@@ -4168,7 +4171,9 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
       tmp = vlog_get_temp(g, t_array);
    }
 
-   mir_value_t unpacked = mir_build_unpack(g->mu, resize, ST_STRONG, tmp);
+   mir_value_t unpacked = resize;
+   if (mir_is_vector(g->mu, resize))
+      unpacked = mir_build_unpack(g->mu, resize, ST_STRONG, tmp);
 
    for (int i = 0, offset = 0; i < nlvalues; offset += lvalues[i].size, i++) {
       mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
