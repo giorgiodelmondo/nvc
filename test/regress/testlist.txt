@@ -1626,3 +1626,4 @@ lifetime1       verilog
 twostate1       verilog
 vloop1          verilog
 incdec1         verilog
+vreturn1        verilog
