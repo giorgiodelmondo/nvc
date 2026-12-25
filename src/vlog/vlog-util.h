@@ -25,6 +25,7 @@ unsigned vlog_dimensions(vlog_node_t v);
 bool vlog_get_const(vlog_node_t v, int64_t *value);
 int64_t vlog_must_be_const(vlog_node_t v);
 bool vlog_is_const(vlog_node_t v);
+bool vlog_is_fill(vlog_node_t v);
 bool vlog_is_up(vlog_node_t v);
 bool vlog_bounds(vlog_node_t v, int64_t *left, int64_t *right);
 unsigned vlog_size(vlog_node_t v);

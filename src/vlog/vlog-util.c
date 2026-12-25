@@ -114,6 +114,12 @@ bool vlog_is_const(vlog_node_t v)
    }
 }
 
+bool vlog_is_fill(vlog_node_t v)
+{
+   // True for an unbased unsized literal such as '1
+   return vlog_kind(v) == V_NUMBER && number_is_fill(vlog_number(v));
+}
+
 bool vlog_is_up(vlog_node_t v)
 {
    assert(vlog_kind(v) == V_DIMENSION);

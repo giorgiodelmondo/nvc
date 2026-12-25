@@ -145,6 +145,7 @@ PSL_COMMENT     {PRAGMA}(?i:psl)
 PSL_CONT        ^{SPACE}*({PSL_COMMENT}|"--")
 UTF8_MB         [\x80-\xff][\x80-\xbf]{1,3}
 VLOG_NUMBER     ({INTEGER}{SPACE}*)?\'[sS]?[bhdoBHDO]{SPACE}*{VLOG_DIGITS}
+VLOG_UNBASED    \'[01xXzZ]
 VLOG_REAL       ({INTEGER}\.{INTEGER}{EXPONENT}?|{INTEGER}{EXPONENT})
 UDP_LEVEL       [01xX?bB]
 UDP_EDGE        [rRfFpPnN*]
@@ -909,6 +910,7 @@ PROTECT           ?i:protect
 <VLOG>{INTEGER}          { yylval.str = xstrdup(yytext); return tUNSNUM; }
 <VLOG>{TIME_LITERAL}     { yylval.str = xstrdup(yytext); return tTIMELIT; }
 <VLOG>{VLOG_NUMBER}      { yylval.str = xstrdup(yytext); return tNUMBER; }
+<VLOG>{VLOG_UNBASED}     { yylval.str = xstrdup(yytext); return tNUMBER; }
 <VLOG>{VLOG_REAL}        { return parse_verilog_real(yytext); };
 <VLOG>{PAREN_STAR}       { return tPARENSTAR; }
 

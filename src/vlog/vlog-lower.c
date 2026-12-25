@@ -107,6 +107,8 @@ static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs);
 static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context);
+static mir_value_t vlog_lower_as_type(vlog_gen_t *g, vlog_node_t v,
+                                      mir_type_t type);
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj);
 
 static mir_type_t vlog_twostate_type(vlog_gen_t *g, unsigned size,
@@ -416,8 +418,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             {
                const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
 
-               mir_value_t value = vlog_lower_rvalue(g, vlog_value(decl));
-               mir_value_t cast = vlog_lower_cast(g, ti->type, value);
+               mir_value_t cast =
+                  vlog_lower_as_type(g, vlog_value(decl), ti->type);
 
                vlog_select_t result = {
                   .obj        = cast,

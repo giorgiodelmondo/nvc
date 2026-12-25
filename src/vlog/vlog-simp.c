@@ -463,7 +463,7 @@ static vlog_node_t simp_concat(vlog_node_t v)
       return v;
 
    vlog_node_t p0 = vlog_param(v, 0);
-   if (vlog_kind(p0) == V_NUMBER)
+   if (vlog_kind(p0) == V_NUMBER && !vlog_is_fill(p0))
       return p0;
 
    return v;

@@ -64,7 +64,7 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
 
    if (vlog_kind(value) == V_REF) {
       vlog_node_t decl = vlog_ref(value);
-      if (vlog_kind(decl) == V_LOCALPARAM)
+      if (vlog_kind(decl) == V_LOCALPARAM && !vlog_is_fill(vlog_value(decl)))
          value = vlog_value(decl);
    }
 

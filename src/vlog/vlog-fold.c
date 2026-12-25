@@ -188,13 +188,16 @@ static void *fold_make_node_cb(jit_scalar_t *result, void *arg)
 
    switch (mir_get_class(mu, type)) {
    case MIR_TYPE_VEC2:
-      return NULL;   // TODO
    case MIR_TYPE_VEC4:
       {
          const int size = mir_get_size(mu, type);
          const bool issigned = mir_get_signed(mu, type);
 
-         number_t n = number_from_jit(size, issigned, result[0], result[1]);
+         const jit_scalar_t zero = { .integer = 0 };
+         const bool is_vec2 = mir_get_class(mu, type) == MIR_TYPE_VEC2;
+
+         number_t n = number_from_jit(size, issigned, result[0],
+                                      is_vec2 ? zero : result[1]);
 
          vlog_node_t v = vlog_new(V_NUMBER);
          vlog_set_number(v, n);
@@ -274,13 +277,57 @@ static vlog_node_t fold_const_expr(vlog_node_t v, fold_ctx_t *ctx)
    }
 }
 
+static bool needs_conversion(vlog_node_t v)
+{
+   // True if the value of a parameter is a number that is changed by the
+   // conversion to the type of the parameter
+
+   vlog_node_t value = vlog_value(v), dt = vlog_type(v);
+   if (vlog_kind(value) != V_NUMBER)
+      return false;
+
+   number_t n = vlog_number(value);
+   if (is_implicit_data_type(dt) && vlog_ranges(dt) == 0)
+      return number_is_fill(n);
+
+   while (vlog_kind(dt) == V_TYPE_DECL)
+      dt = vlog_type(dt);
+
+   if (vlog_kind(dt) != V_DATA_TYPE)
+      return number_is_fill(n);
+
+   switch (vlog_subkind(dt)) {
+   case DT_LOGIC:
+   case DT_IMPLICIT:
+   case DT_INTEGER:
+   case DT_TIME:
+   case DT_BIT:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      {
+         const unsigned width = vlog_size(dt);
+         return width > 0
+            && (number_is_fill(n) || number_width(n) != width
+                || number_signed(n) != vlog_is_signed(dt));
+      }
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_ranges(v) > 0)
       return v;   // Elements are selected by fold_bit_select
 
    vlog_node_t value = vlog_value(v);
-   switch (get_fold_state(value, ctx)) {
+   fold_state_t state = get_fold_state(value, ctx);
+   if (state == FOLD_CONST && needs_conversion(v))
+      state = FOLD_POSSIBLE;
+
+   switch (state) {
    case FOLD_CONST:
       break;
    case FOLD_POSSIBLE:
