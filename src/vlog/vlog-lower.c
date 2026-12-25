@@ -2067,8 +2067,13 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
          const bool issigned = number_signed(num);
 
          if (!mir_is_null(context)) {
+            // A negative number is not sign-extended if the whole
+            // expression is unsigned
             mir_class_t class = mir_get_class(g->mu, context);
-            if (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)
+            const bool negative = issigned && width > 0
+               && number_bit(num, width - 1) == LOGIC_1;
+            if ((class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)
+                && (!negative || mir_get_signed(g->mu, context)))
                width = MAX(width, mir_get_size(g->mu, context));
          }
 
