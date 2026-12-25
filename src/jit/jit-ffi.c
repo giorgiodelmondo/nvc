@@ -585,7 +585,8 @@ void jit_do_syscall(vlog_node_t where, jit_anchor_t *caller, jit_scalar_t *args,
    ident_t name = vlog_ident(where);
    vpiHandle handle = vpi_bind_foreign(name, where);
    if (handle == NULL)
-      jit_msg(NULL, DIAG_FATAL, "system task %s not registered", istr(name));
+      jit_msg(NULL, DIAG_FATAL, "system %s %pQ is not supported",
+              kind == V_SYS_FCALL ? "function" : "task", name);
 
    vpi_call_foreign(handle, args, tlab);
 }

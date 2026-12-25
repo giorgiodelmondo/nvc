@@ -1,0 +1,2 @@
+a
+** Fatal: 1fs+0: system task '$foo_bar' is not supported
