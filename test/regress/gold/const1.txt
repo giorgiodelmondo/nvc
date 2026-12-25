@@ -1,3 +1,0 @@
-constant 'D' must have an initial value
-cannot assign to constant 'L'
-cannot assign to constant 'C'

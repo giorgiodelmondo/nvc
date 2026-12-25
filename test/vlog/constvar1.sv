@@ -1,4 +1,4 @@
-module const1;
+module constvar1;
   const int C = 7;
   const int D;
   always_comb begin
