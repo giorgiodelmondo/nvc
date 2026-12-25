@@ -758,6 +758,7 @@ PROTECT           ?i:protect
 <VLOG>">>>"              { return tSHIFTRA; }
 <VLOG>"(*"               { return tATTRBEGIN; }
 <VLOG>"*)"               { return tATTREND; }
+<VLOG>".*"               { return tDOTSTAR; }
 <VLOG>"%"                { return tPERCENT; }
 <VLOG>"++"               { return tPLUSPLUS; }
 <VLOG>"--"               { return tMINUSMINUS; }

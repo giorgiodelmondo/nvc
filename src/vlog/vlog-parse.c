@@ -7060,6 +7060,13 @@ static vlog_node_t p_named_port_connection(void)
 
    vlog_node_t v = vlog_new(V_PORT_CONN);
 
+   if (optional(tDOTSTAR)) {
+      // Expanded during elaboration when the ports are known
+      vlog_set_ident(v, ident_new("*"));
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
    consume(tDOT);
 
    vlog_set_ident(v, p_identifier());
@@ -7070,6 +7077,19 @@ static vlog_node_t p_named_port_connection(void)
          vlog_set_value(v, p_expression());
 
       consume(tRPAREN);
+   }
+   else {
+      // Same as .name(name) but does not create an implicit net, see
+      // 1800-2023 section 23.3.2.3
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_ident(ref, vlog_ident(v));
+      vlog_set_loc(ref, CURRENT_LOC);
+
+      vlog_symtab_set_implicit(symtab, V_NET_NONE);
+      vlog_symtab_lookup(symtab, ref);
+      vlog_symtab_set_implicit(symtab, implicit_kind);
+
+      vlog_set_value(v, ref);
    }
 
    vlog_set_loc(v, CURRENT_LOC);
@@ -7088,7 +7108,7 @@ static void p_list_of_port_connections(vlog_node_t inst)
    do {
       skip_over_attributes();
 
-      if (peek() == tDOT)
+      if (scan(tDOT, tDOTSTAR))
          vlog_add_param(inst, p_named_port_connection());
       else
          vlog_add_param(inst, p_ordered_port_connection());

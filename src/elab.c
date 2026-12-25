@@ -82,6 +82,7 @@ typedef struct _elab_ctx {
    object_t        **roots;
    unsigned          nroots;
    tree_t            inst;
+   bool              generate;    // Verilog generate block
    ident_t           dotted;
    ident_t           cloned;
    lib_t             library;
@@ -2314,6 +2315,54 @@ static bool elab_can_clone_instance(elab_instance_t *ei, const elab_ctx_t *ctx)
    return cover_compatible_spec(ctx->cover, ei->cscope, ctx->cscope);
 }
 
+static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
+                                      const elab_ctx_t *ctx)
+{
+   // Find the object connected to port NAME by a .* connection
+
+   for (const elab_ctx_t *it = ctx->parent; it != NULL; it = it->parent) {
+      if (it->out == NULL || tree_decls(it->out) == 0)
+         break;
+
+      tree_t hier = tree_decl(it->out, 0);
+      if (tree_kind(hier) != T_HIER || !tree_has_ref(hier))
+         break;
+
+      tree_t wrap = tree_ref(hier);
+      if (tree_kind(wrap) != T_VERILOG)
+         break;
+
+      vlog_node_t body = tree_vlog(wrap);
+
+      const int ndecls = vlog_decls(body);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         switch (vlog_kind(d)) {
+         case V_NET_DECL:
+         case V_VAR_DECL:
+         case V_PORT_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            if (vlog_ident(d) == name) {
+               vlog_node_t ref = vlog_new(V_REF);
+               vlog_set_loc(ref, loc);
+               vlog_set_ident(ref, name);
+               vlog_set_ref(ref, d);
+               return ref;
+            }
+            break;
+         default:
+            break;
+         }
+      }
+
+      if (!it->generate)
+         break;   // Do not search outside the module
+   }
+
+   return NULL;
+}
+
 static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                                const elab_ctx_t *ctx)
 {
@@ -2332,11 +2381,21 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
    LOCAL_BIT_MASK used;
    mask_init(&used, nparams);
 
+   ident_t star_name = ident_new("*");
+   vlog_node_t star = NULL;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t conn = vlog_param(inst, i);
+      if (vlog_has_ident(conn) && vlog_ident(conn) == star_name) {
+         star = conn;
+         mask_set(&used, i);
+      }
+   }
+
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = vlog_ref(vlog_port(ei->body, i)), conn = NULL;
       ident_t port_name = vlog_ident(port);
 
-      if (i < nparams) {
+      if (i < nparams && vlog_param(inst, i) != star) {
          conn = vlog_param(inst, i);
          assert(vlog_kind(conn) == V_PORT_CONN);
 
@@ -2357,21 +2416,33 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
          }
       }
 
-      if (conn == NULL) {
-         diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
+      vlog_node_t value = NULL;
+      if (conn != NULL) {
+         if (!vlog_has_value(conn))
+            continue;
+
+         value = vlog_value(conn);
+      }
+      else if (star != NULL)
+         value = elab_implicit_port(port_name, vlog_loc(star), ctx);
+
+      if (value == NULL && vlog_subkind(port) == V_PORT_INPUT
+          && vlog_has_value(port))
+         value = vlog_value(port);   // Default value
+
+      if (value == NULL) {
+         diag_t *d = diag_new(star ? DIAG_ERROR : DIAG_WARN, vlog_loc(inst));
          diag_printf(d, "missing port connection for %pQ", port_name);
          diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
          diag_hint(d, vlog_loc(inst), "instance %pQ", vlog_ident(inst));
          diag_emit(d);
          continue;
       }
-      else if (!vlog_has_value(conn))
-         continue;
 
-      vlog_node_t value = vlog_value(conn);
+      const loc_t *loc = vlog_loc(conn ?: star ?: inst);
 
       if (vlog_subkind(port) != V_PORT_INPUT && !vlog_is_net(value)) {
-         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(conn));
+         diag_t *d = diag_new(DIAG_ERROR, loc);
          if (vlog_kind(value) == V_REF)
             diag_printf(d, "%pQ", vlog_ident(value));
          else
@@ -2386,7 +2457,7 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_ident(map, port_name);
       vlog_set_ref(map, port);
       vlog_set_value(map, value);
-      vlog_set_loc(map, vlog_loc(conn));
+      vlog_set_loc(map, loc);
 
       tree_t wrap = tree_new(T_VERILOG);
       tree_set_ident(wrap, vlog_ident(port));
@@ -2662,6 +2733,7 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    elab_ctx_t new_ctx = {
       .out    = b,
       .dotted = ndotted,
+      .generate = true,
    };
    elab_inherit_context(&new_ctx, ctx);
 
