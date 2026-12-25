@@ -1639,3 +1639,4 @@ elemwidth1      verilog
 bits1           verilog
 nettype1        verilog
 vfunc1          verilog
+blockvar1       verilog

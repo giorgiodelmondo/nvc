@@ -1111,9 +1111,19 @@ static void vlog_check_no_timing(vlog_node_t v)
    }
 }
 
+static void static_init_cb(vlog_node_t v, void *context)
+{
+   // An explicit lifetime is required by 1800-2023 section 6.21
+   if (vlog_has_value(v) && !(vlog_flags(v) & VLOG_F_AUTOMATIC))
+      warn_at(vlog_loc(v), "variable %pQ is initialised each time the block "
+              "is entered: declare it as static or automatic",
+              vlog_ident(v));
+}
+
 static void vlog_check_always(vlog_node_t v)
 {
    vlog_check_stmts(v);
+   vlog_visit_only(v, static_init_cb, NULL, V_LOCAL_DECL);
 
    switch (vlog_subkind(v)) {
    case V_ALWAYS_COMB:

@@ -2588,6 +2588,31 @@ START_TEST(test_func5)
 }
 END_TEST
 
+START_TEST(test_blockvar2)
+{
+   input_from_file(TESTDIR "/vlog/blockvar2.sv");
+
+   const error_t expect[] = {
+      {  4, "variable 'a' is initialised each time the block is "
+        "entered: declare it as static or automatic" },
+      {  9, "variable 'e' is initialised each time the block is "
+        "entered: declare it as static or automatic" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2686,6 +2711,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_bits2);
    tcase_add_test(tc, test_func4);
    tcase_add_test(tc, test_func5);
+   tcase_add_test(tc, test_blockvar2);
    suite_add_tcase(s, tc);
 
    return s;
