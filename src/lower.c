@@ -3825,8 +3825,8 @@ static vcode_reg_t lower_record_aggregate(lower_unit_t *lu, tree_t expr,
                   if (!type_is_unconstrained(ctype)) {
                      vcode_reg_t locus = lower_debug_locus(map[i]);
                      lower_check_array_sizes(lu, ctype, value_type,
-                                             VCODE_INVALID_REG,
-                                             wrap_reg, locus);
+                                             VCODE_INVALID_REG, vals[i],
+                                             locus);
 
                      wrap_reg = lower_var_constraints(lu, ctype, value_type,
                                                       wrap_reg, data_reg);
@@ -5364,8 +5364,7 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
          vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
 
          type_t type = tree_type(expr);
-         const int dir =
-            (type_is_enum(type) || direction_of(type, 0) == RANGE_TO) ? -1 : 1;
+         const int dir = (direction_of(type, 0) == RANGE_TO) ? -1 : 1;
          return emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), dir));
       }
 
@@ -5375,8 +5374,7 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
          vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
 
          type_t type = tree_type(expr);
-         const int dir =
-            (type_is_enum(type) || direction_of(type, 0) == RANGE_TO) ? 1 : -1;
+         const int dir = (direction_of(type, 0) == RANGE_TO) ? 1 : -1;
          return emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), dir));
       }
 
@@ -11060,7 +11058,16 @@ static void lower_put_signal_field_cb(lower_unit_t *lu, tree_t field,
    if (type_is_homogeneous(type)) {
       vcode_reg_t nets_reg = emit_load_indirect(ptr);
       vcode_reg_t count_reg = lower_type_width(lu, type, nets_reg);
-      (*fn)(lower_array_data(nets_reg), count_reg, value);
+
+      vcode_reg_t data_reg;
+      if (type_is_array(type)) {
+         nets_reg = lower_array_data(nets_reg);
+         data_reg = lower_array_data(value);
+      }
+      else
+         data_reg = emit_load_indirect(value);
+
+      (*fn)(nets_reg, count_reg, data_reg);
    }
    else
       lower_for_each_field_2(lu, type, type, ptr, value, locus,

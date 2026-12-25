@@ -28,6 +28,7 @@
 #include "rt/assert.h"
 #include "rt/defs.h"
 #include "type.h"
+#include "option.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -4020,7 +4021,7 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          // $removal   check   stamp   check - limit <  stamp < check
          // $recovery  stamp   check   stamp         <= check < stamp + limit
          //
-         // The ineqalities convert to:
+         // The inequalities convert to:
          //    limit >  check - stamp  >  0
          //    limit >  check - stamp  >= 0
 
@@ -4833,6 +4834,9 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
 
       case V_TCHECK:
          {
+            if (opt_get_int(OPT_NO_TCHECKS) == 1)
+               break;
+
             mir_type_t t_offset = mir_offset_type(mu);
 
             // TODO: Put name of the t-check to vlog AST ?
