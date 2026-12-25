@@ -43,8 +43,10 @@ typedef struct {
 typedef struct {
    shell_object_t  obj;
    rt_signal_t    *signal;
+   tree_t          where;     // Differs from the signal for an alias
+   rt_scope_t     *scope;
+   unsigned        offset;    // Part of the signal an alias stands for
    tree_t          port;
-   print_func_t   *printer;
    rt_watch_t     *watch;
    tcl_shell_t    *owner;
 } shell_signal_t;

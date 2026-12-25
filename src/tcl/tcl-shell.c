@@ -31,6 +31,7 @@
 #include "thread.h"
 #include "tree.h"
 #include "type.h"
+#include "vhdl/vhdl-util.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-util.h"
 
@@ -204,20 +205,6 @@ static void shell_update_now(tcl_shell_t *sh)
 
    Tcl_UpdateLinkedVar(sh->interp, "now");
    Tcl_UpdateLinkedVar(sh->interp, "deltas");
-}
-
-static bool shell_get_printer(tcl_shell_t *sh, shell_signal_t *ss)
-{
-   if (ss->printer == NULL)
-      ss->printer = printer_for(sh->printer, tree_type(ss->signal->where));
-
-   if (ss->printer == NULL) {
-      tcl_error(sh, "cannot display type %s",
-                type_pp(tree_type(ss->signal->where)));
-      return false;
-   }
-
-   return true;
 }
 
 void shell_add_cmd(tcl_shell_t *sh, const char *name, Tcl_ObjCmdProc fn,
@@ -2027,6 +2014,68 @@ static bool shell_array_bounds(type_t type, vlog_node_t v, int dim,
    return true;
 }
 
+static const ffi_dim_t *shell_signal_dims(tcl_shell_t *sh,
+                                          const shell_signal_t *ss)
+{
+   // Bounds stored with an array signal when they are not part of the type
+   if (ss->scope->kind != SCOPE_INSTANCE
+       || ss->scope->privdata == MPTR_INVALID)
+      return NULL;
+
+   type_t type = tree_type(ss->where);
+   const unsigned char *context = *mptr_get(ss->scope->privdata);
+   if (context == NULL || !type_is_array(type) || type_const_bounds(type))
+      return NULL;
+
+   const jit_layout_t *l = signal_layout_of(type);
+   const layout_part_t *p = &(l->parts[l->nparts - 1]);
+   if (p->class != LC_BOUNDS)
+      return NULL;
+
+   jit_handle_t handle = jit_lazy_compile(sh->jit, ss->scope->name);
+   ident_t name;
+   ptrdiff_t offset;
+   for (int nth = 0; jit_get_frame_var_info(sh->jit, handle, nth, &name,
+                                            &offset); nth++) {
+      if (name == tree_ident(ss->where))
+         return (const ffi_dim_t *)(context + offset + p->offset);
+   }
+
+   return NULL;
+}
+
+static unsigned shell_signal_width(tcl_shell_t *sh, const shell_signal_t *ss)
+{
+   // Number of scalars in the part of the signal the name stands for
+   const unsigned full = signal_width(ss->signal);
+   if (ss->where == ss->signal->where)
+      return full;
+
+   int64_t width;
+   if (tree_kind(ss->where) == T_VERILOG) {
+      vlog_node_t v = tree_vlog(ss->where);
+      width = (int64_t)vlog_width(v) * vlog_size(v);
+   }
+   else {
+      type_t type = tree_type(ss->where);
+      const ffi_dim_t *dims;
+      if (!type_is_array(type))
+         width = 1;
+      else if (type_const_bounds(type))
+         width = layout_of(type)->size / layout_of(type_elem_recur(type))->size;
+      else if ((dims = shell_signal_dims(sh, ss)) != NULL) {
+         const int ndims = nested_dimension_of(type);
+         width = 1;
+         for (int i = 0; i < ndims; i++)
+            width *= ffi_array_length(dims[i].length);
+      }
+      else
+         width = full - ss->offset;
+   }
+
+   return width <= full - ss->offset ? width : full - ss->offset;
+}
+
 static bool shell_get_target(tcl_shell_t *sh, const char *name,
                              shell_target_t *t)
 {
@@ -2049,6 +2098,9 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
       return false;
 
    tree_t where = ss->signal->where;
+   if ((tree_kind(where) == T_VERILOG) == (tree_kind(ss->where) == T_VERILOG))
+      where = ss->where;
+
    vlog_node_t v = NULL;
    if (tree_kind(where) == T_VERILOG)
       v = tree_vlog(where);
@@ -2057,8 +2109,8 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
    t->type   = v == NULL ? tree_type(where)
       : signal_size(ss->signal) == sizeof(double) ? std_type(NULL, STD_REAL)
       : NULL;
-   t->offset = 0;
-   t->width  = signal_width(ss->signal);
+   t->offset = ss->offset;
+   t->width  = shell_signal_width(sh, ss);
 
    for (int dim = 0; index != NULL && *index != '\0'; dim++) {
       const char close = *index == '(' ? ')' : *index == '[' ? ']' : '\0';
@@ -2557,13 +2609,8 @@ static const char *shell_examine_value(tcl_shell_t *sh, const char *name,
    shell_target_t t;
    if (!shell_get_target(sh, name, &t))
       return NULL;
-   else if (tree_kind(t.ss->signal->where) == T_VERILOG
-            || t.type != tree_type(t.ss->signal->where))
-      return shell_format_target(sh, &t, signal_value(t.ss->signal), flags);
-   else if (!shell_get_printer(sh, t.ss))
-      return NULL;
    else
-      return print_signal(t.ss->printer, t.ss->signal, flags);
+      return shell_format_target(sh, &t, signal_value(t.ss->signal), flags);
 }
 
 static int shell_cmd_examine(ClientData cd, Tcl_Interp *interp,
@@ -3046,7 +3093,7 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "kind", Tcl_NewStringObj("signal", -1));
 
             shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
-            tcl_dict_put(sh, d, "type", shell_type_name(ss->signal->where));
+            tcl_dict_put(sh, d, "type", shell_type_name(ss->where));
 
             // Only in the JSON reply so the plain reply is unchanged
             const char *mode = shell_mode_str(ss->port);
@@ -3405,13 +3452,14 @@ static bool shell_list_force(tcl_shell_t *sh, const char *name,
    return true;
 }
 
-static bool shell_partly_pending(tcl_shell_t *sh, rt_signal_t *s)
+static bool shell_partly_pending(tcl_shell_t *sh, const shell_target_t *t)
 {
    // True if there is a list of values for an element of the signal
    for (unsigned i = 0; i < sh->nforces; i++) {
       const shell_force_t *f = &(sh->forces[i]);
-      if (f->stimulus != NULL && f->stimulus->signal == s
-          && f->width != signal_width(s))
+      if (f->stimulus != NULL && f->stimulus->signal == t->ss->signal
+          && f->width < t->width && f->offset >= t->offset
+          && f->offset < t->offset + t->width)
          return true;
    }
 
@@ -3434,13 +3482,14 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
    for (int i = 0; i < sh->nsignals; i++) {
       shell_signal_t *ss = &(sh->signals[i]);
       rt_signal_t *s = ss->signal;
-      const unsigned width = signal_width(s);
-      if (!shell_is_forced(s, 0, width, false))
+      if (!shell_is_forced(s, 0, signal_width(s), false))
          continue;
 
       shell_target_t t;
       if (!shell_get_target(sh, istr(ss->obj.path), &t))
          return TCL_ERROR;
+      else if (!shell_is_forced(s, t.offset, t.width, false))
+         continue;   // Another part of the same signal
 
       uint8_t *value LOCAL = xmalloc(s->shared.size);
       get_forcing_value(s, value);
@@ -3449,8 +3498,8 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
       // listed by element
       vlog_node_t v =
          tree_kind(s->where) == T_VERILOG ? tree_vlog(s->where) : NULL;
-      const bool whole = shell_is_forced(s, 0, width, true)
-         && !shell_partly_pending(sh, s)
+      const bool whole = shell_is_forced(s, t.offset, t.width, true)
+         && !shell_partly_pending(sh, &t)
          && (t.type == NULL || printer_for(sh->printer, t.type) != NULL);
       int64_t left, length;
       bool up;
@@ -3458,11 +3507,11 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
           && shell_array_bounds(t.type, v, 0, &left, &up, &length)
           && length > 0) {
          shell_target_t e = t;
-         e.width = width / length;
+         e.width = t.width / length;
          e.type  = v == NULL ? type_elem(t.type) : t.type;
 
          for (int64_t j = 0; j < length; j++) {
-            e.offset = j * e.width;
+            e.offset = t.offset + j * e.width;
             if (!shell_is_forced(s, e.offset, e.width, true))
                continue;
 
@@ -4498,6 +4547,8 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
    for (int i = 0; i < scope->signals.count; i++) {
       shell_signal_t *ss = (*sptr)++;
       ss->signal = scope->signals.items[i];
+      ss->where = ss->signal->where;
+      ss->scope = scope;
       ss->port = find_port_decl(scope, ss->signal->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(ss->signal->where));
@@ -4515,6 +4566,9 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
 
       shell_signal_t *ss = (*sptr)++;
       ss->signal = a->signal;
+      ss->where = a->where;
+      ss->scope = scope;
+      ss->offset = a->offset;
       ss->port = find_port_decl(scope, a->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = ident_downcase(tree_ident(a->where));
