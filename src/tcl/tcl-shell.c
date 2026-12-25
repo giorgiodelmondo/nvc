@@ -2234,7 +2234,7 @@ static void shell_release(tcl_shell_t *sh, rt_signal_t *s, unsigned offset,
 
       const unsigned lo = MAX(first, offset);
       const unsigned hi = MIN(first + n->width, offset + width);
-      release_signal(sh->model, s, lo, hi - lo, RELEASE_RECOMPUTE);
+      model_release(sh->model, s, lo, hi - lo, RELEASE_RECOMPUTE);
    }
 }
 
@@ -3151,8 +3151,9 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
    if (value == NULL)
       return TCL_ERROR;
 
-   force_signal(sh->model, t.ss->signal, value, t.offset, t.width);
+   model_force(sh->model, t.ss->signal, value, t.offset, t.width);
    shell_add_force(sh, &t, value);
+   shell_update_now(sh);
 
    if (json)
       return shell_assign_reply(sh, signame, &t);
@@ -3208,6 +3209,7 @@ static int shell_cmd_noforce(ClientData cd, Tcl_Interp *interp,
       }
    }
 
+   shell_update_now(sh);
    return TCL_OK;
 }
 
@@ -3262,7 +3264,8 @@ static int shell_cmd_deposit(ClientData cd, Tcl_Interp *interp,
    if (value == NULL)
       return TCL_ERROR;
 
-   sched_deposit(sh->model, t.ss->signal, value, t.offset, t.width, 0, false);
+   model_deposit(sh->model, t.ss->signal, value, t.offset, t.width);
+   shell_update_now(sh);
 
    if (json)
       return shell_assign_reply(sh, signame, &t);
@@ -3489,11 +3492,13 @@ static int shell_cmd_readmem(ClientData cd, Tcl_Interp *interp,
          ;
 
       if (j > i)
-         sched_deposit(sh->model, s, values + (t.offset + i * ew) * valuesz,
-                       t.offset + i * ew, (j - i) * ew, 0, false);
+         model_deposit(sh->model, s, values + (t.offset + i * ew) * valuesz,
+                       t.offset + i * ew, (j - i) * ew);
       else
          j++;
    }
+
+   shell_update_now(sh);
 
    if (json) {
       LOCAL_TEXT_BUF reply = tb_new();
@@ -4161,8 +4166,8 @@ static int shell_restart(tcl_shell_t *sh, bool json)
 
    for (unsigned i = 0; i < sh->nforces; i++) {
       const shell_force_t *f = &(sh->forces[i]);
-      force_signal(sh->model, sh->signals[f->signal].signal, f->value,
-                   f->offset, f->width);
+      model_force(sh->model, sh->signals[f->signal].signal, f->value,
+                  f->offset, f->width);
    }
 
    shell_update_now(sh);

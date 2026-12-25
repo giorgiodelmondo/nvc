@@ -3774,6 +3774,77 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
    }
 }
 
+static void advance_time(rt_model_t *m)
+{
+   // The last run may have ended at a time with no events: move there so
+   // that a change made now does not happen at the time of the last event
+
+   if (m->next_is_delta || m->stop_time <= m->now)
+      return;
+   else if (heap_size(m->eventq_heap) > 0
+            && heap_min_key(m->eventq_heap) <= m->stop_time)
+      return;
+
+   m->now = m->stop_time;
+   m->iteration = -1;   // Next cycle is the first one at this time
+}
+
+static int begin_update(rt_model_t *m)
+{
+   // Update signals between two simulation cycles as if in the update
+   // phase of the next one, in which the events are then visible.  Before
+   // the first cycle this only changes the initial values.
+
+   advance_time(m);
+
+   const int save = m->iteration;
+   if (save >= 0 || m->now > 0)
+      m->iteration++;
+
+   m->blocking_update = false;
+   return save;
+}
+
+static void end_update(rt_model_t *m, int save)
+{
+   // Continuous assignments run in the update phase of the next cycle
+   for (int i = 0; i < m->reschedq.count; i++)
+      deferq_do(&m->driverq, m->reschedq.tasks[i].fn, m->reschedq.tasks[i].arg);
+   m->reschedq.count = 0;
+
+   m->iteration = save;
+   m->next_is_delta = true;
+}
+
+void model_force(rt_model_t *m, rt_signal_t *s, const void *values,
+                 int offset, size_t count)
+{
+   MODEL_ENTRY(m);
+
+   const int save = begin_update(m);
+   force_signal(m, s, values, offset, count);
+   end_update(m, save);
+}
+
+void model_release(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
+                   release_mode_t mode)
+{
+   MODEL_ENTRY(m);
+
+   const int save = begin_update(m);
+   release_signal(m, s, offset, count, mode);
+   end_update(m, save);
+}
+
+void model_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
+                   int offset, size_t count)
+{
+   MODEL_ENTRY(m);
+
+   advance_time(m);
+   sched_deposit(m, s, values, offset, count, 0, false);
+}
+
 bool model_can_create_delta(rt_model_t *m)
 {
    return m->can_create_delta;

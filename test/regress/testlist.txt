@@ -1480,6 +1480,7 @@ tcldbg1         tcl,gold
 tcldbg2         shell,gold
 tcldbg3         tcl
 tcldbg4         tcl
+tclnow1         tcl
 livedbg1        shell,tcl
 issue1609       normal,2008
 vhpi20          tcl,2008
