@@ -1619,3 +1619,4 @@ shortcircuit1   verilog
 enum7           verilog
 signed9         verilog
 vcase1          verilog
+pattern2        verilog

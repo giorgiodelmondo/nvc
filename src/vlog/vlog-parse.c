@@ -1825,8 +1825,14 @@ static void p_assignment_pattern(vlog_node_t expr)
             vlog_set_left(v, head);
             vlog_set_right(v, p_expression());
          }
-         else
+         else {
+            // Associated by position
+            vlog_node_t pos = vlog_new(V_EMPTY);
+            vlog_set_loc(pos, vlog_loc(head));
+
+            vlog_set_left(v, pos);
             vlog_set_right(v, head);
+         }
       }
 
       vlog_add_param(expr, v);
