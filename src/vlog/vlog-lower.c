@@ -3188,9 +3188,6 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    mir_comment(g->mu, "Begin case statement");
 
-   mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
-   bool is_real = mir_is(g->mu, value, MIR_TYPE_REAL);
-
    const int nitems = vlog_stmts(v);
    mir_block_t *blocks LOCAL = xmalloc_array(nitems, sizeof(mir_block_t));
 
@@ -3202,7 +3199,12 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    default:            should_not_reach_here();
    }
 
+   // See 1800-2023 section 12.5 for type rules
+
    int nexprs = 0, default_item = -1;
+   unsigned max_width = vlog_width(vlog_value(v));
+   bool all_signed = vlog_is_signed(vlog_value(v));
+   bool is_real = vlog_is_real(vlog_value(v));
    for (int i = 0; i < nitems; i++) {
       vlog_node_t item = vlog_stmt(v, i);
       assert(vlog_kind(item) == V_CASE_ITEM);
@@ -3211,13 +3213,23 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       if (nparams == 0)
          default_item = i;
 
+      for (int j = 0; j < nparams; j++) {
+         vlog_node_t p = vlog_param(item, j);
+         max_width = MAX(max_width, vlog_width(p));
+         all_signed &= vlog_is_signed(p);
+         is_real |= vlog_is_real(p);
+      }
+
       nexprs += nparams;
    }
 
    mir_value_t *exprs LOCAL = xmalloc_array(nexprs, sizeof(mir_value_t));
 
-   // See 1800-2023 section 12.5 for type rules
+   mir_type_t context = MIR_NULL_TYPE;
+   if (max_width > 0 && !is_real)
+      context = mir_vec4_type(g->mu, max_width, all_signed);
 
+   mir_value_t value = vlog_lower_with_context(g, vlog_value(v), context);
    mir_type_t value_type = mir_get_type(g->mu, value);
 
    bool is_signed = is_real ? false : mir_get_signed(g->mu, value_type);
@@ -3231,12 +3243,11 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       const int nparams = vlog_params(item);
       for (int j = 0; j < nparams; j++) {
-         mir_value_t expr = vlog_lower_rvalue(g, vlog_param(item, j));
+         mir_value_t expr =
+            vlog_lower_with_context(g, vlog_param(item, j), context);
          exprs[nexpr++] = expr;
 
-         if (mir_is(g->mu, expr, MIR_TYPE_REAL))
-            is_real = true;
-         else {
+         if (!mir_is(g->mu, expr, MIR_TYPE_REAL)) {
             mir_type_t expr_type = mir_get_type(g->mu, expr);
             is_signed &= mir_get_signed(g->mu, expr_type);
             width = MAX(width, mir_get_size(g->mu, expr_type));

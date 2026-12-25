@@ -447,6 +447,76 @@ bool vlog_is_signed(vlog_node_t v)
    }
 }
 
+bool vlog_is_real(vlog_node_t v)
+{
+   // True if the expression or declaration has a real type
+
+   switch (vlog_kind(v)) {
+   case V_REAL:
+      return true;
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_LOCAL_DECL:
+   case V_TYPE_DECL:
+      return vlog_has_type(v) && vlog_is_real(vlog_type(v));
+   case V_DATA_TYPE:
+      switch (vlog_subkind(v)) {
+      case DT_REAL:
+      case DT_REALTIME:
+      case DT_SHORTREAL:
+         return true;
+      default:
+         return false;
+      }
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+   case V_USER_FCALL:
+      return vlog_has_ref(v) && vlog_is_real(vlog_ref(v));
+   case V_BIT_SELECT:
+   case V_MIN_TYP_MAX:
+      return vlog_is_real(vlog_value(v));
+   case V_UNARY:
+      switch (vlog_subkind(v)) {
+      case V_UNARY_IDENTITY:
+      case V_UNARY_NEG:
+         return vlog_is_real(vlog_value(v));
+      default:
+         return false;
+      }
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_PLUS:
+      case V_BINARY_MINUS:
+      case V_BINARY_TIMES:
+      case V_BINARY_DIVIDE:
+      case V_BINARY_EXP:
+         return vlog_is_real(vlog_left(v)) || vlog_is_real(vlog_right(v));
+      default:
+         return false;
+      }
+   case V_COND_EXPR:
+      return vlog_is_real(vlog_left(v)) || vlog_is_real(vlog_right(v));
+   case V_SYS_FCALL:
+      switch (vlog_subkind(v)) {
+      case V_SYSTF_SIGNED:
+      case V_SYSTF_UNSIGNED:
+      case V_SYSTF_BITS:
+      case V_SYSTF_ISUNKNOWN:
+         return false;
+      default:
+         return vpi_func_type(vlog_ident(v)) == vpiRealFunc;
+      }
+   default:
+      return false;
+   }
+}
+
 bool vlog_is_unsized(vlog_node_t v)
 {
    const int nranges = vlog_ranges(v);

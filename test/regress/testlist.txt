@@ -1618,3 +1618,4 @@ issue1792       normal,2008
 shortcircuit1   verilog
 enum7           verilog
 signed9         verilog
+vcase1          verilog
