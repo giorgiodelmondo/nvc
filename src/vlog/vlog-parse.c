@@ -1644,6 +1644,39 @@ static void p_list_of_arguments(vlog_node_t call)
    } while (optional(tCOMMA));
 }
 
+static bool scan_type_argument(void)
+{
+   // True if the next tokens are a data type rather than an expression
+   switch (peek()) {
+   case tBIT:
+   case tLOGIC:
+   case tREG:
+   case tBYTE:
+   case tSHORTINT:
+   case tSVINT:
+   case tLONGINT:
+   case tINTEGER:
+   case tTIME:
+   case tSVREAL:
+   case tSHORTREAL:
+   case tREALTIME:
+   case tSTRINGK:
+      return peek_nth(2) != tTICK;
+   case tSTRUCT:
+   case tUNION:
+   case tENUM:
+      return true;
+   case tID:
+      if (peek_nth(2) != tTICK) {
+         vlog_node_t dt = peek_reference();
+         return dt != NULL && is_data_type(dt);
+      }
+      // Fall-through
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 {
    // system_tf_identifier [ ( list_of_arguments ) ]
@@ -1674,7 +1707,10 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
       vlog_set_ival(v, time_scale);
 
    if (optional(tLPAREN)) {
-      p_list_of_arguments(v);
+      if (subk == V_SYSTF_BITS && scan_type_argument())
+         vlog_add_param(v, p_data_type());
+      else
+         p_list_of_arguments(v);
       consume(tRPAREN);
    }
 

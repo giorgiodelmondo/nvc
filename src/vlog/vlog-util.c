@@ -377,6 +377,101 @@ unsigned vlog_width(vlog_node_t v)
    }
 }
 
+int64_t vlog_bits(vlog_node_t v)
+{
+   // Result of the $bits system function for a type, object, or expression
+   // including any unpacked dimensions, or zero if this is not known, see
+   // 1800-2023 section 20.6.2
+
+   switch (vlog_kind(v)) {
+   case V_DATA_TYPE:
+      switch (vlog_subkind(v)) {
+      case DT_REAL:
+         return 64;
+      case DT_SHORTREAL:
+         return 32;
+      case DT_STRING:
+      case DT_EVENT:
+         return 0;
+      default:
+         return vlog_size(v);
+      }
+   case V_CLASS_DECL:
+      return 0;
+   case V_ENUM_DECL:
+      return vlog_bits(vlog_type(v));
+   case V_TYPE_DECL:
+      {
+         int64_t bits = vlog_bits(vlog_type(v));
+
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            bits *= vlog_size(vlog_range(v, i));
+
+         return bits;
+      }
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const bool is_union = vlog_kind(v) == V_UNION_DECL;
+         int64_t bits = 0;
+
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            const int64_t member = vlog_bits(vlog_decl(v, i));
+            if (member == 0)
+               return 0;
+
+            bits = is_union ? MAX(bits, member) : bits + member;
+         }
+
+         return bits;
+      }
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      {
+         // The unpacked dimensions of the type were added to the object
+         vlog_node_t dt = vlog_type(v);
+         while (vlog_kind(dt) == V_TYPE_DECL)
+            dt = vlog_type(dt);
+
+         int64_t bits = vlog_bits(dt);
+
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            bits *= vlog_size(vlog_range(v, i));
+
+         return bits;
+      }
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      return vlog_has_ref(v) ? vlog_bits(vlog_ref(v)) : 0;
+   case V_BIT_SELECT:
+      {
+         vlog_node_t value = vlog_value(v);
+         int64_t bits = vlog_bits(value);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t dim = vlog_get_dim(value, i);
+            const unsigned size = dim == NULL ? bits : vlog_size(dim);
+            if (size == 0)
+               return 0;
+
+            bits /= size;
+         }
+
+         return bits;
+      }
+   default:
+      return vlog_is_real(v) ? 64 : vlog_width(v);
+   }
+}
+
 bool vlog_is_signed(vlog_node_t v)
 {
    switch (vlog_kind(v)) {

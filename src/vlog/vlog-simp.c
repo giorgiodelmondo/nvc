@@ -287,7 +287,9 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_CONCAT:
    case V_SYS_FCALL:
    case V_SYS_TCALL:
-      {
+      if (vlog_subkind(v) == V_SYSTF_BITS)
+         break;   // Argument is not evaluated
+      else {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);

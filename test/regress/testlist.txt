@@ -1636,3 +1636,4 @@ udiv64          verilog
 real15          verilog
 cast5           verilog
 elemwidth1      verilog
+bits1           verilog

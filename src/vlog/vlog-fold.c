@@ -49,6 +49,121 @@ typedef enum {
    FOLD_NON_CONST,
 } fold_state_t;
 
+static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx);
+
+static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // State of the argument of $bits which depends only on its type and
+   // not on the value
+
+   switch (vlog_kind(v)) {
+   case V_REAL:
+   case V_STRING:
+   case V_NUMBER:
+   case V_INSIDE:
+      return FOLD_CONST;
+   case V_DIMENSION:
+      if (vlog_subkind(v) == V_DIM_PACKED
+          || vlog_subkind(v) == V_DIM_UNPACKED) {
+         fold_state_t left = get_fold_state(vlog_left(v), ctx);
+         fold_state_t right = get_fold_state(vlog_right(v), ctx);
+         return MAX(left, right);
+      }
+      else {
+         ctx->nonconst = NULL;
+         return FOLD_NON_CONST;
+      }
+   case V_DATA_TYPE:
+   case V_TYPE_DECL:
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+      {
+         fold_state_t state = FOLD_CONST;
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            state = MAX(state, get_size_state(vlog_range(v, i), ctx));
+
+         if (vlog_has_type(v))
+            state = MAX(state, get_size_state(vlog_type(v), ctx));
+
+         return state;
+      }
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         fold_state_t state = FOLD_CONST;
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++)
+            state = MAX(state, get_size_state(vlog_decl(v, i), ctx));
+
+         return state;
+      }
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      {
+         // An implicit type is replaced when the value is folded
+         vlog_node_t dt = vlog_type(v);
+         if (!is_implicit_data_type(dt) || vlog_ranges(dt) > 0)
+            return get_size_state(dt, ctx);
+
+         ctx->later++;
+         return FOLD_LATER;
+      }
+   case V_GENVAR_DECL:
+   case V_ENUM_DECL:
+   case V_ENUM_NAME:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+      return get_size_state(vlog_type(v), ctx);
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+   case V_USER_FCALL:
+      if (vlog_has_ref(v))
+         return get_size_state(vlog_ref(v), ctx);
+
+      ctx->later++;
+      return FOLD_LATER;   // Hierarchical name not resolved yet
+   case V_UNARY:
+   case V_MIN_TYP_MAX:
+   case V_BIT_SELECT:
+      return get_size_state(vlog_value(v), ctx);
+   case V_PREFIX:
+   case V_POSTFIX:
+      return get_size_state(vlog_target(v), ctx);
+   case V_BINARY:
+   case V_COND_EXPR:
+      return MAX(get_size_state(vlog_left(v), ctx),
+                 get_size_state(vlog_right(v), ctx));
+   case V_PART_SELECT:
+      return MAX(get_fold_state(vlog_left(v), ctx),
+                 get_fold_state(vlog_right(v), ctx));
+   case V_CAST:
+      if (vlog_subkind(v) == V_CAST_TYPE)
+         return get_size_state(vlog_type(v), ctx);
+      else
+         return get_fold_state(vlog_left(v), ctx);
+   case V_SYS_FCALL:
+   case V_CONCAT:
+      {
+         fold_state_t state = FOLD_CONST;
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            state = MAX(state, get_size_state(vlog_param(v, i), ctx));
+
+         if (vlog_kind(v) == V_CONCAT && vlog_has_value(v))
+            state = MAX(state, get_fold_state(vlog_value(v), ctx));
+
+         return state;
+      }
+   default:
+      ctx->nonconst = NULL;
+      return FOLD_NON_CONST;
+   }
+}
+
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
 {
    switch (vlog_kind(v)) {
@@ -134,6 +249,8 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       {
          // See 1800-2023 section 11.2.1 for list of constant system functions
          switch (vlog_subkind(v)) {
+         case V_SYSTF_BITS:
+            return MAX(FOLD_POSSIBLE, get_size_state(vlog_param(v, 0), ctx));
          case V_SYSTF_CLOG2:
          case V_SYSTF_SIGNED:
          case V_SYSTF_UNSIGNED:
@@ -538,6 +655,23 @@ static vlog_node_t fold_cast(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
+{
+   if (vlog_subkind(v) != V_SYSTF_BITS)
+      return v;
+
+   vlog_node_t p = vlog_param(v, 0);
+   const int64_t bits =
+      get_size_state(p, ctx) == FOLD_CONST ? vlog_bits(p) : 0;
+   if (bits <= 0)
+      return v;
+
+   vlog_node_t n = vlog_new(V_NUMBER);
+   vlog_set_loc(n, vlog_loc(v));
+   vlog_set_number(n, number_from_int(bits));
+   return n;
+}
+
 static vlog_node_t fold_if_generate(vlog_node_t v, fold_ctx_t *ctx)
 {
    const int nconds = vlog_conds(v);
@@ -660,6 +794,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_const_value(v, context);
    case V_CAST:
       return fold_cast(v, context);
+   case V_SYS_FCALL:
+      return fold_sys_fcall(v, context);
    case V_IF_GENERATE:
       return fold_if_generate(v, context);
    case V_FUNC_DECL:

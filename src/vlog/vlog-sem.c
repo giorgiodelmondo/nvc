@@ -532,6 +532,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *ctx)
          case V_LOCAL_DECL:
          case V_FUNC_DECL:
          case V_TF_PORT_DECL:
+         case V_TYPE_DECL:
             break;
          default:
             vlog_clear_flags(ctx, VLOG_F_CONST);
@@ -1365,8 +1366,36 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
    return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
 }
 
+static type_mask_t vlog_check_bits(vlog_node_t v)
+{
+   if (vlog_params(v) != 1) {
+      error_at(vlog_loc(v), "system function %pQ takes one argument",
+               vlog_ident(v));
+      return TM_ERROR;
+   }
+
+   vlog_node_t p = vlog_param(v, 0);
+   type_mask_t mask = is_data_type(p) ? get_type_mask(p) : vlog_check_expr(p);
+
+   if (mask == TM_ERROR)
+      return TM_ERROR;
+
+   const type_mask_t allow =
+      TM_INTEGRAL | TM_REAL | TM_STRUCT | TM_UNION | TM_CONST;
+   if (!(mask & allow)) {
+      error_at(vlog_loc(v), "sorry, %pQ is not supported for this type",
+               vlog_ident(v));
+      return TM_ERROR;
+   }
+
+   return TM_INTEGRAL | TM_CONST;
+}
+
 static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 {
+   if (vlog_subkind(v) == V_SYSTF_BITS)
+      return vlog_check_bits(v);
+
    type_mask_t mask = vlog_check_params(v);
 
    // See 1800-2023 section 11.2.1 for list of constant system functions

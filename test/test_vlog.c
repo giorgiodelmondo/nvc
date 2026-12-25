@@ -2502,6 +2502,31 @@ START_TEST(test_cast2)
 }
 END_TEST
 
+START_TEST(test_bits2)
+{
+   input_from_file(TESTDIR "/vlog/bits2.sv");
+
+   const error_t expect[] = {
+      {  8, "system function '$bits' takes one argument" },
+      {  9, "sorry, '$bits' is not supported for this type" },
+      { 10, "sorry, '$bits' is not supported for this type" },
+      { 11, "system function '$bits' takes one argument" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t c = do_parse_only(V_NAMESPACE);
+   vlog_check(c);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2597,6 +2622,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_types3);
    tcase_add_test(tc, test_cast1);
    tcase_add_test(tc, test_cast2);
+   tcase_add_test(tc, test_bits2);
    suite_add_tcase(s, tc);
 
    return s;
