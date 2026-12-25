@@ -595,6 +595,75 @@ START_TEST(test_objects1)
 }
 END_TEST
 
+START_TEST(test_when1)
+{
+   const error_t expect[] = {
+      { LINE_INVALID, "cannot find name '/w'" },
+      { LINE_INVALID, "only allowed in the script of a condition" },
+      { LINE_INVALID, "no condition '7'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+
+   input_from_file(TESTDIR "/shell/when1.vhd");
+
+   tree_t arch = parse_check_and_simplify(T_ENTITY, T_ARCH);
+
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { tree_to_object(arch) };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_if(top == NULL);
+
+   tcl_shell_t *sh = shell_new(top, j, m);
+   shell_reset(sh);
+
+   const char *result = NULL;
+
+   const struct {
+      const char *script;
+      const char *result;
+      bool        error;
+   } tests[] = {
+      { "when {/n = 6} {incr count; lappend log $now [examine /n]}", "1" },
+      { "when -label v {/p1/v > 3 and /clk'event} stop", "2" },
+      { "run 12 ns", "" },
+      { "set log", "10000000 6" },
+      { "run 100 ns", "breakpoint 2 at 15000000 fs when /p1/v > 3 and "
+        "/clk'event" },
+      { "nowhen v", "" },
+      { "when -json", "{\"v\":1,\"whens\":[{\"id\":1,\"condition\":\"/n = 6\","
+        "\"script\":\"incr count; lappend log $now [examine /n]\","
+        "\"hits\":1}]}" },
+      { "breakpoint delete all", "" },
+      { "run 20 ns", "" },
+      { "set count", "1" },
+      { "when {/w = 1}", "cannot find name '/w'", true },
+      { "stop", "only allowed in the script of a condition", true },
+      { "nowhen 7", "no condition '7'", true },
+      { "when", "" },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(tests); i++) {
+      const bool ok = shell_eval(sh, tests[i].script, &result);
+      ck_assert_int_eq(ok, !tests[i].error);
+      ck_assert_msg(strcmp(result, tests[i].result) == 0,
+                    "'%s' ==> '%s' (expected '%s')", tests[i].script, result,
+                    tests[i].result);
+   }
+
+   shell_free(sh);
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_shell_tests(void)
 {
    Suite *s = suite_create("shell");
@@ -610,6 +679,7 @@ Suite *get_shell_tests(void)
    tcase_add_test(tc, test_echo);
    tcase_add_test(tc, test_describe1);
    tcase_add_test(tc, test_objects1);
+   tcase_add_test(tc, test_when1);
    suite_add_tcase(s, tc);
 
    return s;

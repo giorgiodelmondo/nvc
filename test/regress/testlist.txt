@@ -1619,3 +1619,6 @@ shortcircuit1   verilog
 tclalias1       tcl
 tclobj1         tcl
 tclobj2         shell,tcl
+tclwhen1        tcl
+tclwhen2        shell,tcl
+tclwhen3        shell,tcl

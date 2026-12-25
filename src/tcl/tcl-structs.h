@@ -98,6 +98,17 @@ typedef struct {
    Tcl_Obj  *command;
 } shell_line_break_t;
 
+typedef struct {
+   unsigned  id;
+   char     *label;
+   char     *text;
+   cond_t   *cond;
+   Tcl_Obj  *script;     // NULL to end the run
+   unsigned  hits;
+   bool      last;       // Value after the previous cycle
+   bool      fired;
+} shell_when_t;
+
 typedef enum {
    STEP_NONE,
    STEP_INTO,
@@ -177,6 +188,13 @@ typedef struct _tcl_shell {
    bool                debugging;
    bool                breakable;
    unsigned            break_requests;
+   shell_when_t       *whens;
+   unsigned            nwhens;
+   unsigned            whenalloc;
+   unsigned            in_script;     // Condition that runs its script
+   unsigned            when_stop;     // Condition that ended the run
+   char               *when_text;
+   const char         *script_text;
 } tcl_shell_t;
 
 #endif  // _TCL_STRUCTS_H

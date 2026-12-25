@@ -26,13 +26,13 @@
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "tcl/tcl-cond.h"
 #include "tcl/tcl-priv.h"
 #include "tcl/tcl-shell.h"
 #include "tcl/tcl-structs.h"
 #include "thread.h"
 #include "tree.h"
 #include "type.h"
-#include "vhdl/vhdl-util.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-util.h"
@@ -55,7 +55,7 @@
 static __thread tcl_shell_t *rl_shell = NULL;
 
 __attribute__((format(printf, 2, 3)))
-static int tcl_error(tcl_shell_t *sh, const char *fmt, ...)
+int tcl_error(tcl_shell_t *sh, const char *fmt, ...)
 {
    va_list ap;
    va_start(ap, fmt);
@@ -415,11 +415,16 @@ static uint64_t shell_run_limit(tcl_shell_t *sh)
    return stop_time;
 }
 
+static void shell_update_debug_hook(tcl_shell_t *sh);
+
 static void shell_breaks_changed(tcl_shell_t *sh)
 {
    // The run suspended in a process stops at the new first breakpoint
-   if (sh->stopped != NULL)
+   if (sh->stopped != NULL || sh->in_script)
       model_set_run_limit(sh->model, shell_run_limit(sh));
+
+   if (sh->in_script)
+      shell_update_debug_hook(sh);   // No process is running
 }
 
 static int shell_restart(tcl_shell_t *sh, bool json);
@@ -437,7 +442,18 @@ static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
 
    unsigned id = 0;
    uint64_t when = 0;
-   const bool hit = shell_check_breaks(sh, stop_time, &id, &when);
+   const char *text = NULL;
+   bool hit;
+   if (sh->when_stop != 0) {
+      // Time breakpoints are left for the next run
+      hit = true;
+      id = sh->when_stop;
+      when = sh->now_var;
+      text = sh->when_text;
+      sh->when_stop = 0;
+   }
+   else
+      hit = shell_check_breaks(sh, stop_time, &id, &when);
 
    if (json) {
       LOCAL_TEXT_BUF tb = tb_new();
@@ -447,13 +463,20 @@ static int shell_run_result(tcl_shell_t *sh, bool json, bool finished,
       tb_printf(tb, ",\"status\":\"%s\"",
                 hit ? "breakpoint" : finished ? "finished"
                 : interrupted ? "interrupted" : "paused");
-      if (hit)
-         tb_printf(tb, ",\"breakpoint\":{\"id\":%u,\"time\":%"PRIu64"}",
+      if (hit) {
+         tb_printf(tb, ",\"breakpoint\":{\"id\":%u,\"time\":%"PRIu64,
                    id, when);
+         if (text != NULL) {
+            json_key(tb, "when");
+            json_string(tb, text, strlen(text));
+         }
+         tb_append(tb, '}');
+      }
       return json_reply(sh, tb);
    }
    else if (hit) {
-      char *msg = nvc_asprintf("breakpoint %u at %"PRIu64" fs", id, when);
+      char *msg = nvc_asprintf("breakpoint %u at %"PRIu64" fs%s%s", id, when,
+                               text ? " when " : "", text ?: "");
       Tcl_SetObjResult(sh->interp, Tcl_NewStringObj(msg, -1));
       free(msg);
    }
@@ -862,14 +885,15 @@ static const char restart_help[] =
    "  restart [options]\n"
    "\n"
    "Options:\n"
-   "  -nobreakpoint\tDelete all breakpoints.\n"
+   "  -nobreakpoint\tDelete all breakpoints and conditions.\n"
    "  -noforce\tDo not force again the signals forced with the force\n"
    "\t\tcommand.\n"
    "  -json\t\tReply with a single line JSON object.\n"
    "\n"
    "The design is initialised again without leaving the shell. Tcl "
    "procedures and variables are kept, and so are time breakpoints "
-   "that have not been reached, source line breakpoints, and the "
+   "that have not been reached, source line breakpoints, conditions "
+   "given with the when command, and the "
    "values forced with the force command that are still in effect. "
    "Values given for later times are forced again from time zero. "
    "Deposited values are not kept. A waveform dump starts again at "
@@ -877,7 +901,8 @@ static const char restart_help[] =
    "\n"
    "When a process is stopped at a source line, the current cycle is "
    "first finished without stopping again and the run or step command "
-   "that was interrupted gives the reply of the restart.\n";
+   "that was interrupted gives the reply of the restart. The same "
+   "happens in the script of a condition.\n";
 
 static int shell_cmd_restart(ClientData cd, Tcl_Interp *interp,
                              int objc, Tcl_Obj *const objv[])
@@ -908,7 +933,11 @@ static int shell_cmd_restart(ClientData cd, Tcl_Interp *interp,
 
    sh->restart = flags;
 
-   if (sh->stopped != NULL) {
+   if (sh->in_script) {
+      // The run ends when the script returns and gives the reply
+      return TCL_OK;
+   }
+   else if (sh->stopped != NULL) {
       // The model cannot be replaced while a process is running: finish
       // the cycle and restart when the interrupted command returns
       sh->json_result = json;
@@ -970,6 +999,8 @@ static int shell_cmd_run(ClientData cd, Tcl_Interp *interp,
       sh->resume = true;
       return TCL_OK;
    }
+   else if (sh->in_script)
+      return tcl_error(sh, "not allowed in the script of a condition");
    else if (sim_running)
       return tcl_error(sh, "simulation already running");
 
@@ -1062,6 +1093,8 @@ static int shell_cmd_step(ClientData cd, Tcl_Interp *interp,
 
    if (pos != objc || (cycle && mode != STEP_NONE))
       return syntax_error(sh, objv);
+   else if (sh->in_script)
+      return tcl_error(sh, "not allowed in the script of a condition");
 
    if (sh->stopped != NULL) {
       if (cycle)
@@ -1287,6 +1320,491 @@ static bool shell_parse_line(const char *str, char **file, unsigned *line)
    return true;
 }
 
+static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
+                                      const char **suffix);
+static const void *shell_value_data(const shell_value_t *sv);
+static bool shell_select(tcl_shell_t *sh, const char *name,
+                         const char *suffix, type_t *type, const void **ptr);
+static bool shell_cond_value(tcl_shell_t *sh, const char *name,
+                             const shell_value_t *sv, type_t type,
+                             const void *ptr, cond_object_t *obj);
+static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
+                              cond_object_t *obj);
+
+static bool shell_cond_path(tcl_shell_t *sh, const char *path,
+                            cond_object_t *obj, bool *found)
+{
+   // Look up the absolute path of an object or an element of one
+   const char *slash = strrchr(path, '/');
+   const char *elem = strpbrk(slash ?: path, "([.");
+   *found = shell_find_object(sh, path) != NULL;
+   if (!*found && elem != NULL) {
+      char *base LOCAL = xstrndup(path, elem - path);
+      *found = shell_find_object(sh, base) != NULL;
+   }
+
+   if (!*found) {
+      tcl_error(sh, "cannot find name '%s'", path);
+      return false;
+   }
+
+   const char *suffix;
+   shell_value_t *sv = shell_get_value(sh, path, &suffix);
+   if (sv == NULL)
+      return shell_cond_signal(sh, path, obj);
+
+   type_t type = sv->decl != NULL ? tree_type(sv->decl) : NULL;
+   const void *ptr = shell_value_data(sv);
+   return shell_select(sh, path, suffix, &type, &ptr)
+      && shell_cond_value(sh, path, sv, type, ptr, obj);
+}
+
+static char *shell_downcase(const char *name)
+{
+   char *copy = xstrdup(name);
+   for (char *p = copy; *p; p++)
+      *p = tolower_iso88591(*p);
+
+   return copy;
+}
+
+static bool shell_cond_resolve(tcl_shell_t *sh, const char *name,
+                               cond_object_t *obj, void *ctx)
+{
+   char *lower LOCAL = shell_downcase(name);
+   char *path LOCAL = xasprintf("%s%s", *name == '/' ? "" : "/", lower);
+
+   bool found;
+   if (shell_cond_path(sh, path, obj, &found))
+      return true;
+   else if (!found)
+      tcl_error(sh, "cannot find name '%s'", name);
+
+   return false;
+}
+
+static void shell_free_when(shell_when_t *w)
+{
+   if (w->script != NULL)
+      Tcl_DecrRefCount(w->script);
+
+   cond_free(w->cond);
+   free(w->label);
+   free(w->text);
+}
+
+static void shell_stop_run(tcl_shell_t *sh, unsigned id, const char *text)
+{
+   if (sh->when_stop == 0) {
+      free(sh->when_text);
+      sh->when_text = xstrdup(text);
+      sh->when_stop = id;
+   }
+}
+
+static void shell_run_script(tcl_shell_t *sh, const shell_when_t *w)
+{
+   // The script may delete the condition
+   const unsigned id = w->id;
+   char *text LOCAL = xstrdup(w->text);
+   Tcl_Obj *script = w->script;
+   Tcl_IncrRefCount(script);
+
+   Tcl_InterpState state = Tcl_SaveInterpState(sh->interp, TCL_OK);
+
+   sh->in_script = id;
+   sh->script_text = text;
+   const int code = Tcl_EvalObjEx(sh->interp, script, TCL_EVAL_GLOBAL);
+   sh->in_script = 0;
+   sh->script_text = NULL;
+
+   if (code == TCL_ERROR) {
+      const char *info =
+         Tcl_GetVar(sh->interp, "::errorInfo", TCL_GLOBAL_ONLY);
+      errorf("%s", info ?: Tcl_GetStringResult(sh->interp));
+      notef("the script of condition %u failed", id);
+      shell_stop_run(sh, id, text);
+   }
+
+   Tcl_RestoreInterpState(sh->interp, state);
+   Tcl_DecrRefCount(script);
+}
+
+static bool shell_cycle_cb(rt_model_t *m, void *ctx)
+{
+   // Runs between two simulation cycles so the commands in a script
+   // behave as if entered at the prompt
+   tcl_shell_t *sh = ctx;
+
+   if (sh->quit || sh->restart)
+      return true;   // Already ending
+
+   bool fired = false;
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      shell_when_t *w = &(sh->whens[i]);
+      const bool value = cond_eval(w->cond, m, true);
+      w->fired = value && !w->last;
+      w->last = value && (!cond_has_event(w->cond)
+                          || cond_eval(w->cond, m, false));
+      fired |= w->fired;
+   }
+
+   if (!fired)
+      return true;
+
+   shell_update_now(sh);
+
+   // A script may add or delete conditions
+   for (unsigned next = 0; next < sh->nwhens && !sh->quit && !sh->restart; ) {
+      shell_when_t *w = &(sh->whens[next]);
+      if (!w->fired) {
+         next++;
+         continue;
+      }
+
+      w->fired = false;
+      w->hits++;
+
+      if (w->script == NULL)
+         shell_stop_run(sh, w->id, w->text);
+      else {
+         shell_run_script(sh, w);
+         next = 0;
+      }
+   }
+
+   return sh->when_stop == 0 && !sh->quit && !sh->restart;
+}
+
+static void shell_whens_changed(tcl_shell_t *sh)
+{
+   // No cost for the simulation if there are no conditions
+   if (sh->nwhens > 0)
+      model_set_cycle_cb(sh->model, shell_cycle_cb, sh);
+   else
+      model_set_cycle_cb(sh->model, NULL, NULL);
+}
+
+static void shell_delete_when(tcl_shell_t *sh, unsigned pos)
+{
+   shell_free_when(&(sh->whens[pos]));
+   memmove(sh->whens + pos, sh->whens + pos + 1,
+           (sh->nwhens - pos - 1) * sizeof(shell_when_t));
+   sh->nwhens--;
+
+   shell_whens_changed(sh);
+}
+
+static unsigned shell_delete_whens(tcl_shell_t *sh)
+{
+   const unsigned count = sh->nwhens;
+   while (sh->nwhens > 0)
+      shell_delete_when(sh, sh->nwhens - 1);
+
+   return count;
+}
+
+static void shell_bind_whens(tcl_shell_t *sh)
+{
+   // Find the objects in the new model after a restart
+   for (unsigned i = 0; i < sh->nwhens; ) {
+      shell_when_t *w = &(sh->whens[i]);
+      if (cond_bind(sh, w->cond, shell_cond_resolve, NULL)) {
+         w->last = cond_eval(w->cond, sh->model, false);
+         w->hits = 0;
+         i++;
+      }
+      else {
+         warnf("condition %u deleted: %s", w->id,
+               Tcl_GetStringResult(sh->interp));
+         shell_delete_when(sh, i);
+      }
+   }
+
+   sh->when_stop = 0;
+   shell_whens_changed(sh);
+}
+
+static void shell_json_whens(tcl_shell_t *sh, text_buf_t *tb)
+{
+   json_key(tb, "whens");
+   tb_append(tb, '[');
+
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      const shell_when_t *w = &(sh->whens[i]);
+      if (i > 0)
+         tb_append(tb, ',');
+      tb_printf(tb, "{\"id\":%u", w->id);
+      if (w->label != NULL) {
+         json_key(tb, "label");
+         json_string(tb, w->label, strlen(w->label));
+      }
+      json_key(tb, "condition");
+      json_string(tb, w->text, strlen(w->text));
+      if (w->script != NULL) {
+         Tcl_Size len;
+         const char *str = Tcl_GetStringFromObj(w->script, &len);
+         json_key(tb, "script");
+         json_string(tb, str, len);
+      }
+      tb_printf(tb, ",\"hits\":%u}", w->hits);
+   }
+
+   tb_append(tb, ']');
+}
+
+static void shell_list_whens(tcl_shell_t *sh, Tcl_Obj *list)
+{
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      const shell_when_t *w = &(sh->whens[i]);
+      Tcl_Obj *d = Tcl_NewDictObj();
+      tcl_dict_put(sh, d, "id", Tcl_NewIntObj(w->id));
+      if (w->label != NULL)
+         tcl_dict_put(sh, d, "label", Tcl_NewStringObj(w->label, -1));
+      tcl_dict_put(sh, d, "condition", Tcl_NewStringObj(w->text, -1));
+      if (w->script != NULL)
+         tcl_dict_put(sh, d, "script", w->script);
+      tcl_dict_put(sh, d, "hits", Tcl_NewIntObj(w->hits));
+      Tcl_ListObjAppendElement(sh->interp, list, d);
+   }
+}
+
+static const char when_help[] =
+   "Run a script when a condition becomes true\n"
+   "\n"
+   "Syntax:\n"
+   "  when [options] <condition> [<script>]\n"
+   "  when [-json]\n"
+   "\n"
+   "Options:\n"
+   "  -label <name>\tName for the nowhen command.\n"
+   "  -json\t\tReply with a single line JSON object.\n"
+   "\n"
+   "Without a script the condition ends the run like a breakpoint and "
+   "without arguments the command lists all conditions.\n"
+   "\n"
+   "A condition compares objects named as for the examine command with "
+   "values as printed by that command, or with other objects. The "
+   "operators are == = != /= < <= > >= and the comparisons can be "
+   "joined with and, or, not and parentheses. The name of an object "
+   "alone is true if it is not zero or false, and <signal>'event is "
+   "true in the delta cycle where the signal changes. A decimal number "
+   "is compared with the numeric value of a vector.\n"
+   "\n"
+   "Conditions are checked at the end of each delta cycle. The script "
+   "runs before the next one and only when the condition was not true "
+   "already. It may use the commands stop, force, examine and others but "
+   "not run or step.\n"
+   "\n"
+   "Examples:\n"
+   "  when {/uut/state == ERROR and /uut/count > 5}\n"
+   "  when -label w {/uut/en'event and /uut/en = '1'} {puts \"$now\"}\n"
+   "  nowhen w\n";
+
+static bool shell_check_label(tcl_shell_t *sh, const char *label)
+{
+   if (*label == '\0' || strcmp(label, "all") == 0
+       || strspn(label, "0123456789") == strlen(label)) {
+      tcl_error(sh, "invalid label '%s'", label);
+      return false;
+   }
+
+   for (unsigned i = 0; i < sh->nwhens; i++) {
+      const char *other = sh->whens[i].label;
+      if (other != NULL && strcmp(other, label) == 0) {
+         tcl_error(sh, "label '%s' is already used by condition %u", label,
+                   sh->whens[i].id);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static int shell_cmd_when(ClientData cd, Tcl_Interp *interp,
+                          int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   bool json = false;
+   const char *label = NULL;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-label") == 0 && pos < objc)
+         label = Tcl_GetString(objv[pos++]);
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos == objc && label == NULL) {
+      if (json) {
+         LOCAL_TEXT_BUF tb = tb_new();
+         json_begin(tb);
+         shell_json_whens(sh, tb);
+         return json_reply(sh, tb);
+      }
+
+      Tcl_Obj *list = Tcl_NewListObj(0, NULL);
+      shell_list_whens(sh, list);
+      Tcl_SetObjResult(interp, list);
+      return TCL_OK;
+   }
+   else if (pos == objc || objc - pos > 2)
+      return syntax_error(sh, objv);
+   else if (label != NULL && !shell_check_label(sh, label))
+      return TCL_ERROR;
+
+   const char *text = Tcl_GetString(objv[pos]);
+   cond_t *cond = cond_parse(sh, text);
+   if (cond == NULL)
+      return TCL_ERROR;
+   else if (!cond_bind(sh, cond, shell_cond_resolve, NULL)) {
+      cond_free(cond);
+      return TCL_ERROR;
+   }
+
+   if (sh->nwhens == sh->whenalloc) {
+      sh->whenalloc = MAX(sh->whenalloc * 2, 8);
+      sh->whens = xrealloc_array(sh->whens, sh->whenalloc,
+                                 sizeof(shell_when_t));
+   }
+
+   shell_when_t *w = &(sh->whens[sh->nwhens++]);
+   *w = (shell_when_t){
+      .id     = ++(sh->nextbreak),
+      .label  = label != NULL ? xstrdup(label) : NULL,
+      .text   = xstrdup(text),
+      .cond   = cond,
+      .script = pos + 1 < objc ? objv[pos + 1] : NULL,
+      .last   = cond_eval(cond, sh->model, false),
+   };
+
+   if (w->script != NULL)
+      Tcl_IncrRefCount(w->script);
+
+   shell_whens_changed(sh);
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      tb_printf(tb, ",\"id\":%u", w->id);
+      if (label != NULL) {
+         json_key(tb, "label");
+         json_string(tb, label, strlen(label));
+      }
+      json_key(tb, "condition");
+      json_string(tb, text, strlen(text));
+      tb_printf(tb, ",\"true\":%s", w->last ? "true" : "false");
+      return json_reply(sh, tb);
+   }
+   else if (w->last)
+      notef("condition %u is true now, it takes effect when it becomes true "
+            "again", w->id);
+
+   Tcl_SetObjResult(interp, Tcl_NewIntObj(w->id));
+   return TCL_OK;
+}
+
+static const char nowhen_help[] =
+   "Delete a condition made with the when command\n"
+   "\n"
+   "Syntax:\n"
+   "  nowhen [options] <id>|<label>|all\n"
+   "\n"
+   "Options:\n"
+   "  -json\tReply with a single line JSON object.\n"
+   "\n"
+   "Examples:\n"
+   "  nowhen 3\n"
+   "  nowhen all\n";
+
+static int shell_cmd_nowhen(ClientData cd, Tcl_Interp *interp,
+                            int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   bool json = false;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "-json") == 0)
+         json = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   if (pos + 1 != objc)
+      return syntax_error(sh, objv);
+
+   unsigned deleted = 0;
+   const char *arg = Tcl_GetString(objv[pos]);
+   if (strcmp(arg, "all") == 0)
+      deleted = shell_delete_whens(sh);
+   else {
+      int id = 0;
+      if (Tcl_GetIntFromObj(NULL, objv[pos], &id) != TCL_OK)
+         id = 0;
+
+      for (unsigned i = 0; i < sh->nwhens; i++) {
+         const shell_when_t *w = &(sh->whens[i]);
+         if ((int)w->id == id
+             || (w->label != NULL && strcmp(w->label, arg) == 0)) {
+            shell_delete_when(sh, i);
+            deleted++;
+            break;
+         }
+      }
+
+      if (deleted == 0)
+         return tcl_error(sh, "no condition '%s'", arg);
+   }
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      tb_printf(tb, ",\"deleted\":%u", deleted);
+      return json_reply(sh, tb);
+   }
+
+   return TCL_OK;
+}
+
+static const char stop_help[] =
+   "End the run from the script of a condition\n"
+   "\n"
+   "Syntax:\n"
+   "  stop\n"
+   "\n"
+   "The run ends when the script returns. The next run command goes on "
+   "from there. In the script of a source line breakpoint, where the "
+   "process is stopped already, the command has no effect.\n"
+   "\n"
+   "Examples:\n"
+   "  when {/uut/count > 5} {puts [examine /uut/state]; stop}\n";
+
+static int shell_cmd_stop(ClientData cd, Tcl_Interp *interp,
+                          int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (objc != 1)
+      return syntax_error(sh, objv);
+   else if (sh->stopped != NULL)
+      return TCL_OK;
+   else if (!sh->in_script)
+      return tcl_error(sh, "only allowed in the script of a condition");
+
+   shell_stop_run(sh, sh->in_script, sh->script_text);
+   return TCL_OK;
+}
+
 static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                                 int objc, Tcl_Obj *const objv[])
 {
@@ -1346,6 +1864,9 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
          .line    = line,
          .command = command,
       };
+
+      if (sh->in_script)
+         shell_update_debug_hook(sh);
 
       if (sh->stopped != NULL && !sh->debugging)
          notef("breakpoint %u takes effect from the next run: this run "
@@ -1457,8 +1978,12 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       if (json) {
          Tcl_DecrRefCount(list);
          tb_append(tb, ']');
+         if (sh->nwhens > 0)
+            shell_json_whens(sh, tb);
          return json_reply(sh, tb);
       }
+
+      shell_list_whens(sh, list);
 
       Tcl_SetObjResult(interp, list);
       return TCL_OK;
@@ -1470,7 +1995,7 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
       unsigned deleted = 0;
       const char *arg = Tcl_GetString(objv[pos]);
       if (strcmp(arg, "all") == 0) {
-         deleted = sh->nbreaks + sh->nlbreaks;
+         deleted = sh->nbreaks + sh->nlbreaks + shell_delete_whens(sh);
          sh->nbreaks = 0;
 
          while (sh->nlbreaks > 0)
@@ -1497,6 +2022,13 @@ static int shell_cmd_breakpoint(ClientData cd, Tcl_Interp *interp,
                memmove(sh->lbreaks + i, sh->lbreaks + i + 1,
                        (sh->nlbreaks - i - 1) * sizeof(shell_line_break_t));
                sh->nlbreaks--;
+               deleted++;
+            }
+         }
+
+         for (unsigned i = 0; deleted == 0 && i < sh->nwhens; i++) {
+            if ((int)sh->whens[i].id == id) {
+               shell_delete_when(sh, i);
                deleted++;
             }
          }
@@ -2146,7 +2678,10 @@ static unsigned shell_signal_width(tcl_shell_t *sh, const shell_signal_t *ss)
       else if (type_const_bounds(type))
          width = layout_of(type)->size / layout_of(type_elem_recur(type))->size;
       else if ((dims = shell_signal_dims(sh, ss)) != NULL) {
-         const int ndims = nested_dimension_of(type);
+         int ndims = 0;
+         for (type_t t = type; type_is_array(t); t = type_elem(t))
+            ndims += dimension_of(t);
+
          width = 1;
          for (int i = 0; i < ndims; i++)
             width *= ffi_array_length(dims[i].length);
@@ -2670,14 +3205,9 @@ static bool shell_print_target(tcl_shell_t *sh, const shell_target_t *t,
    return false;
 }
 
-static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
-                                      const char **suffix);
-static const void *shell_value_data(const shell_value_t *sv);
 static shell_region_t *shell_find_region(tcl_shell_t *sh, const char *path,
                                          size_t len);
 static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r);
-static bool shell_select(tcl_shell_t *sh, const char *name,
-                         const char *suffix, type_t *type, const void **ptr);
 static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
                               type_t type, const void *ptr,
                               const shell_format_t *fmt, text_buf_t *tb);
@@ -3771,6 +4301,95 @@ static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
 
    for (int i = width - 1; i >= 0; i--)
       tb_append(tb, "01zx"[((abits >> i) & 1) | ((bbits >> i) & 1) << 1]);
+
+   return true;
+}
+
+static bool shell_cond_value(tcl_shell_t *sh, const char *name,
+                             const shell_value_t *sv, type_t type,
+                             const void *ptr, cond_object_t *obj)
+{
+   *obj = (cond_object_t){ .type = type, .ptr = ptr, .width = 1 };
+
+   if (type != NULL) {
+      if (ptr == NULL) {
+         tcl_error(sh, "the value of '%s' is not known", name);
+         return false;
+      }
+      else if (type_is_array(type) && shell_has_layout(type)) {
+         const void *data;
+         const ffi_dim_t *dims;
+         int64_t length;
+         if (dimension_of(type) == 1 && type_const_bounds(type_elem(type))
+             && shell_array_data(type, ptr, &data, &dims, &length)) {
+            obj->width = length;
+            obj->size = layout_of(type_elem(type))->size;
+            obj->indirect = dims != NULL;
+         }
+      }
+      else if (!type_is_array(type) && shell_has_layout(type))
+         obj->size = layout_of(type)->size;
+
+      return true;   // Other types are refused by cond_bind
+   }
+
+   vlog_node_t v = sv->vlog;
+   obj->vtype = vlog_get_type(vlog_type(v));
+
+   if (sv->kind != KIND_VARIABLE) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      const shell_format_t fmt = { .flags = PRINT_F_BIN };
+      vlog_node_t value = vlog_value(v);
+      if (vlog_kind(value) == V_REAL) {
+         obj->storage = COND_REAL;
+         obj->real = vlog_dval(value);
+         return true;
+      }
+      else if (shell_print_param(v, value, &fmt, tb)
+               && strspn(tb_get(tb), "01xz") == tb_len(tb)) {
+         obj->storage = COND_DIGITS;
+         obj->digits = tb_claim(tb);
+         return true;
+      }
+   }
+   else if (ptr != NULL && obj->vtype != NULL && vlog_size(v) == 1) {
+      vlog_node_t dt = obj->vtype;
+      if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_REAL) {
+         obj->type = std_type(NULL, STD_REAL);
+         obj->size = sizeof(double);
+         return true;
+      }
+
+      obj->width = vlog_size(dt);
+      obj->storage =
+         shell_vlog_is_twostate(dt) ? COND_TWOSTATE : COND_FOURSTATE;
+      if (obj->width > 0 && obj->width <= 64)
+         return true;
+   }
+
+   tcl_error(sh, "cannot use '%s' in a condition", name);
+   return false;
+}
+
+static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
+                              cond_object_t *obj)
+{
+   shell_target_t t;
+   if (!shell_get_target(sh, name, &t))
+      return false;
+
+   rt_signal_t *s = t.ss->signal;
+   *obj = (cond_object_t){
+      .type   = t.type,
+      .size   = signal_size(s),
+      .ptr    = signal_value(s) + t.offset * signal_size(s),
+      .width  = t.width,
+      .signal = s,
+      .offset = t.offset,
+   };
+
+   if (t.type == NULL && tree_kind(t.ss->where) == T_VERILOG)
+      obj->vtype = vlog_get_type(vlog_type(tree_vlog(t.ss->where)));
 
    return true;
 }
@@ -5565,6 +6184,9 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    shell_add_cmd(sh, "run", shell_cmd_run, run_help);
    shell_add_cmd(sh, "step", shell_cmd_step, step_help);
    shell_add_cmd(sh, "breakpoint", shell_cmd_breakpoint, breakpoint_help);
+   shell_add_cmd(sh, "when", shell_cmd_when, when_help);
+   shell_add_cmd(sh, "nowhen", shell_cmd_nowhen, nowhen_help);
+   shell_add_cmd(sh, "stop", shell_cmd_stop, stop_help);
    shell_add_cmd(sh, "stack", shell_cmd_stack, stack_help);
    shell_add_cmd(sh, "locals", shell_cmd_locals, locals_help);
    shell_add_cmd(sh, "restart", shell_cmd_restart, restart_help);
@@ -5587,6 +6209,7 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
 }
 
 static void shell_free_objects(tcl_shell_t *sh);
+static void shell_free_when(shell_when_t *w);
 
 void shell_free(tcl_shell_t *sh)
 {
@@ -5605,7 +6228,12 @@ void shell_free(tcl_shell_t *sh)
    while (sh->nforces > 0)
       shell_remove_force(sh, sh->nforces - 1);
 
+   while (sh->nwhens > 0)
+      shell_free_when(&(sh->whens[--sh->nwhens]));
+
    shell_free_objects(sh);
+   free(sh->whens);
+   free(sh->when_text);
    free(sh->forces);
    free(sh->breaks);
    free(sh->lbreaks);
@@ -5886,6 +6514,7 @@ static int shell_restart(tcl_shell_t *sh, bool json)
          shell_free_line_break(&(sh->lbreaks[i]));
 
       sh->nlbreaks = sh->nbreaks = 0;
+      shell_delete_whens(sh);
    }
 
    for (unsigned i = 0; i < sh->nlbreaks; i++)
@@ -5920,6 +6549,7 @@ static int shell_restart(tcl_shell_t *sh, bool json)
          model_force(sh->model, s, f->value, f->offset, f->width);
    }
 
+   shell_bind_whens(sh);
    shell_update_now(sh);
 
    if (json) {
@@ -5928,7 +6558,8 @@ static int shell_restart(tcl_shell_t *sh, bool json)
       tb_printf(tb, ",\"now\":%"PRIi64",\"delta\":%u", sh->now_var,
                 sh->deltas_var);
       tb_printf(tb, ",\"status\":\"restarted\",\"breakpoints\":%u,"
-                "\"forces\":%u", sh->nbreaks + sh->nlbreaks, sh->nforces);
+                "\"forces\":%u", sh->nbreaks + sh->nlbreaks + sh->nwhens,
+                sh->nforces);
       return json_reply(sh, tb);
    }
 

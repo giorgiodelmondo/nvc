@@ -1,5 +1,7 @@
 if ENABLE_TCL
 lib_libnvc_a_SOURCES += \
+	src/tcl/tcl-cond.c \
+	src/tcl/tcl-cond.h \
 	src/tcl/tcl-shell.h \
 	src/tcl/tcl-shell.c \
 	src/tcl/tcl-priv.h \
