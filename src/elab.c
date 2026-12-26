@@ -2736,7 +2736,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    }
 
    if (fresh) {
-      new_ctx.drivers = vlog_drivers_new();
+      new_ctx.drivers = vlog_drivers_new(ctx->mir, ctx->jit);
       vlog_drivers_add(new_ctx.drivers, ei->body);
    }
 

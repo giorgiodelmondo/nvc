@@ -846,3 +846,32 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
       hset_free(ctx.funcdeps);
    } while (ctx.retry && error_count() == base_errors);
 }
+
+bool vlog_fold_value(vlog_node_t v, mir_context_t *mc, jit_t *j,
+                     int64_t *value)
+{
+   // Evaluate an integer expression if it is constant
+
+   if (vlog_get_const(v, value))
+      return true;
+
+   fold_ctx_t ctx = {
+      .mir = mc,
+      .jit = j,
+      .funcdeps = hset_new(4),
+   };
+
+   vlog_node_t result = NULL;
+   switch (get_fold_state(v, &ctx)) {
+   case FOLD_CONST:
+   case FOLD_POSSIBLE:
+      result = fold_call_thunk(v, &ctx);
+      break;
+   default:
+      break;
+   }
+
+   hset_free(ctx.funcdeps);
+
+   return result != NULL && vlog_get_const(result, value);
+}

@@ -56,6 +56,8 @@ typedef struct _vlog_drivers {
    hash_t        *map;       // Declaration to index of last driver plus one
    hset_t        *reported;
    hset_t        *subrs;
+   mir_context_t *mir;
+   jit_t         *jit;
    vlog_node_t    process;
    driver_kind_t  kind;
 } vlog_drivers_t;
@@ -66,13 +68,13 @@ typedef enum {
    PREFIX_PARTIAL,    // Stopped at a select that is not constant
 } prefix_t;
 
-static bool constant_offset(vlog_node_t dim, vlog_node_t index, int64_t size,
-                            int64_t *offset)
+static bool constant_offset(vlog_drivers_t *vd, vlog_node_t dim,
+                            vlog_node_t index, int64_t *offset)
 {
    // Distance of the element from the right hand end of the dimension
 
    int64_t value;
-   if (!vlog_get_const(index, &value))
+   if (!vlog_fold_value(index, vd->mir, vd->jit, &value))
       return false;
 
    if (dim == NULL)
@@ -88,8 +90,8 @@ static bool constant_offset(vlog_node_t dim, vlog_node_t index, int64_t size,
    return true;
 }
 
-static prefix_t driven_bits(vlog_node_t v, vlog_node_t *decl, int64_t *low,
-                            int64_t *high)
+static prefix_t driven_bits(vlog_drivers_t *vd, vlog_node_t v,
+                            vlog_node_t *decl, int64_t *low, int64_t *high)
 {
    // Calculate the range of bits covered by the longest static prefix
 
@@ -117,7 +119,7 @@ static prefix_t driven_bits(vlog_node_t v, vlog_node_t *decl, int64_t *low,
    case V_MEMBER_REF:
       {
          vlog_node_t value = vlog_value(v);
-         const prefix_t prefix = driven_bits(value, decl, low, high);
+         const prefix_t prefix = driven_bits(vd, value, decl, low, high);
          if (prefix != PREFIX_WHOLE || !vlog_has_ref(v))
             return prefix;
 
@@ -146,7 +148,7 @@ static prefix_t driven_bits(vlog_node_t v, vlog_node_t *decl, int64_t *low,
    case V_BIT_SELECT:
       {
          vlog_node_t value = vlog_value(v);
-         const prefix_t prefix = driven_bits(value, decl, low, high);
+         const prefix_t prefix = driven_bits(vd, value, decl, low, high);
          if (prefix != PREFIX_WHOLE || *high == INT64_MAX)
             return prefix;
 
@@ -159,7 +161,7 @@ static prefix_t driven_bits(vlog_node_t v, vlog_node_t *decl, int64_t *low,
                return PREFIX_UNKNOWN;
 
             int64_t offset;
-            if (!constant_offset(dim, vlog_param(v, i), size, &offset))
+            if (!constant_offset(vd, dim, vlog_param(v, i), &offset))
                return PREFIX_PARTIAL;
             else if (offset < 0 || offset >= size)
                return PREFIX_UNKNOWN;   // Out of range so has no effect
@@ -174,7 +176,7 @@ static prefix_t driven_bits(vlog_node_t v, vlog_node_t *decl, int64_t *low,
    case V_PART_SELECT:
       {
          vlog_node_t value = vlog_value(v);
-         const prefix_t prefix = driven_bits(value, decl, low, high);
+         const prefix_t prefix = driven_bits(vd, value, decl, low, high);
          if (prefix != PREFIX_WHOLE || *high == INT64_MAX)
             return prefix;
 
@@ -185,14 +187,14 @@ static prefix_t driven_bits(vlog_node_t v, vlog_node_t *decl, int64_t *low,
             return PREFIX_UNKNOWN;
 
          int64_t first, last, width;
-         if (!constant_offset(dim, vlog_left(v), size, &first))
+         if (!constant_offset(vd, dim, vlog_left(v), &first))
             return PREFIX_PARTIAL;
 
          const bool up = dim != NULL && vlog_is_up(dim);
 
          switch (vlog_subkind(v)) {
          case V_RANGE_CONST:
-            if (!constant_offset(dim, vlog_right(v), size, &last))
+            if (!constant_offset(vd, dim, vlog_right(v), &last))
                return PREFIX_PARTIAL;
             break;
          case V_RANGE_POS:
@@ -292,7 +294,7 @@ static void add_driver(vlog_drivers_t *vd, vlog_node_t target,
 
    vlog_node_t decl = NULL;
    int64_t low, high;
-   if (driven_bits(target, &decl, &low, &high) == PREFIX_UNKNOWN)
+   if (driven_bits(vd, target, &decl, &low, &high) == PREFIX_UNKNOWN)
       return;
    else if (hset_contains(vd->reported, decl))
       return;
@@ -361,11 +363,13 @@ static void find_drivers_cb(vlog_node_t v, void *context)
    }
 }
 
-vlog_drivers_t *vlog_drivers_new(void)
+vlog_drivers_t *vlog_drivers_new(mir_context_t *mc, jit_t *j)
 {
    vlog_drivers_t *vd = xcalloc(sizeof(vlog_drivers_t));
    vd->map      = hash_new(64);
    vd->reported = hset_new(4);
+   vd->mir      = mc;
+   vd->jit      = j;
 
    return vd;
 }
