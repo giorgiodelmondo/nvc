@@ -1400,12 +1400,14 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             const int msb = opos + MIN(64, part_size - i) - 1;
 
             if (msb / 64 != opos / 64) {
-               const int shift = 64 - opos;
+               const int shift = 64 - opos % 64;
                apart >>= shift;
                bpart >>= shift;
 
-               aresult[msb / 64] &= ~UINT64_C(0) >> (64 - shift);
-               bresult[msb / 64] &= ~UINT64_C(0) >> (64 - shift);
+               mask = ~UINT64_C(0) << (msb % 64) << 1;
+
+               aresult[msb / 64] &= mask;
+               bresult[msb / 64] &= mask;
 
                aresult[msb / 64] |= apart;
                bresult[msb / 64] |= bpart;
