@@ -1705,3 +1705,4 @@ mixtcl1         mixed,tcl,2008
 erange1         verilog
 vindex1         verilog
 vfinal2         verilog,gold
+voutvar1        verilog

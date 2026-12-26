@@ -36,7 +36,8 @@ expect {find objects -kind port /u1/filt} \
     {/u1/filt/clk /u1/filt/din /u1/filt/dout}
 expect {find objects -kind port /u1/*} \
     [concat [find objects -kind port /u1] \
-         [list {/u1/filt/g[0]/c/a} {/u1/filt/g[1]/c/a}]]
+         [list {/u1/filt/g[0]/c/b} {/u1/filt/g[0]/c/a} \
+              {/u1/filt/g[1]/c/b} {/u1/filt/g[1]/c/a}]]
 expect {find objects -kind port -r /u1} [find objects -kind port /u1/*]
 expect {find objects -kind port /u1/filt/d*} {/u1/filt/din /u1/filt/dout}
 expect {llength [examine -all /u1]} [llength [find objects /u1]]
