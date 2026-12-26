@@ -1674,8 +1674,8 @@ vkeyword1       verilog
 typedef2        verilog
 enum8           verilog
 force6          verilog
-tclorder1       shell
+tclorder1       shell,tcl
 tclpath1        tcl,2008
-tclpath2        shell
+tclpath2        shell,tcl
 tclcond2        tcl
-tclcond3        shell
+tclcond3        shell,tcl
