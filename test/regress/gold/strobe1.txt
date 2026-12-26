@@ -16,7 +16,6 @@ strobe strobe1.u 5 d=0101
 strobe strobe1.u 5 d=0101
 5 strobe1.u d=5
 15 top a=5 b=7
-strobe strobe1.u 20 d=0101
 strobe strobe1.u 25 d=0110
 25 top a=6 b=7
 strobe strobe1.u 30 d=0111

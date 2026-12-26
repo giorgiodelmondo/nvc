@@ -1706,3 +1706,4 @@ erange1         verilog
 vindex1         verilog
 vfinal2         verilog,gold
 voutvar1        verilog
+vinport1        verilog

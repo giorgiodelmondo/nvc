@@ -6511,7 +6511,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                break;   // Pull driver cannot be added to a variable
             else if (vlog_subkind(port) == V_PORT_INPUT
                      && !vlog_is_net(value)
-                     && (vlog_is_initialised_var(value)
+                     && (vlog_ranges(port) == 0
+                         || vlog_is_initialised_var(value)
                          || vlog_port_has_driver(body, port, &driven)))
                break;   // Port net is separate from the variable
 
