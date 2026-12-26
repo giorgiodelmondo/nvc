@@ -70,7 +70,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_TARGET | I_VALUE | I_IDENT | I_DELAY | I_PARAMS),
 
    // V_DIMENSION
-   (I_SUBKIND | I_LEFT | I_RIGHT),
+   (I_SUBKIND | I_LEFT | I_RIGHT | I_FLAGS),
 
    // V_IF
    (I_CONDS),
@@ -79,7 +79,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_STMTS),
 
    // V_VAR_DECL
-   (I_IDENT | I_TYPE | I_RANGES | I_VALUE),
+   (I_IDENT | I_TYPE | I_RANGES | I_VALUE | I_FLAGS),
 
    // V_DELAY_CONTROL
    (I_VALUE | I_PARAMS),
@@ -124,10 +124,10 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_PARAMS),
 
    // V_DATA_TYPE
-   (I_SUBKIND | I_RANGES | I_FLAGS),
+   (I_SUBKIND | I_RANGES | I_FLAGS | I_TYPE),
 
    // V_TYPE_DECL
-   (I_IDENT | I_TYPE),
+   (I_IDENT | I_TYPE | I_RANGES),
 
    // V_ENUM_DECL
    (I_IDENT | I_TYPE | I_RANGES | I_DECLS),
@@ -157,7 +157,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_STMTS),
 
    // V_TASK_DECL
-   (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_PORTS),
+   (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_PORTS | I_FLAGS),
 
    // V_FUNC_DECL
    (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_TYPE | I_PORTS | I_FLAGS),
@@ -322,7 +322,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_STMTS),
 
    // V_LOCAL_DECL
-   (I_IDENT | I_TYPE | I_RANGES | I_VALUE),
+   (I_IDENT | I_TYPE | I_RANGES | I_VALUE | I_FLAGS),
 
    // V_GEN_BLOCK
    (I_IDENT | I_DECLS | I_STMTS),
@@ -349,13 +349,31 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_LEFT | I_RIGHT),
 
    // V_CAST
-   (I_SUBKIND | I_LEFT | I_VALUE),
+   (I_SUBKIND | I_LEFT | I_VALUE | I_TYPE),
 
    // V_TCHECK
    (I_SUBKIND | I_PARAMS),
 
    // V_TCHECK_EVENT
-   (I_PARAMS)
+   (I_PARAMS),
+
+   // V_BREAK
+   (0),
+
+   // V_CONTINUE
+   (0),
+
+   // V_FOREACH
+   (I_VALUE | I_DECLS | I_STMTS),
+
+   // V_INSIDE
+   (I_VALUE | I_PARAMS),
+
+   // V_VALUE_RANGE
+   (I_LEFT | I_RIGHT),
+
+   // V_EXPORT_DECL
+   (I_REF | I_IDENT),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -386,7 +404,8 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_PORT_MAP",      "V_FINAL",        "V_LOCAL_DECL",    "V_GEN_BLOCK",
    "V_METHOD_CALL",   "V_MOD_REF",      "V_ASSERT",        "V_ASSUME",
    "V_COVER",         "V_PATTERN_EXPR", "V_PATTERN_ITEM",  "V_CAST",
-   "V_TCHECK",        "V_TCHECK_EVENT"
+   "V_TCHECK",        "V_TCHECK_EVENT", "V_BREAK",         "V_CONTINUE",
+   "V_FOREACH",       "V_INSIDE",       "V_VALUE_RANGE",   "V_EXPORT_DECL",
 };
 
 static const change_allowed_t change_allowed[] = {

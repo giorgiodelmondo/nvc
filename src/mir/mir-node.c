@@ -1630,6 +1630,8 @@ mir_value_t mir_build_binary(mir_unit_t *mu, mir_vec_op_t op, mir_type_t type,
    case MIR_VEC_GEQ:
    case MIR_VEC_LOG_EQ:
    case MIR_VEC_LOG_NEQ:
+   case MIR_VEC_WILD_EQ:
+   case MIR_VEC_WILD_NEQ:
       otype = mir_vec4_type(mu, 1, false);
       break;
    default:

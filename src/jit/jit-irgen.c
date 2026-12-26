@@ -4268,8 +4268,8 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
    const mir_vec_op_t op = irgen_get_enum(g, n, 0);
 
    bool call_runtime = size > 64 || op == MIR_VEC_EXP;
-   if (size == 64 && issigned && (op == MIR_VEC_DIV || op == MIR_VEC_MOD))
-      call_runtime = true;  // Division corner case
+   if (size == 64 && (op == MIR_VEC_DIV || op == MIR_VEC_MOD))
+      call_runtime = true;  // J_DIV and J_REM are signed
 
    if (call_runtime) {
       jit_vec_op_t jop;
@@ -4286,6 +4286,8 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
       case MIR_VEC_CASE_NEQ: jop = JIT_VEC_CASE_NEQ; break;
       case MIR_VEC_CASEX_EQ: jop = JIT_VEC_CASEX_EQ; break;
       case MIR_VEC_CASEZ_EQ: jop = JIT_VEC_CASEZ_EQ; break;
+      case MIR_VEC_WILD_EQ:  jop = JIT_VEC_WILD_EQ; break;
+      case MIR_VEC_WILD_NEQ: jop = JIT_VEC_WILD_NEQ; break;
       case MIR_VEC_EXP:      jop = JIT_VEC_EXP; break;
       case MIR_VEC_LOG_EQ:   jop = JIT_VEC_LOG_EQ; break;
       case MIR_VEC_LOG_NEQ:  jop = JIT_VEC_LOG_NEQ; break;
@@ -4310,7 +4312,7 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
 
       j_recv(g, irgen_get_slot(g, n, 0), 0);
 
-      if (is_vec4)
+      if (mir_is(g->mu, n, MIR_TYPE_VEC4))
          j_recv(g, irgen_get_slot(g, n, 1), 1);
 
       return;
@@ -4585,9 +4587,21 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
       j_cset(g, abits);
       xbits = irgen_arith_xbits(g, bleft, bright, jit_value_from_int64(1));
       break;
+   case MIR_VEC_WILD_EQ:
+   case MIR_VEC_WILD_NEQ:
+      {
+         // Ignore bits which are X or Z in the right operand, see
+         // 1800-2023 section 11.4.6
+         jit_value_t care = irgen_alloc_temp(g);
+         j_xor(g, care, bright, mask);
+         mask = care;
+      }
+      // Fall-through
    case MIR_VEC_LOG_EQ:
    case MIR_VEC_LOG_NEQ:
       {
+         const bool is_neq = op == MIR_VEC_LOG_NEQ || op == MIR_VEC_WILD_NEQ;
+
          jit_value_t unknown = irgen_alloc_temp(g);
          j_or(g, unknown, bleft, bright);
          j_and(g, unknown, unknown, mask);
@@ -4607,9 +4621,8 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
          j_cmp(g, JIT_CC_NE, unknown, jit_value_from_int64(0));
          j_cset(g, has_unknown);
 
-         jit_value_t known_result = jit_value_from_int64(op == MIR_VEC_LOG_NEQ);
-         jit_value_t no_diff_result =
-            jit_value_from_int64(op == MIR_VEC_LOG_EQ);
+         jit_value_t known_result = jit_value_from_int64(is_neq);
+         jit_value_t no_diff_result = jit_value_from_int64(!is_neq);
 
          jit_value_t unknown_or_equal = irgen_alloc_temp(g);
          j_cmp(g, JIT_CC_NE, has_unknown, jit_value_from_int64(0));
@@ -4630,7 +4643,8 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
    j_or(g, abits, abits, xbits);
    j_mov(g, irgen_get_slot(g, n, 0), abits);
 
-   if (is_vec4)
+   // The result of a comparison is always four-state
+   if (mir_is(g->mu, n, MIR_TYPE_VEC4))
       j_mov(g, irgen_get_slot(g, n, 1), xbits);
 }
 

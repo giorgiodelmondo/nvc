@@ -65,6 +65,7 @@ typedef enum {
    V_CASE_NORMAL,
    V_CASE_X,
    V_CASE_Z,
+   V_CASE_INSIDE,
 } vlog_case_kind_t;
 
 typedef enum {
@@ -185,6 +186,12 @@ typedef enum {
    V_CAST,
    V_TCHECK,
    V_TCHECK_EVENT,
+   V_BREAK,
+   V_CONTINUE,
+   V_FOREACH,
+   V_INSIDE,
+   V_VALUE_RANGE,
+   V_EXPORT_DECL,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -210,6 +217,7 @@ typedef enum {
    V_DIM_PACKED,
    V_DIM_UNPACKED,
    V_DIM_UNSIZED,
+   V_DIM_SIZE,
 } vlog_dimension_kind_t;
 
 typedef enum {
@@ -245,6 +253,8 @@ typedef enum {
    V_BINARY_XNOR,
    V_BINARY_NAND,
    V_BINARY_NOR,
+   V_BINARY_WILD_EQ,
+   V_BINARY_WILD_NEQ,
 } vlog_binary_t;
 
 typedef enum {
@@ -356,6 +366,8 @@ typedef enum {
    VLOG_F_PACKED = (1 << 1),
    VLOG_F_CONST  = (1 << 2),
    VLOG_F_FOLDED = (1 << 3),
+   VLOG_F_AUTOMATIC = (1 << 4),
+   VLOG_F_PACKAGE = (1 << 5),
 } vlog_flags_t;
 
 typedef enum {

@@ -985,6 +985,12 @@ static void mir_do_cfg_cleanup(mir_unit_t *mu, mir_optim_t *opt)
       if (!opt->cfg[i].entry && opt->cfg[i].in.count == 0) {
          block_data_t *bd = &(mu->blocks.items[i]);
 
+         for (int j = 0; j < bd->num_nodes; j++) {
+            node_data_t *n = &(mu->nodes[bd->nodes[j]]);
+            n->op = _MIR_DELETED_OP;
+            n->nargs = 0;
+         }
+
          bd->num_nodes = 0;
          bd->gap_pos = -1;
 

@@ -666,6 +666,7 @@ START_TEST(test_struct2)
    input_from_file(TESTDIR "/vlog/struct2.sv");
 
    const error_t expect[] = {
+      { 14, "data type 't_pair' cannot be used in an expression" },
       { 14, "'t_pair' cannot be assigned in a procedural block" },
       { 15, "value of type 'integral' is not compatible with 'struct'" },
       { -1, NULL }
@@ -1071,7 +1072,7 @@ START_TEST(test_tfcall2)
       {  9, "expected 2 arguments for 'sum' but have 1" },
       { 10, "expected 2 arguments for 'sum' but have 3" },
       { 13, "'x4' is not a function" },
-      { 27, "'no_args' is not a task" },
+      { 27, "ignoring result of function 'no_args' called as a statement" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2317,6 +2318,409 @@ START_TEST(test_hiercall1)
 }
 END_TEST
 
+START_TEST(test_constvar1)
+{
+   input_from_file(TESTDIR "/vlog/constvar1.sv");
+
+   const error_t expect[] = {
+      {  3, "constant 'D' must have an initial value" },
+      {  9, "cannot assign to constant 'L'" },
+      {  0, "declared here" },
+      { 10, "cannot assign to constant 'L'" },
+      { 14, "cannot assign to constant 'C'" },
+      { 15, "cannot assign to constant 'C'" },
+      { 16, "cannot assign to constant 'C'" },
+      { 18, "cannot assign to constant 'C'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_loop1)
+{
+   input_from_file(TESTDIR "/vlog/loop1.sv");
+
+   const error_t expect[] = {
+      {  5, "break statement can only be used in a loop" },
+      {  6, "continue statement can only be used in a loop" },
+      {  7, "foreach loop has 3 variables but 'a' only has 2 dimensions" },
+      {  8, "cannot assign to constant 'i'" },
+      {  9, "sorry, foreach loops over dynamic arrays are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_incdec2)
+{
+   input_from_file(TESTDIR "/vlog/incdec2.sv");
+
+   const error_t expect[] = {
+      {  4, "increment and decrement operators cannot be used" },
+      {  5, "increment and decrement operators cannot be used" },
+      {  7, "sorry, increment and decrement operators in the target of" },
+      {  8, "sorry, increment and decrement operators in the target of" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_inside2)
+{
+   input_from_file(TESTDIR "/vlog/inside2.sv");
+
+   const error_t expect[] = {
+      {  8, "inside can only be used with the case keyword" },
+      {  5, "sorry, arrays are not supported in the inside operator" },
+      {  6, "sorry, only integral operands are supported in the" },
+      {  7, "invalid operands for binary expression" },
+      {  9, "sorry, only integral operands are supported in the" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_types2)
+{
+   input_from_file(TESTDIR "/vlog/types2.sv");
+
+   const error_t expect[] = {
+      {  5, "sorry, queues are not supported" },
+      {  6, "sorry, associative arrays are not supported" },
+      {  7, "packed dimensions cannot be used with this type" },
+      {  8, "packed dimensions cannot be used with this type" },
+      {  9, "packed dimensions cannot be used with this type" },
+      { 10, "member 'v' of a packed structure cannot be an unpacked" },
+      { 12, "sorry, unpacked array types are not supported for" },
+      { 14, "prefix is not a struct, union, or class" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_types3)
+{
+   input_from_file(TESTDIR "/vlog/types3.sv");
+
+   const error_t expect[] = {
+      {  4, "too many index expressions for 'v' which has 1 dimension" },
+      {  5, "too many index expressions for 'w' which has 2 dimensions" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_cast1)
+{
+   input_from_file(TESTDIR "/vlog/cast1.sv");
+
+   const error_t expect[] = {
+      {  5, "sorry, const casts are not supported" },
+      {  6, "sorry, string casts are not supported" },
+      {  7, "sorry, unpacked array types are not supported for the type "
+        "of a cast" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_cast2)
+{
+   input_from_file(TESTDIR "/vlog/cast2.sv");
+
+   const error_t expect[] = {
+      { 13, "cannot cast value of type 'struct' to 'int'" },
+      { 14, "cannot cast value of type 'int' to 'struct'" },
+      { 15, "cannot cast value of type 'class' to 'int'" },
+      { 16, "cannot cast value of type 'struct' to 'logic'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t c = do_parse_only(V_NAMESPACE);
+   vlog_check(c);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_bits2)
+{
+   input_from_file(TESTDIR "/vlog/bits2.sv");
+
+   const error_t expect[] = {
+      {  8, "system function '$bits' takes one argument" },
+      {  9, "sorry, '$bits' is not supported for this type" },
+      { 10, "sorry, '$bits' is not supported for this type" },
+      { 11, "system function '$bits' takes one argument" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t c = do_parse_only(V_NAMESPACE);
+   vlog_check(c);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_func4)
+{
+   input_from_file(TESTDIR "/vlog/func4.sv");
+
+   const error_t expect[] = {
+      {  6, "return statement in a void function cannot have an expression" },
+      { 13, "return statement in a non-void function must have an expression" },
+      { 31, "task 't' cannot be called from a function" },
+      { 17, "function 'f' with output arguments cannot be called "
+        "outside a procedural statement" },
+      { 19, "void function 'v' cannot be used in an expression" },
+      {  0, "'v' declared here" },
+      { 20, "target cannot be assigned in a procedural block" },
+      { 21, "'w' cannot be assigned in a procedural block" },
+      { 22, "positional argument cannot follow an argument "
+        "associated by name" },
+      { 23, "'g' does not have an argument named 'y'" },
+      {  0, "'g' declared here" },
+      { 24, "argument 'x' already has a value" },
+      { 25, "'g' argument 'z' cannot be empty as it does not "
+        "have a default value" },
+      {  0, "'z' declared here" },
+      { 26, "ignoring result of function 'g' called as a statement" },
+      { 27, "'t' is not a function" },
+      {  0, "'t' declared here" },
+      { 28, "sorry, arguments associated by name are not supported here" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_func5)
+{
+   input_from_file(TESTDIR "/vlog/func5.sv");
+
+   const error_t expect[] = {
+      {  3, "sorry, unpacked array arguments are not supported" },
+      {  6, "sorry, unpacked array arguments are not supported" },
+      {  9, "sorry, unpacked array arguments are not supported" },
+      { 10, "sorry, unpacked array arguments are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_blockvar2)
+{
+   input_from_file(TESTDIR "/vlog/blockvar2.sv");
+
+   const error_t expect[] = {
+      {  4, "variable 'a' is initialised each time the block is "
+        "entered: declare it as static or automatic" },
+      {  9, "variable 'e' is initialised each time the block is "
+        "entered: declare it as static or automatic" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_array2)
+{
+   input_from_file(TESTDIR "/vlog/array2.sv");
+
+   const error_t expect[] = {
+      {  3, "sorry, initial values for unpacked arrays are not supported" },
+      { 11, "sorry, an unpacked array cannot be used as a whole here" },
+      { 11, "sorry, an unpacked array cannot be used as a whole here" },
+      { 13, "sorry, an unpacked array cannot be used as a whole here" },
+      { 13, "sorry, an unpacked array cannot be used as a whole here" },
+      { 14, "sorry, an unpacked array cannot be used as a whole here" },
+      { 14, "sorry, an unpacked array cannot be used as a whole here" },
+      { 15, "sorry, an unpacked array cannot be used as a whole here" },
+      { 15, "sorry, an unpacked array cannot be used as a whole here" },
+      { 16, "sorry, an unpacked array cannot be used as a whole here" },
+      { 16, "sorry, an unpacked array cannot be used as a whole here" },
+      { 17, "sorry, an unpacked array cannot be used as a whole here" },
+      { 18, "sorry, an unpacked array cannot be used as a whole here" },
+      { 19, "sorry, an unpacked array cannot be used as a whole here" },
+      { 19, "sorry, an unpacked array cannot be used as a whole here" },
+      { 20, "sorry, an unpacked array cannot be used as a whole here" },
+      { 20, "sorry, an unpacked array cannot be used as a whole here" },
+      { 23, "the type of an assignment pattern must be a structure or "
+        "array" },
+      { 27, "sorry, an unpacked array cannot be used as a whole here" },
+      { 27, "sorry, an unpacked array cannot be used as a whole here" },
+      { 28, "sorry, an unpacked array cannot be used as a whole here" },
+      { 29, "sorry, an unpacked array cannot be used as a whole here" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_package2)
+{
+   input_from_file(TESTDIR "/vlog/package2.sv");
+
+   const error_t expect[] = {
+      { 19, "package 'p1' does not contain a declaration of 'nothere'" },
+      { 32, "'Y' is imported from more than one package" },
+      {  0, "first declaration of 'Y'" },
+      {  0, "second declaration of 'Y'" },
+      { 35, "package 'p2' does not contain a declaration of 'X'" },
+      { 40, "imported name 'Y' conflicts with an earlier declaration" },
+      {  0, "'Y' was previously declared here" },
+      { 45, "imported name 'X' conflicts with an earlier declaration" },
+      {  0, "'X' was previously declared here" },
+      { 46, "package 'p1' does not contain a declaration of 'q'" },
+      { 47, "no package named 'p5' in working library" },
+      { 49, "'X' is not a data type" },
+      {  0, "'X' declared here" },
+      { 53, "package 'p1' does not contain a declaration of 'Q'" },
+      { 57, "package 'p1' does not contain a declaration of 'Q'" },
+      { 58, "package 'p1' does not contain a declaration of 'g'" },
+      { 59, "no package named 'p5' in working library" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   for (int i = 0; i < 4; i++)
+      do_parse_only(V_PACKAGE);
+
+   for (int i = 0; i < 6; i++)
+      do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_package3)
+{
+   input_from_file(TESTDIR "/vlog/package3.sv");
+
+   const error_t expect[] = {
+      { 30, "data type 't' cannot be used in an expression" },
+      { 38, "'K' cannot be assigned in a procedural block" },
+      { 29, "sorry, 'next' cannot be called here as it uses variables "
+        "declared in a package" },
+      { 31, "sorry, variables declared in packages are not supported" },
+      { 33, "sorry, 'next' cannot be called here as it uses variables "
+        "declared in a package" },
+      { 35, "sorry, 'bump' cannot be called here as it uses variables "
+        "declared in a package" },
+      { 37, "sorry, variables declared in packages are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_PACKAGE);
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2404,6 +2808,21 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_number3);
    tcase_add_test(tc, test_pp18);
    tcase_add_test(tc, test_hiercall1);
+   tcase_add_test(tc, test_constvar1);
+   tcase_add_test(tc, test_loop1);
+   tcase_add_test(tc, test_incdec2);
+   tcase_add_test(tc, test_inside2);
+   tcase_add_test(tc, test_types2);
+   tcase_add_test(tc, test_types3);
+   tcase_add_test(tc, test_cast1);
+   tcase_add_test(tc, test_cast2);
+   tcase_add_test(tc, test_bits2);
+   tcase_add_test(tc, test_func4);
+   tcase_add_test(tc, test_func5);
+   tcase_add_test(tc, test_blockvar2);
+   tcase_add_test(tc, test_array2);
+   tcase_add_test(tc, test_package2);
+   tcase_add_test(tc, test_package3);
    suite_add_tcase(s, tc);
 
    return s;

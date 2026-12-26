@@ -33,6 +33,7 @@
 
 typedef struct _vlog_scope vlog_scope_t;
 typedef A(vlog_node_t) node_list_t;
+typedef A(vlog_scope_t *) scope_list_t;
 
 typedef struct _vlog_symtab {
    vlog_scope_t    *top;
@@ -40,6 +41,7 @@ typedef struct _vlog_symtab {
    mem_pool_t      *pool;
    vlog_net_kind_t  implicit;
    ghash_t         *builtins;
+   vlog_node_t      ambiguous;
 } vlog_symtab_t;
 
 typedef struct {
@@ -54,6 +56,7 @@ typedef struct _vlog_scope {
    size_t         num_symbols;
    vlog_symbol_t *symbols;
    node_list_t    deferred;
+   scope_list_t   imports;
    bool           suppress;
 } vlog_scope_t;
 
@@ -123,19 +126,43 @@ static vlog_symbol_t *fresh_symbol_for(vlog_symtab_t *st, ident_t name)
    }
 }
 
+static const vlog_symbol_t *scope_find(const vlog_scope_t *s, ident_t name)
+{
+   assert(is_power_of_2(s->max_symbols));
+
+   if (s->num_symbols > 0) {
+      for (int slot = ident_hash(name) & (s->max_symbols - 1);
+           s->symbols[slot].name != NULL;
+           slot = (slot + 1) & (s->max_symbols - 1)) {
+         if (s->symbols[slot].name == name)
+            return &(s->symbols[slot]);
+      }
+   }
+
+   return NULL;
+}
+
 static const vlog_symbol_t *symbol_for(vlog_symtab_t *st, ident_t name)
 {
-   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
-      assert(is_power_of_2(s->max_symbols));
+   st->ambiguous = NULL;
 
-      if (s->num_symbols > 0) {
-         for (int slot = ident_hash(name) & (s->max_symbols - 1);
-              s->symbols[slot].name != NULL;
-              slot = (slot + 1) & (s->max_symbols - 1)) {
-            if (s->symbols[slot].name == name)
-               return &(s->symbols[slot]);
-         }
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      const vlog_symbol_t *sym = scope_find(s, name);
+      if (sym != NULL)
+         return sym;
+
+      // Names from a wildcard import are only considered when there is no
+      // other declaration in the scope, see 1800-2023 section 26.3
+      for (int i = 0; i < s->imports.count; i++) {
+         const vlog_symbol_t *it = scope_find(s->imports.items[i], name);
+         if (sym == NULL)
+            sym = it;
+         else if (it != NULL && it->node != sym->node)
+            st->ambiguous = it->node;
       }
+
+      if (sym != NULL)
+         return sym;
    }
 
    return NULL;
@@ -150,9 +177,9 @@ void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v)
    st->top = s;
 }
 
-void vlog_symtab_pop(vlog_symtab_t *st)
+void vlog_symtab_resolve(vlog_symtab_t *st)
 {
-   assert(st->top != NULL);
+   // Bind names which were used before their declaration
 
    unsigned wptr = 0;
    for (int i = 0; i < st->top->deferred.count; i++) {
@@ -165,9 +192,20 @@ void vlog_symtab_pop(vlog_symtab_t *st)
    }
    ATRIM(st->top->deferred, wptr);
 
+   // Only a subroutine in the compilation unit scope can call another that
+   // is declared after it there
+   bool defer = false;
+   if (st->top->parent != NULL && st->top->container != NULL) {
+      const vlog_kind_t kind = vlog_kind(st->top->container);
+      defer = st->top->parent->parent != NULL || kind == V_FUNC_DECL
+         || kind == V_TASK_DECL;
+   }
+   else if (st->top->parent != NULL)
+      defer = true;
+
    for (int i = 0; i < st->top->deferred.count; i++) {
       vlog_node_t v = st->top->deferred.items[i];
-      if (st->top->parent != NULL && st->top->parent->container != NULL)
+      if (defer)
          APUSH(st->top->parent->deferred, v);
       else if (vlog_kind(v) != V_MOD_REF) {
          ident_t name = vlog_ident(v);
@@ -176,6 +214,15 @@ void vlog_symtab_pop(vlog_symtab_t *st)
       }
    }
    ACLEAR(st->top->deferred);
+}
+
+void vlog_symtab_pop(vlog_symtab_t *st)
+{
+   assert(st->top != NULL);
+
+   vlog_symtab_resolve(st);
+
+   ACLEAR(st->top->imports);
 
    st->top = st->top->parent;
 }
@@ -188,7 +235,12 @@ void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind)
 static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
-   if (type == NULL) {  // Was earlier error
+   if (type == NULL && vlog_kind(prefix) == V_BIT_SELECT) {
+      error_at(vlog_loc(prefix), "selected element is not a struct, union, "
+               "or class");
+      return;
+   }
+   else if (type == NULL) {  // Was earlier error
       assert(error_count() > 0);
       return;
    }
@@ -328,6 +380,15 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
 
    ident_t name = vlog_ident(v);
    const vlog_symbol_t *sym = symbol_for(st, name);
+
+   if (st->ambiguous != NULL) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "%pQ is imported from more than one package", name);
+      diag_hint(d, vlog_loc(sym->node), "first declaration of %pQ", name);
+      diag_hint(d, vlog_loc(st->ambiguous), "second declaration of %pQ", name);
+      diag_emit(d);
+   }
+
    if (sym == NULL && vlog_kind(v) == V_REF && st->implicit != V_NET_NONE) {
       // See 1800-2017 section 6.10 "Implicit declarations"
       vlog_node_t decl = vlog_new(V_NET_DECL);
@@ -457,6 +518,26 @@ vlog_node_t vlog_symtab_subr(vlog_symtab_t *st)
    return NULL;
 }
 
+vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st)
+{
+   // Innermost module or generate block which stores static variables
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL) {
+         switch (vlog_kind(s->container)) {
+         case V_MODULE:
+         case V_PROGRAM:
+         case V_GEN_BLOCK:
+            return s->container;
+         default:
+            break;
+         }
+      }
+   }
+
+   return NULL;
+}
+
 ident_t vlog_symtab_qualified(vlog_symtab_t *st)
 {
    ident_t qual = NULL;
@@ -468,6 +549,141 @@ ident_t vlog_symtab_qualified(vlog_symtab_t *st)
    return qual;
 }
 
+bool vlog_symtab_in_package(vlog_symtab_t *st)
+{
+   // True for declarations in a package or in the compilation unit scope
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL) {
+         switch (vlog_kind(s->container)) {
+         case V_MODULE:
+         case V_PROGRAM:
+         case V_GEN_BLOCK:
+         case V_CLASS_DECL:
+            return false;
+         default:
+            break;
+         }
+      }
+   }
+
+   return true;
+}
+
+static void export_symbol(vlog_symtab_t *st, vlog_node_t v)
+{
+   vlog_symbol_t *sym = fresh_symbol_for(st, vlog_ident(v));
+   if (sym->node == NULL)
+      sym->node = v;
+}
+
+static void export_enum_names(vlog_symtab_t *st, vlog_node_t dt)
+{
+   // The names of an enumeration belong to the scope which contains the
+   // type declaration
+
+   switch (vlog_kind(dt)) {
+   case V_ENUM_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++)
+            export_symbol(st, vlog_decl(dt, i));
+      }
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++)
+            export_enum_names(st, vlog_type(vlog_decl(dt, i)));
+      }
+      break;
+   case V_DATA_TYPE:
+      if (vlog_has_type(dt))
+         export_enum_names(st, vlog_type(dt));
+      break;
+   default:
+      break;
+   }
+}
+
+static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack);
+
+static void export_imported(vlog_symtab_t *st, vlog_node_t v)
+{
+   // Export the names from another package
+
+   vlog_scope_t *from = scope_for_package(st, vlog_ref(v));
+
+   if (vlog_has_ident(v)) {
+      const vlog_symbol_t *sym = scope_find(from, vlog_ident(v));
+      if (sym != NULL)
+         export_symbol(st, sym->node);
+   }
+   else {
+      for (int i = 0; i < from->max_symbols; i++) {
+         if (from->symbols[i].name != NULL)
+            export_symbol(st, from->symbols[i].node);
+      }
+   }
+}
+
+static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack)
+{
+   assert(vlog_kind(pack) == V_PACKAGE);
+
+   vlog_scope_t *s = hash_get(st->scopes, pack);
+   if (s != NULL)
+      return s;
+
+   s = pool_calloc(st->pool, sizeof(vlog_scope_t));
+   hash_put(st->scopes, pack, s);
+
+   vlog_scope_t *saved = st->top;
+   st->top = s;
+
+   const int ndecls = vlog_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(pack, i);
+      switch (vlog_kind(d)) {
+      case V_IMPORT_DECL:
+         break;   // Not visible unless exported
+      case V_EXPORT_DECL:
+         if (vlog_has_ref(d))
+            export_imported(st, d);
+         else {
+            // Exports the names from every import
+            for (int j = 0; j < ndecls; j++) {
+               vlog_node_t dj = vlog_decl(pack, j);
+               if (vlog_kind(dj) == V_IMPORT_DECL)
+                  export_imported(st, dj);
+            }
+         }
+         break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CLASS_DECL:
+         export_symbol(st, d);
+         break;
+      default:
+         export_symbol(st, d);
+         if (vlog_has_type(d))
+            export_enum_names(st, vlog_type(d));
+         break;
+      }
+   }
+
+   st->top = saved;
+   return s;
+}
+
+vlog_node_t vlog_symtab_query_package(vlog_symtab_t *st, vlog_node_t pack,
+                                      ident_t name)
+{
+   const vlog_symbol_t *sym = scope_find(scope_for_package(st, pack), name);
+   return sym != NULL ? sym->node : NULL;
+}
+
 void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)
 {
    assert(vlog_kind(v) == V_IMPORT_DECL);
@@ -475,17 +691,31 @@ void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)
    if (!vlog_has_ref(v))
       return;
 
-   ident_t match = NULL;
-   if (vlog_has_ident(v))
-      match = vlog_ident(v);
-
    vlog_node_t pack = vlog_ref(v);
-   assert(vlog_kind(pack) == V_PACKAGE);
+   if (!vlog_has_ident(v)) {
+      vlog_scope_t *s = scope_for_package(st, pack);
+      APUSH(st->top->imports, s);
+      return;
+   }
 
-   const int ndecls = vlog_decls(pack);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(pack, i);
-      if (match == NULL || vlog_ident(d) == match)
-         vlog_symtab_put(st, d);
+   ident_t name = vlog_ident(v);
+   vlog_node_t d = vlog_symtab_query_package(st, pack, name);
+   if (d == NULL) {
+      error_at(vlog_loc(v), "package %pQ does not contain a declaration "
+               "of %pQ", vlog_ident2(pack), name);
+      vlog_symtab_poison(st, name);
+      return;
+   }
+
+   vlog_symbol_t *sym = fresh_symbol_for(st, name);
+   if (sym->node == NULL)
+      sym->node = d;
+   else if (sym->node != d && sym->node != POISON_NODE) {
+      diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(diag, "imported name %pQ conflicts with an earlier "
+                  "declaration", name);
+      diag_hint(diag, vlog_loc(sym->node), "%pQ was previously declared here",
+                name);
+      diag_emit(diag);
    }
 }

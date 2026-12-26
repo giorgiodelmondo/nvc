@@ -114,6 +114,12 @@ bool vlog_is_const(vlog_node_t v)
    }
 }
 
+bool vlog_is_fill(vlog_node_t v)
+{
+   // True for an unbased unsized literal such as '1
+   return vlog_kind(v) == V_NUMBER && number_is_fill(vlog_number(v));
+}
+
 bool vlog_is_up(vlog_node_t v)
 {
    assert(vlog_kind(v) == V_DIMENSION);
@@ -148,6 +154,9 @@ unsigned vlog_size(vlog_node_t v)
          for (int i = 0; i < nranges; i++)
             size *= vlog_size(vlog_range(v, i));
 
+         if (vlog_kind(v) == V_DATA_TYPE && vlog_has_type(v))
+            size *= vlog_size(vlog_type(v));   // Packed array of structures
+
          return size;
       }
    case V_PARAM_DECL:
@@ -166,7 +175,7 @@ unsigned vlog_size(vlog_node_t v)
       // Fall-through
    case V_DIMENSION:
       {
-         if (vlog_subkind(v) == V_DIM_UNSIZED)
+         if (vlog_subkind(v) == V_DIM_UNSIZED || vlog_subkind(v) == V_DIM_SIZE)
             return 0;   // Unknown
 
          int64_t left, right;
@@ -251,7 +260,10 @@ unsigned vlog_width(vlog_node_t v)
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
             vlog_node_t dim = vlog_get_dim(value, i);
-            width = dim == NULL ? 1 : width / vlog_size(dim);
+            if (dim == NULL)
+               width = 1;
+            else if (vlog_subkind(dim) == V_DIM_PACKED)
+               width /= vlog_size(dim);
          }
 
          return width;
@@ -278,6 +290,11 @@ unsigned vlog_width(vlog_node_t v)
       }
    case V_COND_EXPR:
       return MAX(vlog_width(vlog_left(v)), vlog_width(vlog_right(v)));
+   case V_INSIDE:
+      return 1;
+   case V_PREFIX:
+   case V_POSTFIX:
+      return vlog_width(vlog_target(v));
    case V_MIN_TYP_MAX:
    case V_SPECPARAM:
       return vlog_width(vlog_value(v));
@@ -328,10 +345,14 @@ unsigned vlog_width(vlog_node_t v)
       case V_BINARY_LOG_NEQ:
       case V_BINARY_CASE_EQ:
       case V_BINARY_CASE_NEQ:
+      case V_BINARY_WILD_EQ:
+      case V_BINARY_WILD_NEQ:
          return 1;
       default:
          CANNOT_HANDLE(v);
       }
+   case V_PATTERN_EXPR:
+      return vlog_size(vlog_type(v));
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
       case V_SYSTF_UNSIGNED:
@@ -344,7 +365,8 @@ unsigned vlog_width(vlog_node_t v)
       }
    case V_CAST:
       {
-         assert(vlog_subkind(v) == V_CAST_WIDTH);
+         if (vlog_subkind(v) == V_CAST_TYPE)
+            return vlog_size(vlog_type(v));
 
          int64_t width;
          if (vlog_get_const(vlog_left(v), &width))
@@ -354,6 +376,101 @@ unsigned vlog_width(vlog_node_t v)
       }
    default:
       CANNOT_HANDLE(v);
+   }
+}
+
+int64_t vlog_bits(vlog_node_t v)
+{
+   // Result of the $bits system function for a type, object, or expression
+   // including any unpacked dimensions, or zero if this is not known, see
+   // 1800-2023 section 20.6.2
+
+   switch (vlog_kind(v)) {
+   case V_DATA_TYPE:
+      switch (vlog_subkind(v)) {
+      case DT_REAL:
+         return 64;
+      case DT_SHORTREAL:
+         return 32;
+      case DT_STRING:
+      case DT_EVENT:
+         return 0;
+      default:
+         return vlog_size(v);
+      }
+   case V_CLASS_DECL:
+      return 0;
+   case V_ENUM_DECL:
+      return vlog_bits(vlog_type(v));
+   case V_TYPE_DECL:
+      {
+         int64_t bits = vlog_bits(vlog_type(v));
+
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            bits *= vlog_size(vlog_range(v, i));
+
+         return bits;
+      }
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const bool is_union = vlog_kind(v) == V_UNION_DECL;
+         int64_t bits = 0;
+
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            const int64_t member = vlog_bits(vlog_decl(v, i));
+            if (member == 0)
+               return 0;
+
+            bits = is_union ? MAX(bits, member) : bits + member;
+         }
+
+         return bits;
+      }
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      {
+         // The unpacked dimensions of the type were added to the object
+         vlog_node_t dt = vlog_type(v);
+         while (vlog_kind(dt) == V_TYPE_DECL)
+            dt = vlog_type(dt);
+
+         int64_t bits = vlog_bits(dt);
+
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            bits *= vlog_size(vlog_range(v, i));
+
+         return bits;
+      }
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      return vlog_has_ref(v) ? vlog_bits(vlog_ref(v)) : 0;
+   case V_BIT_SELECT:
+      {
+         vlog_node_t value = vlog_value(v);
+         int64_t bits = vlog_bits(value);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t dim = vlog_get_dim(value, i);
+            const unsigned size = dim == NULL ? bits : vlog_size(dim);
+            if (size == 0)
+               return 0;
+
+            bits /= size;
+         }
+
+         return bits;
+      }
+   default:
+      return vlog_is_real(v) ? 64 : vlog_width(v);
    }
 }
 
@@ -383,6 +500,14 @@ bool vlog_is_signed(vlog_node_t v)
    case V_USER_FCALL:
       return vlog_has_ref(v) && vlog_is_signed(vlog_ref(v));
    case V_BIT_SELECT:
+      if (vlog_is_element(v))
+         return vlog_is_signed(vlog_value(v));
+      else if (!vlog_has_ref(vlog_value(v)))
+         return false;
+      else {
+         vlog_node_t d = vlog_get_dim(vlog_value(v), vlog_params(v) - 1);
+         return d != NULL && !!(vlog_flags(d) & VLOG_F_SIGNED);
+      }
    case V_PART_SELECT:
       return false;
    case V_UNARY:
@@ -406,6 +531,8 @@ bool vlog_is_signed(vlog_node_t v)
       case V_BINARY_LOG_NEQ:
       case V_BINARY_CASE_EQ:
       case V_BINARY_CASE_NEQ:
+      case V_BINARY_WILD_EQ:
+      case V_BINARY_WILD_NEQ:
          return false;   // Result is one bit unsigned
       case V_BINARY_SHIFT_LL:
       case V_BINARY_SHIFT_RL:
@@ -430,8 +557,14 @@ bool vlog_is_signed(vlog_node_t v)
             return type != vpiTimeFunc && type != vpiSizedFunc;
          }
       }
-   case V_MIN_TYP_MAX:
+   case V_PREFIX:
+   case V_POSTFIX:
+      return vlog_is_signed(vlog_target(v));
    case V_CAST:
+      if (vlog_subkind(v) == V_CAST_TYPE)
+         return vlog_is_signed(vlog_type(v));
+      // Fall-through
+   case V_MIN_TYP_MAX:
       return vlog_is_signed(vlog_value(v));
    case V_STRUCT_DECL:
    case V_UNION_DECL:
@@ -448,6 +581,173 @@ bool vlog_is_signed(vlog_node_t v)
    default:
       return false;
    }
+}
+
+bool vlog_is_real(vlog_node_t v)
+{
+   // True if the expression or declaration has a real type
+
+   switch (vlog_kind(v)) {
+   case V_REAL:
+      return true;
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_LOCAL_DECL:
+   case V_TYPE_DECL:
+      return vlog_has_type(v) && vlog_is_real(vlog_type(v));
+   case V_DATA_TYPE:
+      switch (vlog_subkind(v)) {
+      case DT_REAL:
+      case DT_REALTIME:
+      case DT_SHORTREAL:
+         return true;
+      default:
+         return false;
+      }
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+   case V_USER_FCALL:
+      return vlog_has_ref(v) && vlog_is_real(vlog_ref(v));
+   case V_CAST:
+      return vlog_subkind(v) == V_CAST_TYPE && vlog_is_real(vlog_type(v));
+   case V_PREFIX:
+   case V_POSTFIX:
+      return vlog_is_real(vlog_target(v));
+   case V_BIT_SELECT:
+   case V_MIN_TYP_MAX:
+      return vlog_is_real(vlog_value(v));
+   case V_UNARY:
+      switch (vlog_subkind(v)) {
+      case V_UNARY_IDENTITY:
+      case V_UNARY_NEG:
+         return vlog_is_real(vlog_value(v));
+      default:
+         return false;
+      }
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_PLUS:
+      case V_BINARY_MINUS:
+      case V_BINARY_TIMES:
+      case V_BINARY_DIVIDE:
+      case V_BINARY_EXP:
+         return vlog_is_real(vlog_left(v)) || vlog_is_real(vlog_right(v));
+      default:
+         return false;
+      }
+   case V_COND_EXPR:
+      return vlog_is_real(vlog_left(v)) || vlog_is_real(vlog_right(v));
+   case V_SYS_FCALL:
+      switch (vlog_subkind(v)) {
+      case V_SYSTF_SIGNED:
+      case V_SYSTF_UNSIGNED:
+      case V_SYSTF_BITS:
+      case V_SYSTF_ISUNKNOWN:
+         return false;
+      default:
+         return vpi_func_type(vlog_ident(v)) == vpiRealFunc;
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_element(vlog_node_t v)
+{
+   // True for a select which gives a whole element of an unpacked array:
+   // the result has the type of the element, unlike a bit or part select
+   // of a vector which is always unsigned
+
+   assert(vlog_kind(v) == V_BIT_SELECT);
+
+   vlog_node_t value = vlog_value(v);
+   if (!vlog_has_ref(value))
+      return false;
+
+   vlog_node_t decl = vlog_ref(value);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCALPARAM:
+      return vlog_ranges(decl) == vlog_params(v);
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_array(vlog_node_t v)
+{
+   // True for the name of an unpacked array or a slice of one
+
+   vlog_node_t value = v;
+   int nselects = 0;
+   if (vlog_kind(value) == V_PART_SELECT)
+      value = vlog_value(value);
+
+   if (vlog_kind(value) == V_BIT_SELECT) {
+      nselects = vlog_params(value);
+      value = vlog_value(value);
+   }
+
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_HIER_REF:
+      break;
+   default:
+      return false;
+   }
+
+   if (!vlog_has_ref(value))
+      return false;
+
+   vlog_node_t decl = vlog_ref(value);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      return vlog_ranges(decl) > nselects && !vlog_is_unsized(decl);
+   default:
+      return false;
+   }
+}
+
+int vlog_max_selects(vlog_node_t v)
+{
+   // The number of index expressions that can follow a reference
+
+   vlog_node_t decl = vlog_ref(v);
+   int nunpacked = 0;
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      nunpacked = vlog_ranges(decl);
+      break;
+   default:
+      break;
+   }
+
+   vlog_node_t dt = vlog_type(decl);
+   while (vlog_kind(dt) == V_TYPE_DECL || vlog_kind(dt) == V_ENUM_DECL)
+      dt = vlog_type(dt);
+
+   if (vlog_kind(dt) != V_DATA_TYPE)
+      return nunpacked + 1;   // Packed structure
+   else
+      return nunpacked + vlog_ranges(dt) + vlog_has_type(dt);
 }
 
 bool vlog_is_unsized(vlog_node_t v)
@@ -650,16 +950,43 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_CLASS_NEW:
    case V_DYNAMIC_NEW:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_FUNC_DECL:
+   case V_CAST:
       return vlog_get_type(vlog_type(v));
    case V_REF:
    case V_MEMBER_REF:
+   case V_USER_FCALL:
       if (vlog_has_ref(v))
          return vlog_get_type(vlog_ref(v));
       else
          return NULL;
    case V_HIER_REF:
    case V_MOD_INST:
+   case V_PART_SELECT:
+   case V_CONCAT:
       return NULL;
+   case V_BIT_SELECT:
+      {
+         // Only a whole element of an array has a type that can be named
+         vlog_node_t value = vlog_value(v);
+         if (!vlog_has_ref(value))
+            return NULL;
+
+         const int nparams = vlog_params(v);
+
+         vlog_node_t type = vlog_get_type(value);
+         if (type == NULL)
+            return NULL;
+         else if (vlog_is_element(v))
+            return type;
+         else if (vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type)
+                  && nparams == vlog_max_selects(value) - 1)
+            return vlog_get_type(vlog_type(type));
+         else
+            return NULL;
+      }
    case V_NULL:
    case V_PATTERN_EXPR:
       if (vlog_has_type(v))
@@ -698,14 +1025,18 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
 
                if (n < nunpacked)
                   return vlog_range(decl, n);
-               else if (is_struct)
-                  return NULL;
-               else
-                  return vlog_range(dt, n - nunpacked);
+
+               n -= nunpacked;
             }
+            break;
          default:
-            return is_struct ? NULL : vlog_range(dt, n);
+            break;
          }
+
+         if (is_struct || (vlog_has_type(dt) && n == vlog_ranges(dt)))
+            return NULL;
+         else
+            return vlog_range(dt, n);
       }
    case V_BIT_SELECT:
       return vlog_get_dim(vlog_value(v), vlog_params(v) + n);

@@ -2435,6 +2435,62 @@ START_TEST(test_assert8)
 }
 END_TEST
 
+START_TEST(test_driver1)
+{
+   const error_t expect[] = {
+      {  9, "variable 'a1' is driven by an always_comb procedure and "
+        "cannot also be driven by another" },
+      { 11, "variable 'a2' is driven by an always_ff procedure and "
+        "cannot also be driven by another" },
+      { 13, "variable 'a3' is driven by a continuous assignment and "
+        "cannot also be driven by an initial or final procedure" },
+      { 15, "variable 'a4' is driven by a continuous assignment and "
+        "cannot also be driven by another" },
+      { 17, "variable 'a6' is driven by an always_ff procedure and "
+        "cannot also be driven by an initial or final procedure" },
+      { 19, "variable 'a7' is driven by an always_comb procedure and "
+        "cannot also be driven by an always procedure" },
+      { 21, "variable 'v1' is driven by an always_comb procedure and "
+        "cannot also be driven by another" },
+      { 22, "variable 'v2' is driven by a continuous assignment and "
+        "cannot also be driven by an always_comb procedure" },
+      { 24, "variable 'v3' is driven by an always_ff procedure and "
+        "cannot also be driven by an always_comb procedure" },
+      { 30, "variable 'a8' is driven by an always_comb procedure and "
+        "cannot also be driven by another" },
+      { 36, "variable 'a5' is driven by an output port and cannot also "
+        "be driven by an always_comb procedure" },
+      { 38, "variable 'a9' is driven by an output port and cannot also "
+        "be driven by another" },
+      { 49, "variable 'g1' is driven by an always_comb procedure and "
+        "cannot also be driven by another" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/elab/driver1.sv");
+
+   analyse_file();
+
+   object_t *obj = lib_get_generic(lib_work(), ident_new("WORK.DRIVER1"), NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_unless(top == NULL);
+
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_elab_tests(void)
 {
    Suite *s = suite_create("elab");
@@ -2558,6 +2614,7 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_issue1615);
    tcase_add_test(tc, test_issue1638);
    tcase_add_test(tc, test_assert8);
+   tcase_add_test(tc, test_driver1);
    suite_add_tcase(s, tc);
 
    return s;

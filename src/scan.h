@@ -590,5 +590,15 @@ void reset_sdf_parser(void);
 #define tCYCLEDLY      646
 #define tTIMELIT       647
 #define tDOTSTAR       648
+#define tUNIQUE        649
+#define tUNIQUE0       650
+#define tPRIORITY      651
+#define tBREAK         652
+#define tCONTINUE      653
+#define tFOREACH       654
+#define tINSIDE        655
+#define tWILDEQ        656
+#define tWILDNEQ       657
+#define tDOLLAR        658
 
 #endif  // _SCAN_H

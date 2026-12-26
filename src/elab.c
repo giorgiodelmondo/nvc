@@ -40,6 +40,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-symtab.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -103,6 +104,7 @@ typedef struct _elab_ctx {
    href_list_t      *hrefs;
    const defparam_list_t *defparams;
    hash_t           *sdfmap;
+   vlog_drivers_t   *drivers;
 } elab_ctx_t;
 
 typedef struct {
@@ -2315,6 +2317,47 @@ static bool elab_can_clone_instance(elab_instance_t *ei, const elab_ctx_t *ctx)
    return cover_compatible_spec(ctx->cover, ei->cscope, ctx->cscope);
 }
 
+static vlog_node_t elab_imported_name(ident_t name, vlog_node_t body)
+{
+   // Find a constant which is imported into this scope from a package
+
+   vlog_symtab_t *st = NULL;
+   vlog_node_t result = NULL;
+   bool wildcard = false, ambiguous = false;
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_kind(d) != V_IMPORT_DECL)
+         continue;
+      else if (vlog_has_ident(d) && vlog_ident(d) != name)
+         continue;
+
+      if (st == NULL)
+         st = vlog_symtab_new();
+
+      vlog_node_t p = vlog_symtab_query_package(st, vlog_ref(d), name);
+      if (p == NULL || p == result)
+         continue;
+      else if (vlog_kind(p) != V_LOCALPARAM && vlog_kind(p) != V_ENUM_NAME)
+         continue;
+      else if (vlog_has_ident(d)) {
+         result = p;
+         wildcard = ambiguous = false;
+         break;
+      }
+
+      ambiguous |= wildcard;
+      wildcard = true;
+      result = p;
+   }
+
+   if (st != NULL)
+      vlog_symtab_free(st);
+
+   return ambiguous ? NULL : result;
+}
+
 static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
                                       const elab_ctx_t *ctx)
 {
@@ -2354,6 +2397,15 @@ static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
          default:
             break;
          }
+      }
+
+      vlog_node_t p = elab_imported_name(name, body);
+      if (p != NULL) {
+         vlog_node_t ref = vlog_new(V_REF);
+         vlog_set_loc(ref, loc);
+         vlog_set_ident(ref, name);
+         vlog_set_ref(ref, p);
+         return ref;
       }
 
       if (!it->generate)
@@ -2495,6 +2547,9 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_ref(map, port);
       vlog_set_value(map, value);
       vlog_set_loc(map, loc);
+
+      if (kind == V_PORT_OUTPUT && ctx->parent->drivers != NULL)
+         vlog_drivers_add_port(ctx->parent->drivers, map);
 
       tree_t wrap = tree_new(T_VERILOG);
       tree_set_ident(wrap, vlog_ident(port));
@@ -2680,6 +2735,11 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       elab_verilog_processes(ei->body, &new_ctx);
    }
 
+   if (fresh) {
+      new_ctx.drivers = vlog_drivers_new();
+      vlog_drivers_add(new_ctx.drivers, ei->body);
+   }
+
    if (elab_new_errors(&new_ctx) == 0)
       elab_lower(b, &new_ctx);
 
@@ -2696,6 +2756,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    if (new_ctx.sdfmap != NULL)
       hash_free(new_ctx.sdfmap);
+
+   if (new_ctx.drivers != NULL)
+      vlog_drivers_free(new_ctx.drivers);
 
    ACLEAR(defparams);
 }
@@ -2771,6 +2834,7 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
       .out    = b,
       .dotted = ndotted,
       .generate = true,
+      .drivers = ctx->drivers,
    };
    elab_inherit_context(&new_ctx, ctx);
 
@@ -2805,6 +2869,9 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    elab_decls(block, &new_ctx);
    elab_verilog_processes(body, &new_ctx);
 
+   if (ctx->drivers != NULL)
+      vlog_drivers_add(ctx->drivers, body);
+
    elab_lower(b, &new_ctx);
 
    const elab_href_t href = { body, new_ctx.scope };
@@ -2812,6 +2879,9 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
 
    if (elab_new_errors(&new_ctx) == 0)
       elab_verilog_sub_blocks(v, &new_ctx);
+
+   if (ctx->drivers != NULL)
+      vlog_drivers_remove(ctx->drivers, body);
 
    elab_pop_scope(&new_ctx);
 
@@ -4022,7 +4092,10 @@ static void elab_bind_hier_call(vlog_node_t v)
    vlog_node_t decl = vlog_ref(href);
 
    const bool is_func = vlog_kind(v) == V_USER_FCALL;
-   if (vlog_kind(decl) != (is_func ? V_FUNC_DECL : V_TASK_DECL)) {
+   if (!is_func && vlog_kind(decl) == V_FUNC_DECL && !vlog_has_type(decl))
+      ;   // Void function called as a statement
+   else if (vlog_kind(decl) != (is_func ? V_FUNC_DECL : V_TASK_DECL)
+            || (is_func && !vlog_has_type(decl))) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "%pQ is not a %s", vlog_ident(decl),
                   is_func ? "function" : "task");

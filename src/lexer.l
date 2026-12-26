@@ -79,6 +79,7 @@
 
 #define KEYWORD_2001(t) verilog_keyword(t, VLOG_1364_2001);
 #define KEYWORD_2005(t) verilog_keyword(t, VLOG_1800_2005);
+#define KEYWORD_2009(t) verilog_keyword(t, VLOG_1800_2009);
 
 static int parse_id(char *str);
 static int parse_ex_id(char *str);
@@ -145,6 +146,7 @@ PSL_COMMENT     {PRAGMA}(?i:psl)
 PSL_CONT        ^{SPACE}*({PSL_COMMENT}|"--")
 UTF8_MB         [\x80-\xff][\x80-\xbf]{1,3}
 VLOG_NUMBER     ({INTEGER}{SPACE}*)?\'[sS]?[bhdoBHDO]{SPACE}*{VLOG_DIGITS}
+VLOG_UNBASED    \'[01xXzZ]
 VLOG_REAL       ({INTEGER}\.{INTEGER}{EXPONENT}?|{INTEGER}{EXPONENT})
 UDP_LEVEL       [01xX?bB]
 UDP_EDGE        [rRfFpPnN*]
@@ -708,7 +710,6 @@ PROTECT           ?i:protect
 <VLOG>"trior"            { return tTRIOR; }
 <VLOG>"trireg"           { return tTRIREG; }
 <VLOG>"uwire"            { return KEYWORD_2005(tUWIRE); }
-<VLOG>"none"             { return tNONE; }
 <VLOG>"assign"           { return tASSIGN; }
 <VLOG>"deassign"         { return tDEASSIGN; }
 <VLOG>"if"               { return tIF; }
@@ -749,6 +750,9 @@ PROTECT           ?i:protect
 <VLOG>"!="               { return tLOGNEQ; }
 <VLOG>"==="              { return tCASEEQ; }
 <VLOG>"!=="              { return tCASENEQ; }
+<VLOG>"==?"              { return tWILDEQ; }
+<VLOG>"!=?"              { return tWILDNEQ; }
+<VLOG>"$"                { return tDOLLAR; }
 <VLOG>"||"               { return tLOGOR; }
 <VLOG>"&&"               { return tDBLAMP; }
 <VLOG>"&&&"              { return tTRPLAMP; }
@@ -896,6 +900,13 @@ PROTECT           ?i:protect
 <VLOG>"virtual"          { return KEYWORD_2005(tVIRTUAL); }
 <VLOG>"final"            { return KEYWORD_2005(tFINAL); }
 <VLOG>"defparam"         { return tDEFPARAM; }
+<VLOG>"unique"           { return KEYWORD_2005(tUNIQUE); }
+<VLOG>"unique0"          { return KEYWORD_2009(tUNIQUE0); }
+<VLOG>"priority"         { return KEYWORD_2005(tPRIORITY); }
+<VLOG>"break"            { return KEYWORD_2005(tBREAK); }
+<VLOG>"continue"         { return KEYWORD_2005(tCONTINUE); }
+<VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
+<VLOG>"inside"           { return KEYWORD_2005(tINSIDE); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }
 
 <VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }
@@ -909,6 +920,7 @@ PROTECT           ?i:protect
 <VLOG>{INTEGER}          { yylval.str = xstrdup(yytext); return tUNSNUM; }
 <VLOG>{TIME_LITERAL}     { yylval.str = xstrdup(yytext); return tTIMELIT; }
 <VLOG>{VLOG_NUMBER}      { yylval.str = xstrdup(yytext); return tNUMBER; }
+<VLOG>{VLOG_UNBASED}     { yylval.str = xstrdup(yytext); return tNUMBER; }
 <VLOG>{VLOG_REAL}        { return parse_verilog_real(yytext); };
 <VLOG>{PAREN_STAR}       { return tPARENSTAR; }
 

@@ -240,12 +240,14 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       break;
    case V_CASE:
    case V_WHILE:
+   case V_DO_WHILE:
    case V_REPEAT:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
       // Fall-through
    case V_CASE_ITEM:
    case V_TIMING:
    case V_FOREVER:
+   case V_FOREACH:
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -283,13 +285,44 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          build_sensitivity(ctrl, vlog_ref(v), set, is_comb);
       // Fall-through
    case V_CONCAT:
+      {
+         vlog_node_t sub = NULL;
+         if (is_comb && vlog_kind(v) != V_CONCAT && vlog_has_ref(v))
+            sub = vlog_ref(v);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(v, i);
+            if (sub != NULL
+                && vlog_subkind(vlog_port(sub, i)) == V_PORT_OUTPUT)
+               build_index_sensitivity(ctrl, p, set, is_comb);
+            else
+               build_sensitivity(ctrl, p, set, is_comb);
+         }
+      }
+      break;
    case V_SYS_FCALL:
    case V_SYS_TCALL:
-      {
+      if (vlog_subkind(v) == V_SYSTF_BITS)
+         break;   // Argument is not evaluated
+      else {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
             build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
       }
+      break;
+   case V_INSIDE:
+      {
+         build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
+      }
+      break;
+   case V_VALUE_RANGE:
+      build_sensitivity(ctrl, vlog_left(v), set, is_comb);
+      build_sensitivity(ctrl, vlog_right(v), set, is_comb);
       break;
    case V_COND_EXPR:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
@@ -322,6 +355,8 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_EMPTY:
    case V_NULL:
    case V_DISABLE:
+   case V_BREAK:
+   case V_CONTINUE:
       break;
    case V_CAST:
    case V_VOID_CALL:
@@ -375,19 +410,33 @@ static vlog_node_t simp_timing(vlog_node_t v)
    return v;
 }
 
+static bool has_final_timing(vlog_node_t v)
+{
+   if (vlog_kind(v) != V_SEQ_BLOCK)
+      return false;
+
+   const int nstmts = vlog_stmts(v);
+   return nstmts > 0 && vlog_kind(vlog_stmt(v, nstmts - 1)) == V_TIMING;
+}
+
 static vlog_node_t simp_always(vlog_node_t v)
 {
    switch (vlog_subkind(v)) {
    case V_ALWAYS_COMB:
    case V_ALWAYS_LATCH:
       {
+         // Timing controls are not allowed in these procedures so if there
+         // is one then it was added below
+         vlog_node_t s0 = vlog_stmt(v, 0);
+         if (has_final_timing(s0))
+            return v;
+
          // See 1800-2023 section 9.2.2.2.1
          vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
          vlog_set_loc(ctrl, vlog_loc(v));
 
          hset_t *set = hset_new(16);
 
-         vlog_node_t s0 = vlog_stmt(v, 0);
          build_sensitivity(ctrl, s0, set, true);
 
          hset_free(set);
@@ -403,7 +452,7 @@ static vlog_node_t simp_always(vlog_node_t v)
 
          vlog_node_t new = vlog_new(V_ALWAYS);
          vlog_set_loc(new, vlog_loc(v));
-         vlog_set_subkind(new, V_ALWAYS_PLAIN);
+         vlog_set_subkind(new, vlog_subkind(v));
          vlog_set_ident(new, vlog_ident(v));
          vlog_add_stmt(new, b);
 
@@ -450,8 +499,8 @@ static vlog_node_t simp_enum_decl(vlog_node_t v)
             vlog_set_value(d, plus);
          }
       }
-      else
-         last = vlog_value(d);
+
+      last = vlog_value(d);
    }
 
    return v;
@@ -463,7 +512,7 @@ static vlog_node_t simp_concat(vlog_node_t v)
       return v;
 
    vlog_node_t p0 = vlog_param(v, 0);
-   if (vlog_kind(p0) == V_NUMBER)
+   if (vlog_kind(p0) == V_NUMBER && !vlog_is_fill(p0))
       return p0;
 
    return v;

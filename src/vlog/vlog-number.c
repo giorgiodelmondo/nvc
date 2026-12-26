@@ -38,6 +38,7 @@ typedef enum {
 typedef struct _bignum {
    unsigned width;
    bool     issigned;
+   bool     isfill;      // Unbased unsized literal such as '1
    bool     isscratch;
    uint64_t words[];
 } bignum_t;
@@ -98,7 +99,7 @@ static uint32_t bignum_hash(const void *p)
 {
    const bignum_t *bn = p;
 
-   uint64_t hash = knuth_hash(bn->width) ^ bn->issigned;
+   uint64_t hash = knuth_hash(bn->width) ^ bn->issigned ^ (bn->isfill << 1);
 
    for (int i = 0; i < bignum_words(bn) * 2; i++)
       hash ^= mix_bits_64(bn->words[i]);
@@ -110,7 +111,8 @@ static bool bignum_cmp(const void *pa, const void *pb)
 {
    const bignum_t *a = pa, *b = pb;
 
-   if (a->width != b->width || a->issigned != b->issigned)
+   if (a->width != b->width || a->issigned != b->issigned
+       || a->isfill != b->isfill)
       return false;
 
    for (int i = 0; i < bignum_words(a) * 2; i++) {
@@ -143,6 +145,7 @@ static void bignum_scratch(int width, bool issigned, int count,
       bignum_t *big = out[i] = cache + i * size;
       big->width     = width;
       big->issigned  = issigned;
+      big->isfill    = false;
       big->isscratch = true;
 
       for (int j = 0; j < nwords * 2; j++)
@@ -238,6 +241,7 @@ static number_t number_intern(const bignum_t *in)
       bn = pool_malloc_flex(pool, sizeof(bignum_t), nwords, sizeof(uint64_t));
       bn->width     = in->width;
       bn->issigned  = in->issigned;
+      bn->isfill    = in->isfill;
       bn->isscratch = false;
 
       for (int i = 0; i < nwords; i++)
@@ -259,7 +263,12 @@ number_t number_new(const char *str, const loc_t *loc)
    else {
       const char *tick = strchr(str, '\'');
       if (tick == str) {
-         p++;
+         switch (*++p) {
+         case '0':           return number_fill(LOGIC_0);
+         case '1':           return number_fill(LOGIC_1);
+         case 'x': case 'X': return number_fill(LOGIC_X);
+         case 'z': case 'Z': return number_fill(LOGIC_Z);
+         }
          unsized = true;
       }
       else if (tick != NULL) {
@@ -561,6 +570,20 @@ number_t number_from_logic(vlog_logic_t value)
    return number_intern(result);
 }
 
+number_t number_fill(vlog_logic_t value)
+{
+   // See 1800-2023 section 5.7.1: the literal is one bit wide when it is
+   // self-determined otherwise all the bits have the same value
+   bignum_t *result;
+   bignum_scratch(1, false, 1, &result);
+
+   result->isfill = true;
+   bignum_abits(result)[0] = value & 1;
+   bignum_bbits(result)[0] = value >> 1;
+
+   return number_intern(result);
+}
+
 number_t number_from_jit(int width, bool issigned, jit_scalar_t abits,
                          jit_scalar_t bbits)
 {
@@ -592,6 +615,11 @@ number_t number_from_jit(int width, bool issigned, jit_scalar_t abits,
 
 void number_print(number_t val, text_buf_t *tb)
 {
+   if (val.big->isfill) {
+      tb_printf(tb, "'%c", "01zx"[number_bit(val, 0)]);
+      return;
+   }
+
    if (number_is_defined(val)) {
       if (val.big->width == 32 && val.big->issigned) {
          tb_printf(tb, "%"PRIi64, number_integer(val));
@@ -678,7 +706,7 @@ void number_word(number_t val, unsigned n, uint64_t *a, uint64_t *b)
    const unsigned width = big->width;
 
    uint64_t ext_a = 0, ext_b = 0;
-   if (big->issigned && width > 0) {
+   if ((big->issigned || big->isfill) && width > 0) {
       ext_a = -(uint64_t)bignum_abit(big, width - 1);
       ext_b = -(uint64_t)bignum_bbit(big, width - 1);
    }
@@ -710,7 +738,8 @@ bool number_equal(number_t a, number_t b)
 {
    if (a.big->width != b.big->width)
       return false;
-   else if (a.big->issigned != b.big->issigned)
+   else if (a.big->issigned != b.big->issigned
+            || a.big->isfill != b.big->isfill)
       return false;
 
    const int nwords = bignum_words(a.big);
@@ -740,6 +769,11 @@ bool number_signed(number_t a)
    return a.big->issigned;
 }
 
+bool number_is_fill(number_t a)
+{
+   return a.big->isfill;
+}
+
 void number_get(number_t val, const uint64_t **abits, const uint64_t **bbits)
 {
    *abits = bignum_abits(val.big);
@@ -748,8 +782,8 @@ void number_get(number_t val, const uint64_t **abits, const uint64_t **bbits)
 
 void number_write(number_t val, fbuf_t *f)
 {
-   const int64_t width = val.big->width;  // Widen
-   fbuf_put_int(f, val.big->issigned ? -width : width);
+   const int64_t enc = ((int64_t)val.big->width << 1) | val.big->isfill;
+   fbuf_put_int(f, val.big->issigned ? -enc : enc);
 
    const int nwords = bignum_words(val.big);
    write_raw(val.big->words, nwords * 2  * sizeof(uint64_t), f);
@@ -758,11 +792,12 @@ void number_write(number_t val, fbuf_t *f)
 number_t number_read(fbuf_t *f)
 {
    const int64_t enc = fbuf_get_int(f);
-   const unsigned width = llabs(enc);
+   const unsigned width = llabs(enc) >> 1;
    const int nwords = BIGNUM_WORDS(width);
 
    bignum_t *result;
    bignum_scratch(width, enc < 0, 1, &result);
+   result->isfill = llabs(enc) & 1;
 
    read_raw(result->words, nwords * 2 * sizeof(uint64_t), f);
 

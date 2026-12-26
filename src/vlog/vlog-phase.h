@@ -37,4 +37,12 @@ vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
                                    int32_t value, ident_t prefix);
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j);
 
+typedef struct _vlog_drivers vlog_drivers_t;
+
+vlog_drivers_t *vlog_drivers_new(void);
+void vlog_drivers_free(vlog_drivers_t *vd);
+void vlog_drivers_add(vlog_drivers_t *vd, vlog_node_t body);
+void vlog_drivers_remove(vlog_drivers_t *vd, vlog_node_t body);
+void vlog_drivers_add_port(vlog_drivers_t *vd, vlog_node_t map);
+
 #endif  // _VLOG_PHASE_H
