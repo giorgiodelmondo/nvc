@@ -244,11 +244,21 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_REPEAT:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
       // Fall-through
-   case V_CASE_ITEM:
    case V_TIMING:
    case V_FOREVER:
    case V_FOREACH:
       {
+         const int nstmts = vlog_stmts(v);
+         for (int i = 0; i < nstmts; i++)
+            build_sensitivity(ctrl, vlog_stmt(v, i), set, is_comb);
+      }
+      break;
+   case V_CASE_ITEM:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
+
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
             build_sensitivity(ctrl, vlog_stmt(v, i), set, is_comb);
