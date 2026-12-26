@@ -154,6 +154,10 @@ static mir_value_t vlog_lower_type_default(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj);
 static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_compare_strings(vlog_gen_t *g, vlog_binary_t subk,
+                                        mir_value_t left, mir_value_t right);
+static mir_value_t vlog_cast_unsigned(vlog_gen_t *g, mir_value_t value);
 static void vlog_lower_cleanup(vlog_gen_t *g);
 
 static mir_type_t vlog_twostate_type(vlog_gen_t *g, unsigned size,
@@ -200,6 +204,7 @@ static bool vlog_is_vector_type(vlog_node_t v)
       case DT_SHORTINT:
       case DT_LONGINT:
       case DT_BYTE:
+      case DT_STRING:
          return true;
       default:
          return false;
@@ -317,6 +322,12 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
       ti->twostate = true;
       ti->size = vlog_size(v);
       ti->type = vlog_twostate_type(g, ti->size, issigned);
+      break;
+   case DT_STRING:
+      ti->twostate = true;
+      ti->size = vlog_size(v);
+      ti->type = ti->size == 32
+         ? mir_vstring_type(g->mu) : vlog_twostate_type(g, ti->size, false);
       break;
    default:
       CANNOT_HANDLE(v);
@@ -670,9 +681,129 @@ static mir_value_t vlog_lower_zero(vlog_gen_t *g, mir_type_t type)
    }
 }
 
+static bool vlog_has_string_type(vlog_gen_t *g, mir_value_t value)
+{
+   return mir_is_string(g->mu, mir_get_type(g->mu, value));
+}
+
+static mir_value_t vlog_string_op(vlog_gen_t *g, vstring_op_t op,
+                                  mir_type_t type, int nargs, ...)
+{
+   mir_value_t args[3];
+
+   va_list ap;
+   va_start(ap, nargs);
+
+   for (int i = 0; i < ARRAY_LEN(args); i++)
+      args[i] = i < nargs ? va_arg(ap, mir_value_t)
+         : mir_const(g->mu, mir_offset_type(g->mu), 0);
+
+   va_end(ap);
+
+   mir_value_t result = mir_build_string_op(g->mu, mir_enum(op), type,
+                                            args[0], args[1], args[2]);
+   mir_build_consume(g->mu, result);
+   return result;
+}
+
+static void vlog_string_append(vlog_gen_t *g, mir_value_t value)
+{
+   // Add the characters in a vector or another string to the end of the
+   // string that is being built.  Other expressions must not be evaluated
+   // until this is finished.
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   if (vlog_has_string_type(g, value)) {
+      vlog_string_op(g, VSTRING_ADD_STRING, t_offset, 2, value,
+                     mir_const(g->mu, t_offset, 1));
+      return;
+   }
+
+   value = vlog_cast_unsigned(g, value);
+
+   const int size = mir_get_size(g->mu, mir_get_type(g->mu, value));
+   const int nbytes = (size + 7) / 8;
+
+   if (nbytes == 0)
+      return;
+
+   value = mir_build_cast(g->mu, mir_vec4_type(g->mu, nbytes * 8, false),
+                          value);
+
+   for (int pos = 0; pos < nbytes; ) {
+      const int count = (nbytes - pos) % 8 ?: 8;
+      mir_type_t t_part = mir_vec4_type(g->mu, count * 8, false);
+      mir_type_t t_bits = mir_vec2_type(g->mu, count * 8, false);
+      mir_value_t part =
+         mir_build_extract(g->mu, t_part, value,
+                           mir_const(g->mu, t_offset, pos * 8));
+      vlog_string_op(g, VSTRING_ADD_BITS, t_offset, 2,
+                     mir_build_cast(g->mu, t_bits, part),
+                     mir_const(g->mu, t_offset, count));
+      pos += count;
+   }
+}
+
+static mir_value_t vlog_string_finish(vlog_gen_t *g)
+{
+   return vlog_string_op(g, VSTRING_FINISH, mir_vstring_type(g->mu), 0);
+}
+
+static mir_value_t vlog_string_to_vector(vlog_gen_t *g, mir_type_t type,
+                                         mir_value_t value)
+{
+   // The last character is at the right, see 1800-2023 section 6.16
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_word = mir_vec2_type(g->mu, 64, false);
+
+   const int size = mir_get_size(g->mu, type);
+   if (size <= 64) {
+      mir_value_t bits = vlog_string_op(g, VSTRING_GET_BITS, t_word, 2, value,
+                                        mir_const(g->mu, t_offset, 0));
+      return mir_build_cast(g->mu, type, bits);
+   }
+
+   mir_type_t t_full = mir_vec4_type(g->mu, size, false);
+   mir_value_t result = vlog_lower_zero(g, t_full);
+
+   for (int i = 0, right = size; right > 0; i++, right -= 64) {
+      mir_value_t bits = vlog_string_op(g, VSTRING_GET_BITS, t_word, 2, value,
+                                        mir_const(g->mu, t_offset, i));
+      const int count = MIN(right, 64);
+      mir_type_t t_part = mir_vec4_type(g->mu, count, false);
+      result = mir_build_insert(g->mu, mir_build_cast(g->mu, t_part, bits),
+                                result,
+                                mir_const(g->mu, t_offset, right - count));
+   }
+
+   return mir_build_cast(g->mu, type, result);
+}
+
 static mir_value_t vlog_lower_cast(vlog_gen_t *g, mir_type_t type,
                                    mir_value_t value)
 {
+   const bool to_string = mir_is_string(g->mu, type);
+   if (vlog_has_string_type(g, value)) {
+      if (to_string)
+         return value;
+
+      switch (mir_get_class(g->mu, type)) {
+      case MIR_TYPE_VEC2:
+      case MIR_TYPE_VEC4:
+         return vlog_string_to_vector(g, type, value);
+      default:
+         value = vlog_string_to_vector(g, mir_vec2_type(g->mu, 64, false),
+                                       value);
+         break;
+      }
+   }
+   else if (to_string) {
+      vlog_string_append(g, value);
+      return vlog_string_finish(g);
+   }
+
    const mir_type_t value_type = mir_get_type(g->mu, value);
    const mir_class_t from = mir_get_class(g->mu, value_type);
    const mir_class_t to = mir_get_class(g->mu, type);
@@ -764,6 +895,26 @@ static mir_value_t vlog_lower_array_param(vlog_gen_t *g, vlog_node_t v,
    vlog_node_t elems = vlog_value(v);
    const int nelems = vlog_kind(elems) == V_CONCAT ? vlog_params(elems) : 0;
 
+   mir_type_t t_logic = mir_logic_type(g->mu);
+   const size_t count = (size_t)nelems * ti->size;
+
+   if (nelems == vlog_size(v) && mir_is_string(g->mu, ti->type)) {
+      // The numbers of the strings are not known until run time
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_type_t t_array = mir_carray_type(g->mu, count, t_logic);
+      mir_value_t base = mir_add_var(g->mu, t_array, MIR_NULL_STAMP,
+                                     ident_uniq("strings"), MIR_VAR_TEMP);
+
+      for (int i = 0; i < nelems; i++) {
+         mir_value_t str = vlog_lower_string(g, vlog_param(elems, i));
+         mir_value_t pos = mir_const(g->mu, t_offset, i * ti->size);
+         mir_build_unpack(g->mu, str, 0,
+                          mir_build_array_ref(g->mu, base, pos));
+      }
+
+      return base;
+   }
+
    bool valid = nelems > 0 && nelems == vlog_size(v);
    for (int i = 0; valid && i < nelems; i++) {
       vlog_node_t e = vlog_param(elems, i);
@@ -775,8 +926,6 @@ static mir_value_t vlog_lower_array_param(vlog_gen_t *g, vlog_node_t v,
       fatal_at(vlog_loc(v), "sorry, array parameter %pQ can only be indexed "
                "with a constant expression", vlog_ident(v));
 
-   mir_type_t t_logic = mir_logic_type(g->mu);
-   const size_t count = (size_t)nelems * ti->size;
    mir_value_t *values LOCAL = xmalloc_array(count, sizeof(mir_value_t));
 
    mir_value_t bits[4];
@@ -1021,9 +1170,12 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             .dst_offset = bit_off,
             .count      = count,
             .src_offset = mir_const(g->mu, t_offset, 0),
-            .type       = vlog_slice_type(g, base_type, size,
-                                          size <= elem_size
-                                          && vlog_is_signed(v)),
+            .type       = size == elem_size
+                              && mir_is_string(g->mu, base_type)
+                              ? base_type
+                              : vlog_slice_type(g, base_type, size,
+                                                size <= elem_size
+                                                && vlog_is_signed(v)),
             .size       = size,
             .nelems     = elems,
          };
@@ -1208,7 +1360,7 @@ static mir_type_t vlog_assign_context(vlog_gen_t *g, mir_type_t type,
       return type;
 
    const bool is_signed = vlog_is_signed(rhs);
-   if (is_signed == mir_get_signed(g->mu, type))
+   if (is_signed == mir_get_signed(g->mu, type) || mir_is_string(g->mu, type))
       return type;
 
    const int size = mir_get_size(g->mu, type);
@@ -1217,6 +1369,17 @@ static mir_type_t vlog_assign_context(vlog_gen_t *g, mir_type_t type,
       return mir_vec2_type(g->mu, size, is_signed);
    else
       return mir_vec4_type(g->mu, size, is_signed);
+}
+
+static mir_type_t vlog_target_type(vlog_gen_t *g, vlog_node_t target,
+                                   const vlog_select_t *lvalue)
+{
+   // A string in a structure or array is stored like any other vector
+
+   if (vlog_is_string(target))
+      return mir_vstring_type(g->mu);
+   else
+      return lvalue->type;
 }
 
 static mir_value_t vlog_lower_as_type(vlog_gen_t *g, vlog_node_t v,
@@ -1442,7 +1605,7 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       lvalue1 = vlog_lower_select(g, target);
       node1 = target;
       targetsz = lvalue1.size;
-      type = lvalue1.type;
+      type = vlog_target_type(g, target, &lvalue1);
    }
 
    if (mir_is_null(value)) {
@@ -1603,6 +1766,19 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
    }
 }
 
+static mir_value_t vlog_string_operand(vlog_gen_t *g, vlog_node_t v,
+                                       mir_value_t value)
+{
+   // The result of $sformatf can be used without a cast as an operand of
+   // the operators for vectors
+
+   if (!vlog_has_string_type(g, value))
+      return value;
+
+   mir_type_t type = mir_vec4_type(g->mu, MAX(8, vlog_width(v)), false);
+   return vlog_lower_cast(g, type, value);
+}
+
 static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
                                     mir_type_t context)
 {
@@ -1615,6 +1791,8 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
       input = vlog_lower_with_context(g, vlog_value(v), context);
    else
       input = vlog_lower_rvalue(g, vlog_value(v));
+
+   input = vlog_string_operand(g, vlog_value(v), input);
 
    if (op == V_UNARY_IDENTITY)
       return input;
@@ -1689,7 +1867,6 @@ static bool vlog_has_side_effects(vlog_node_t v)
       return false;
    case V_UNARY:
    case V_MEMBER_REF:
-   case V_METHOD_CALL:   // The argument must be constant
       return vlog_has_side_effects(vlog_value(v));
    case V_BINARY:
       return vlog_has_side_effects(vlog_left(v))
@@ -1714,6 +1891,7 @@ static bool vlog_has_side_effects(vlog_node_t v)
          return false;
       }
    case V_INSIDE:
+   case V_METHOD_CALL:
       {
          if (vlog_has_side_effects(vlog_value(v)))
             return true;
@@ -1760,6 +1938,11 @@ static mir_value_t vlog_widen_vector(vlog_gen_t *g, mir_value_t value,
    mir_class_t class = mir_get_class(g->mu, context);
    if (class != MIR_TYPE_VEC2 && class != MIR_TYPE_VEC4)
       return value;
+
+   if (vlog_has_string_type(g, value)) {
+      const int size = mir_get_size(g->mu, context);
+      return vlog_lower_cast(g, mir_vec4_type(g->mu, size, false), value);
+   }
 
    mir_type_t type = mir_get_type(g->mu, value);
 
@@ -1973,9 +2156,40 @@ static mir_value_t vlog_lower_power(vlog_gen_t *g, mir_value_t left,
    return mir_build_cast(g->mu, mir_vec4_type(g->mu, size, lsigned), result);
 }
 
+static mir_value_t vlog_lower_string_compare(vlog_gen_t *g, vlog_node_t v,
+                                             mir_type_t context)
+{
+   mir_value_t left = vlog_lower_string(g, vlog_left(v));
+   mir_value_t right = vlog_lower_string(g, vlog_right(v));
+
+   mir_value_t result =
+      vlog_compare_strings(g, vlog_subkind(v), left, right);
+   return vlog_widen_vector(g, result, context);
+}
+
+static bool vlog_is_string_compare(vlog_node_t v)
+{
+   switch (vlog_subkind(v)) {
+   case V_BINARY_LOG_EQ:
+   case V_BINARY_CASE_EQ:
+   case V_BINARY_LOG_NEQ:
+   case V_BINARY_CASE_NEQ:
+   case V_BINARY_LT:
+   case V_BINARY_LEQ:
+   case V_BINARY_GT:
+   case V_BINARY_GEQ:
+      return vlog_is_string(vlog_left(v)) || vlog_is_string(vlog_right(v));
+   default:
+      return false;
+   }
+}
+
 static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
                                      mir_type_t context)
 {
+   if (vlog_is_string_compare(v))
+      return vlog_lower_string_compare(g, v, context);
+
    const vlog_binary_t op = vlog_subkind(v);
    const bool propagate_context =
       op == V_BINARY_AND || op == V_BINARY_OR || op == V_BINARY_XOR
@@ -2012,6 +2226,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    }
 
    mir_value_t left = vlog_lower_with_context(g, lhs_expr, type);
+   left = vlog_string_operand(g, lhs_expr, left);
 
    // For short-circuiting operators check if the RHS can have side effects
    mir_block_t guard_bb = MIR_NULL_BLOCK, skip_bb = MIR_NULL_BLOCK;
@@ -2046,6 +2261,8 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       right = vlog_lower_rvalue(g, rhs_expr);
    else
       right = vlog_lower_with_context(g, rhs_expr, type);
+
+   right = vlog_string_operand(g, rhs_expr, right);
 
    mir_value_t result;
    if (mir_is_vector(g->mu, left) && mir_is_vector(g->mu, right)) {
@@ -2144,11 +2361,54 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    return vlog_widen_vector(g, loaded, context);
 }
 
+static mir_value_t vlog_compare_strings(vlog_gen_t *g, vlog_binary_t subk,
+                                        mir_value_t left, mir_value_t right)
+{
+   mir_vec_op_t op;
+   switch (subk) {
+   case V_BINARY_LOG_EQ:
+   case V_BINARY_CASE_EQ:  op = MIR_VEC_LOG_EQ; break;
+   case V_BINARY_LOG_NEQ:
+   case V_BINARY_CASE_NEQ: op = MIR_VEC_LOG_NEQ; break;
+   case V_BINARY_LT:       op = MIR_VEC_LT; break;
+   case V_BINARY_LEQ:      op = MIR_VEC_LEQ; break;
+   case V_BINARY_GT:       op = MIR_VEC_GT; break;
+   case V_BINARY_GEQ:      op = MIR_VEC_GEQ; break;
+   default:                should_not_reach_here();
+   }
+
+   mir_type_t type;
+   if (op == MIR_VEC_LOG_EQ || op == MIR_VEC_LOG_NEQ) {
+      // Equal strings are the same entry in the table
+      type = mir_vec2_type(g->mu, 32, false);
+      left = mir_build_cast(g->mu, type, left);
+      right = mir_build_cast(g->mu, type, right);
+   }
+   else {
+      type = mir_vec2_type(g->mu, 32, true);
+      left = vlog_string_op(g, VSTRING_COMPARE, type, 2, left, right);
+      right = mir_const_vec(g->mu, type, 0, 0);
+   }
+
+   return mir_build_binary(g->mu, op, type, left, right);
+}
+
 static mir_value_t vlog_lower_inside_compare(vlog_gen_t *g, vlog_binary_t op,
                                              vlog_node_t value,
                                              mir_value_t shared,
                                              vlog_node_t item)
 {
+   if (vlog_is_string(value)) {
+      mir_value_t left = shared;
+      if (mir_is_null(shared))
+         left = vlog_lower_string(g, value);
+
+      if (op == V_BINARY_WILD_EQ)
+         op = V_BINARY_LOG_EQ;
+
+      return vlog_compare_strings(g, op, left, vlog_lower_string(g, item));
+   }
+
    // The type of each comparison is determined separately
 
    const int size = MAX(vlog_width(value), vlog_width(item));
@@ -2460,6 +2720,9 @@ static void vlog_lower_systf_output(vlog_gen_t *g, vlog_node_t call,
    mir_value_t value = mir_build_syscall(g->mu, vlog_ident(call), type,
                                          MIR_NULL_STAMP, locus, args, 2);
 
+   if (vlog_is_string(target))
+      value = mir_build_cast(g->mu, mir_vstring_type(g->mu), value);
+
    vlog_assign_variable(g, target, value, NULL);
 }
 
@@ -2595,7 +2858,9 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
    mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
 
    mir_type_t type = MIR_NULL_TYPE;
-   if (vlog_kind(v) == V_SYS_FCALL) {
+   if (vlog_kind(v) == V_SYS_FCALL && vlog_is_string(v))
+      type = mir_vstring_type(g->mu);
+   else if (vlog_kind(v) == V_SYS_FCALL) {
       switch (vpi_func_type(name)) {
       case vpiRealFunc:
          type = mir_double_type(g->mu);
@@ -2672,6 +2937,13 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
          int64_t result, nth;
          if (vlog_type_query(v, &result))
             return mir_const_vec(g->mu, t_integer, result & UINT32_MAX, 0);
+         else if (subk == V_SYSTF_BITS && vlog_is_string(vlog_param(v, 0))) {
+            mir_value_t str = vlog_lower_string(g, vlog_param(v, 0));
+            mir_value_t len =
+               vlog_string_op(g, VSTRING_LEN, t_integer, 1, str);
+            return mir_build_binary(g->mu, MIR_VEC_MUL, t_integer, len,
+                                    mir_const_vec(g->mu, t_integer, 8, 0));
+         }
          else if (subk == V_SYSTF_BITS)
             fatal_at(vlog_loc(v), "cannot determine size of argument to %pQ",
                      vlog_ident(v));
@@ -2885,13 +3157,19 @@ static mir_value_t vlog_lower_cond_arm(vlog_gen_t *g, vlog_node_t v,
 
 static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
 {
+   if (vlog_is_string_char(v))
+      fatal_at(vlog_loc(v), "sorry, selecting a character of a string with a "
+               "hierarchical name is not supported");
+
    vlog_select_t select = vlog_lower_select(g, v);
 
    int64_t dst_count_const;
    if (mir_get_const(g->mu, select.count, &dst_count_const)) {
       if (dst_count_const == select.size) {
          mir_value_t value = vlog_lower_full_select(g, &select);
-         if (vlog_kind(v) != V_MEMBER_REF)
+         if (vlog_is_string(v))
+            return mir_build_cast(g->mu, mir_vstring_type(g->mu), value);
+         else if (vlog_kind(v) != V_MEMBER_REF)
             return value;
 
          // A two-state member of a four-state struct is converted
@@ -2904,7 +3182,13 @@ static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
          return vlog_lower_x(g, select.type);
    }
 
-   return vlog_lower_partial_select(g, &select, vlog_is_twostate(g, v));
+   mir_value_t value =
+      vlog_lower_partial_select(g, &select, vlog_is_twostate(g, v));
+
+   if (vlog_is_string(v))
+      return mir_build_cast(g->mu, mir_vstring_type(g->mu), value);
+
+   return value;
 }
 
 static mir_value_t vlog_context_for_call(vlog_gen_t *g, vlog_node_t v)
@@ -2930,6 +3214,14 @@ static mir_value_t vlog_context_for_call(vlog_gen_t *g, vlog_node_t v)
    return mir_build_context_upref(g->mu, 1);  // XXX
 }
 
+static mir_value_t vlog_lower_string_part(vlog_gen_t *g, vlog_node_t v,
+                                          mir_type_t type)
+{
+   // Value of a string which is part of a structure or array
+
+   return mir_build_cast(g->mu, type, vlog_lower_string(g, v));
+}
+
 static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
                                            int skip, mir_type_t type,
                                            vlog_node_t def)
@@ -2938,6 +3230,10 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
    // each element of an array, see 1800-2023 section 10.9
 
    dt = vlog_get_type(dt);
+
+   if (mir_get_size(g->mu, type) == 32 && vlog_kind(dt) == V_DATA_TYPE
+       && vlog_subkind(dt) == DT_STRING)
+      return vlog_lower_string_part(g, def, type);
 
    if (vlog_kind(dt) == V_DATA_TYPE && vlog_unpacked_dims(dt) > skip) {
       const int nunpacked = vlog_unpacked_dims(dt);
@@ -3061,7 +3357,11 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
          continue;
 
       vlog_node_t elem = vlog_right(vlog_param(v, i));
-      mir_value_t value = vlog_lower_as_type(g, elem, t_elem);
+      mir_value_t value;
+      if (size == 32 && vlog_subkind(dt) == DT_STRING)
+         value = vlog_lower_string_part(g, elem, t_elem);
+      else
+         value = vlog_lower_as_type(g, elem, t_elem);
       mir_value_t pos = mir_const(g->mu, t_offset, keys[i] * size);
       vlog_unpack_at(g, value, mir_build_array_ref(g->mu, bits, pos));
    }
@@ -3652,6 +3952,203 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
    return result;
 }
 
+static mir_value_t vlog_lower_string_method(vlog_gen_t *g, vlog_node_t v)
+{
+   // See 1800-2023 section 6.16
+
+   mir_type_t t_string = mir_vstring_type(g->mu);
+   mir_type_t t_int = mir_vec2_type(g->mu, 32, true);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_double = mir_double_type(g->mu);
+
+   const vlog_method_t method = vlog_subkind(v);
+
+   mir_value_t args[3] = {};
+   args[0] = vlog_lower_string(g, vlog_value(v));
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      switch (method) {
+      case V_METHOD_STRING_COMPARE:
+      case V_METHOD_STRING_ICOMPARE:
+         args[i + 1] = vlog_lower_string(g, p);
+         break;
+      case V_METHOD_STRING_REALTOA:
+         args[i + 1] = vlog_lower_as_type(g, p, t_double);
+         break;
+      case V_METHOD_STRING_PUTC:
+         if (i == 1) {
+            mir_type_t t_byte = mir_vec2_type(g->mu, 8, false);
+            args[i + 1] = vlog_lower_as_type(g, p, t_byte);
+            break;
+         }
+         // Fall-through
+      default:
+         args[i + 1] = vlog_lower_as_type(g, p, t_int);
+         break;
+      }
+   }
+
+   vstring_op_t op;
+   mir_type_t type = t_int;
+   int base = 10;
+   switch (method) {
+   case V_METHOD_STRING_LEN:
+      op = VSTRING_LEN;
+      break;
+   case V_METHOD_STRING_GETC:
+      op = VSTRING_GETC;
+      type = mir_vec2_type(g->mu, 8, true);
+      break;
+   case V_METHOD_STRING_PUTC:
+      op = VSTRING_PUTC;
+      type = t_string;
+      break;
+   case V_METHOD_STRING_TOUPPER:
+      op = VSTRING_UPPER;
+      type = t_string;
+      break;
+   case V_METHOD_STRING_TOLOWER:
+      op = VSTRING_LOWER;
+      type = t_string;
+      break;
+   case V_METHOD_STRING_COMPARE:
+      op = VSTRING_COMPARE;
+      break;
+   case V_METHOD_STRING_ICOMPARE:
+      op = VSTRING_ICOMPARE;
+      break;
+   case V_METHOD_STRING_SUBSTR:
+      op = VSTRING_SUBSTR;
+      type = t_string;
+      break;
+   case V_METHOD_STRING_ATOREAL:
+      op = VSTRING_PARSE_REAL;
+      type = t_double;
+      break;
+   case V_METHOD_STRING_REALTOA:
+      return vlog_string_op(g, VSTRING_FORMAT_REAL, t_string, 1, args[1]);
+   case V_METHOD_STRING_ATOI:
+   case V_METHOD_STRING_ATOHEX:
+   case V_METHOD_STRING_ATOOCT:
+   case V_METHOD_STRING_ATOBIN:
+   case V_METHOD_STRING_ITOA:
+   case V_METHOD_STRING_HEXTOA:
+   case V_METHOD_STRING_OCTTOA:
+   case V_METHOD_STRING_BINTOA:
+      if (method == V_METHOD_STRING_ATOHEX || method == V_METHOD_STRING_HEXTOA)
+         base = 16;
+      else if (method == V_METHOD_STRING_ATOOCT
+               || method == V_METHOD_STRING_OCTTOA)
+         base = 8;
+      else if (method == V_METHOD_STRING_ATOBIN
+               || method == V_METHOD_STRING_BINTOA)
+         base = 2;
+
+      if (vlog_is_string_update(v))
+         return vlog_string_op(g, VSTRING_FORMAT_INT, t_string, 2, args[1],
+                               mir_const(g->mu, t_offset, base));
+      else
+         return vlog_string_op(g, VSTRING_PARSE_INT, t_int, 2, args[0],
+                               mir_const(g->mu, t_offset, base));
+   default:
+      CANNOT_HANDLE(v);
+   }
+
+   return vlog_string_op(g, op, type, nparams + 1, args[0], args[1], args[2]);
+}
+
+static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
+{
+   // Evaluate an expression where a string is expected
+
+   mir_type_t t_string = mir_vstring_type(g->mu);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   switch (vlog_kind(v)) {
+   case V_STRING:
+      {
+         number_t n = vlog_number(v);
+         const int nbytes = number_width(n) / 8;
+         if (nbytes == 0)
+            return mir_const_vec(g->mu, t_string, 0, 0);
+
+         for (int i = nbytes; i > 0; i -= 8) {
+            uint64_t bits = 0;
+            const int count = MIN(i, 8);
+            for (int j = 0; j < count; j++)
+               bits = (bits << 8) | number_byte(n, i - j - 1);
+
+            mir_type_t t_bits = mir_vec2_type(g->mu, count * 8, false);
+            vlog_string_op(g, VSTRING_ADD_BITS, t_offset, 2,
+                           mir_const_vec(g->mu, t_bits, bits, 0),
+                           mir_const(g->mu, t_offset, count));
+         }
+
+         return vlog_string_finish(g);
+      }
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         mir_value_t *inputs LOCAL =
+            xmalloc_array(nparams, sizeof(mir_value_t));
+
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(v, i);
+            if (vlog_kind(p) == V_STRING)
+               inputs[i] = vlog_lower_string(g, p);
+            else
+               inputs[i] = vlog_lower_rvalue(g, p);
+         }
+
+         mir_value_t repeat = MIR_NULL_VALUE;
+         if (vlog_has_value(v))
+            repeat = vlog_lower_cast(g, t_offset,
+                                     vlog_lower_rvalue(g, vlog_value(v)));
+
+         for (int i = 0; i < nparams; i++)
+            vlog_string_append(g, inputs[i]);
+
+         mir_value_t result = vlog_string_finish(g);
+
+         if (mir_is_null(repeat))
+            return result;
+
+         vlog_string_op(g, VSTRING_ADD_STRING, t_offset, 2, result, repeat);
+         return vlog_string_finish(g);
+      }
+   case V_COND_EXPR:
+      {
+         mir_value_t test = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(v)));
+
+         mir_block_t left_bb = mir_add_block(g->mu);
+         mir_block_t right_bb = mir_add_block(g->mu);
+         mir_block_t merge_bb = mir_add_block(g->mu);
+
+         mir_value_t var = mir_add_var(g->mu, t_string, MIR_NULL_STAMP,
+                                       ident_uniq("arm"), MIR_VAR_TEMP);
+
+         mir_build_cond(g->mu, test, left_bb, right_bb);
+
+         mir_set_cursor(g->mu, left_bb, MIR_APPEND);
+         mir_build_store(g->mu, var, vlog_lower_string(g, vlog_left(v)));
+         mir_build_jump(g->mu, merge_bb);
+
+         mir_set_cursor(g->mu, right_bb, MIR_APPEND);
+         mir_build_store(g->mu, var, vlog_lower_string(g, vlog_right(v)));
+         mir_build_jump(g->mu, merge_bb);
+
+         mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
+         return mir_build_load(g->mu, var);
+      }
+   case V_MIN_TYP_MAX:
+      return vlog_lower_string(g, vlog_value(v));
+   default:
+      return vlog_lower_cast(g, t_string, vlog_lower_rvalue(g, v));
+   }
+}
+
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
@@ -3661,6 +4158,19 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
    __attribute__((cleanup(_mir_pop_debug_info), unused))
    const mir_saved_loc_t old_loc =
       _mir_push_debug_info(g->mu, is_const ? &LOC_INVALID : vlog_loc(v));
+
+   if (mir_is_string(g->mu, context))
+      return vlog_lower_string(g, v);
+
+   switch (vlog_kind(v)) {
+   case V_CONCAT:
+   case V_COND_EXPR:
+      if (vlog_is_string(v))
+         return vlog_widen_vector(g, vlog_lower_string(g, v), context);
+      break;
+   default:
+      break;
+   }
 
    switch (vlog_kind(v)) {
    case V_REF:
@@ -3704,7 +4214,19 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
    case V_STRING:
       return vlog_lower_number(g, vlog_number(v), context);
    case V_METHOD_CALL:
-      return vlog_widen_vector(g, vlog_lower_method_call(g, v), context);
+      {
+         mir_value_t value;
+         if (vlog_subkind(v) >= V_METHOD_STRING_LEN)
+            value = vlog_lower_string_method(g, v);
+         else {
+            value = vlog_lower_method_call(g, v);
+            if (vlog_subkind(v) == V_METHOD_ENUM_NAME
+                && mir_is_null(context))
+               value = vlog_lower_cast(g, mir_vstring_type(g->mu), value);
+         }
+
+         return vlog_widen_vector(g, value, context);
+      }
    case V_BINARY:
       return vlog_lower_binary(g, v, context);
    case V_UNARY:
@@ -4056,6 +4578,8 @@ static bool vlog_is_computed_event(vlog_node_t v)
    case V_CONCAT:
    case V_STREAM:
       return !vlog_is_array(value);
+   case V_METHOD_CALL:
+      return vlog_subkind(value) >= V_METHOD_STRING_LEN;
    default:
       return false;
    }
@@ -4200,6 +4724,7 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          return vlog_or_triggers(g, 2, left, right);
       }
    case V_INSIDE:
+   case V_METHOD_CALL:
       {
          mir_value_t trigger = vlog_lower_trigger(g, vlog_value(v));
          const int nparams = vlog_params(v);
@@ -4220,7 +4745,6 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
       return MIR_NULL_VALUE;
    case V_UNARY:
    case V_CAST:
-   case V_METHOD_CALL:
       return vlog_lower_trigger(g, vlog_value(v));
    case V_COND_EXPR:
       {
@@ -4749,7 +5273,7 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
       lvalue1 = vlog_lower_select(g, target);
       targetsz = lvalue1.size;
       class = mir_get_class(g->mu, lvalue1.type);
-      type = lvalue1.type;
+      type = vlog_target_type(g, target, &lvalue1);
    }
 
    mir_value_t unpacked;
@@ -4903,7 +5427,7 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
       lvalue1 = vlog_lower_select(g, target);
       targetsz = lvalue1.size;
       class = mir_get_class(g->mu, lvalue1.type);
-      type = lvalue1.type;
+      type = vlog_target_type(g, target, &lvalue1);
    }
 
    mir_type_t t_time = mir_time_type(g->mu);
@@ -5156,6 +5680,52 @@ static void vlog_lower_do_while(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
 }
 
+static void vlog_lower_foreach_string(vlog_gen_t *g, vlog_node_t v,
+                                      const type_info_t *ti,
+                                      mir_block_t exit_bb, gen_stack_t *gs)
+{
+   // The number of characters is not known until the loop is executed
+
+   mir_value_t var = vlog_add_local(g, vlog_decl(v, 0), ti, 1, 0);
+
+   mir_build_store(g->mu, var, mir_const_vec(g->mu, ti->type, 0, 0));
+
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+
+   mir_value_t str = vlog_lower_string(g, vlog_value(v));
+   mir_value_t len = vlog_string_op(g, VSTRING_LEN, ti->type, 1, str);
+   mir_value_t cmp = mir_build_binary(g->mu, MIR_VEC_LT, ti->type,
+                                      mir_build_load(g->mu, var), len);
+   mir_build_cond(g->mu, vlog_lower_test(g, cmp), body_bb, exit_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+
+   loop_info_t loop = { .next_bb = next_bb, .exit_bb = exit_bb };
+   gen_stack_t this = vlog_push_loop(gs, &loop);
+
+   vlog_lower_stmts(g, v, &this);
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, next_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+
+   mir_value_t next =
+      mir_build_binary(g->mu, MIR_VEC_ADD, ti->type,
+                       mir_build_load(g->mu, var),
+                       mir_const_vec(g->mu, ti->type, 1, 0));
+   mir_build_store(g->mu, var, next);
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+}
+
 static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
                                    mir_block_t exit_bb, gen_stack_t *gs)
 {
@@ -5169,6 +5739,11 @@ static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
    }
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+
+   if (vlog_is_string(vlog_value(v))) {
+      vlog_lower_foreach_string(g, v, ti, exit_bb, gs);
+      return;
+   }
 
    vlog_node_t value = vlog_value(v), dim = vlog_get_dim(value, nth);
    int64_t left, right;
@@ -5406,6 +5981,17 @@ static void vlog_lower_case_inside(vlog_gen_t *g, vlog_node_t v,
    mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
 }
 
+static mir_value_t vlog_lower_case_expr(vlog_gen_t *g, vlog_node_t v,
+                                        mir_type_t context, bool is_string)
+{
+   if (!is_string)
+      return vlog_lower_with_context(g, v, context);
+
+   // Compare the numbers of the entries in the table
+   mir_type_t type = mir_vec4_type(g->mu, 32, false);
+   return mir_build_cast(g->mu, type, vlog_lower_string(g, v));
+}
+
 static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    if (vlog_subkind(v) == V_CASE_INSIDE) {
@@ -5432,6 +6018,7 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    unsigned max_width = vlog_width(vlog_value(v));
    bool all_signed = vlog_is_signed(vlog_value(v));
    bool is_real = vlog_is_real(vlog_value(v));
+   bool is_string = vlog_is_string(vlog_value(v));
    for (int i = 0; i < nitems; i++) {
       vlog_node_t item = vlog_stmt(v, i);
       assert(vlog_kind(item) == V_CASE_ITEM);
@@ -5445,6 +6032,7 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          max_width = MAX(max_width, vlog_width(p));
          all_signed &= vlog_is_signed(p);
          is_real |= vlog_is_real(p);
+         is_string |= vlog_is_string(p);
       }
 
       nexprs += nparams;
@@ -5456,7 +6044,8 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    if (max_width > 0 && !is_real)
       context = mir_vec4_type(g->mu, max_width, all_signed);
 
-   mir_value_t value = vlog_lower_with_context(g, vlog_value(v), context);
+   mir_value_t value = vlog_lower_case_expr(g, vlog_value(v), context,
+                                            is_string);
    mir_type_t value_type = mir_get_type(g->mu, value);
 
    bool is_signed = is_real ? false : mir_get_signed(g->mu, value_type);
@@ -5471,7 +6060,7 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       const int nparams = vlog_params(item);
       for (int j = 0; j < nparams; j++) {
          mir_value_t expr =
-            vlog_lower_with_context(g, vlog_param(item, j), context);
+            vlog_lower_case_expr(g, vlog_param(item, j), context, is_string);
          exprs[nexpr++] = expr;
 
          if (!mir_is(g->mu, expr, MIR_TYPE_REAL)) {
@@ -6347,6 +6936,7 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
       vlog_lower_sensitivity(g, vlog_right(v));
       break;
    case V_INSIDE:
+   case V_METHOD_CALL:
       {
          vlog_lower_sensitivity(g, vlog_value(v));
 
@@ -6363,7 +6953,6 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
       break;
    case V_UNARY:
    case V_CAST:
-   case V_METHOD_CALL:
       vlog_lower_sensitivity(g, vlog_value(v));
       break;
    case V_COND_EXPR:
@@ -6488,7 +7077,7 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
    else {
       lvalue1 = vlog_lower_select(g, target);
       targetsz = lvalue1.size;
-      type = lvalue1.type;
+      type = vlog_target_type(g, target, &lvalue1);
    }
 
    vlog_node_t rhs = vlog_value(v);
@@ -6883,7 +7472,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 
          mir_type_t t_vec;
          if (lvalues == &lvalue1)
-            t_vec = lvalue1.type;
+            t_vec = vlog_target_type(g, target, &lvalue1);
          else
             t_vec = mir_vec4_type(g->mu, targetsz, false);
 
@@ -8149,6 +8738,13 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       assert(vlog_kind(port) == V_PORT_DECL);
 
       vlog_node_t value = vlog_value(v);
+      if (vlog_is_string(vlog_ref(port)) != vlog_is_string(value)
+          && (vlog_kind(value) != V_STRING
+              || vlog_subkind(port) != V_PORT_INPUT))
+         fatal_at(vlog_loc(value), "the type of port %pQ is not compatible "
+                  "with this expression as only one of these is a string",
+                  vlog_ident(port));
+
       switch (vlog_kind(value)) {
       case V_REF:
       case V_BIT_SELECT:

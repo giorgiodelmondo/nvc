@@ -124,7 +124,8 @@ static uint32_t mir_hash_type(mir_unit_t *mu, const type_data_t *td)
 
    case MIR_TYPE_VEC2:
    case MIR_TYPE_VEC4:
-      h ^= knuth_hash(td->u.vec.size) ^ td->u.vec.issigned;
+      h ^= knuth_hash(td->u.vec.size) ^ td->u.vec.issigned
+         ^ (td->u.vec.isstring << 1);
       break;
    }
 
@@ -199,7 +200,8 @@ static bool mir_compare_types(const type_data_t *a, const type_data_t *b)
    case MIR_TYPE_VEC4:
       return a->u.vec.size == b->u.vec.size
          && a->u.vec.size == b->u.vec.size
-         && a->u.vec.issigned == b->u.vec.issigned;
+         && a->u.vec.issigned == b->u.vec.issigned
+         && a->u.vec.isstring == b->u.vec.isstring;
    }
 
    should_not_reach_here();
@@ -735,6 +737,27 @@ mir_type_t mir_vec2_type(mir_unit_t *mu, int size, bool issigned)
    };
 
    return mir_build_type(mu, &td);
+}
+
+mir_type_t mir_vstring_type(mir_unit_t *mu)
+{
+   // The value of a Verilog string is the number of an entry in a table
+
+   const type_data_t td = {
+      .class = MIR_TYPE_VEC2,
+      .u = { .vec = { .size = 32, .isstring = true } }
+   };
+
+   return mir_build_type(mu, &td);
+}
+
+bool mir_is_string(mir_unit_t *mu, mir_type_t type)
+{
+   if (mir_is_null(type))
+      return false;
+
+   const type_data_t *td = mir_type_data(mu, type);
+   return td->class == MIR_TYPE_VEC2 && td->u.vec.isstring;
 }
 
 mir_type_t mir_vec4_type(mir_unit_t *mu, int size, bool issigned)

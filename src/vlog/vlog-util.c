@@ -162,6 +162,8 @@ unsigned vlog_size(vlog_node_t v)
 
          if (vlog_kind(v) == V_DATA_TYPE && vlog_has_type(v))
             size *= vlog_size(vlog_type(v));   // Packed array of structures
+         else if (vlog_kind(v) == V_DATA_TYPE && vlog_subkind(v) == DT_STRING)
+            size *= 32;   // Number of an entry in the table of strings
 
          return size;
       }
@@ -296,7 +298,7 @@ unsigned vlog_width(vlog_node_t v)
          for (int i = 0; i < nparams; i++) {
             vlog_node_t dim = vlog_get_dim(value, i);
             if (dim == NULL)
-               width = 1;
+               width = vlog_is_string_char(v) ? 8 : 1;
             else
                width /= MAX(1, vlog_size(dim));
          }
@@ -422,8 +424,17 @@ unsigned vlog_width(vlog_node_t v)
          return 1;
       case V_METHOD_ENUM_NAME:
          return vlog_enum_name_width(vlog_get_type(vlog_value(v)));
-      default:
+      case V_METHOD_ENUM_FIRST:
+      case V_METHOD_ENUM_LAST:
+      case V_METHOD_ENUM_NEXT:
+      case V_METHOD_ENUM_PREV:
          return vlog_size(vlog_get_type(v));
+      case V_METHOD_STRING_GETC:
+         return 8;
+      case V_METHOD_STRING_ATOREAL:
+         return 0;  // Undefined
+      default:
+         return 32;
       }
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
@@ -823,11 +834,23 @@ bool vlog_is_signed(vlog_node_t v)
       switch (vlog_subkind(v)) {
       case V_METHOD_ENUM_NUM:
          return true;
-      case V_METHOD_ENUM_NAME:
-      case V_METHOD_EVENT_TRIGGERED:
-         return false;
-      default:
+      case V_METHOD_ENUM_FIRST:
+      case V_METHOD_ENUM_LAST:
+      case V_METHOD_ENUM_NEXT:
+      case V_METHOD_ENUM_PREV:
          return vlog_is_signed(vlog_get_type(v));
+      case V_METHOD_STRING_LEN:
+      case V_METHOD_STRING_GETC:
+      case V_METHOD_STRING_COMPARE:
+      case V_METHOD_STRING_ICOMPARE:
+      case V_METHOD_STRING_ATOI:
+      case V_METHOD_STRING_ATOHEX:
+      case V_METHOD_STRING_ATOOCT:
+      case V_METHOD_STRING_ATOBIN:
+      case V_METHOD_STRING_ATOREAL:
+         return true;
+      default:
+         return false;
       }
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
@@ -902,6 +925,8 @@ bool vlog_is_real(vlog_node_t v)
       return vlog_has_ref(v) && vlog_is_real(vlog_ref(v));
    case V_CAST:
       return vlog_subkind(v) == V_CAST_TYPE && vlog_is_real(vlog_type(v));
+   case V_METHOD_CALL:
+      return vlog_subkind(v) == V_METHOD_STRING_ATOREAL;
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_is_real(vlog_target(v));
@@ -939,6 +964,154 @@ bool vlog_is_real(vlog_node_t v)
       default:
          return vpi_func_type(vlog_ident(v)) == vpiRealFunc;
       }
+   default:
+      return false;
+   }
+}
+
+static bool has_string_elements(vlog_node_t v)
+{
+   // True for an object of string type or an array of these
+
+   if (!vlog_has_ref(v))
+      return false;
+
+   vlog_node_t decl = vlog_ref(v);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_FUNC_DECL:
+      break;
+   default:
+      return false;
+   }
+
+   vlog_node_t dt = vlog_has_type(decl) ? vlog_type(decl) : NULL;
+   while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL)
+      dt = vlog_has_type(dt) ? vlog_type(dt) : NULL;
+
+   while (dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_has_type(dt)) {
+      dt = vlog_type(dt);
+      while (vlog_kind(dt) == V_TYPE_DECL && vlog_has_type(dt))
+         dt = vlog_type(dt);
+   }
+
+   return dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+      && vlog_subkind(dt) == DT_STRING;
+}
+
+bool vlog_is_string(vlog_node_t v)
+{
+   // True if the expression, declaration, or type has the string type which
+   // is not the case for a string literal
+
+   switch (vlog_kind(v)) {
+   case V_DATA_TYPE:
+      return vlog_subkind(v) == DT_STRING && vlog_ranges(v) == 0;
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+   case V_TYPE_DECL:
+      if (vlog_ranges(v) > 0)
+         return false;
+      // Fall-through
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+   case V_PARAM_DECL:
+      return vlog_has_type(v) && vlog_is_string(vlog_type(v));
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+   case V_USER_FCALL:
+      return vlog_has_ref(v) && vlog_is_string(vlog_ref(v));
+   case V_BIT_SELECT:
+      {
+         vlog_node_t value = vlog_value(v);
+         switch (vlog_kind(value)) {
+         case V_REF:
+         case V_MEMBER_REF:
+         case V_HIER_REF:
+            return has_string_elements(value)
+               && vlog_params(v) == vlog_unpacked_dims(value);
+         default:
+            return false;
+         }
+      }
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_is_string(vlog_param(v, i)))
+               return true;
+         }
+
+         return false;
+      }
+   case V_COND_EXPR:
+      return vlog_is_string(vlog_left(v)) || vlog_is_string(vlog_right(v));
+   case V_MIN_TYP_MAX:
+      return vlog_is_string(vlog_value(v));
+   case V_CAST:
+      return vlog_subkind(v) == V_CAST_TYPE && vlog_is_string(vlog_type(v));
+   case V_SYS_FCALL:
+      return icmp(vlog_ident(v), "$sformatf");
+   case V_METHOD_CALL:
+      switch (vlog_subkind(v)) {
+      case V_METHOD_ENUM_NAME:
+      case V_METHOD_STRING_TOUPPER:
+      case V_METHOD_STRING_TOLOWER:
+      case V_METHOD_STRING_SUBSTR:
+         return true;
+      default:
+         return vlog_is_string_update(v);
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_string_char(vlog_node_t v)
+{
+   // True if an index selects one character of a string
+
+   if (vlog_kind(v) != V_BIT_SELECT)
+      return false;
+
+   vlog_node_t value = vlog_value(v);
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      return has_string_elements(value)
+         && vlog_params(v) == vlog_unpacked_dims(value) + 1;
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_string_update(vlog_node_t v)
+{
+   // True for the call of a method which changes a string: this gives the
+   // new value
+
+   if (vlog_kind(v) != V_METHOD_CALL)
+      return false;
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_STRING_PUTC:
+   case V_METHOD_STRING_ITOA:
+   case V_METHOD_STRING_HEXTOA:
+   case V_METHOD_STRING_OCTTOA:
+   case V_METHOD_STRING_BINTOA:
+   case V_METHOD_STRING_REALTOA:
+      return true;
    default:
       return false;
    }
@@ -1067,6 +1240,8 @@ int vlog_max_selects(vlog_node_t v)
       return nunpacked;
    else if (vlog_kind(dt) != V_DATA_TYPE)
       return nunpacked + 1;   // Packed structure
+   else if (vlog_subkind(dt) == DT_STRING && !vlog_has_type(dt))
+      return nunpacked + vlog_ranges(dt) + 1;   // One character
    else
       return nunpacked + vlog_ranges(dt) + vlog_has_type(dt);
 }

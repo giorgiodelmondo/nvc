@@ -28,6 +28,7 @@
 #include "rt/defs.h"
 #include "rt/mspace.h"
 #include "rt/structs.h"
+#include "rt/vstring.h"
 #include "type.h"
 #include "vlog/vlog-number.h"
 
@@ -951,6 +952,13 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
       {
          rt_trigger_t *trigger = args[0].pointer;
          args[0].integer = x_trigger_count(trigger);
+      }
+      break;
+
+   case JIT_EXIT_STRING_OP:
+      {
+         vstring_op_t op = args[0].integer;
+         args[0].integer = x_string_op(op, args + 1);
       }
       break;
 

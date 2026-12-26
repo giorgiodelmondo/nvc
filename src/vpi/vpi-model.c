@@ -28,6 +28,7 @@
 #include "rt/model.h"
 #include "rt/mspace.h"
 #include "rt/structs.h"
+#include "rt/vstring.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -1069,10 +1070,89 @@ static bool is_sformatf(vlog_node_t v)
    return vlog_kind(v) == V_SYS_FCALL && icmp(vlog_ident(v), "$sformatf");
 }
 
-static bool is_enum_name(vlog_node_t v)
+static bool vpi_get_string_id(vpi_context_t *c, c_vpiObject *obj,
+                              vstring_t *id)
 {
-   return vlog_kind(v) == V_METHOD_CALL
-      && vlog_subkind(v) == V_METHOD_ENUM_NAME;
+   // True if the type of the object is string: the value is the number of
+   // an entry in the table of strings
+
+   vlog_node_t where = NULL;
+   c_operation *op = is_operation(obj);
+   c_abstractDecl *decl = is_abstractDecl(obj);
+   if (op != NULL && op->subtype != vpiNullOp)
+      where = op->expr.where;
+   else if (decl != NULL)
+      where = decl->where;
+
+   if (where == NULL || !vlog_is_string(where))
+      return false;
+
+   const jit_scalar_t *in = get_input(c, get_tfArg(obj));
+
+   rt_signal_t *s;
+   uint32_t offset;
+   if (vpi_get_signal(c, obj, &s, &offset)) {
+      uint64_t abits, bbits;
+      vpi_pack_number(32, (const uint8_t *)signal_value(s) + offset, &abits,
+                      &bbits);
+      *id = abits & ~bbits;
+   }
+   else if (in != NULL && in[0].integer == 32)
+      *id = in[1].integer;
+   else
+      *id = 0;
+
+   return true;
+}
+
+static void vpi_format_vstring(vstring_t id, p_vpi_value value_p,
+                               text_buf_t *tb)
+{
+   size_t len;
+   const char *str = vstring_get(id, &len);
+
+   if (value_p->format == vpiStringVal) {
+      tb_catn(tb, str, len);
+      value_p->value.str = (PLI_BYTE8 *)tb_get(tb);
+      return;
+   }
+
+   // Convert to a vector
+   const int width = MAX(1, len) * 8, nwords = (width + 63) / 64;
+   uint64_t *mem LOCAL = xcalloc_array(nwords * 2, sizeof(uint64_t));
+   for (size_t i = 0; i < len; i++)
+      mem[i / 8] |= (uint64_t)(uint8_t)str[len - 1 - i] << ((i % 8) * 8);
+
+   vpi_format_number(width, false, mem, mem + nwords, value_p, tb);
+}
+
+static bool vpi_parse_vstring(const s_vpi_value *value_p, vstring_t *id)
+{
+   if (value_p->format == vpiStringVal) {
+      const char *str = (const char *)value_p->value.str;
+      *id = vstring_new(str, strlen(str));
+      return true;
+   }
+
+   // Convert from a vector without the zero characters
+   int width = 32;
+   if (value_p->format == vpiHexStrVal)
+      width = MAX(8, strlen((const char *)value_p->value.str) * 4);
+
+   const int nwords = (width + 63) / 64;
+   uint64_t *mem LOCAL = xcalloc_array(nwords * 2, sizeof(uint64_t));
+   if (!vpi_parse_number(value_p, width, mem, mem + nwords))
+      return false;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   for (int i = (width + 7) / 8 - 1; i >= 0; i--) {
+      const char ch = (mem[i / 8] >> ((i % 8) * 8)) & 0xff;
+      if (ch != '\0')
+         tb_append(tb, ch);
+   }
+
+   *id = vstring_new(tb_get(tb), tb_len(tb));
+   return true;
 }
 
 DLLEXPORT
@@ -1108,6 +1188,13 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object)
          vlog_node_t unit = vlog_param(call->tfcall.where, 0);
          return time_exponent(number_integer(vlog_number(unit)));
       }
+   }
+
+   vstring_t id;
+   if (property == vpiSize && vpi_get_string_id(vpi_context(), obj, &id)) {
+      size_t len;
+      vstring_get(id, &len);
+      return len * 8;
    }
 
    c_constant *con = is_constant(obj);
@@ -1221,6 +1308,12 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    if (in == NULL)
       goto fail;
 
+   vstring_t id;
+   if (vpi_get_string_id(c, obj, &id)) {
+      vpi_format_vstring(id, value_p, c->valuestr);
+      return;
+   }
+
    bool is_signed = false;
    c_operation *op = is_operation(obj);
    c_abstractDecl *decl = is_abstractDecl(obj);
@@ -1302,6 +1395,14 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
    if (fcall != NULL && c->args != NULL) {
       c->returned = true;
 
+      if (is_sformatf(fcall->systfcall.tfcall.where)) {
+         vstring_t id = 0;
+         vpi_parse_vstring(value_p, &id);
+         c->args[0].integer = id;
+         c->args[1].integer = 0;
+         return NULL;
+      }
+
       switch (fcall->systfcall.callback->systf.sysfunctype) {
       case vpiTimeFunc:
          {
@@ -1373,10 +1474,23 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
    c_reg *reg = is_reg(obj);
    c_tfArg *arg = get_tfArg(obj);
    const jit_scalar_t *in = get_input(c, arg);
+   vstring_t id;
+   const bool is_string = vpi_get_string_id(c, obj, &id);
+   if (is_string && !vpi_parse_vstring(value_p, &id))
+      return NULL;
+
    if (reg != NULL && vpi_get_signal(c, obj, &s, &offset)) {
       if (get_active_proc() == NULL) {
          vpi_error(vpiError, &(obj->loc), "cannot change value of %s outside "
                    "of a process", handle_pp(handle));
+         return NULL;
+      }
+
+      if (is_string) {
+         const uint64_t abits = id, bbits = 0;
+         uint8_t unpacked[32];
+         vpi_unpack_number(32, true, &abits, &bbits, unpacked);
+         deposit_signal(vpi_get_model(c), s, unpacked, offset, 32);
          return NULL;
       }
 
@@ -1413,8 +1527,13 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
          arg->nwords = nwords;
       }
 
-      if (vpi_parse_number(value_p, in[0].integer, arg->output,
-                           arg->output + nwords))
+      if (is_string) {
+         arg->output[0] = id;
+         arg->output[nwords] = 0;
+         arg->written = true;
+      }
+      else if (vpi_parse_number(value_p, in[0].integer, arg->output,
+                                arg->output + nwords))
          arg->written = true;
       return NULL;
    }
@@ -2262,13 +2381,11 @@ bool vpi_is_string(vpiHandle handle)
 
 bool vpi_is_formatted(vpiHandle handle)
 {
-   // True for the result of $sformatf and for the name of an enumeration
-   // value
+   // True if the type of the argument is string
 
+   vstring_t id;
    c_vpiObject *obj = from_handle(handle);
-   c_operation *op = obj != NULL ? is_operation(obj) : NULL;
-   return op != NULL && op->subtype != vpiNullOp
-      && (is_sformatf(op->expr.where) || is_enum_name(op->expr.where));
+   return obj != NULL && vpi_get_string_id(vpi_context(), obj, &id);
 }
 
 bool vpi_is_real(vpiHandle handle)

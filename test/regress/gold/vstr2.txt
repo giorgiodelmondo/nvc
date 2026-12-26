@@ -1,0 +1,13 @@
+[init] [init.] [one:init] [none:lit]
+[two] [two.] [one:two] 1
+1
+go at 3
+[one:go] 2 [go]
+[gx]
+[nba] [xy]
+100%
+[   ab] [cd   ] [100%] []
+100%
+3
+78
+ABC xz

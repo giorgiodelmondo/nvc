@@ -26,6 +26,7 @@
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "rt/vstring.h"
 #include "tcl/tcl-cond.h"
 #include "tcl/tcl-priv.h"
 #include "tcl/tcl-shell.h"
@@ -2911,6 +2912,7 @@ typedef struct {
    type_t          type;     // Element type, NULL for Verilog logic
    unsigned        offset;   // First scalar sub-element
    unsigned        width;    // Number of scalar sub-elements
+   bool            isstring; // Verilog string or array of these
 } shell_target_t;
 
 static bool shell_array_bounds(type_t type, vlog_node_t v, int dim,
@@ -3038,6 +3040,13 @@ static tree_t shell_port_net(rt_scope_t *scope, tree_t where)
    return where;
 }
 
+static bool shell_vlog_has_strings(vlog_node_t v)
+{
+   vlog_node_t dt = vlog_get_type(v);
+   return dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+      && vlog_subkind(dt) == DT_STRING;
+}
+
 static tree_t shell_signal_decl(rt_signal_t *s)
 {
    return shell_port_net(s->parent, s->where);
@@ -3078,6 +3087,9 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
       : NULL;
    t->offset = ss->offset;
    t->width  = shell_signal_width(sh, ss);
+
+   t->isstring = v != NULL && shell_vlog_has_strings(v)
+      && t->width % 32 == 0;
 
    for (int dim = 0; *index != '\0'; dim++) {
       const char close = *index == '(' ? ')' : *index == '[' ? ']' : '\0';
@@ -3265,7 +3277,15 @@ static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
                                 const char *name, const char *str,
                                 const char *what)
 {
-   if (t->type == NULL) {
+   if (t->isstring && t->width == 32) {
+      const vstring_t id = vstring_new(str, strlen(str));
+      uint8_t *buf = xmalloc(32);
+      for (int i = 0; i < 32; i++)
+         buf[i] = (id >> (31 - i)) & 1;
+
+      return buf;
+   }
+   else if (t->type == NULL) {
       uint8_t map[4];
       shell_bit_map(NULL, map);
 
@@ -3521,7 +3541,29 @@ static bool shell_print_target(tcl_shell_t *sh, const shell_target_t *t,
                                const uint8_t *value, const shell_format_t *fmt,
                                text_buf_t *tb)
 {
-   if (t->type == NULL) {
+   if (t->isstring && t->width >= 32 && t->width % 32 == 0) {
+      // The value is the number of an entry in the table of strings
+      const unsigned count = t->width / 32;
+      for (unsigned i = 0; i < count; i++) {
+         const uint8_t *bits = value + t->offset + i * 32;
+         vstring_t id = 0;
+         for (int j = 0; j < 32; j++)
+            id = (id << 1) | (bits[j] & 1);
+
+         if (i > 0)
+            tb_append(tb, ' ');
+
+         size_t len;
+         const char *str = vstring_get(id, &len);
+         if (count > 1)
+            tb_append(tb, '"');
+         tb_catn(tb, str, len);
+         if (count > 1)
+            tb_append(tb, '"');
+      }
+      return true;
+   }
+   else if (t->type == NULL) {
       // Verilog logic as a binary string
       const unsigned count =
          fmt->limit > 0 ? MIN(t->width, fmt->limit) : t->width;
@@ -5043,6 +5085,13 @@ static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
    else if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_REAL) {
       print_func_t *fn = printer_for(sh->printer, std_type(NULL, STD_REAL));
       tb_cat(tb, print_raw(fn, ptr, sizeof(double), 0));
+      return true;
+   }
+
+   else if (vlog_is_string(dt)) {
+      size_t len;
+      const char *str = vstring_get(*(const uint64_t *)ptr, &len);
+      tb_catn(tb, str, len);
       return true;
    }
 

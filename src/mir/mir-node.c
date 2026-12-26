@@ -3321,6 +3321,19 @@ mir_value_t mir_build_trigger_count(mir_unit_t *mu, mir_value_t trigger)
    return result;
 }
 
+mir_value_t mir_build_string_op(mir_unit_t *mu, mir_value_t op, mir_type_t type,
+                                mir_value_t arg0, mir_value_t arg1,
+                                mir_value_t arg2)
+{
+   mir_value_t result = mir_build_4(mu, MIR_OP_STRING_OP, type,
+                                    MIR_NULL_STAMP, op, arg0, arg1, arg2);
+
+   MIR_ASSERT(op.tag == MIR_TAG_ENUM, "string operation is not an enum");
+   MIR_ASSERT(!mir_is_null(type), "string operation must have a result");
+
+   return result;
+}
+
 void mir_build_trigger_event(mir_unit_t *mu, mir_value_t signal,
                              mir_value_t after)
 {

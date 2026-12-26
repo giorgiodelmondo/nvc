@@ -199,6 +199,7 @@ static type_t trans_type(trans_gen_t *g, vlog_node_t decl,
 
    case DT_INT:
    case DT_INTEGER:
+   case DT_STRING:   // Number of an entry in the table of strings
       return trans_sized_type(decl, packed_type, 32);
 
    case DT_BYTE:

@@ -2461,7 +2461,7 @@ START_TEST(test_cast1)
 
    const error_t expect[] = {
       {  5, "sorry, const casts are not supported" },
-      {  6, "sorry, string casts are not supported" },
+      {  6, "value of type 'string' is not compatible with 'integral'" },
       {  7, "sorry, unpacked array types are not supported for the type "
         "of a cast" },
       { -1, NULL }

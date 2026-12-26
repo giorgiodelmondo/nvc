@@ -186,6 +186,7 @@ const char *mir_op_string(mir_op_t op)
       [MIR_OP_FORK_CONTROL] = "fork control",
       [MIR_OP_TRIGGER_EVENT] = "trigger event",
       [MIR_OP_TRIGGER_COUNT] = "trigger count",
+      [MIR_OP_STRING_OP] = "string op",
    };
 
    return map[op];
@@ -1415,6 +1416,17 @@ void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx)
                mir_dump_arg(mu, result, 1, cb, ctx);
                printf(", ");
                mir_dump_arg(mu, result, 2, cb, ctx);
+            }
+            break;
+
+         case MIR_OP_STRING_OP:
+            {
+               mir_dump_value(mu, result, cb, ctx);
+               printf(" := %s %d ", mir_op_string(n->op), n->args[0].id);
+               for (int i = 1; i < n->nargs; i++) {
+                  if (i > 1) printf(", ");
+                  mir_dump_arg(mu, result, i, cb, ctx);
+               }
             }
             break;
 

@@ -275,6 +275,7 @@ typedef enum {
    MIR_OP_FORK_CONTROL,
    MIR_OP_TRIGGER_EVENT,
    MIR_OP_TRIGGER_COUNT,
+   MIR_OP_STRING_OP,
 } mir_op_t;
 
 typedef enum {
@@ -393,6 +394,7 @@ mir_type_t mir_closure_type(mir_unit_t *mu, mir_type_t rtype);
 mir_type_t mir_resolution_type(mir_unit_t *mu, mir_type_t base);
 mir_type_t mir_file_type(mir_unit_t *mu, mir_type_t base);
 mir_type_t mir_vec2_type(mir_unit_t *mu, int size, bool issigned);
+mir_type_t mir_vstring_type(mir_unit_t *mu);
 mir_type_t mir_vec4_type(mir_unit_t *mu, int size, bool issigned);
 
 mir_type_t mir_vector_slice(mir_unit_t *mu, mir_type_t base, int size);
@@ -462,6 +464,7 @@ bool mir_is_integral(mir_unit_t *mu, mir_value_t value);
 bool mir_is_numeric(mir_unit_t *mu, mir_value_t value);
 bool mir_is_scalar(mir_unit_t *mu, mir_value_t value);
 bool mir_is_vector(mir_unit_t *mu, mir_value_t value);
+bool mir_is_string(mir_unit_t *mu, mir_type_t type);
 bool mir_is_bool(mir_unit_t *mu, mir_value_t value);
 bool mir_is_time(mir_unit_t *mu, mir_value_t value);
 bool mir_is_signal(mir_unit_t *mu, mir_value_t value);
@@ -765,6 +768,9 @@ void mir_build_fork_process(mir_unit_t *mu, mir_value_t closure);
 mir_value_t mir_build_fork_control(mir_unit_t *mu, mir_value_t op,
                                    mir_value_t arg0, mir_value_t arg1);
 mir_value_t mir_build_trigger_count(mir_unit_t *mu, mir_value_t trigger);
+mir_value_t mir_build_string_op(mir_unit_t *mu, mir_value_t op, mir_type_t type,
+                                mir_value_t arg0, mir_value_t arg1,
+                                mir_value_t arg2);
 void mir_build_trigger_event(mir_unit_t *mu, mir_value_t signal,
                              mir_value_t after);
 

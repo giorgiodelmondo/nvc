@@ -787,8 +787,7 @@ static PLI_INT32 sformat_tf(PLI_BYTE8 *userdata)
 
 static PLI_INT32 sformatf_size(PLI_BYTE8 *userdata)
 {
-   // Without a string type the result is a vector that is long enough
-   // for most messages
+   // Used when the result is an operand of an operator for vectors
    return MAX_FORMAT_CHARS * 8;
 }
 
@@ -803,12 +802,6 @@ static PLI_INT32 sformatf_tf(PLI_BYTE8 *userdata)
 
    LOCAL_TEXT_BUF tb = tb_new();
    sformat_args(tb, argv);
-
-   if (tb_len(tb) > MAX_FORMAT_CHARS) {
-      jit_msg(NULL, DIAG_WARN, "result of $sformatf is longer than %d "
-              "characters", MAX_FORMAT_CHARS);
-      tb_trim(tb, MAX_FORMAT_CHARS);
-   }
 
    put_string(call, tb_get(tb));
    vpi_release_handle(call);
@@ -1497,7 +1490,9 @@ static PLI_INT32 fgets_tf(PLI_BYTE8 *userdata)
       FILE *f = get_file_stream(args[1]);
 
       // Characters which do not fit are left for the next call
-      const PLI_INT32 limit = vpi_get(vpiSize, args[0]) / 8;
+      PLI_INT32 limit = vpi_get(vpiSize, args[0]) / 8;
+      if (vpi_is_formatted(args[0]))
+         limit = INT32_MAX;   // The size of a string can change
 
       LOCAL_TEXT_BUF tb = tb_new();
       int ch = 0;

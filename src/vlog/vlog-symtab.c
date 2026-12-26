@@ -309,6 +309,24 @@ static vlog_method_t get_builtin_method(vlog_symtab_t *st, vlog_kind_t kind,
       { "num",   V_ENUM_DECL, V_METHOD_ENUM_NUM },
       { "name",  V_ENUM_DECL, V_METHOD_ENUM_NAME },
       { "triggered", V_DATA_TYPE, V_METHOD_EVENT_TRIGGERED },
+      { "len", V_DATA_TYPE, V_METHOD_STRING_LEN },
+      { "getc", V_DATA_TYPE, V_METHOD_STRING_GETC },
+      { "toupper", V_DATA_TYPE, V_METHOD_STRING_TOUPPER },
+      { "tolower", V_DATA_TYPE, V_METHOD_STRING_TOLOWER },
+      { "compare", V_DATA_TYPE, V_METHOD_STRING_COMPARE },
+      { "icompare", V_DATA_TYPE, V_METHOD_STRING_ICOMPARE },
+      { "substr", V_DATA_TYPE, V_METHOD_STRING_SUBSTR },
+      { "atoi", V_DATA_TYPE, V_METHOD_STRING_ATOI },
+      { "atohex", V_DATA_TYPE, V_METHOD_STRING_ATOHEX },
+      { "atooct", V_DATA_TYPE, V_METHOD_STRING_ATOOCT },
+      { "atobin", V_DATA_TYPE, V_METHOD_STRING_ATOBIN },
+      { "atoreal", V_DATA_TYPE, V_METHOD_STRING_ATOREAL },
+      { "putc", V_DATA_TYPE, V_METHOD_STRING_PUTC },
+      { "itoa", V_DATA_TYPE, V_METHOD_STRING_ITOA },
+      { "hextoa", V_DATA_TYPE, V_METHOD_STRING_HEXTOA },
+      { "octtoa", V_DATA_TYPE, V_METHOD_STRING_OCTTOA },
+      { "bintoa", V_DATA_TYPE, V_METHOD_STRING_BINTOA },
+      { "realtoa", V_DATA_TYPE, V_METHOD_STRING_REALTOA },
    };
 
    if (st->builtins == NULL) {
@@ -338,24 +356,30 @@ static vlog_method_t get_builtin_method(vlog_symtab_t *st, vlog_kind_t kind,
 static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
-   if (type == NULL) {  // Was earlier error
+   const bool is_string = vlog_is_string(prefix);
+   if (type == NULL && !is_string) {  // Was earlier error
       assert(error_count() > 0);
       return;
    }
 
-   const vlog_kind_t kind = vlog_kind(type);
+   const vlog_kind_t kind = is_string ? V_DATA_TYPE : vlog_kind(type);
    if (kind == V_CLASS_DECL) {
       error_at(vlog_loc(v), "sorry, class method calls are not yet supported");
       return;
    }
-   else if (is_dependent_type(type)) {
+   else if (!is_string && is_dependent_type(type)) {
       error_at(vlog_loc(v), "sorry, methods of type parameters are not "
                "supported");
       return;
    }
 
    vlog_method_t m = get_builtin_method(st, kind, vlog_ident(v));
-   if (kind == V_DATA_TYPE && vlog_subkind(type) != DT_EVENT)
+   if (is_string) {
+      if (m == V_METHOD_EVENT_TRIGGERED)
+         m = V_METHOD_USER;
+   }
+   else if (kind == V_DATA_TYPE && (vlog_subkind(type) != DT_EVENT
+                                    || m != V_METHOD_EVENT_TRIGGERED))
       m = V_METHOD_USER;
 
    vlog_set_subkind(v, m);

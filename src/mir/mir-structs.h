@@ -111,6 +111,7 @@ typedef struct {
 typedef struct {
    unsigned size;
    bool     issigned;
+   bool     isstring;    // Number of an entry in the string table
 } mir_vec_type_t;
 
 typedef struct {

@@ -78,6 +78,25 @@ typedef enum {
 } fork_op_t;
 
 typedef enum {
+   VSTRING_ADD_BITS,      // Append characters to the string being built
+   VSTRING_ADD_STRING,    // Append copies of another string
+   VSTRING_FINISH,        // Returns the string that was built
+   VSTRING_GET_BITS,      // Eight characters starting from the last
+   VSTRING_COMPARE,
+   VSTRING_ICOMPARE,
+   VSTRING_LEN,
+   VSTRING_GETC,
+   VSTRING_PUTC,
+   VSTRING_SUBSTR,
+   VSTRING_UPPER,
+   VSTRING_LOWER,
+   VSTRING_PARSE_INT,
+   VSTRING_PARSE_REAL,
+   VSTRING_FORMAT_INT,
+   VSTRING_FORMAT_REAL,
+} vstring_op_t;
+
+typedef enum {
    SCOPE_ROOT,
    SCOPE_INSTANCE,
    SCOPE_PACKAGE,

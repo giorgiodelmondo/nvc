@@ -22,6 +22,7 @@
 #include "jit/jit.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
+#include "rt/vstring.h"
 #include "printf.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -53,6 +54,7 @@ typedef enum {
 } fold_state_t;
 
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx);
+static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx);
 static bool format_message(text_buf_t *tb, vlog_node_t call, int first,
                            fold_ctx_t *ctx);
 
@@ -232,6 +234,14 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
    case V_METHOD_CALL:
       if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED)
          return FOLD_NON_CONST;
+      else if (vlog_subkind(v) >= V_METHOD_STRING_LEN) {
+         fold_state_t state = get_fold_state(vlog_value(v), ctx);
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            state = MAX(state, get_fold_state(vlog_param(v, i), ctx));
+
+         return state == FOLD_CONST ? FOLD_POSSIBLE : state;
+      }
       else {
          vlog_node_t value = vlog_value(v), type = vlog_get_type(value);
          assert(type != NULL && vlog_kind(type) == V_ENUM_DECL);
@@ -403,6 +413,15 @@ static void *fold_make_node_cb(jit_scalar_t *result, void *arg)
    mir_unit_t *mu = arg;
 
    mir_type_t type = mir_get_result(mu);
+
+   if (mir_is_string(mu, type)) {
+      size_t len;
+      const char *str = vstring_get(result[0].integer, &len);
+
+      vlog_node_t v = vlog_new(V_STRING);
+      vlog_set_number(v, number_from_string(str, len));
+      return v;
+   }
 
    switch (mir_get_class(mu, type)) {
    case MIR_TYPE_VEC2:
@@ -817,6 +836,27 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static vlog_node_t fold_concat(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // The number of copies of a string can be a variable, see 1800-2023
+   // section 11.4.12.2
+
+   if (vlog_has_value(v)) {
+      bool is_string = vlog_is_string(v);
+      if (!is_string) {
+         const int nparams = vlog_params(v);
+         is_string = nparams > 0;
+         for (int i = 0; is_string && i < nparams; i++)
+            is_string = vlog_kind(vlog_param(v, i)) == V_STRING;
+      }
+
+      if (is_string && get_fold_state(vlog_value(v), ctx) == FOLD_NON_CONST)
+         return v;
+   }
+
+   return fold_const_value(v, ctx);
+}
+
 static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_has_value(v) && !is_data_type(vlog_value(v))) {
@@ -938,7 +978,17 @@ static vlog_node_t fold_bit_select(vlog_node_t v, fold_ctx_t *ctx)
    else if (is_flat && hset_contains(ctx->prefixes, v))
       return v;   // A number cannot be the prefix of another select
 
-   return vlog_param(elems, pos);
+   vlog_node_t elem = vlog_param(elems, pos);
+   if (!vlog_is_string(v) || vlog_is_string(elem))
+      return elem;
+
+   // A string literal does not have string type
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_loc(cast, vlog_loc(v));
+   vlog_set_subkind(cast, V_CAST_TYPE);
+   vlog_set_type(cast, vlog_get_type(vlog_type(decl)));
+   vlog_set_value(cast, elem);
+   return cast;
 }
 
 static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
@@ -1043,6 +1093,7 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    case V_BIT_SELECT:
       return fold_bit_select(v, context);
    case V_CONCAT:
+      return fold_concat(v, context);
    case V_STREAM:
    case V_PARAM_ASSIGN:
    case V_ENUM_NAME:

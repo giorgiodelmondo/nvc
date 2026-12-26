@@ -341,9 +341,13 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       }
       break;
    case V_METHOD_CALL:
-      build_sensitivity(ctrl, vlog_value(v), set, is_comb);
-      if (vlog_params(v) > 0)
-         build_sensitivity(ctrl, vlog_param(v, 0), set, is_comb);
+      {
+         build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
+      }
       break;
    case V_SYS_FCALL:
    case V_SYS_TCALL:
@@ -569,6 +573,38 @@ static vlog_node_t simp_concat(vlog_node_t v)
    return v;
 }
 
+static vlog_node_t simp_bit_select(vlog_node_t v)
+{
+   // An index of a string is the same as the getc method, see 1800-2023
+   // section 6.16.3
+
+   if (!vlog_is_string_char(v))
+      return v;
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) == V_HIER_REF)
+      return v;
+
+   const int nparams = vlog_params(v);
+
+   vlog_node_t prefix = value;
+   if (nparams > 1) {
+      prefix = vlog_new(V_BIT_SELECT);
+      vlog_set_loc(prefix, vlog_loc(v));
+      vlog_set_value(prefix, value);
+      for (int i = 0; i < nparams - 1; i++)
+         vlog_add_param(prefix, vlog_param(v, i));
+   }
+
+   vlog_node_t call = vlog_new(V_METHOD_CALL);
+   vlog_set_loc(call, vlog_loc(v));
+   vlog_set_ident(call, ident_new("getc"));
+   vlog_set_subkind(call, V_METHOD_STRING_GETC);
+   vlog_set_value(call, prefix);
+   vlog_add_param(call, vlog_param(v, nparams - 1));
+   return call;
+}
+
 static vlog_node_t simp_assign(vlog_node_t v)
 {
    // The target of an assignment can be a streaming concatenation: put the
@@ -576,7 +612,23 @@ static vlog_node_t simp_assign(vlog_node_t v)
    // 1800-2023 section 11.4.14.3
 
    vlog_node_t target = vlog_target(v);
-   if (vlog_kind(target) != V_STREAM)
+   if (vlog_kind(target) == V_METHOD_CALL) {
+      // One character of a string, see simp_bit_select
+      assert(vlog_subkind(target) == V_METHOD_STRING_GETC);
+
+      vlog_node_t call = vlog_new(V_METHOD_CALL);
+      vlog_set_loc(call, vlog_loc(v));
+      vlog_set_ident(call, ident_new("putc"));
+      vlog_set_subkind(call, V_METHOD_STRING_PUTC);
+      vlog_set_value(call, vlog_value(target));
+      vlog_add_param(call, vlog_param(target, 0));
+      vlog_add_param(call, vlog_value(v));
+
+      vlog_set_target(v, vlog_value(target));
+      vlog_set_value(v, call);
+      return v;
+   }
+   else if (vlog_kind(target) != V_STREAM)
       return v;
 
    vlog_node_t value = vlog_new(V_STREAM);
@@ -685,6 +737,8 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
       return simp_concat(v);
    case V_WAIT:
       return simp_wait(v);
+   case V_BIT_SELECT:
+      return simp_bit_select(v);
    case V_BASSIGN:
    case V_NBASSIGN:
    case V_ASSIGN:

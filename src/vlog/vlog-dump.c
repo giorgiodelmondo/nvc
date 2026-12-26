@@ -1446,7 +1446,11 @@ void vlog_dump(vlog_node_t v, int indent)
       print_syntax(".%s", istr(vlog_ident(v)));
       if (vlog_params(v) > 0) {
          print_syntax("(");
-         vlog_dump(vlog_param(v, 0), 0);
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (i > 0) print_syntax(", ");
+            vlog_dump(vlog_param(v, i), 0);
+         }
          print_syntax(")");
       }
       break;

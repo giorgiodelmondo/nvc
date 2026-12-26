@@ -1430,6 +1430,8 @@ ivtest52        verilog
 string3         verilog,gold
 tfcall8         verilog
 vtwostate1      verilog
+vstruct1        verilog
+vstruct2        verilog
 vcond1          verilog
 vunsup1         shell
 ivtest53        verilog
@@ -1747,3 +1749,7 @@ evexpr1         verilog,gold
 evexpr2         verilog,gold
 stream1         verilog
 stream2         shell
+vstr1           verilog
+vstr2           verilog,gold
+vstr3           shell
+vstr4           shell,tcl

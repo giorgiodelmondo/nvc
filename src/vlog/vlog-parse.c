@@ -391,6 +391,7 @@ static bool scan_type_declaration(void)
    case tENUM:      case tSVINT:    case tINTEGER: case tSVREAL:
    case tSHORTREAL: case tREALTIME: case tBIT:     case tLOGIC:
    case tSHORTINT:  case tTIME:     case tLONGINT: case tBYTE:
+   case tSTRINGK:
       return true;
    case tID:
       {
@@ -1628,7 +1629,7 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
       const bool is_event = type != NULL && vlog_kind(type) == V_DATA_TYPE
          && vlog_subkind(type) == DT_EVENT;
 
-      if (is_event || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
+      if (is_event || vlog_is_string(prefix) || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
           || peek_nth(2) == tLPAREN) {
          vlog_node_t call = vlog_new(V_METHOD_CALL);
          vlog_set_value(call, prefix);
@@ -2583,6 +2584,9 @@ static void p_casting_type(vlog_node_t cast, vlog_node_t head)
    case tREALTIME:
       vlog_set_type(cast, p_non_integer_type());
       break;
+   case tSTRINGK:
+      vlog_set_type(cast, p_data_type());
+      break;
    default:
       {
          vlog_node_t dt = p_integer_atom_type();
@@ -2609,10 +2613,9 @@ static vlog_node_t p_cast(vlog_node_t head)
       vlog_set_subkind(v, is_signed ? V_SYSTF_SIGNED : V_SYSTF_UNSIGNED);
       vlog_set_ident(v, well_known(is_signed ? W_DLR_SIGNED : W_DLR_UNSIGNED));
    }
-   else if (head == NULL && scan(tCONST, tSTRINGK)) {
-      const bool is_const = one_of(tCONST, tSTRINGK) == tCONST;
-      parse_error(&state.last_loc, "sorry, %s casts are not supported",
-                  is_const ? "const" : "string");
+   else if (head == NULL && peek() == tCONST) {
+      consume(tCONST);
+      parse_error(&state.last_loc, "sorry, const casts are not supported");
       v = vlog_new(V_CAST);
       vlog_set_subkind(v, V_CAST_TYPE);
       vlog_set_type(v, logic_type());
@@ -4722,6 +4725,32 @@ static bool scan_unique_case(void)
    }
 }
 
+static vlog_node_t p_method_call_statement(vlog_node_t call)
+{
+   // method_call
+
+   EXTEND("method call");
+
+   vlog_node_t v = vlog_new(V_BASSIGN);
+   vlog_set_loc(v, vlog_loc(call));
+
+   if (vlog_is_string_update(call)) {
+      // The method returns the new value of the variable
+      vlog_set_target(v, vlog_value(call));
+      vlog_set_value(v, call);
+      return v;
+   }
+
+   if (vlog_subkind(call) != V_METHOD_USER)
+      warn_at(vlog_loc(call), "ignoring result of method %pQ called as a "
+              "statement", vlog_ident(call));
+
+   vlog_node_t vc = vlog_new(V_VOID_CALL);
+   vlog_set_loc(vc, vlog_loc(call));
+   vlog_set_value(vc, call);
+   return vc;
+}
+
 static vlog_node_t p_statement_item(ident_t id)
 {
    // blocking_assignment ; | nonblocking_assignment ;
@@ -4759,6 +4788,13 @@ static vlog_node_t p_statement_item(ident_t id)
             vlog_node_t lhs = p_variable_lvalue(), v;
 
             switch (peek()) {
+            case tSEMI:
+               if (vlog_kind(lhs) == V_METHOD_CALL) {
+                  v = p_method_call_statement(lhs);
+                  break;
+               }
+               v = p_blocking_assignment(lhs);
+               break;
             case tLE:
                v = p_nonblocking_assignment(lhs);
                break;
@@ -6439,6 +6475,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tSHORTINT:
    case tLONGINT:
    case tBYTE:
+   case tSTRINGK:
    case tTIME:
    case tCONST:
    case tVAR:

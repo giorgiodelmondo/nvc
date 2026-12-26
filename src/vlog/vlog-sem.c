@@ -44,6 +44,7 @@ typedef uint32_t type_mask_t;
     | TM(DT_IMPLICIT))
 #define TM_REAL (TM(DT_REAL) | TM(DT_SHORTREAL))
 #define TM_STRICT (TM_STRUCT | TM_UNION | TM_CLASS)
+#define TM_STRING TM(DT_STRING)
 
 static void vlog_check_decls(vlog_node_t v);
 static void vlog_check_stmts(vlog_node_t v);
@@ -52,9 +53,10 @@ static bool vlog_check_named_event(vlog_node_t v);
 static void vlog_check_no_fork(vlog_node_t v, const char *where);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
+static type_mask_t vlog_check_string_method(vlog_node_t v);
 static type_mask_t vlog_check_expr_or_array(vlog_node_t v);
-static void vlog_check_inside_operand(vlog_node_t v);
-static void vlog_check_inside_items(vlog_node_t v);
+static void vlog_check_inside_operand(vlog_node_t v, bool is_string);
+static void vlog_check_inside_items(vlog_node_t v, bool is_string);
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
 {
@@ -125,6 +127,8 @@ static type_mask_t get_type_mask(vlog_node_t v)
 static const char *type_mask_str(type_mask_t tm)
 {
    switch (tm & ~(TM_CONST)) {
+   case TM_STRING: return "string";
+   case TM(DT_LOGIC) | TM_STRING: return "string literal";
    case TM(DT_LOGIC): return "logic";
    case TM(DT_BIT): return "bit";
    case TM(DT_BYTE): return "byte";
@@ -174,6 +178,12 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
          vlog_check_variable_lvalue(vlog_ref(v), v);
       return;
    case V_BIT_SELECT:
+      if (vlog_is_string_char(v)) {
+         error_at(vlog_loc(v), "sorry, a character of a string can only be "
+                  "the target of a blocking assignment");
+         return;
+      }
+      // Fall-through
    case V_PART_SELECT:
    case V_MEMBER_REF:
       vlog_check_variable_lvalue(vlog_value(v), v);
@@ -184,7 +194,11 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
             vlog_node_t p = vlog_param(v, i);
-            vlog_check_variable_lvalue(p, p);
+            if (vlog_is_string(p))
+               error_at(vlog_loc(p), "a string cannot be part of the target "
+                        "of an assignment");
+            else
+               vlog_check_variable_lvalue(p, p);
          }
       }
       return;
@@ -258,6 +272,13 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
 static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
                                    const loc_t *loc);
 
+static bool only_string(type_mask_t mask)
+{
+   // True for a value with the string type.  A string literal is also a
+   // vector so can be used with both.
+   return (mask & TM_STRING) && !(mask & TM_INTEGRAL);
+}
+
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
@@ -267,6 +288,14 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
       return;   // Only the number of bits must match
    else if (vlog_is_array(left) || vlog_is_array(right))
       vlog_check_array_types(left, right, vlog_loc(right));
+   else if ((only_string(lmask) && !(rmask & TM_STRING))
+            || (only_string(rmask) && !(lmask & TM_STRING))) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(right));
+      diag_printf(d, "value of type '%s' is not compatible with '%s'",
+                  type_mask_str(rmask), type_mask_str(lmask));
+      diag_hint(d, vlog_loc(right), "use a cast to convert it");
+      diag_emit(d);
+   }
    else if (((lmask | rmask) & TM_STRICT) == 0)
       return;   // Convertible
    else if (lmask & rmask) {
@@ -374,7 +403,11 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
    const type_mask_t rmask =
       relem != NULL ? get_type_mask(relem) : TM(vlog_subkind(rtype));
 
-   if (((lmask | rmask) & ~TM_CONST & ~TM_INTEGRAL & ~TM_STRUCT) != 0)
+   if (((lmask | rmask) & TM_STRING) != 0) {
+      if (lmask != rmask)
+         error_at(loc, "the elements of the arrays have different types");
+   }
+   else if (((lmask | rmask) & ~TM_CONST & ~TM_INTEGRAL & ~TM_STRUCT) != 0)
       error_at(loc, "sorry, an unpacked array with elements of this type "
                "cannot be used as a whole here");
    else if (((lmask | rmask) & TM_STRUCT) != 0) {
@@ -441,12 +474,22 @@ static void vlog_check_nbassign(vlog_node_t v)
 
 static void vlog_check_bassign(vlog_node_t v)
 {
-   vlog_node_t target = vlog_target(v);
+   vlog_node_t target = vlog_target(v), value = vlog_value(v);
+
+   if (vlog_is_string_update(value) && vlog_value(value) == target) {
+      // Method called as a statement
+      vlog_check_string_method(value);
+      vlog_check_variable_lvalue(target, target);
+      return;
+   }
+
    type_mask_t lmask = vlog_check_expr_or_array(target);
 
-   vlog_check_variable_lvalue(target, target);
+   if (vlog_is_string_char(target))
+      vlog_check_variable_lvalue(vlog_value(target), target);
+   else
+      vlog_check_variable_lvalue(target, target);
 
-   vlog_node_t value = vlog_value(v);
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
    vlog_check_same_type(target, lmask, value, rmask);
@@ -497,6 +540,10 @@ static void vlog_check_assign_op_target(vlog_node_t v)
 {
    // The target is evaluated once for reading and once for writing
    vlog_node_t target = vlog_target(v);
+   if (vlog_is_string(target))
+      error_at(vlog_loc(target), "a string cannot be the target of an "
+               "assignment operator");
+
    vlog_visit_only(target, inc_dec_in_target_cb, NULL, V_PREFIX);
    vlog_visit_only(target, inc_dec_in_target_cb, NULL, V_POSTFIX);
 }
@@ -647,6 +694,10 @@ static void vlog_check_port_decl(vlog_node_t v)
 static void vlog_check_net_decl(vlog_node_t v)
 {
    vlog_check_type(v);
+
+   if (get_type_mask(vlog_type(v)) == TM_STRING)
+      error_at(vlog_loc(v), "net %pQ cannot have string type", vlog_ident(v));
+
    vlog_check_ranges(v);
    vlog_check_initial_value(v);
 }
@@ -669,10 +720,26 @@ static void vlog_check_var_decl(vlog_node_t v)
                vlog_ident(v));
 }
 
+static void vlog_check_param_value(vlog_node_t v, vlog_node_t value,
+                                   type_mask_t mask)
+{
+   vlog_node_t dt = vlog_type(v);
+   if (is_data_type(value)
+       || (vlog_kind(v) == V_LOCALPARAM && vlog_ranges(v) > 0)
+       || (is_implicit_data_type(dt) && vlog_ranges(dt) == 0))
+      return;
+
+   const type_mask_t pmask = get_type_mask(dt);
+   if (only_string(pmask) || only_string(mask))
+      vlog_check_same_type(v, pmask, value, mask);
+}
+
 static void vlog_check_param_decl(vlog_node_t v)
 {
-   if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+   if (vlog_has_value(v)) {
+      vlog_node_t value = vlog_value(v);
+      vlog_check_param_value(v, value, vlog_check_expr(value));
+   }
 }
 
 static void vlog_check_genvar_decl(vlog_node_t v)
@@ -697,6 +764,16 @@ static void vlog_check_enum_decl(vlog_node_t v)
 
 static void vlog_check_struct_decl(vlog_node_t v)
 {
+   if (vlog_flags(v) & VLOG_F_PACKED) {
+      const int ndecls = vlog_decls(v);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (get_type_mask(vlog_type(d)) == TM_STRING)
+            error_at(vlog_loc(d), "member %pQ of a packed structure cannot "
+                     "have string type", vlog_ident(d));
+      }
+   }
+
    vlog_check_decls(v);
 }
 
@@ -954,7 +1031,7 @@ static void vlog_check_localparam(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_node_t value = vlog_value(v);
-      vlog_check_expr(value);
+      vlog_check_param_value(v, value, vlog_check_expr(value));
 
       if (vlog_ranges(v) > 0 && vlog_kind(value) != V_CONCAT)
          error_at(vlog_loc(v), "sorry, only array parameters with a list of "
@@ -974,10 +1051,14 @@ static void vlog_check_case(vlog_node_t v)
 {
    const bool is_inside = vlog_subkind(v) == V_CASE_INSIDE;
 
+   vlog_node_t value = vlog_value(v);
+   const bool is_string = vlog_is_string(value);
+   type_mask_t mask = TM_ERROR;
+
    if (is_inside)
-      vlog_check_inside_operand(vlog_value(v));
+      vlog_check_inside_operand(value, is_string);
    else
-      vlog_check_expr(vlog_value(v));
+      mask = vlog_check_expr(value);
 
    bool seen_default = false;
    const int nstmts = vlog_stmts(v);
@@ -993,10 +1074,25 @@ static void vlog_check_case(vlog_node_t v)
                   "case statement");
 
       if (is_inside)
-         vlog_check_inside_items(item);
+         vlog_check_inside_items(item, is_string);
+      else {
+         for (int j = 0; j < nparams; j++) {
+            vlog_node_t p = vlog_param(item, j);
+            if (is_string || vlog_is_string(p))
+               vlog_check_same_type(value, mask, p, vlog_check_expr(p));
+         }
+      }
 
       vlog_check_stmts(item);
    }
+}
+
+static void vlog_check_loop_expr(vlog_node_t v)
+{
+   const type_mask_t mask = vlog_check_expr(v);
+   if (mask != TM_ERROR && only_string(mask))
+      error_at(vlog_loc(v), "value of type '%s' cannot control a loop",
+               type_mask_str(mask));
 }
 
 static void vlog_check_for_loop(vlog_node_t v)
@@ -1007,7 +1103,7 @@ static void vlog_check_for_loop(vlog_node_t v)
    vlog_check_stmts(init);
 
    if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+      vlog_check_loop_expr(vlog_value(v));
 
    vlog_node_t step = vlog_right(v);
    assert(vlog_kind(step) == V_FOR_STEP);
@@ -1018,14 +1114,14 @@ static void vlog_check_for_loop(vlog_node_t v)
 
 static void vlog_check_repeat(vlog_node_t v)
 {
-   vlog_check_expr(vlog_value(v));
+   vlog_check_loop_expr(vlog_value(v));
 
    vlog_check_stmts(v);
 }
 
 static void vlog_check_while(vlog_node_t v)
 {
-   vlog_check_expr(vlog_value(v));
+   vlog_check_loop_expr(vlog_value(v));
 
    vlog_check_stmts(v);
 }
@@ -1067,8 +1163,14 @@ static void vlog_check_foreach(vlog_node_t v)
                "are not supported");
    else if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
             && vlog_subkind(dt) == DT_STRING)
-      error_at(vlog_loc(value), "sorry, foreach loops over strings are "
-               "not supported");
+{
+      if (nunpacked > 0 && nvars > nunpacked)
+         error_at(vlog_loc(value), "sorry, foreach loops over the characters "
+                  "of an array of strings are not supported");
+      else if (nvars > MAX(1, nunpacked))
+         error_at(vlog_loc(value), "foreach loop over a string must have one "
+                  "variable");
+   }
    else if (nvars > nunpacked + npacked)
       error_at(vlog_loc(value), "foreach loop has %d variables but %pQ only "
                "has %d dimensions", nvars, vlog_ident(value),
@@ -1158,7 +1260,8 @@ static void vlog_check_argument(vlog_node_t port, vlog_node_t arg,
 
    type_mask_t pmask = get_type_mask(port);
    if (vlog_is_array(port) || vlog_is_array(arg) || (pmask & TM_STRUCT)
-       || (mask != TM_ERROR && (mask & TM_STRUCT)))
+       || (mask != TM_ERROR && (mask & TM_STRUCT))
+       || only_string(pmask) || only_string(mask))
       vlog_check_same_type(port, pmask, arg, mask);
 }
 
@@ -1333,7 +1436,8 @@ static void vlog_check_if_generate(vlog_node_t v)
 static type_mask_t vlog_check_condition(vlog_node_t v)
 {
    type_mask_t mask = vlog_check_expr(v);
-   if (mask != TM_ERROR && (mask & (TM_STRUCT | TM_UNION))) {
+   if (mask != TM_ERROR
+       && ((mask & (TM_STRUCT | TM_UNION)) || only_string(mask))) {
       error_at(vlog_loc(v), "value of type '%s' cannot be used as a "
                "condition", type_mask_str(mask));
       return TM_ERROR;
@@ -1665,7 +1769,8 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    if (tmask == TM_ERROR)
       return TM_ERROR;
    else if (!(tmask & TM_INTEGRAL)
-            && !((tmask & TM_STRUCT) && vlog_is_array(vlog_value(v)))) {
+            && !((tmask & (TM_STRUCT | TM_STRING))
+                 && vlog_is_array(vlog_value(v)))) {
       error_at(vlog_loc(v), "value of type '%s' cannot be indexed",
                type_mask_str(tmask));
       return TM_ERROR;
@@ -1677,6 +1782,9 @@ static type_mask_t vlog_check_index(vlog_node_t v)
 static type_mask_t vlog_check_bit_select(vlog_node_t v)
 {
    vlog_check_params(v);
+
+   if (vlog_is_string_char(v))
+      return TM(DT_BYTE);
 
    vlog_node_t value = vlog_value(v);
    if (vlog_kind(value) == V_REF && vlog_has_ref(value)) {
@@ -1785,17 +1893,22 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
       vlog_check_expr(repeat);
    }
 
-   type_mask_t mask = TM_ANY;
+   type_mask_t mask = TM_CONST | TM_STRING;
+   bool is_string = false;
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       type_mask_t pmask = vlog_check_expr(p);
+      is_string |= only_string(pmask);
       if (pmask != TM_ERROR && (pmask & (TM_STRUCT | TM_UNION)))
          error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
                   "concatenation", type_mask_str(pmask));
       vlog_check_no_stream(p);
       mask &= pmask;
    }
+
+   if (is_string)
+      return TM_STRING | (mask & TM_CONST);   // See 1800-2023 section 11.4.12.2
 
    return TM(DT_LOGIC) | mask;
 }
@@ -1836,8 +1949,11 @@ static type_mask_t vlog_check_event(vlog_node_t v)
       if (vlog_subkind(v) != V_EVENT_LEVEL)
          error_at(vlog_loc(value), "a named event does not have edges");
    }
-   else
-      vlog_check_expr(value);
+   else {
+      const type_mask_t mask = vlog_check_expr(value);
+      if (vlog_subkind(v) != V_EVENT_LEVEL && only_string(mask))
+         error_at(vlog_loc(value), "a string does not have edges");
+   }
 
    vlog_check_no_inc_dec(value);
    return TM(DT_LOGIC);
@@ -1867,6 +1983,25 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
       default:
          error_at(vlog_loc(v), "an unpacked array cannot be an operand of "
                   "this operator");
+         return TM_ERROR;
+      }
+   }
+
+   if (only_string(lmask) || only_string(rmask)) {
+      switch (vlog_subkind(v)) {
+      case V_BINARY_LT:
+      case V_BINARY_LEQ:
+      case V_BINARY_GT:
+      case V_BINARY_GEQ:
+      case V_BINARY_LOG_EQ:
+      case V_BINARY_LOG_NEQ:
+      case V_BINARY_CASE_EQ:
+      case V_BINARY_CASE_NEQ:
+         vlog_check_same_type(left, lmask, right, rmask);
+         return TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
+      default:
+         error_at(vlog_loc(v), "a string cannot be an operand of this "
+                  "operator");
          return TM_ERROR;
       }
    }
@@ -1946,7 +2081,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    return TM_ERROR;
 }
 
-static void vlog_check_inside_operand(vlog_node_t v)
+static void vlog_check_inside_operand(vlog_node_t v, bool is_string)
 {
    if (vlog_kind(v) == V_EMPTY)
       return;   // Bound given as $
@@ -1969,29 +2104,37 @@ static void vlog_check_inside_operand(vlog_node_t v)
    }
 
    type_mask_t tmask = vlog_check_expr(v);
-   if (tmask != TM_ERROR && !(tmask & TM_INTEGRAL))
+   if (tmask == TM_ERROR)
+      return;
+   else if (is_string) {
+      if (!(tmask & TM_STRING))
+         error_at(vlog_loc(v), "value of type '%s' cannot be compared with a "
+                  "string", type_mask_str(tmask));
+   }
+   else if (!(tmask & TM_INTEGRAL))
       error_at(vlog_loc(v), "sorry, only integral operands are supported in "
                "the inside operator");
 }
 
-static void vlog_check_inside_items(vlog_node_t v)
+static void vlog_check_inside_items(vlog_node_t v, bool is_string)
 {
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       if (vlog_kind(p) == V_VALUE_RANGE) {
-         vlog_check_inside_operand(vlog_left(p));
-         vlog_check_inside_operand(vlog_right(p));
+         vlog_check_inside_operand(vlog_left(p), is_string);
+         vlog_check_inside_operand(vlog_right(p), is_string);
       }
       else
-         vlog_check_inside_operand(p);
+         vlog_check_inside_operand(p, is_string);
    }
 }
 
 static type_mask_t vlog_check_inside(vlog_node_t v)
 {
-   vlog_check_inside_operand(vlog_value(v));
-   vlog_check_inside_items(v);
+   const bool is_string = vlog_is_string(vlog_value(v));
+   vlog_check_inside_operand(vlog_value(v), is_string);
+   vlog_check_inside_items(v, is_string);
    return TM(DT_LOGIC);
 }
 
@@ -2023,8 +2166,8 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
 
    if (tmask == TM_ERROR)
       return TM_ERROR;
-   else if (tmask & allow)
-      return result;
+   else if ((tmask & allow) && !only_string(tmask))
+      return result & ~TM_STRING;
 
    diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
    diag_printf(d, "invalid operands for unary expression");
@@ -2052,8 +2195,12 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
       vlog_check_same_type(left, lmask, right, rmask);
       return lmask & (rmask | ~TM_CONST) & (vmask | ~TM_CONST);
    }
+   else if (only_string(lmask) || only_string(rmask)) {
+      vlog_check_same_type(left, lmask, right, rmask);
+      return TM_STRING | (vmask & lmask & rmask & TM_CONST);
+   }
 
-   return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
+   return TM_INTEGRAL | (lmask & rmask & TM_STRING) | (vmask & lmask & rmask & TM_CONST);
 }
 
 static type_mask_t vlog_check_type_query(vlog_node_t v)
@@ -2085,9 +2232,13 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
    if (mask == TM_ERROR)
       return TM_ERROR;
 
+   if (vlog_subkind(v) == V_SYSTF_BITS && !is_data_type(p)
+       && vlog_is_string(p))
+      return TM_INTEGRAL;   // Depends on the value
+
    const type_mask_t allow =
       TM_INTEGRAL | TM_REAL | TM_STRUCT | TM_UNION | TM_CONST;
-   if (!(mask & allow)) {
+   if (only_string(mask) || !(mask & allow)) {
       error_at(vlog_loc(v), "sorry, %pQ is not supported for this type",
                vlog_ident(v));
       return TM_ERROR;
@@ -2102,6 +2253,20 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
       return vlog_check_type_query(v);
 
    type_mask_t mask = vlog_check_params(v);
+
+   if (icmp(vlog_ident(v), "$sformatf"))
+      return TM_INTEGRAL | TM_STRING;   // Also allowed without a cast
+   else if (vlog_subkind(v) != V_SYSTF_NONE) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i);
+         if (vlog_is_string(p)) {
+            error_at(vlog_loc(p), "argument of system function %pQ cannot be "
+                     "a string", vlog_ident(v));
+            return TM_ERROR;
+         }
+      }
+   }
 
    // See 1800-2023 section 11.2.1 for list of constant system functions
    switch (vlog_subkind(v)) {
@@ -2224,7 +2389,7 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
       vlog_check_expr(vlog_value(v));   // Number of replications
 
    if (vlog_is_array(v) && !vlog_has_type(dt)
-       && !(TM(vlog_subkind(dt)) & TM_INTEGRAL)) {
+       && !(TM(vlog_subkind(dt)) & (TM_INTEGRAL | TM_STRING))) {
       error_at(vlog_loc(v), "sorry, assignment patterns for arrays with "
                "elements of this type are not supported");
       return TM_ERROR;
@@ -2275,8 +2440,11 @@ static type_mask_t vlog_check_cast(vlog_node_t v)
    if (vmask == TM_ERROR || tmask == TM_ERROR)
       return TM_ERROR;
 
-   const type_mask_t allow = TM_INTEGRAL | TM_REAL;
-   if (!(tmask & allow) || !(vmask & allow)) {
+   const type_mask_t allow = TM_INTEGRAL | TM_REAL | TM_STRING;
+   const bool real_string =
+      ((tmask & TM_REAL) && only_string(vmask))
+      || (only_string(tmask) && !(vmask & (TM_INTEGRAL | TM_STRING)));
+   if (!(tmask & allow) || !(vmask & allow) || real_string) {
       error_at(vlog_loc(v), "cannot cast value of type '%s' to '%s'",
                type_mask_str(vmask), type_mask_str(tmask));
       return TM_ERROR;
@@ -2298,6 +2466,71 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
    return tmask;
 }
 
+static type_mask_t vlog_check_string_method(vlog_node_t v)
+{
+   // See 1800-2023 section 6.16
+
+   type_mask_t mask = vlog_check_expr(vlog_value(v));
+   type_mask_t result = TM_STRING, arg = TM_INTEGRAL;
+   int nargs = 0;
+   switch (vlog_subkind(v)) {
+   case V_METHOD_STRING_LEN:
+      result = TM(DT_INT);
+      break;
+   case V_METHOD_STRING_GETC:
+      result = TM(DT_BYTE);
+      nargs = 1;
+      break;
+   case V_METHOD_STRING_COMPARE:
+   case V_METHOD_STRING_ICOMPARE:
+      result = TM(DT_INT);
+      nargs = 1;
+      arg = TM_STRING;
+      break;
+   case V_METHOD_STRING_ATOI:
+   case V_METHOD_STRING_ATOHEX:
+   case V_METHOD_STRING_ATOOCT:
+   case V_METHOD_STRING_ATOBIN:
+      result = TM(DT_INTEGER);
+      break;
+   case V_METHOD_STRING_ATOREAL:
+      result = TM_REAL;
+      break;
+   case V_METHOD_STRING_PUTC:
+   case V_METHOD_STRING_SUBSTR:
+      nargs = 2;
+      break;
+   case V_METHOD_STRING_ITOA:
+   case V_METHOD_STRING_HEXTOA:
+   case V_METHOD_STRING_OCTTOA:
+   case V_METHOD_STRING_BINTOA:
+   case V_METHOD_STRING_REALTOA:
+      nargs = 1;
+      arg |= TM_REAL;
+      break;
+   default:
+      break;
+   }
+
+   const int nparams = vlog_params(v);
+   if (nparams != nargs) {
+      error_at(vlog_loc(v), "expected %d argument%s for method %pQ but have "
+               "%d", nargs, nargs == 1 ? "" : "s", vlog_ident(v), nparams);
+      return TM_ERROR;
+   }
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      type_mask_t pmask = vlog_check_expr(p);
+      if (pmask != TM_ERROR && !(pmask & arg))
+         error_at(vlog_loc(p), "argument of method %pQ cannot have type '%s'",
+                  vlog_ident(v), type_mask_str(pmask));
+      mask &= pmask;
+   }
+
+   return mask == TM_ERROR ? TM_ERROR : result | (mask & TM_CONST);
+}
+
 static type_mask_t vlog_check_method_call(vlog_node_t v)
 {
    if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED) {
@@ -2313,11 +2546,19 @@ static type_mask_t vlog_check_method_call(vlog_node_t v)
       return TM(DT_BIT);
    }
 
+   const vlog_method_t method = vlog_subkind(v);
+   if (vlog_is_string_update(v)) {
+      error_at(vlog_loc(v), "method %pQ does not return a value and cannot "
+               "be used in an expression", vlog_ident(v));
+      return TM_ERROR;
+   }
+   else if (method >= V_METHOD_STRING_LEN)
+      return vlog_check_string_method(v);
+
    type_mask_t mask = vlog_check_expr(vlog_value(v));
    if (mask == TM_ERROR)
       return TM_ERROR;
 
-   const vlog_method_t method = vlog_subkind(v);
    const bool has_step =
       method == V_METHOD_ENUM_NEXT || method == V_METHOD_ENUM_PREV;
 
@@ -2340,7 +2581,7 @@ static type_mask_t vlog_check_method_call(vlog_node_t v)
    case V_METHOD_ENUM_NUM:
       return TM_INTEGRAL | TM_CONST;
    case V_METHOD_ENUM_NAME:
-      return TM(DT_LOGIC) | (mask & TM_CONST);
+      return TM(DT_LOGIC) | TM_STRING | (mask & TM_CONST);
    default:
       return TM_ERROR;   // Was an earlier error
    }
@@ -2400,7 +2641,7 @@ static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
    case V_REAL:
       return TM_REAL | TM_CONST;
    case V_STRING:
-      return TM(DT_LOGIC) | TM_CONST;
+      return TM(DT_LOGIC) | TM_STRING | TM_CONST;
    case V_EMPTY:
       return TM_EMPTY;
    case V_PORT_CONN:
