@@ -71,6 +71,8 @@ static type_mask_t get_type_mask(vlog_node_t v)
    case V_DATA_TYPE:
       if (is_dependent_type(v))
          return TM_ERROR;   // Checked when the type is known
+      else if (vlog_has_type(v) && vlog_unpacked_dims(v) == vlog_ranges(v))
+         return get_type_mask(vlog_type(v));   // Mask of the elements
       return TM(vlog_subkind(v));
    case V_STRUCT_DECL:
       return (vlog_flags(v) & VLOG_F_PACKED) ? TM_INTEGRAL : TM_STRUCT;
@@ -247,11 +249,16 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
    diag_emit(d);
 }
 
+static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
+                                   const loc_t *loc);
+
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
+   else if (vlog_is_array(left) || vlog_is_array(right))
+      vlog_check_array_types(left, right, vlog_loc(right));
    else if (((lmask | rmask) & TM_STRICT) == 0)
       return;   // Convertible
    else if (lmask & rmask) {
@@ -260,10 +267,16 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
       else if (vlog_kind(right) == V_NULL)
          vlog_set_type(right, vlog_get_type(left));
       else {
-         vlog_node_t ltype = vlog_get_type(left);
-         vlog_node_t rtype = vlog_get_type(right);
+         vlog_node_t ltype = vlog_value_type(left);
+         vlog_node_t rtype = vlog_value_type(right);
 
-         if (ltype != rtype)
+         if (ltype == rtype || ltype == NULL || rtype == NULL)
+            ;
+         else if (vlog_kind(ltype) == V_STRUCT_DECL
+                  || vlog_kind(rtype) == V_STRUCT_DECL)
+            error_at(vlog_loc(right), "value is not compatible with the "
+                     "target as they are different structure types");
+         else
             error_at(vlog_loc(right), "value of type %pQ is not compatible "
                      "with %pQ", vlog_ident(rtype), vlog_ident(ltype));
       }
@@ -271,6 +284,104 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
    else
       error_at(vlog_loc(right), "value of type '%s' is not compatible with "
                "'%s'", type_mask_str(rmask), type_mask_str(lmask));
+}
+
+static void vlog_param_ref_cb(vlog_node_t v, void *ctx)
+{
+   bool *found = ctx;
+
+   if (!vlog_has_ref(v))
+      return;
+
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_GENVAR_DECL:
+      *found = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static unsigned vlog_fixed_size(vlog_node_t dim)
+{
+   // The size of a dimension or zero if this may be different in each
+   // instance
+
+   bool found = false;
+   vlog_visit_only(dim, vlog_param_ref_cb, &found, V_REF);
+   return found ? 0 : vlog_size(dim);
+}
+
+static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
+                                   const loc_t *loc)
+{
+   // See 1800-2023 section 7.6 for the rules for assigning arrays
+
+   const int ldims = vlog_unpacked_dims(left);
+   const int rdims = vlog_unpacked_dims(right);
+
+   if (ldims == 0 || rdims == 0) {
+      error_at(loc, "an unpacked array is not compatible with a value which "
+               "is not an array");
+      return;
+   }
+   else if (ldims != rdims) {
+      error_at(loc, "array with %d unpacked dimension%s is not compatible "
+               "with an array with %d", rdims, rdims > 1 ? "s" : "", ldims);
+      return;
+   }
+
+   vlog_node_t ltype = vlog_value_type(left);
+   vlog_node_t rtype = vlog_value_type(right);
+
+   if (ltype == NULL || rtype == NULL || is_dependent_type(ltype)
+       || is_dependent_type(rtype))
+      return;
+
+   for (int i = 0; i < ldims; i++) {
+      const unsigned lsize = vlog_fixed_size(vlog_range(ltype, i));
+      const unsigned rsize = vlog_fixed_size(vlog_range(rtype, i));
+
+      if (lsize != 0 && rsize != 0 && lsize != rsize) {
+         error_at(loc, "array with %u elements is not compatible with an "
+                  "array with %u elements", rsize, lsize);
+         return;
+      }
+   }
+
+   vlog_node_t lelem = NULL, relem = NULL;
+   if (vlog_has_type(ltype))
+      lelem = vlog_get_type(vlog_type(ltype));
+   if (vlog_has_type(rtype))
+      relem = vlog_get_type(vlog_type(rtype));
+
+   const type_mask_t lmask =
+      lelem != NULL ? get_type_mask(lelem) : TM(vlog_subkind(ltype));
+   const type_mask_t rmask =
+      relem != NULL ? get_type_mask(relem) : TM(vlog_subkind(rtype));
+
+   if (((lmask | rmask) & ~TM_CONST & ~TM_INTEGRAL & ~TM_STRUCT) != 0)
+      error_at(loc, "sorry, an unpacked array with elements of this type "
+               "cannot be used as a whole here");
+   else if (((lmask | rmask) & TM_STRUCT) != 0) {
+      if (lelem != relem)
+         error_at(loc, "the elements of the arrays have different types");
+   }
+   else if (lelem == NULL && relem == NULL) {
+      unsigned lwidth = 1, rwidth = 1;
+
+      const int lranges = vlog_ranges(ltype), rranges = vlog_ranges(rtype);
+      for (int i = ldims; i < lranges; i++)
+         lwidth *= vlog_fixed_size(vlog_range(ltype, i));
+      for (int i = rdims; i < rranges; i++)
+         rwidth *= vlog_fixed_size(vlog_range(rtype, i));
+
+      if (lwidth != 0 && rwidth != 0 && lwidth != rwidth)
+         error_at(loc, "array with elements of %u bits is not compatible "
+                  "with an array with elements of %u bits", rwidth, lwidth);
+   }
 }
 
 static void vlog_check_decls(vlog_node_t v)
@@ -306,12 +417,12 @@ static type_mask_t vlog_check_params(vlog_node_t v)
 static void vlog_check_nbassign(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
-   type_mask_t lmask = vlog_check_expr(target);
+   type_mask_t lmask = vlog_check_expr_or_array(target);
 
    vlog_check_variable_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
-   type_mask_t rmask = vlog_check_expr(value);
+   type_mask_t rmask = vlog_check_expr_or_array(value);
 
    vlog_check_same_type(target, lmask, value, rmask);
 }
@@ -319,12 +430,12 @@ static void vlog_check_nbassign(vlog_node_t v)
 static void vlog_check_bassign(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
-   type_mask_t lmask = vlog_check_expr(target);
+   type_mask_t lmask = vlog_check_expr_or_array(target);
 
    vlog_check_variable_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
-   type_mask_t rmask = vlog_check_expr(value);
+   type_mask_t rmask = vlog_check_expr_or_array(value);
 
    vlog_check_same_type(target, lmask, value, rmask);
 }
@@ -381,59 +492,45 @@ static void vlog_check_assign_op_target(vlog_node_t v)
 static void vlog_check_assign(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
-   type_mask_t lmask = vlog_check_expr(target);
+   type_mask_t lmask = vlog_check_expr_or_array(target);
 
    vlog_check_net_lvalue(target, target);
 
    vlog_node_t value = vlog_value(v);
-   type_mask_t rmask = vlog_check_expr(value);
+   type_mask_t rmask = vlog_check_expr_or_array(value);
 
    vlog_check_no_inc_dec(value);
 
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
-static bool vlog_is_whole_array(vlog_node_t v)
-{
-   return vlog_kind(v) == V_REF && vlog_is_array(v);
-}
-
 static void vlog_check_force(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v), value = vlog_value(v);
-   type_mask_t lmask, rmask;
-
-   if (vlog_is_whole_array(target) && vlog_kind(value) == V_PATTERN_EXPR
-       && vlog_params(value) == 1 && !vlog_has_left(vlog_param(value, 0))) {
-      // The default value is assigned to each element
-      value = vlog_right(vlog_param(value, 0));
-      lmask = vlog_check_expr_or_array(target);
-      rmask = vlog_check_expr(value);
-   }
-   else if (vlog_is_whole_array(target) && vlog_kind(value) == V_REF
-            && vlog_has_ref(value) && vlog_ref(value) == vlog_ref(target)) {
-      // Holds the current value of the array
-      lmask = rmask = vlog_check_expr_or_array(target);
-   }
-   else {
-      lmask = vlog_check_expr(target);
-      rmask = vlog_check_expr(value);
-   }
+   type_mask_t lmask = vlog_check_expr_or_array(target);
 
    vlog_check_net_lvalue(target, target);
 
+   if (vlog_is_array(target) && vlog_is_real(target)) {
+      // Only one value for all the elements or the current value
+      if (vlog_kind(value) == V_PATTERN_EXPR && vlog_params(value) == 1
+          && !vlog_has_left(vlog_param(value, 0))) {
+         vlog_check_expr(vlog_right(vlog_param(value, 0)));
+         return;
+      }
+      else if (vlog_kind(value) == V_REF && vlog_kind(target) == V_REF
+               && vlog_has_ref(value) && vlog_ref(value) == vlog_ref(target))
+         return;
+   }
+
+   type_mask_t rmask = vlog_check_expr_or_array(value);
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
 static void vlog_check_release(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
-
-   if (vlog_is_whole_array(target))
-      vlog_check_expr_or_array(target);
-   else
-      vlog_check_expr(target);
-
+   vlog_check_expr_or_array(target);
    vlog_check_net_lvalue(target, target);
 }
 
@@ -485,6 +582,19 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
    }
 }
 
+static void vlog_check_initial_value(vlog_node_t v)
+{
+   if (!vlog_has_value(v))
+      return;
+
+   vlog_node_t value = vlog_value(v);
+   type_mask_t rmask = vlog_check_expr_or_array(value);
+
+   if (vlog_is_array(v) || vlog_is_array(value)
+       || (get_type_mask(vlog_type(v)) & TM_STRUCT) || (rmask & TM_STRUCT))
+      vlog_check_same_type(v, get_type_mask(vlog_type(v)), value, rmask);
+}
+
 static void vlog_check_port_decl(vlog_node_t v)
 {
    // The net of a port declared with a net type has the same location
@@ -514,17 +624,14 @@ static void vlog_check_port_decl(vlog_node_t v)
       vlog_check_ranges(v);
    }
 
-   if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+   vlog_check_initial_value(v);
 }
 
 static void vlog_check_net_decl(vlog_node_t v)
 {
    vlog_check_type(v);
    vlog_check_ranges(v);
-
-   if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+   vlog_check_initial_value(v);
 }
 
 static void vlog_check_var_decl(vlog_node_t v)
@@ -532,13 +639,8 @@ static void vlog_check_var_decl(vlog_node_t v)
    vlog_check_type(v);
    vlog_check_ranges(v);
 
-   if (vlog_has_value(v)) {
-      vlog_check_expr(vlog_value(v));
-
-      if (vlog_ranges(v) > 0 && !vlog_is_unsized(v))
-         error_at(vlog_loc(v), "sorry, initial values for unpacked arrays "
-                  "are not supported");
-   }
+   if (vlog_has_value(v))
+      vlog_check_initial_value(v);
    else if (vlog_flags(v) & VLOG_F_CONST)
       error_at(vlog_loc(v), "constant %pQ must have an initial value",
                vlog_ident(v));
@@ -920,13 +1022,18 @@ static void vlog_check_foreach(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
       break;
+   case V_FUNC_DECL:
+      if (vlog_is_array(decl))
+         break;   // Result of the enclosing function
+      // Fall-through
    default:
       error_at(vlog_loc(value), "%pQ is not an array", vlog_ident(value));
       return;
    }
 
    vlog_node_t dt = vlog_get_type(decl);
-   const int nunpacked = vlog_ranges(decl);
+   const int nunpacked =
+      vlog_kind(decl) == V_FUNC_DECL ? 0 : vlog_ranges(decl);
    const int npacked =
       dt == NULL || vlog_kind(dt) != V_DATA_TYPE ? 1 : vlog_ranges(dt);
    const int nvars = vlog_decls(v);
@@ -1020,6 +1127,17 @@ static bool vlog_order_named_args(vlog_node_t v, vlog_node_t sub)
    return true;
 }
 
+static void vlog_check_argument(vlog_node_t port, vlog_node_t arg,
+                                type_mask_t mask)
+{
+   // Other types are converted
+
+   type_mask_t pmask = get_type_mask(port);
+   if (vlog_is_array(port) || vlog_is_array(arg) || (pmask & TM_STRUCT)
+       || (mask != TM_ERROR && (mask & TM_STRUCT)))
+      vlog_check_same_type(port, pmask, arg, mask);
+}
+
 static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
 {
    if (!vlog_order_named_args(v, sub))
@@ -1059,7 +1177,10 @@ static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
 
       if (i < nparams) {
          vlog_node_t p = vlog_param(v, i);
-         vlog_check_expr(p);
+         type_mask_t pmask = vlog_check_expr_or_array(p);
+
+         if (vlog_kind(p) != V_EMPTY)
+            vlog_check_argument(port, p, pmask);
 
          if (vlog_kind(p) == V_EMPTY && !vlog_has_value(port)) {
             diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
@@ -1145,6 +1266,10 @@ static void vlog_check_return(vlog_node_t v)
    else if (kind == V_TASK_DECL && vlog_has_value(v))
       error_at(vlog_loc(v), "return statement in a task cannot have an "
                "expression");
+   else if (kind == V_FUNC_DECL) {
+      vlog_node_t value = vlog_value(v);
+      vlog_check_argument(subr, value, vlog_check_expr_or_array(value));
+   }
 }
 
 static void vlog_check_sys_tcall(vlog_node_t v)
@@ -1181,10 +1306,22 @@ static void vlog_check_if_generate(vlog_node_t v)
    }
 }
 
+static type_mask_t vlog_check_condition(vlog_node_t v)
+{
+   type_mask_t mask = vlog_check_expr(v);
+   if (mask != TM_ERROR && (mask & (TM_STRUCT | TM_UNION))) {
+      error_at(vlog_loc(v), "value of type '%s' cannot be used as a "
+               "condition", type_mask_str(mask));
+      return TM_ERROR;
+   }
+
+   return mask;
+}
+
 static void vlog_check_cond(vlog_node_t v)
 {
    if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+      vlog_check_condition(vlog_value(v));
 
    vlog_check_stmts(v);
 }
@@ -1395,7 +1532,8 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    type_mask_t tmask = vlog_check_expr_or_array(vlog_value(v));
    if (tmask == TM_ERROR)
       return TM_ERROR;
-   else if (!(tmask & TM_INTEGRAL)) {
+   else if (!(tmask & TM_INTEGRAL)
+            && !((tmask & TM_STRUCT) && vlog_is_array(vlog_value(v)))) {
       error_at(vlog_loc(v), "value of type '%s' cannot be indexed",
                type_mask_str(tmask));
       return TM_ERROR;
@@ -1485,7 +1623,7 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
    const int nparams = vlog_params(v);
    bool all_const = nparams > 0;
    for (int i = 0; i < nparams && all_const; i++) {
-      type_mask_t pmask = vlog_check_expr(vlog_param(v, i));
+      type_mask_t pmask = vlog_check_expr_or_array(vlog_param(v, i));
       if (!(pmask & TM_CONST))
          all_const = false;
    }
@@ -1505,8 +1643,14 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
 
    type_mask_t mask = TM_ANY;
    const int nparams = vlog_params(v);
-   for (int i = 0; i < nparams; i++)
-      mask &= vlog_check_expr(vlog_param(v, i));
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      type_mask_t pmask = vlog_check_expr(p);
+      if (pmask != TM_ERROR && (pmask & (TM_STRUCT | TM_UNION)))
+         error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
+                  "concatenation", type_mask_str(pmask));
+      mask &= pmask;
+   }
 
    return TM(DT_LOGIC) | mask;
 }
@@ -1523,11 +1667,26 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    vlog_node_t left = vlog_left(v);
    vlog_node_t right = vlog_right(v);
 
-   type_mask_t lmask = vlog_check_expr(left);
-   type_mask_t rmask = vlog_check_expr(right);
+   type_mask_t lmask = vlog_check_expr_or_array(left);
+   type_mask_t rmask = vlog_check_expr_or_array(right);
 
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return TM_ERROR;   // Suppress cascading errors
+
+   if (vlog_is_array(left) || vlog_is_array(right)) {
+      switch (vlog_subkind(v)) {
+      case V_BINARY_LOG_EQ:
+      case V_BINARY_LOG_NEQ:
+      case V_BINARY_CASE_EQ:
+      case V_BINARY_CASE_NEQ:
+         vlog_check_array_types(left, right, vlog_loc(v));
+         return TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
+      default:
+         error_at(vlog_loc(v), "an unpacked array cannot be an operand of "
+                  "this operator");
+         return TM_ERROR;
+      }
+   }
 
    if ((lmask & TM_REAL) && (rmask & TM_INTEGRAL))
       rmask |= TM_REAL;
@@ -1559,6 +1718,8 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_LEQ:
    case V_BINARY_GT:
    case V_BINARY_GEQ:
+      allow = TM_ANY & ~(TM_STRUCT | TM_UNION);
+      // Fall-through
    case V_BINARY_LOG_EQ:
    case V_BINARY_LOG_NEQ:
       result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
@@ -1689,10 +1850,20 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
 
 static type_mask_t vlog_check_cond_expr(vlog_node_t v)
 {
-   type_mask_t vmask = vlog_check_expr(vlog_value(v));
+   type_mask_t vmask = vlog_check_condition(vlog_value(v));
 
-   type_mask_t lmask = vlog_check_expr(vlog_left(v));
-   type_mask_t rmask = vlog_check_expr(vlog_right(v));
+   vlog_node_t left = vlog_left(v), right = vlog_right(v);
+   type_mask_t lmask = vlog_check_expr_or_array(left);
+   type_mask_t rmask = vlog_check_expr_or_array(right);
+
+   if (lmask == TM_ERROR || rmask == TM_ERROR) {
+      if (vlog_is_array(v))
+         return TM_ERROR;
+   }
+   else if (vlog_is_array(v) || ((lmask | rmask) & TM_STRUCT)) {
+      vlog_check_same_type(left, lmask, right, rmask);
+      return lmask & (rmask | ~TM_CONST) & (vmask | ~TM_CONST);
+   }
 
    return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
 }
@@ -1860,13 +2031,44 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
    }
 
    type_mask_t cmask = TM_CONST;
+
+   if (vlog_has_value(v))
+      vlog_check_expr(vlog_value(v));   // Number of replications
+
+   if (vlog_is_array(v) && !vlog_has_type(dt)
+       && !(TM(vlog_subkind(dt)) & TM_INTEGRAL)) {
+      error_at(vlog_loc(v), "sorry, assignment patterns for arrays with "
+               "elements of this type are not supported");
+      return TM_ERROR;
+   }
+
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
       if (vlog_kind(dt) == V_DATA_TYPE && vlog_has_left(item))
          vlog_check_expr(vlog_left(item));
 
-      cmask &= vlog_check_expr(vlog_right(item));
+      vlog_node_t right = vlog_right(item);
+      type_mask_t rmask = vlog_check_expr_or_array(right);
+      cmask &= rmask;
+
+      if (rmask == TM_ERROR || !vlog_has_left(item))
+         continue;   // The default value may apply to nested elements
+
+      // Type of the element or member with this value
+      vlog_node_t elem = NULL;
+      if (vlog_kind(dt) != V_STRUCT_DECL)
+         elem = vlog_element_type(dt, 0);
+      else if (vlog_kind(vlog_left(item)) == V_REF)
+         elem = vlog_has_ref(vlog_left(item)) ? vlog_ref(vlog_left(item)) : NULL;
+      else if (!vlog_has_value(v))
+         elem = vlog_element_type(dt, i);
+
+      if (elem != NULL)
+         vlog_check_argument(elem, right, rmask);
+      else if (vlog_is_array(right) || (rmask & TM_STRUCT))
+         error_at(vlog_loc(right), "value is not compatible with the element "
+                  "of the assignment pattern");
    }
 
    return get_type_mask(dt) | cmask;

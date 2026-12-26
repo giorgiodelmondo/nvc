@@ -343,7 +343,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_VALUE | I_CONDS),
 
    // V_PATTERN_EXPR
-   (I_TYPE | I_PARAMS),
+   (I_TYPE | I_PARAMS | I_VALUE),
 
    // V_PATTERN_ITEM
    (I_LEFT | I_RIGHT),

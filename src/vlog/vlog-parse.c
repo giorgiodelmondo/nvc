@@ -79,9 +79,9 @@ static vlog_node_t p_parenthesised_expression(vlog_node_t dt);
 static vlog_node_t p_cast(vlog_node_t head);
 static bool scan_type_argument(void);
 static vlog_node_t p_data_type(void);
-static void p_list_of_variable_decl_assignments(vlog_node_t parent,
-                                                vlog_node_t datatype,
-                                                vlog_kind_t kind);
+static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
+                                              vlog_kind_t kind,
+                                              bool is_member);
 static vlog_node_t p_variable_lvalue(void);
 static vlog_node_t p_select(ident_t id);
 static void p_method_call_body(vlog_node_t v);
@@ -798,6 +798,22 @@ static void check_no_unpacked_dims(vlog_node_t dt, const char *what)
                   "supported for %s", what);
 }
 
+static void check_array_elements(vlog_node_t dt, const char *what)
+{
+   if (vlog_kind(dt) != V_DATA_TYPE || !vlog_is_array(dt))
+      return;
+
+   switch (vlog_subkind(dt)) {
+   case DT_LOGIC:
+   case DT_BIT:
+      break;
+   default:
+      parse_error(&state.last_loc, "sorry, unpacked arrays with elements of "
+                  "this type are not supported for %s", what);
+      break;
+   }
+}
+
 static void add_type_dimensions(vlog_node_t v, vlog_node_t dt)
 {
    // Dimensions of an unpacked array type follow those of the variable
@@ -859,13 +875,16 @@ static void p_struct_union_member(vlog_node_t v)
 
    vlog_node_t dt = p_data_type_or_void();
    const int first = vlog_decls(v);
-   p_list_of_variable_decl_assignments(v, dt, V_VAR_DECL);
+
+   do {
+      vlog_add_decl(v, p_variable_decl_assignment(dt, V_VAR_DECL, true));
+   } while (optional(tCOMMA));
 
    if (vlog_flags(v) & VLOG_F_PACKED) {
       const int ndecls = vlog_decls(v);
       for (int i = first; i < ndecls; i++) {
          vlog_node_t d = vlog_decl(v, i);
-         if (vlog_ranges(d) > 0)
+         if (vlog_is_array(d))
             parse_error(vlog_loc(d), "member %pQ of a packed structure cannot "
                         "be an unpacked array", vlog_ident(d));
       }
@@ -1715,6 +1734,37 @@ static vlog_node_t p_select(ident_t id)
    return p_index_select(prefix);
 }
 
+static vlog_node_t call_target(vlog_node_t call)
+{
+   // The subroutine if it is declared before the call: its ports give the
+   // types of assignment patterns
+
+   switch (vlog_kind(call)) {
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      break;
+   default:
+      return NULL;
+   }
+
+   vlog_node_t d = NULL;
+   if (vlog_has_ref(call))
+      d = vlog_ref(call);
+   else if (!vlog_has_value(call))
+      d = vlog_symtab_query(symtab, vlog_ident(call));
+
+   if (d == NULL)
+      return NULL;
+
+   switch (vlog_kind(d)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      return d;
+   default:
+      return NULL;
+   }
+}
+
 static void p_list_of_arguments(vlog_node_t call)
 {
    // [ expression ] { , [ expression ] } { , . identifier ( [ expression ] ) }
@@ -1724,6 +1774,8 @@ static void p_list_of_arguments(vlog_node_t call)
 
    if (peek() == tRPAREN)
       return;
+
+   vlog_node_t sub = call_target(call);
 
    do {
       if (peek() == tCOMMA || peek() == tRPAREN) {
@@ -1737,16 +1789,31 @@ static void p_list_of_arguments(vlog_node_t call)
 
          consume(tLPAREN);
 
-         if (peek() != tRPAREN)
-            vlog_set_value(v, p_expression());
+         if (peek() != tRPAREN) {
+            vlog_node_t port = NULL;
+            const int nports = sub != NULL ? vlog_ports(sub) : 0;
+            for (int i = 0; i < nports && port == NULL; i++) {
+               vlog_node_t p = vlog_port(sub, i);
+               if (vlog_has_ident(p) && vlog_ident(p) == vlog_ident(v))
+                  port = p;
+            }
+
+            vlog_set_value(v, p_pattern_or_expression(port));
+         }
 
          consume(tRPAREN);
 
          vlog_set_loc(v, &state.last_loc);
          vlog_add_param(call, v);
       }
-      else
-         vlog_add_param(call, p_expression());
+      else {
+         const int nth = vlog_params(call);
+         vlog_node_t port = NULL;
+         if (sub != NULL && nth < vlog_ports(sub))
+            port = vlog_port(sub, nth);
+
+         vlog_add_param(call, p_pattern_or_expression(port));
+      }
    } while (optional(tCOMMA));
 }
 
@@ -2223,7 +2290,7 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
    // the same for the operands of the conditional operator
 
    if (peek() == tTICK)
-      return p_assignment_pattern_expression(dt ? vlog_get_type(dt) : NULL);
+      return p_assignment_pattern_expression(dt ? vlog_value_type(dt) : NULL);
 
    BEGIN("expression");
 
@@ -2247,6 +2314,38 @@ static vlog_node_t get_type_parameter(vlog_node_t dt)
    return dt;
 }
 
+static void p_pattern_replication(vlog_node_t expr, vlog_node_t count,
+                                  vlog_node_t type)
+{
+   // constant_expression { expression { , expression } }
+
+   EXTEND("assignment pattern");
+
+   if (vlog_params(expr) > 0)
+      parse_error(vlog_loc(count), "replication must be the only item of an "
+                  "assignment pattern");
+
+   vlog_set_value(expr, count);
+
+   consume(tLBRACE);
+
+   do {
+      vlog_node_t v = vlog_new(V_PATTERN_ITEM);
+
+      vlog_node_t right = p_pattern_or_expression(type);
+      vlog_set_right(v, right);
+      vlog_set_loc(v, vlog_loc(right));
+
+      vlog_node_t pos = vlog_new(V_EMPTY);
+      vlog_set_loc(pos, vlog_loc(right));
+      vlog_set_left(v, pos);
+
+      vlog_add_param(expr, v);
+   } while (optional(tCOMMA));
+
+   consume(tRBRACE);
+}
+
 static void p_assignment_pattern(vlog_node_t expr)
 {
    // '{ expression { , expression } }
@@ -2263,7 +2362,7 @@ static void p_assignment_pattern(vlog_node_t expr)
 
    vlog_node_t dt = NULL;
    if (vlog_has_type(expr))
-      dt = vlog_type(expr);
+      dt = vlog_type(expr);   // Not known for a type parameter
    else
       parse_error(CURRENT_LOC, "cannot determine type of assignment pattern");
 
@@ -2274,7 +2373,14 @@ static void p_assignment_pattern(vlog_node_t expr)
       if (optional(tDEFAULT)) {
          vlog_set_loc(v, &state.last_loc);
          consume(tCOLON);
-         vlog_set_right(v, p_expression());
+
+         // A nested pattern is the value of each element of an array
+         vlog_node_t type = NULL;
+         if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE)
+            type = is_dependent_type(dt)
+               ? get_type_parameter(dt) : vlog_element_type(dt, 0);
+
+         vlog_set_right(v, p_pattern_or_expression(type));
       }
       else if (peek() == tID && peek_nth(2) == tCOLON) {
          ident_t id = p_identifier();
@@ -2342,10 +2448,8 @@ static void p_assignment_pattern(vlog_node_t expr)
             vlog_set_right(v, p_pattern_or_expression(type));
          }
          else if (peek() == tLBRACE) {
-            parse_error(&state.last_loc, "sorry, replication in assignment "
-                        "patterns is not supported");
-            vlog_set_left(v, head);
-            vlog_set_right(v, p_expression());
+            p_pattern_replication(expr, head, type);
+            break;
          }
          else {
             // Associated by position
@@ -2371,8 +2475,7 @@ static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt)
 
    if (dt == NULL && peek() == tID) {
       dt = p_type_identifier();
-      check_no_unpacked_dims(dt, "assignment patterns");
-      dt = vlog_get_type(dt);
+      dt = vlog_value_type(dt);
    }
 
    vlog_node_t v = vlog_new(V_PATTERN_EXPR);
@@ -3573,7 +3676,7 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
          vlog_set_value(v, p_class_new(vlog_get_type(lhs)));
       break;
    case tTICK:
-      vlog_set_value(v, p_assignment_pattern_expression(vlog_get_type(lhs)));
+      vlog_set_value(v, p_pattern_or_expression(lhs));
       break;
    case tHASH:
    case tAT:
@@ -4785,7 +4888,7 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
    add_type_dimensions(v, datatype);
 
    if (optional(tEQ))
-      vlog_set_value(v, p_pattern_or_expression(datatype));
+      vlog_set_value(v, p_pattern_or_expression(v));
 
    vlog_set_loc(v, CURRENT_LOC);
    vlog_symtab_put(symtab, v);
@@ -5062,7 +5165,8 @@ static vlog_node_t p_variable_dimension(void)
 }
 
 static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
-                                              vlog_kind_t kind)
+                                              vlog_kind_t kind,
+                                              bool is_member)
 {
    // variable_identifier { variable_dimension } [ = expression ]
    //   | dynamic_array_variable_identifier unsized_dimension
@@ -5078,10 +5182,20 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_variable_dimension());
 
-   add_type_dimensions(v, datatype);
+   if (is_member && !vlog_is_unsized(v)) {
+      // The dimensions of a member are part of its type
+      vlog_node_t d = vlog_new(kind);
+      vlog_set_ident(d, vlog_ident(v));
+      vlog_set_type(d, datatype);
+      vlog_set_loc(d, CURRENT_LOC);
+      vlog_add_type_dimensions(d, v);
+      v = d;
+   }
+   else
+      add_type_dimensions(v, datatype);
 
    if (optional(tEQ))
-      vlog_set_value(v, p_pattern_or_expression(datatype));
+      vlog_set_value(v, p_pattern_or_expression(v));
 
    vlog_set_loc(v, CURRENT_LOC);
    vlog_symtab_put(symtab, v);
@@ -5097,7 +5211,7 @@ static void p_list_of_variable_decl_assignments(vlog_node_t parent,
    BEGIN("list of variable declaration assignments");
 
    do {
-      vlog_add_decl(parent, p_variable_decl_assignment(datatype, kind));
+      vlog_add_decl(parent, p_variable_decl_assignment(datatype, kind, false));
    } while (optional(tCOMMA));
 }
 
@@ -5252,7 +5366,7 @@ static void p_list_of_static_decl_assignments(vlog_node_t dt,
                   "subroutines of a package are not supported");
 
    do {
-      vlog_node_t v = p_variable_decl_assignment(dt, V_VAR_DECL);
+      vlog_node_t v = p_variable_decl_assignment(dt, V_VAR_DECL, false);
       vlog_set_flags(v, flags);
 
       if (vlog_has_value(v))
@@ -5363,12 +5477,19 @@ static void p_tf_port_dimensions(vlog_node_t port)
    if (peek() != tLSQUARE && !vlog_has_unpacked_dims(vlog_type(port)))
       return;
 
-   const loc_t loc = state.last_loc;
+   vlog_node_t dims = vlog_new(V_TF_PORT_DECL);
+   vlog_set_loc(dims, &state.last_loc);
 
    while (peek() == tLSQUARE)
-      (void)p_variable_dimension();
+      vlog_add_range(dims, p_variable_dimension());
 
-   parse_error(&loc, "sorry, unpacked array arguments are not supported");
+   if (vlog_is_unsized(dims))
+      parse_error(&state.last_loc, "sorry, dynamic array arguments are not "
+                  "supported");
+   else {
+      vlog_add_type_dimensions(port, dims);
+      check_array_elements(vlog_type(port), "arguments");
+   }
 }
 
 static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
@@ -5402,7 +5523,7 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
       p_tf_port_dimensions(v);
 
       if (optional(tEQ))
-         vlog_set_value(v, p_expression());
+         vlog_set_value(v, p_pattern_or_expression(v));
    }
 
    vlog_set_loc(v, CURRENT_LOC);
@@ -5445,7 +5566,7 @@ static void p_list_of_tf_variable_identifiers(vlog_node_t tf,
       p_tf_port_dimensions(v);
 
       if (optional(tEQ))
-         vlog_set_value(v, p_expression());
+         vlog_set_value(v, p_pattern_or_expression(v));
 
       vlog_add_port(tf, v);
       vlog_symtab_put(symtab, v);
@@ -5647,7 +5768,11 @@ static void p_function_body_declaration(vlog_node_t func)
    vlog_node_t dt = p_function_data_type_or_implicit();
    if (dt != NULL) {   // Otherwise void
       vlog_set_type(func, dt);
-      check_no_unpacked_dims(dt, "the result of a function");
+
+      vlog_node_t dims = vlog_new(V_TF_PORT_DECL);
+      vlog_set_loc(dims, &state.last_loc);
+      vlog_add_type_dimensions(func, dims);
+      check_array_elements(vlog_type(func), "the result of a function");
    }
 
    ident_t id = p_identifier();

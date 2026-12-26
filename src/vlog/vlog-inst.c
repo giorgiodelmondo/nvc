@@ -346,7 +346,7 @@ static void resolve_pattern(vlog_node_t v, vlog_node_t dt)
       vlog_node_t right = vlog_right(item);
       if (vlog_kind(right) == V_PATTERN_EXPR
           && (!vlog_has_type(right) || vlog_kind(vlog_type(right)) == V_TYPE_DECL))
-         resolve_pattern(right, elem ? vlog_get_type(elem) : NULL);
+         resolve_pattern(right, elem ? vlog_value_type(elem) : NULL);
    }
 }
 
@@ -361,7 +361,7 @@ static void resolve_operand(vlog_node_t v, vlog_node_t target)
    }
    else if (vlog_kind(v) == V_PATTERN_EXPR && vlog_has_type(v)
             && vlog_kind(vlog_type(v)) == V_TYPE_DECL)
-      resolve_pattern(v, vlog_get_type(target));
+      resolve_pattern(v, vlog_value_type(target));
 }
 
 static void resolve_patterns_cb(vlog_node_t v, void *ctx)

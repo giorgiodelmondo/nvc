@@ -118,6 +118,10 @@ static vlog_node_t simp_port_decl(vlog_node_t v, vlog_node_t mod)
    vlog_set_ident(decl, vlog_ident(v));
    vlog_set_type(decl, vlog_type(v));
 
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++)
+      vlog_add_range(decl, vlog_range(v, i));
+
    // The default value of an input is only used if the port is not
    // connected, see 1800-2023 section 23.2.2.4
    if (vlog_has_value(v) && vlog_subkind(v) != V_PORT_INPUT)

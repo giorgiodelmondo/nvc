@@ -1731,3 +1731,7 @@ instarr2        shell
 enummeth1       verilog
 arrparam1       verilog
 arrparam2       verilog
+uarray1         verilog
+uarray2         verilog
+ustruct1        verilog
+uarray3         shell
