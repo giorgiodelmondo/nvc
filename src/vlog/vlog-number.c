@@ -1149,7 +1149,7 @@ void vec2_asr(int xsize, uint64_t *x, int ysize, const uint64_t *y)
    }
 
    const bool negative = vec2_negative(size, x);
-   const int64_t fill = negative ? ~UINT64_C(0) : 0;
+   const uint64_t fill = negative ? ~UINT64_C(0) : 0;
 
    const int64_t total_bits = size;
    if (k >= total_bits) {
@@ -1158,6 +1158,9 @@ void vec2_asr(int xsize, uint64_t *x, int ysize, const uint64_t *y)
       vec2_mask(size, x);
       return;
    }
+
+   if (size % 64 != 0)
+      x[n - 1] |= fill << (size % 64);
 
    const int s = k / 64;
    const int r = k % 64;
@@ -1168,7 +1171,7 @@ void vec2_asr(int xsize, uint64_t *x, int ysize, const uint64_t *y)
    }
 
    if (r) {
-      uint64_t carry = fill << (size % 64) >> r;
+      uint64_t carry = fill << (64 - r);
       for (int i = n - 1; i >= 0; --i) {
          const uint64_t cur = x[i];
          x[i] = (cur >> r) | carry;

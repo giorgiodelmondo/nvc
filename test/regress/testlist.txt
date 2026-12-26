@@ -1676,3 +1676,4 @@ enum8           verilog
 force6          verilog
 vunary1         verilog
 vinsert2        verilog
+vasr1           verilog
