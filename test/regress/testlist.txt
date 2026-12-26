@@ -1675,3 +1675,5 @@ typedef2        verilog
 enum8           verilog
 force6          verilog
 tclorder1       shell
+tclpath1        tcl,2008
+tclpath2        shell

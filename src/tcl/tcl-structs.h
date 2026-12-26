@@ -171,6 +171,7 @@ typedef struct _tcl_shell {
    shell_region_t  *regions;
    unsigned         nregions;
    hash_t          *namemap;
+   hash_t          *foldmap;       // Paths that are not in lower case
    jit_t           *jit;
    int64_t          now_var;
    unsigned         deltas_var;

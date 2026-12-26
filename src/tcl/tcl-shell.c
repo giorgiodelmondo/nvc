@@ -253,19 +253,6 @@ static shell_object_t *get_object(tcl_shell_t *sh, const char *name)
    return obj;
 }
 
-static shell_signal_t *get_signal(tcl_shell_t *sh, const char *name)
-{
-   shell_object_t *obj = get_object(sh, name);
-   if (obj == NULL)
-      return NULL;
-   else if (obj->kind != SHELL_SIGNAL) {
-      tcl_error(sh, "'%s' is not a signal", name);
-      return NULL;
-   }
-
-   return container_of(obj, shell_signal_t, obj);
-}
-
 static bool shell_time_unit(const char *unit, uint64_t *mult)
 {
    if      (strcmp(unit, "fs") == 0) *mult = 1;
@@ -1342,6 +1329,9 @@ typedef struct {
    tree_t   found;
 } shell_loop_search_t;
 
+static shell_object_t *shell_find_exact(tcl_shell_t *sh, const char *name);
+static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
+                                          const char **suffix);
 static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
                                       const char **suffix);
 static const void *shell_value_data(const shell_value_t *sv);
@@ -1360,20 +1350,13 @@ static bool shell_cond_path(tcl_shell_t *sh, const char *path,
                             cond_object_t *obj, bool *found)
 {
    // Look up the absolute path of an object or an element of one
-   const char *slash = strrchr(path, '/');
-   const char *elem = strpbrk(slash ?: path, "([.");
-   *found = shell_find_object(sh, path) != NULL;
-   if (!*found && elem != NULL) {
-      char *base LOCAL = xstrndup(path, elem - path);
-      *found = shell_find_object(sh, base) != NULL;
-   }
-
+   const char *suffix;
+   *found = shell_find_element(sh, path, &suffix) != NULL;
    if (!*found) {
       tcl_error(sh, "cannot find name '%s'", path);
       return false;
    }
 
-   const char *suffix;
    shell_value_t *sv = shell_get_value(sh, path, &suffix);
    if (sv == NULL)
       return shell_cond_signal(sh, path, obj);
@@ -1384,20 +1367,10 @@ static bool shell_cond_path(tcl_shell_t *sh, const char *path,
       && shell_cond_value(sh, path, sv, type, ptr, obj);
 }
 
-static char *shell_downcase(const char *name)
-{
-   char *copy = xstrdup(name);
-   for (char *p = copy; *p; p++)
-      *p = tolower_iso88591(*p);
-
-   return copy;
-}
-
 static bool shell_cond_resolve(tcl_shell_t *sh, const char *name,
                                cond_object_t *obj, void *ctx)
 {
-   char *lower LOCAL = shell_downcase(name);
-   char *path LOCAL = xasprintf("%s%s", *name == '/' ? "" : "/", lower);
+   char *path LOCAL = xasprintf("%s%s", *name == '/' ? "" : "/", name);
 
    bool found;
    if (shell_cond_path(sh, path, obj, &found))
@@ -1509,34 +1482,40 @@ static bool shell_cond_place(tcl_shell_t *sh, const char *name,
          return ok;
    }
 
-   // Then the process and the regions around it
-   char *lower LOCAL = shell_downcase(name);
+   // Then the process and the regions around it, first for a name that is
+   // spelt in the same way
    LOCAL_TEXT_BUF path = tb_new();
-   shell_proc_path(sh, proc, path);
-   tb_append(path, '/');
+   for (int pass = 0; pass < 2; pass++) {
+      tb_rewind(path);
+      shell_proc_path(sh, proc, path);
+      tb_append(path, '/');
 
-   for (;;) {
-      const size_t base = tb_len(path);
-      tb_cat(path, lower);
+      for (;;) {
+         const size_t base = tb_len(path);
+         tb_cat(path, name);
 
-      const bool ok = shell_cond_path(sh, tb_get(path), obj, &found);
-      if (found)
-         return ok;
+         if (pass > 0 || shell_find_exact(sh, tb_get(path)) != NULL) {
+            const bool ok = shell_cond_path(sh, tb_get(path), obj, &found);
+            if (found)
+               return ok;
+         }
 
-      tb_trim(path, base);
+         tb_trim(path, base);
 
-      const char *str = tb_get(path);
-      size_t len = base - 1;
-      while (len > 0 && str[len - 1] != '/')
-         len--;
+         const char *str = tb_get(path);
+         size_t len = base - 1;
+         while (len > 0 && str[len - 1] != '/')
+            len--;
 
-      if (len == 0) {
-         tcl_error(sh, "cannot find name '%s'", name);
-         return false;
+         if (len == 0)
+            break;
+
+         tb_trim(path, len);
       }
-
-      tb_trim(path, len);
    }
+
+   tcl_error(sh, "cannot find name '%s'", name);
+   return false;
 }
 
 static bool shell_check_line(tcl_shell_t *sh, const char *file, unsigned line,
@@ -2764,11 +2743,13 @@ static const char find_help[] =
 
 static int shell_find_objects(tcl_shell_t *sh, int objc,
                               Tcl_Obj *const objv[]);
+static char *shell_element_path(tcl_shell_t *sh, const char *name);
 
 static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
                           int objc, Tcl_Obj *const objv[])
 {
    tcl_shell_t *sh = cd;
+   char *elem LOCAL = NULL;
 
    enum { SIGNALS, REGIONS } what;
    if (!shell_has_model(sh))
@@ -2800,6 +2781,9 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
       goto usage;
 
    const char *glob = Tcl_GetString(objv[pos]);
+   if ((elem = shell_element_path(sh, glob)) != NULL)
+      glob = elem;
+
    Tcl_Obj *result = Tcl_NewListObj(0, NULL);
 
    switch (what) {
@@ -2970,21 +2954,21 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
 {
    // An element of an array signal has one index per level of the
    // type after the signal name such as /uut/mem(5) or /uut/mem(5)(0)
-   const char *slash = strrchr(name, '/');
-   const char *index = strpbrk(slash ?: name, "([");
-
-   shell_signal_t *ss;
-   if (index == NULL || hash_get(sh->namemap, ident_new(name)) != NULL) {
-      ss = get_signal(sh, name);
-      index = NULL;
-   }
-   else {
-      char *base LOCAL = xstrndup(name, index - name);
-      ss = get_signal(sh, base);
-   }
-
-   if (ss == NULL)
+   const char *index;
+   shell_object_t *obj = shell_find_element(sh, name, &index);
+   if (obj == NULL || *index == '.') {
+      const char *slash = strrchr(name, '/');
+      const int len = strcspn(slash ?: name, "([") + (slash ? slash - name : 0);
+      const bool array = strchr(name + len, '.') == NULL;
+      tcl_error(sh, "cannot find name '%.*s'", array ? len : INT_MAX, name);
       return false;
+   }
+   else if (obj->kind != SHELL_SIGNAL) {
+      tcl_error(sh, "'%.*s' is not a signal", (int)(index - name), name);
+      return false;
+   }
+
+   shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
 
    tree_t where = ss->signal->where;
    if ((tree_kind(where) == T_VERILOG) == (tree_kind(ss->where) == T_VERILOG))
@@ -3001,7 +2985,7 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
    t->offset = ss->offset;
    t->width  = shell_signal_width(sh, ss);
 
-   for (int dim = 0; index != NULL && *index != '\0'; dim++) {
+   for (int dim = 0; *index != '\0'; dim++) {
       const char close = *index == '(' ? ')' : *index == '[' ? ']' : '\0';
 
       char *eptr = NULL;
@@ -3648,7 +3632,10 @@ static void shell_select_region(tcl_shell_t *sh, shell_region_t *r,
    if (glob != NULL) {
       // Skip regions where nothing can match
       const size_t fixed = strcspn(glob, "*");
-      const size_t plen = MIN(ident_len(r->obj.path), fixed);
+      size_t plen = ident_len(r->obj.path);
+      if (r->scope->kind == SCOPE_ARRAY)
+         plen--;   // The elements are /name(0)/ and not /name/(0)/
+      plen = MIN(plen, fixed);
       if (strncmp(istr(r->obj.path), glob, plen) != 0)
          return;
    }
@@ -3685,7 +3672,8 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
                                  object_list_t *list)
 {
    if (strchr(name, '*') != NULL) {
-      shell_select_region(sh, &(sh->regions[0]), sel, name, list);
+      char *elem LOCAL = shell_element_path(sh, name);
+      shell_select_region(sh, &(sh->regions[0]), sel, elem ?: name, list);
       return true;
    }
 
@@ -3932,53 +3920,16 @@ static void shell_put_loc(tcl_shell_t *sh, Tcl_Obj *d, const char *prefix,
    }
 }
 
-static rt_scope_t *shell_parent_scope(tcl_shell_t *sh, const char *path,
-                                      const char *slash)
-{
-   ident_t rpath = ident_new_n(path, slash - path + 1);
-   shell_object_t *obj = hash_get(sh->namemap, rpath);
-   if (obj == NULL || obj->kind != SHELL_REGION)
-      return NULL;
-
-   return container_of(obj, shell_region_t, obj)->scope;
-}
-
-static tree_t shell_signal_decl(tcl_shell_t *sh, shell_object_t *obj)
-{
-   // A port collapsed into the signal of an outer region is an alias in
-   // the region the name belongs to: give the declaration seen there
-   const char *path = istr(obj->path);
-   rt_scope_t *scope = shell_parent_scope(sh, path, strrchr(path, '/'));
-   if (scope == NULL)
-      return NULL;
-   else if (is_signal_scope(scope)) {
-      // Elements of a composite signal belong to its declaration
-      for (; is_signal_scope(scope->parent); scope = scope->parent)
-         ;
-      return scope->where;
-   }
-
-   for (int i = 0; i < scope->signals.count; i++) {
-      tree_t where = scope->signals.items[i]->where;
-      if (ident_downcase(tree_ident(where)) == obj->name)
-         return where;
-   }
-
-   for (int i = 0; i < scope->aliases.count; i++) {
-      tree_t where = scope->aliases.items[i]->where;
-      if (ident_downcase(tree_ident(where)) == obj->name)
-         return where;
-   }
-
-   return NULL;
-}
-
 static void shell_describe_location(tcl_shell_t *sh, Tcl_Obj *d,
                                     shell_object_t *obj)
 {
    if (obj->kind == SHELL_SIGNAL) {
+      // Elements of a composite signal belong to its declaration
       shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
-      tree_t decl = shell_signal_decl(sh, obj) ?: ss->signal->where;
+      tree_t decl = ss->where;
+      for (rt_scope_t *s = ss->scope; is_signal_scope(s); s = s->parent)
+         decl = s->where;
+
       shell_put_loc(sh, d, "", tree_loc(decl), true);
       return;
    }
@@ -4034,13 +3985,258 @@ static void shell_describe_location(tcl_shell_t *sh, Tcl_Obj *d,
       shell_put_loc(sh, d, "inst_", tree_loc(block), false);
 }
 
+static type_t shell_index_type(rt_scope_t *scope, int nth)
+{
+   // Type of one of the indexes of an array of records
+   for (type_t t = tree_type(scope->where); type_is_array(t);
+        t = type_elem(t)) {
+      const int ndims = dimension_of(t);
+      if (nth < ndims)
+         return index_type_of(t, nth);
+
+      nth -= ndims;
+   }
+
+   return NULL;
+}
+
+static bool shell_index_literal(type_t type, const char *str, size_t len,
+                                text_buf_t *tb)
+{
+   if (type == NULL || !type_is_enum(type))
+      return false;
+
+   type_t base = type_base_recur(type);
+   const int nlits = type_enum_literals(base);
+   for (int i = 0; i < nlits; i++) {
+      ident_t id = tree_ident(type_enum_literal(base, i));
+      if (ident_len(id) == len
+          && (*str == '\'' ? strncmp(istr(id), str, len)
+              : strncasecmp(istr(id), str, len)) == 0) {
+         tb_printf(tb, "%d", i);
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static char *shell_element_path(tcl_shell_t *sh, const char *name)
+{
+   // Elements of composite signals are in regions with names such as
+   // /mem(5)/data: translate other ways to write them.  Returns NULL if
+   // there is nothing to translate.
+   if (strpbrk(name, "([.") == NULL || strchr(name, '\\') != NULL)
+      return NULL;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   for (const char *p = name; *p != '\0'; ) {
+      if (*p == '.') {
+         tb_append(tb, '/');
+         p++;
+         continue;
+      }
+      else if (*p != '(' && *p != '[') {
+         tb_append(tb, *p++);
+         continue;
+      }
+
+      const size_t base = tb_len(tb);
+      tb_append(tb, '/');
+      ident_t id = ident_new(tb_get(tb));
+      tb_trim(tb, base);
+
+      shell_object_t *obj = hash_get(sh->namemap, id);
+      if (obj == NULL)
+         obj = hash_get(sh->namemap, ident_downcase(id));
+
+      rt_scope_t *scope = NULL;
+      if (obj != NULL && obj->kind == SHELL_REGION)
+         scope = container_of(obj, shell_region_t, obj)->scope;
+
+      if (scope == NULL || scope->kind != SCOPE_ARRAY) {
+         tb_append(tb, *p++);
+         continue;
+      }
+
+      for (int nth = 0; *p == '(' || *p == '['; p++) {
+         const char close = *p == '(' ? ')' : ']';
+         char sep = '(';
+         do {
+            for (p++; *p == ' '; p++);
+
+            size_t len = strcspn(p, *p == '\'' ? " " : ",)] ");
+            if (*p == '\'' && p[1] != '\0' && p[2] == '\'')
+               len = 3;
+
+            tb_append(tb, sep);
+            sep = ',';
+
+            type_t type = shell_index_type(scope, nth++);
+            if (!shell_index_literal(type, p, len, tb))
+               tb_catn(tb, p, len);
+
+            for (p += len; *p == ' '; p++);
+         } while (*p == ',');
+
+         if (*p != close)
+            return NULL;
+
+         tb_append(tb, ')');
+      }
+   }
+
+   return strcmp(tb_get(tb), name) != 0 ? tb_claim(tb) : NULL;
+}
+
+static shell_object_t *shell_lookup(tcl_shell_t *sh, const char *name,
+                                    size_t len)
+{
+   if (len == 0)
+      return NULL;
+
+   // The same spelling first, then without regard to case
+   ident_t id = ident_new_n(name, len);
+   shell_object_t *obj = hash_get(sh->namemap, id);
+   if (obj != NULL)
+      return obj;
+
+   ident_t lower = ident_downcase(id);
+   if (lower != id && (obj = hash_get(sh->namemap, lower)) != NULL)
+      return obj;
+   else if (sh->foldmap != NULL
+            && (obj = hash_get(sh->foldmap, lower)) != NULL)
+      return obj;
+
+   char *copy LOCAL = xstrndup(name, len);
+   char *elem LOCAL = shell_element_path(sh, copy);
+   return elem != NULL ? shell_lookup(sh, elem, strlen(elem)) : NULL;
+}
+
+static void shell_add_object(tcl_shell_t *sh, shell_object_t *obj)
+{
+   hash_put(sh->namemap, obj->path, obj);
+
+   // Only paths with one of several names that differ in case
+   ident_t lower = ident_downcase(obj->path);
+   if (lower == obj->path)
+      return;
+
+   if (sh->foldmap == NULL)
+      sh->foldmap = hash_new(64);
+
+   if (hash_get(sh->foldmap, lower) == NULL)
+      hash_put(sh->foldmap, lower, obj);
+}
+
+typedef struct {
+   hash_t *map;     // Spelling of each name in lower case
+   bool    upper;
+   bool    lower;
+} shell_names_t;
+
+#define SEVERAL_NAMES ((void *)-1)
+
+static void shell_check_name(shell_names_t *names, ident_t id)
+{
+   for (const char *p = istr(id); *p != '\0'; p++) {
+      names->upper |= tolower_iso88591(*p) != *p;
+      names->lower |= toupper_iso88591(*p) != *p;
+   }
+}
+
+static void shell_add_name(shell_names_t *names, ident_t id)
+{
+   if (names->map == NULL) {
+      shell_check_name(names, id);
+      return;
+   }
+
+   ident_t lower = ident_downcase(id), exist = hash_get(names->map, lower);
+   if (exist == NULL)
+      hash_put(names->map, lower, id);
+   else if (exist != id)
+      hash_put(names->map, lower, SEVERAL_NAMES);
+}
+
+static bool shell_need_names(shell_names_t *names, int count)
+{
+   // Names can only differ in case if both cases are used, which is never
+   // so for basic identifiers in VHDL
+   if (names->map != NULL || !names->upper || !names->lower)
+      return false;
+
+   names->map = hash_new(MAX(16, count * 2));
+   return true;
+}
+
+static ident_t shell_unique_name(const shell_names_t *names, ident_t id)
+{
+   // Names are printed in lower case unless another one in the region is
+   // only different in case
+   ident_t lower = ident_downcase(id);
+   if (names->map != NULL && hash_get(names->map, lower) == SEVERAL_NAMES)
+      return id;
+
+   return lower;
+}
+
+static void shell_free_names(shell_names_t *names)
+{
+   if (names->map != NULL)
+      hash_free(names->map);
+}
+
+static void shell_object_names(rt_scope_t *scope, shell_names_t *names)
+{
+   *names = (shell_names_t){};
+
+   do {
+      for (int i = 0; i < scope->signals.count; i++)
+         shell_add_name(names, tree_ident(scope->signals.items[i]->where));
+
+      for (int i = 0; i < scope->aliases.count; i++)
+         shell_add_name(names, tree_ident(scope->aliases.items[i]->where));
+
+      if (is_signal_scope(scope) || tree_kind(scope->where) != T_BLOCK)
+         continue;
+
+      const int ndecls = tree_decls(scope->where);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(scope->where, i);
+         switch (tree_kind(d)) {
+         case T_VERILOG:
+            if (vlog_kind(tree_vlog(d)) == V_LOCALPARAM)
+               shell_add_name(names, vlog_ident(tree_vlog(d)));
+            break;
+         case T_CONST_DECL:
+         case T_VAR_DECL:
+            shell_add_name(names, tree_ident(d));
+            break;
+         default:
+            break;
+         }
+      }
+   } while (shell_need_names(names, scope->signals.count));
+}
+
+static void shell_region_names(rt_scope_t *scope, shell_names_t *names)
+{
+   *names = (shell_names_t){};
+
+   do {
+      for (int i = 0; i < scope->children.count; i++)
+         shell_add_name(names, tree_ident(scope->children.items[i]->where));
+   } while (shell_need_names(names, scope->children.count));
+}
+
 static shell_region_t *shell_find_region(tcl_shell_t *sh, const char *path,
                                          size_t len)
 {
    if (len == 0)
       return NULL;
 
-   shell_object_t *obj = hash_get(sh->namemap, ident_new_n(path, len));
+   shell_object_t *obj = shell_lookup(sh, path, len);
    if (obj == NULL || obj->kind != SHELL_REGION)
       return NULL;
 
@@ -4105,7 +4301,8 @@ static bool shell_is_localparam(tree_t block, vlog_node_t v)
 }
 
 static void shell_scan_decls(tcl_shell_t *sh, shell_region_t *r,
-                             rt_proc_t *proc, tree_t container)
+                             rt_proc_t *proc, tree_t container,
+                             const shell_names_t *names)
 {
    const int ndecls = tree_decls(container);
    for (int i = 0; i < ndecls; i++) {
@@ -4114,7 +4311,7 @@ static void shell_scan_decls(tcl_shell_t *sh, shell_region_t *r,
       case T_CONST_DECL:
       case T_VAR_DECL:
          {
-            const char *name = istr(ident_downcase(tree_ident(d)));
+            const char *name = istr(shell_unique_name(names, tree_ident(d)));
             const shell_kind_t kind =
                tree_kind(d) == T_CONST_DECL ? KIND_CONSTANT : KIND_VARIABLE;
             shell_add_value(r, proc, name, kind)->decl = d;
@@ -4126,7 +4323,7 @@ static void shell_scan_decls(tcl_shell_t *sh, shell_region_t *r,
             if (vlog_kind(v) != V_LOCALPARAM)
                break;
 
-            const char *name = istr(ident_downcase(vlog_ident(v)));
+            const char *name = istr(shell_unique_name(names, vlog_ident(v)));
             const shell_kind_t kind =
                shell_is_localparam(container, v)
                ? KIND_LOCALPARAM : KIND_PARAMETER;
@@ -4174,6 +4371,12 @@ static void shell_scan_vlog_locals(tcl_shell_t *sh, shell_region_t *r,
    vlog_visit(tree_vlog(proc->where), shell_vlog_local_cb, &list);
    qsort(list.items, list.count, sizeof(vlog_node_t), shell_compare_loc);
 
+   shell_names_t names = {};
+   do {
+      for (int i = 0; i < list.count; i++)
+         shell_add_name(&names, vlog_ident(list.items[i]));
+   } while (shell_need_names(&names, list.count));
+
    for (int i = 0; i < list.count; i++) {
       ident_t id = vlog_ident(list.items[i]);
 
@@ -4186,7 +4389,7 @@ static void shell_scan_vlog_locals(tcl_shell_t *sh, shell_region_t *r,
       }
 
       LOCAL_TEXT_BUF tb = tb_new();
-      tb_istr(tb, ident_downcase(id));
+      tb_istr(tb, shell_unique_name(&names, id));
       if (nth > 0)
          tb_printf(tb, "#%d", nth + 1);
 
@@ -4206,6 +4409,7 @@ static void shell_scan_vlog_locals(tcl_shell_t *sh, shell_region_t *r,
          sv->offset = -1;
    }
 
+   shell_free_names(&names);
    ACLEAR(list);
 }
 
@@ -4247,6 +4451,9 @@ static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r)
    if (is_signal_scope(r->scope) || tree_kind(block) != T_BLOCK)
       return;
 
+   shell_names_t names;
+   shell_object_names(r->scope, &names);
+
    const int ngenerics = tree_generics(block);
    for (int i = 0; i < ngenerics; i++) {
       tree_t g = tree_generic(block, i);
@@ -4256,7 +4463,8 @@ static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r)
       }
    }
 
-   shell_scan_decls(sh, r, NULL, block);
+   shell_scan_decls(sh, r, NULL, block, &names);
+   shell_free_names(&names);
 
    bool stored = false;
    for (unsigned i = 0; i < r->nvalues; i++)
@@ -4271,7 +4479,7 @@ static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r)
       const unsigned first = r->nvalues;
       switch (tree_kind(proc->where)) {
       case T_PROCESS:
-         shell_scan_decls(sh, r, proc, proc->where);
+         shell_scan_decls(sh, r, proc, proc->where, &(shell_names_t){});
          shell_find_offsets(sh, r->values + first, r->nvalues - first,
                             proc->closure.handle);
          break;
@@ -4286,11 +4494,11 @@ static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r)
    for (unsigned i = 0; i < r->nvalues; i++) {
       shell_object_t *obj = &(r->values[i].obj);
       if (hash_get(sh->namemap, obj->path) == NULL)
-         hash_put(sh->namemap, obj->path, obj);
+         shell_add_object(sh, obj);
    }
 }
 
-static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name)
+static shell_object_t *shell_find_exact(tcl_shell_t *sh, const char *name)
 {
    if (*name == '\0')
       return NULL;
@@ -4318,24 +4526,39 @@ static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name)
    return hash_get(sh->namemap, id);
 }
 
+static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name)
+{
+   return shell_find_exact(sh, name) ?: shell_lookup(sh, name, strlen(name));
+}
+
+static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
+                                          const char **suffix)
+{
+   // Find the object with the longest name and return the indexes and
+   // record fields that follow it
+   size_t len = strlen(name);
+   *suffix = name + len;
+
+   shell_object_t *obj = shell_find_object(sh, name);
+   while (obj == NULL) {
+      do {
+         if (len == 0 || name[--len] == '/')
+            return NULL;
+      } while (name[len] != '(' && name[len] != '[' && name[len] != '.');
+
+      char *base LOCAL = xstrndup(name, len);
+      obj = shell_find_object(sh, base);
+      *suffix = name + len;
+   }
+
+   return obj;
+}
+
 static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
                                       const char **suffix)
 {
    // Object that is not a signal and the element of it that is selected
-   shell_object_t *obj = shell_find_object(sh, name);
-   *suffix = name + strlen(name);
-
-   if (obj == NULL) {
-      const char *slash = strrchr(name, '/');
-      const char *elem = strpbrk(slash ?: name, "([.");
-      if (elem == NULL)
-         return NULL;
-
-      char *base LOCAL = xstrndup(name, elem - name);
-      obj = shell_find_object(sh, base);
-      *suffix = elem;
-   }
-
+   shell_object_t *obj = shell_find_element(sh, name, suffix);
    if (obj == NULL || obj->kind != SHELL_VALUE)
       return NULL;
 
@@ -6802,7 +7025,130 @@ static vlog_node_t find_vlog_port(rt_scope_t *scope, tree_t where)
    return NULL;
 }
 
-static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
+static const void *shell_scope_data(tcl_shell_t *sh, rt_scope_t *scope,
+                                    tree_t where)
+{
+   // Location of the bounds and pointers of a signal or an element of one
+   if (scope->kind == SCOPE_INSTANCE) {
+      const void *context = NULL;
+      if (scope->privdata != MPTR_INVALID)
+         context = *mptr_get(scope->privdata);
+
+      if (context == NULL)
+         return NULL;
+
+      jit_handle_t handle = jit_lazy_compile(sh->jit, scope->name);
+      ident_t name;
+      ptrdiff_t offset;
+      for (int nth = 0; jit_get_frame_var_info(sh->jit, handle, nth, &name,
+                                               &offset); nth++) {
+         if (name == tree_ident(where))
+            return context + offset;
+      }
+
+      return NULL;
+   }
+   else if (!is_signal_scope(scope))
+      return NULL;
+
+   const void *base = shell_scope_data(sh, scope->parent, scope->where);
+   if (base == NULL)
+      return NULL;
+
+   type_t type = tree_type(scope->where);
+   if (scope->kind == SCOPE_ARRAY) {
+      const jit_layout_t *l = signal_layout_of(type);
+      return l->parts[0].class == LC_EXTERNAL ? *(const void **)base : base;
+   }
+
+   const jit_layout_t *l = signal_layout_of(type_elem_recur(type));
+   return base + l->parts[tree_pos(where)].offset;
+}
+
+typedef struct {
+   int64_t left;
+   int64_t length;
+   bool    up;
+   bool    last;    // Last dimension of an array type
+} shell_dim_t;
+
+typedef A(shell_dim_t) dim_list_t;
+
+static void shell_scope_dims(tcl_shell_t *sh, rt_scope_t *scope,
+                             dim_list_t *list)
+{
+   // All dimensions of an array of records, which has one child for each
+   // record.  The list is empty if they are not known.
+   type_t type = tree_type(scope->where);
+
+   const ffi_dim_t *stored = NULL;
+   const jit_layout_t *l = signal_layout_of(type);
+   const layout_part_t *part = &(l->parts[l->nparts - 1]);
+   if (part->class == LC_BOUNDS) {
+      const void *data = shell_scope_data(sh, scope->parent, scope->where);
+      if (data != NULL)
+         stored = data + part->offset;
+   }
+
+   int64_t total = 1;
+   for (type_t t = type; type_is_array(t); t = type_elem(t)) {
+      const int ndims = dimension_of(t);
+      for (int i = 0; i < ndims; i++) {
+         shell_dim_t dim = { .last = i == ndims - 1 };
+         int64_t low, high;
+         tree_t r;
+         if (!type_is_unconstrained(t)
+             && folded_bounds((r = range_of(t, i)), &low, &high)) {
+            dim.up     = tree_subkind(r) == RANGE_TO;
+            dim.left   = dim.up ? low : high;
+            dim.length = MAX(high - low + 1, 0);
+         }
+         else if (stored != NULL) {
+            const ffi_dim_t *d = &(stored[list->count]);
+            dim.up     = ffi_array_dir(d->length) == RANGE_TO;
+            dim.left   = d->left;
+            dim.length = ffi_array_length(d->length);
+         }
+         else {
+            ARESIZE(*list, 0);
+            return;
+         }
+
+         total *= dim.length;
+         APUSH(*list, dim);
+      }
+   }
+
+   if (total != scope->children.count)
+      ARESIZE(*list, 0);
+}
+
+static void shell_element_name(const dim_list_t *dims, int nth, text_buf_t *tb)
+{
+   if (dims->count == 0) {
+      tb_printf(tb, "(%d)", nth);
+      return;
+   }
+
+   int64_t stride = 1;
+   for (int i = 1; i < dims->count; i++)
+      stride *= dims->items[i].length;
+
+   bool first = true;
+   for (int i = 0; i < dims->count; i++) {
+      const shell_dim_t *d = &(dims->items[i]);
+      const int64_t pos = nth / stride;
+      nth %= stride;
+      tb_printf(tb, "%c%"PRIi64"%s", first ? '(' : ',',
+                d->up ? d->left + pos : d->left - pos, d->last ? ")" : "");
+      first = d->last;
+
+      if (i + 1 < dims->count)
+         stride /= dims->items[i + 1].length;
+   }
+}
+
+static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
                             text_buf_t *path, shell_signal_t **sptr,
                             shell_region_t **rptr)
 {
@@ -6813,10 +7159,13 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
    r->first = *sptr - sh->signals;
    r->count = scope->signals.count + scope->aliases.count;
    r->obj.kind = SHELL_REGION;
-   r->obj.name = ident_downcase(tree_ident(scope->where));
+   r->obj.name = name;
    r->obj.path = ident_new(tb_get(path));
 
-   hash_put(sh->namemap, r->obj.path, &(r->obj));
+   shell_add_object(sh, &(r->obj));
+
+   shell_names_t names;
+   shell_object_names(scope, &names);
 
    for (int i = 0; i < scope->signals.count; i++) {
       shell_signal_t *ss = (*sptr)++;
@@ -6826,14 +7175,14 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
       ss->port = find_port_decl(scope, ss->signal->where);
       ss->vport = find_vlog_port(scope, ss->signal->where);
       ss->obj.kind = SHELL_SIGNAL;
-      ss->obj.name = ident_downcase(tree_ident(ss->signal->where));
+      ss->obj.name = shell_unique_name(&names, tree_ident(ss->where));
       ss->owner = sh;
 
       tb_istr(path, ss->obj.name);
       ss->obj.path = ident_new(tb_get(path));
       tb_trim(path, base);
 
-      hash_put(sh->namemap, ss->obj.path, &(ss->obj));
+      shell_add_object(sh, &(ss->obj));
    }
 
    for (int i = 0; i < scope->aliases.count; i++) {
@@ -6847,23 +7196,55 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope,
       ss->port = find_port_decl(scope, a->where);
       ss->vport = find_vlog_port(scope, a->where);
       ss->obj.kind = SHELL_SIGNAL;
-      ss->obj.name = ident_downcase(tree_ident(a->where));
+      ss->obj.name = shell_unique_name(&names, tree_ident(a->where));
       ss->owner = sh;
 
       tb_istr(path, ss->obj.name);
       ss->obj.path = ident_new(tb_get(path));
       tb_trim(path, base);
 
-      hash_put(sh->namemap, ss->obj.path, &(ss->obj));
+      shell_add_object(sh, &(ss->obj));
    }
 
-   for (int i = 0; i < scope->children.count; i++) {
-      rt_scope_t *child = scope->children.items[i];
-      ident_t name = ident_downcase(tree_ident(child->where));
+   shell_free_names(&names);
+
+   if (scope->kind == SCOPE_ARRAY) {
+      dim_list_t dims = AINIT;
+      shell_scope_dims(sh, scope, &dims);
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (int i = 0; i < scope->children.count; i++) {
+         tb_rewind(tb);
+         tb_istr(tb, name);
+         shell_element_name(&dims, i, tb);
+
+         // Replace the name of the array at the end of the path
+         tb_trim(path, base - ident_len(name) - 1);
+         tb_cat(path, tb_get(tb));
+         tb_append(path, '/');
+         recurse_objects(sh, scope->children.items[i],
+                         ident_new(tb_get(tb)), path, sptr, rptr);
+      }
+
+      tb_trim(path, base - ident_len(name) - 1);
       tb_istr(path, name);
       tb_append(path, '/');
-      recurse_objects(sh, child, path, sptr, rptr);
-      tb_trim(path, base);
+
+      ACLEAR(dims);
+   }
+   else {
+      shell_region_names(scope, &names);
+
+      for (int i = 0; i < scope->children.count; i++) {
+         rt_scope_t *child = scope->children.items[i];
+         ident_t id = shell_unique_name(&names, tree_ident(child->where));
+         tb_istr(path, id);
+         tb_append(path, '/');
+         recurse_objects(sh, child, id, path, sptr, rptr);
+         tb_trim(path, base);
+      }
+
+      shell_free_names(&names);
    }
 
    r->next = *rptr - sh->regions;
@@ -6875,6 +7256,8 @@ static void shell_free_objects(tcl_shell_t *sh)
       free(sh->regions[i].values);
 
    hash_free(sh->namemap);
+   if (sh->foldmap != NULL)
+      hash_free(sh->foldmap);
    free(sh->signals);
    free(sh->regions);
 }
@@ -6890,12 +7273,14 @@ static void shell_create_objects(tcl_shell_t *sh)
    sh->signals = xcalloc_array(sh->nsignals, sizeof(shell_signal_t));
    sh->regions = xcalloc_array(sh->nregions, sizeof(shell_region_t));
    sh->namemap = hash_new(1 + sh->nsignals * 2);
+   sh->foldmap = NULL;
 
    text_buf_t *path = tb_new();
    shell_signal_t *sptr = sh->signals;
    shell_region_t *rptr = sh->regions;
    tb_cat(path, "/");
-   recurse_objects(sh, sh->root, path, &sptr, &rptr);
+   recurse_objects(sh, sh->root, ident_downcase(tree_ident(sh->root->where)),
+                   path, &sptr, &rptr);
    assert(sptr == sh->signals + sh->nsignals);
    assert(rptr == sh->regions + sh->nregions);
    tb_free(path);
