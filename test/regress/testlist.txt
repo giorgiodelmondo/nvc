@@ -1647,3 +1647,4 @@ vpkg2           verilog
 vgenop1         verilog
 vdriver1        verilog
 vkeyword1       verilog
+typedef2        verilog

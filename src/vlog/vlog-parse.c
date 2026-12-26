@@ -5021,6 +5021,18 @@ static vlog_node_t p_type_declaration(void)
 
    consume(tTYPEDEF);
 
+   // A forward declaration has no effect as the type cannot be used
+   // before the full declaration
+   const bool has_kind = scan(tENUM, tSTRUCT, tUNION, tCLASS);
+   if (peek_nth(has_kind + 1) == tID && peek_nth(has_kind + 2) == tSEMI) {
+      if (has_kind)
+         one_of(tENUM, tSTRUCT, tUNION, tCLASS);
+
+      p_identifier();
+      consume(tSEMI);
+      return NULL;
+   }
+
    vlog_node_t v = vlog_new(V_TYPE_DECL);
    vlog_set_type(v, p_data_type());
    vlog_set_ident(v, p_identifier());
@@ -5175,7 +5187,11 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
 
    switch (peek()) {
    case tTYPEDEF:
-      vlog_add_decl(parent, p_type_declaration());
+      {
+         vlog_node_t v = p_type_declaration();
+         if (v != NULL)
+            vlog_add_decl(parent, v);
+      }
       break;
    case tIMPORT:
       p_package_import_declaration(parent);
