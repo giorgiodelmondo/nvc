@@ -4791,15 +4791,40 @@ static void irgen_op_unary(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_test(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg = mir_get_arg(g->mu, n, 0);
+   int size = mir_get_size(g->mu, mir_get_type(g->mu, arg));
 
-   jit_value_t abits = irgen_get_value(g, arg);
+   jit_value_t abits = irgen_get_value(g, arg), bbits;
    jit_value_t zero = jit_value_from_int64(0);
+
+   const bool is_vec4 = mir_is(g->mu, arg, MIR_TYPE_VEC4);
+   if (is_vec4)
+      bbits = irgen_get_slot(g, arg, 1);
+   else
+      bbits = zero;
+
+   if (size > 64) {
+      j_send(g, 0, abits);
+      j_send(g, 1, bbits);
+
+      macro_vec4op(g, JIT_VEC_OR1, size);
+
+      j_recv(g, (abits = irgen_alloc_temp(g)), 0);
+      j_recv(g, (bbits = irgen_alloc_temp(g)), 1);
+
+      size = 1;
+   }
+   else if (is_vec4 && size > 1) {
+      // True if any bit is a known one
+      jit_value_t known_ones = irgen_alloc_temp(g);
+      j_xor(g, known_ones, bbits, irgen_vector_mask(size));
+      j_and(g, known_ones, known_ones, abits);
+      abits = known_ones;
+   }
+
    j_cmp(g, JIT_CC_NE, abits, zero);
 
-   if (mir_is(g->mu, arg, MIR_TYPE_VEC4)) {
-      jit_value_t bbits = irgen_get_slot(g, arg, 1);
+   if (is_vec4 && size == 1)
       j_ccmp(g, JIT_CC_EQ, bbits, zero);
-   }
 
    j_cset(g, g->map[n.id]);
    g->flags = n;
