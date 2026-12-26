@@ -191,6 +191,7 @@ typedef enum {
    V_FOREACH,
    V_INSIDE,
    V_VALUE_RANGE,
+   V_EXPORT_DECL,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -366,6 +367,7 @@ typedef enum {
    VLOG_F_CONST  = (1 << 2),
    VLOG_F_FOLDED = (1 << 3),
    VLOG_F_AUTOMATIC = (1 << 4),
+   VLOG_F_PACKAGE = (1 << 5),
 } vlog_flags_t;
 
 typedef enum {

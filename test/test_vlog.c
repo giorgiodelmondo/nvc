@@ -2650,6 +2650,71 @@ START_TEST(test_array2)
 }
 END_TEST
 
+START_TEST(test_package2)
+{
+   input_from_file(TESTDIR "/vlog/package2.sv");
+
+   const error_t expect[] = {
+      { 19, "package 'p1' does not contain a declaration of 'nothere'" },
+      { 32, "'Y' is imported from more than one package" },
+      {  0, "first declaration of 'Y'" },
+      {  0, "second declaration of 'Y'" },
+      { 35, "package 'p2' does not contain a declaration of 'X'" },
+      { 40, "imported name 'Y' conflicts with an earlier declaration" },
+      {  0, "'Y' was previously declared here" },
+      { 45, "imported name 'X' conflicts with an earlier declaration" },
+      {  0, "'X' was previously declared here" },
+      { 46, "package 'p1' does not contain a declaration of 'q'" },
+      { 47, "no package named 'p5' in working library" },
+      { 49, "'X' is not a data type" },
+      {  0, "'X' declared here" },
+      { 53, "package 'p1' does not contain a declaration of 'Q'" },
+      { 57, "package 'p1' does not contain a declaration of 'Q'" },
+      { 58, "package 'p1' does not contain a declaration of 'g'" },
+      { 59, "no package named 'p5' in working library" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   for (int i = 0; i < 4; i++)
+      do_parse_only(V_PACKAGE);
+
+   for (int i = 0; i < 6; i++)
+      do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_package3)
+{
+   input_from_file(TESTDIR "/vlog/package3.sv");
+
+   const error_t expect[] = {
+      { 38, "'K' cannot be assigned in a procedural block" },
+      { 29, "sorry, 'next' cannot be called here as it uses variables "
+        "declared in a package" },
+      { 31, "sorry, variables declared in packages are not supported" },
+      { 33, "sorry, 'next' cannot be called here as it uses variables "
+        "declared in a package" },
+      { 35, "sorry, 'bump' cannot be called here as it uses variables "
+        "declared in a package" },
+      { 37, "sorry, variables declared in packages are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_PACKAGE);
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2750,6 +2815,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_func5);
    tcase_add_test(tc, test_blockvar2);
    tcase_add_test(tc, test_array2);
+   tcase_add_test(tc, test_package2);
+   tcase_add_test(tc, test_package3);
    suite_add_tcase(s, tc);
 
    return s;

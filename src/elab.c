@@ -40,6 +40,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-symtab.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -2315,6 +2316,47 @@ static bool elab_can_clone_instance(elab_instance_t *ei, const elab_ctx_t *ctx)
    return cover_compatible_spec(ctx->cover, ei->cscope, ctx->cscope);
 }
 
+static vlog_node_t elab_imported_name(ident_t name, vlog_node_t body)
+{
+   // Find a constant which is imported into this scope from a package
+
+   vlog_symtab_t *st = NULL;
+   vlog_node_t result = NULL;
+   bool wildcard = false, ambiguous = false;
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_kind(d) != V_IMPORT_DECL)
+         continue;
+      else if (vlog_has_ident(d) && vlog_ident(d) != name)
+         continue;
+
+      if (st == NULL)
+         st = vlog_symtab_new();
+
+      vlog_node_t p = vlog_symtab_query_package(st, vlog_ref(d), name);
+      if (p == NULL || p == result)
+         continue;
+      else if (vlog_kind(p) != V_LOCALPARAM && vlog_kind(p) != V_ENUM_NAME)
+         continue;
+      else if (vlog_has_ident(d)) {
+         result = p;
+         wildcard = ambiguous = false;
+         break;
+      }
+
+      ambiguous |= wildcard;
+      wildcard = true;
+      result = p;
+   }
+
+   if (st != NULL)
+      vlog_symtab_free(st);
+
+   return ambiguous ? NULL : result;
+}
+
 static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
                                       const elab_ctx_t *ctx)
 {
@@ -2354,6 +2396,15 @@ static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
          default:
             break;
          }
+      }
+
+      vlog_node_t p = elab_imported_name(name, body);
+      if (p != NULL) {
+         vlog_node_t ref = vlog_new(V_REF);
+         vlog_set_loc(ref, loc);
+         vlog_set_ident(ref, name);
+         vlog_set_ref(ref, p);
+         return ref;
       }
 
       if (!it->generate)

@@ -547,6 +547,22 @@ static void vlog_check_union_decl(vlog_node_t v)
    vlog_check_decls(v);
 }
 
+static void vlog_const_calls_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      switch (vlog_kind(d)) {
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         if (!(vlog_flags(d) & VLOG_F_CONST))
+            vlog_clear_flags(ctx, VLOG_F_CONST);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void vlog_const_func_cb(vlog_node_t v, void *ctx)
 {
    switch (vlog_kind(v)) {
@@ -570,7 +586,8 @@ static void vlog_const_func_cb(vlog_node_t v, void *ctx)
       }
       break;
    case V_USER_TCALL:
-      if (!vlog_has_value(v) && vlog_kind(vlog_ref(v)) == V_TASK_DECL) {
+      if (!vlog_has_value(v) && vlog_kind(vlog_ref(v)) == V_TASK_DECL
+          && vlog_kind(ctx) == V_FUNC_DECL) {
          error_at(vlog_loc(v), "task %pQ cannot be called from a function",
                   vlog_ident(v));
          break;
@@ -610,6 +627,77 @@ static void vlog_check_task_decl(vlog_node_t v)
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
+
+   if (vlog_flags(v) & VLOG_F_PACKAGE) {
+      vlog_set_flags(v, VLOG_F_CONST);
+      vlog_visit(v, vlog_const_func_cb, v);
+   }
+}
+
+static void vlog_check_package(vlog_node_t v)
+{
+   // Subroutines may be called before they are declared so assume all are
+   // independent of the variables in the package to begin with
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL)
+         vlog_set_flags(d, VLOG_F_CONST);
+   }
+
+   vlog_check_decls(v);
+
+   for (bool changed = true; changed; ) {
+      changed = false;
+
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_kind(d) != V_FUNC_DECL && vlog_kind(d) != V_TASK_DECL)
+            continue;
+         else if (!(vlog_flags(d) & VLOG_F_CONST))
+            continue;
+
+         vlog_visit_only(d, vlog_const_calls_cb, d, V_USER_FCALL);
+         vlog_visit_only(d, vlog_const_calls_cb, d, V_USER_TCALL);
+
+         changed |= !(vlog_flags(d) & VLOG_F_CONST);
+      }
+   }
+}
+
+static void vlog_package_ref_cb(vlog_node_t v, void *ctx)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      break;
+   default:
+      return;
+   }
+
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_VAR_DECL:
+      if (vlog_flags(d) & VLOG_F_PACKAGE)
+         error_at(vlog_loc(v), "sorry, variables declared in packages are "
+                  "not supported");
+      break;
+   case V_NET_DECL:
+      break;
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      if ((vlog_flags(d) & (VLOG_F_PACKAGE | VLOG_F_CONST)) == VLOG_F_PACKAGE)
+         error_at(vlog_loc(v), "sorry, %pQ cannot be called here as it uses "
+                  "variables declared in a package", vlog_ident(d));
+      break;
+   default:
+      break;
+   }
 }
 
 static void vlog_check_primitive(vlog_node_t udp)
@@ -1850,11 +1938,15 @@ void vlog_check(vlog_node_t v)
    switch (vlog_kind(v)) {
    case V_MODULE:
       vlog_check_module(v);
+      vlog_visit(v, vlog_package_ref_cb, NULL);
       break;
    case V_PACKAGE:
    case V_NAMESPACE:
+      vlog_check_package(v);
+      break;
    case V_CLASS_DECL:
       vlog_check_decls(v);
+      vlog_visit(v, vlog_package_ref_cb, NULL);
       break;
    case V_NET_DECL:
       vlog_check_net_decl(v);
@@ -1899,9 +1991,13 @@ void vlog_check(vlog_node_t v)
    case V_FOREVER:
       vlog_check_stmts(v);
       break;
+   case V_PROGRAM:
+      vlog_check_decls(v);
+      vlog_check_stmts(v);
+      vlog_visit(v, vlog_package_ref_cb, NULL);
+      break;
    case V_SEQ_BLOCK:
    case V_GEN_BLOCK:
-   case V_PROGRAM:
    case V_CONSTRUCTOR:
       vlog_check_decls(v);
       vlog_check_stmts(v);
@@ -2018,6 +2114,7 @@ void vlog_check(vlog_node_t v)
       vlog_check_specify(v);
       break;
    case V_IMPORT_DECL:
+   case V_EXPORT_DECL:
    case V_DISABLE:
    case V_BREAK:
    case V_CONTINUE:

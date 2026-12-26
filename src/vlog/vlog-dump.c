@@ -1125,6 +1125,14 @@ static void vlog_dump_enum_decl(vlog_node_t v)
    print_syntax(" }");
 }
 
+static void vlog_dump_import_decl(vlog_node_t v, int indent)
+{
+   tab(indent);
+   print_syntax("#%s ", vlog_kind(v) == V_IMPORT_DECL ? "import" : "export");
+   print_syntax("%s::", vlog_has_ref(v) ? istr(vlog_ident2(vlog_ref(v))) : "*");
+   print_syntax("%s;\n", vlog_has_ident(v) ? istr(vlog_ident(v)) : "*");
+}
+
 static void vlog_dump_enum_name(vlog_node_t v)
 {
    print_syntax("%s", istr(vlog_ident(v)));
@@ -1436,6 +1444,10 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_ENUM_DECL:
       vlog_dump_enum_decl(v);
+      break;
+   case V_IMPORT_DECL:
+   case V_EXPORT_DECL:
+      vlog_dump_import_decl(v, indent);
       break;
    case V_ENUM_NAME:
       vlog_dump_enum_name(v);

@@ -103,6 +103,8 @@ typedef enum {
       _mir_push_debug_info((mu), vlog_loc((v)));
 
 static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs);
+static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj);
+static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj);
 static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context);
@@ -2229,14 +2231,24 @@ static mir_value_t vlog_lower_func_call(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_node_t decl = vlog_ref(v);
    ident_t func = ident_prefix(vlog_ident2(decl), vlog_ident(decl), '.');
-   if (mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc)
+
+   // Functions in packages do not reference any object in an instance
+   const bool package = vlog_flags(decl) & VLOG_F_PACKAGE;
+
+   if (package || mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc)
       func = ident_sprintf("%s@const", istr(func));
+
+   if (package)
+      mir_defer(mir_get_context(g->mu), func, NULL, MIR_UNIT_FUNCTION,
+                vlog_lower_func_decl, vlog_to_object(decl));
 
    const int nparams = vlog_params(v);
    mir_value_t *args LOCAL =
       xmalloc_array(nparams + 1, sizeof(mir_value_t));
 
-   mir_value_t context = vlog_context_for_call(g, v);
+   mir_value_t context = MIR_NULL_VALUE;
+   if (!package)
+      context = vlog_context_for_call(g, v);
 
    int pos = 0;
    if (!mir_is_null(context))
@@ -3863,6 +3875,14 @@ static void vlog_lower_user_tcall(vlog_gen_t *g, vlog_node_t v)
    vlog_node_t decl = vlog_ref(v);
    ident_t func = ident_prefix(vlog_ident2(decl), vlog_ident(decl), '.');
 
+   if (vlog_flags(decl) & VLOG_F_PACKAGE) {
+      // Generate a copy of the task in each instance which calls it
+      ident_t parent = mir_get_parent(g->mu);
+      func = ident_sprintf("%s.%s", istr(parent), istr(func));
+      mir_defer(mir_get_context(g->mu), func, parent, MIR_UNIT_PROCEDURE,
+                vlog_lower_task_decl, vlog_to_object(decl));
+   }
+
    const int nparams = vlog_params(v);
    mir_value_t *args LOCAL =
       xmalloc_array(nparams + 1, sizeof(mir_value_t));
@@ -5262,6 +5282,9 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
             mir_build_store(g->mu, var, init);
          }
          break;
+      case V_TYPE_DECL:
+      case V_IMPORT_DECL:
+         break;
       default:
          CANNOT_HANDLE(d);
       }
@@ -5673,6 +5696,10 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                    vlog_to_object(d));
          break;
       case V_TYPE_DECL:
+      case V_IMPORT_DECL:
+      case V_ENUM_DECL:
+      case V_STRUCT_DECL:
+      case V_UNION_DECL:
          break;
       default:
          CANNOT_HANDLE(d);
@@ -5901,7 +5928,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       ident_t id = tree_ident(t);
       for (; pos < vlog_ndecls; pos++) {
          vlog_node_t v = vlog_decl(body, pos);
-         if (vlog_kind(v) == V_PORT_DECL)
+         if (vlog_kind(v) == V_PORT_DECL || vlog_kind(v) == V_IMPORT_DECL)
             continue;
          else if (vlog_ident(v) == id) {
             hash_put(map, v, t);

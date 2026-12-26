@@ -40,6 +40,7 @@ static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
 static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
+static ident_t          unit_scope;
 static unsigned         loop_depth;
 static uint64_t         time_scale;
 static uint64_t         time_precision;
@@ -85,12 +86,72 @@ static vlog_strength_t p_strength0(void);
 static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
 static vlog_flags_t p_lifetime(void);
+static vlog_node_t p_package_scoped_identifier(void);
+static vlog_node_t p_type_identifier(void);
+
+typedef struct {
+   ident_t   name;
+   object_t *result;
+} find_package_t;
+
+static bool find_package_cb(lib_t lib, void *context)
+{
+   find_package_t *params = context;
+   ident_t qual = ident_prefix(lib_name(lib), params->name, '.');
+
+   vlog_node_t v = vlog_from_object(lib_get_generic(lib, qual, NULL));
+   if (v != NULL && vlog_kind(v) == V_PACKAGE)
+      params->result = vlog_to_object(v);
+
+   return params->result == NULL;
+}
+
+static vlog_node_t find_package(ident_t id)
+{
+   // Look in the working library first and then in the other libraries on
+   // the command line
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, id);
+   tb_upcase(tb);
+
+   find_package_t params = { .name = ident_new(tb_get(tb)) };
+   if (find_package_cb(lib_work(), &params))
+      lib_for_all(find_package_cb, &params);
+
+   vlog_node_t v = vlog_from_object(params.result);
+   return v != NULL && vlog_ident2(v) == id ? v : NULL;
+}
+
+static ident_t peek_ident(int n)
+{
+   // Name of the nth token which must be an identifier
+   (void)peek_nth(n);
+   return state.tokenq[(state.tokenq_tail + n - 1) & (TOKENQ_SIZE - 1)]
+      .lval.ident;
+}
+
+static int peek_scope(void)
+{
+   // The number of tokens in the package scope prefix if there is one
+   return peek() == tID && peek_nth(2) == tSCOPE ? 2 : 0;
+}
 
 static vlog_node_t peek_reference(void)
 {
    assert(peek() == tID);
-   ident_t id = state.tokenq[state.tokenq_tail].lval.ident;
-   return vlog_symtab_query(symtab, id);
+
+   if (peek_scope() == 0)
+      return vlog_symtab_query(symtab, peek_ident(1));
+
+   vlog_node_t pack = NULL;
+   if (peek_nth(3) == tID)
+      pack = find_package(peek_ident(1));
+
+   if (pack == NULL)
+      return NULL;
+
+   return vlog_symtab_query_package(symtab, pack, peek_ident(3));
 }
 
 static void vlog_parse_error_cb(void)
@@ -278,7 +339,9 @@ static bool scan_type_identifier(void)
    // object being declared as in "t x" or "t [3:0] x"
    assert(peek() == tID);
 
-   switch (peek_nth(2)) {
+   const int scope = peek_scope();
+
+   switch (peek_nth(scope + 2)) {
    case tID:
       return true;
    case tLSQUARE:
@@ -291,7 +354,7 @@ static bool scan_type_identifier(void)
    if (dt == NULL || !is_data_type(dt))
       return false;
 
-   for (int n = 3, depth = 1; n < TOKENQ_SIZE - 1; n++) {
+   for (int n = scope + 3, depth = 1; n < TOKENQ_SIZE - 1; n++) {
       switch (peek_nth(n)) {
       case tLSQUARE:
          depth++;
@@ -334,7 +397,8 @@ static bool scan_block_item_declaration(void)
    if (scan_type_declaration())
       return true;
 
-   return scan(tLOCALPARAM, tPARAMETER, tCONST, tVAR, tSTATIC, tAUTOMATIC);
+   return scan(tLOCALPARAM, tPARAMETER, tCONST, tVAR, tSTATIC, tAUTOMATIC,
+               tIMPORT);
 }
 
 static bool scan_tf_item_declaration(void)
@@ -343,7 +407,7 @@ static bool scan_tf_item_declaration(void)
       return true;
 
    return scan(tINPUT, tOUTPUT, tINOUT, tLOCALPARAM, tPARAMETER, tCONST,
-               tVAR, tSTATIC, tAUTOMATIC);
+               tVAR, tSTATIC, tAUTOMATIC, tIMPORT);
 }
 
 static ident_t p_identifier(void)
@@ -1043,7 +1107,7 @@ static vlog_node_t p_enum_base_type(void)
       }
 
    default:
-      return p_packed_array_of(get_data_type(p_identifier()));
+      return p_packed_array_of(p_type_identifier());
    }
 }
 
@@ -1168,7 +1232,7 @@ static vlog_node_t p_data_type(void)
       }
 
    case tID:
-      return p_packed_array_of(get_data_type(p_identifier()));
+      return p_packed_array_of(p_type_identifier());
 
    case tSTRINGK:
       {
@@ -1553,33 +1617,11 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
    return prefix;
 }
 
-static vlog_node_t p_select(ident_t id)
+static vlog_node_t p_index_select(vlog_node_t prefix)
 {
-   // [ { . member_identifier bit_select } . member_identifier ]
-   //    { [ expression ] } [ [ part_select_range ] ]
+   // { [ expression ] } [ [ part_select_range ] ]
 
    EXTEND("select");
-
-   vlog_node_t d = vlog_symtab_query(symtab, id), prefix;
-   if (d != NULL && vlog_kind(d) == V_MOD_INST)
-      prefix = p_hierarchical_identifier(id);
-   else if (d == NULL && peek() == tDOT) {
-      // Assume this is a hierarchical reference to a later instance
-      prefix = p_hierarchical_identifier(id);
-   }
-   else if (d == NULL && peek() == tLSQUARE && scan_hier_select()) {
-      // Reference into a loop generate block
-      prefix = p_hierarchical_identifier(id);
-   }
-   else {
-      prefix = vlog_new(V_REF);
-      vlog_set_ident(prefix, id);
-      vlog_set_loc(prefix, CURRENT_LOC);
-
-      vlog_symtab_lookup(symtab, prefix);
-
-      prefix = p_member_select(prefix);
-   }
 
    if (peek() != tLSQUARE)
       return prefix;
@@ -1626,6 +1668,57 @@ static vlog_node_t p_select(ident_t id)
    } while (optional(tLSQUARE));
 
    return prefix;
+}
+
+static vlog_node_t p_package_scoped_select(void)
+{
+   // package_scope identifier select
+
+   BEGIN("select");
+
+   vlog_node_t d = p_package_scoped_identifier();
+
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_ident(v, d != NULL ? vlog_ident(d) : error_marker());
+   vlog_set_loc(v, CURRENT_LOC);
+
+   if (d != NULL)
+      vlog_set_ref(v, d);
+   else
+      vlog_symtab_lookup(symtab, v);
+
+   return p_index_select(p_member_select(v));
+}
+
+static vlog_node_t p_select(ident_t id)
+{
+   // [ { . member_identifier bit_select } . member_identifier ]
+   //    { [ expression ] } [ [ part_select_range ] ]
+
+   EXTEND("select");
+
+   vlog_node_t d = vlog_symtab_query(symtab, id), prefix;
+   if (d != NULL && vlog_kind(d) == V_MOD_INST)
+      prefix = p_hierarchical_identifier(id);
+   else if (d == NULL && peek() == tDOT) {
+      // Assume this is a hierarchical reference to a later instance
+      prefix = p_hierarchical_identifier(id);
+   }
+   else if (d == NULL && peek() == tLSQUARE && scan_hier_select()) {
+      // Reference into a loop generate block
+      prefix = p_hierarchical_identifier(id);
+   }
+   else {
+      prefix = vlog_new(V_REF);
+      vlog_set_ident(prefix, id);
+      vlog_set_loc(prefix, CURRENT_LOC);
+
+      vlog_symtab_lookup(symtab, prefix);
+
+      prefix = p_member_select(prefix);
+   }
+
+   return p_index_select(prefix);
 }
 
 static void p_list_of_arguments(vlog_node_t call)
@@ -1686,7 +1779,7 @@ static bool scan_type_argument(void)
    case tENUM:
       return true;
    case tID:
-      if (peek_nth(2) != tTICK) {
+      if (peek_nth(peek_scope() + 2) != tTICK) {
          vlog_node_t dt = peek_reference();
          return dt != NULL && is_data_type(dt);
       }
@@ -1769,7 +1862,17 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
 
    vlog_node_t v = vlog_new(kind);
 
-   ident_t id = p_identifier();
+   ident_t id;
+   if (peek_scope()) {
+      vlog_node_t decl = p_package_scoped_identifier();
+      if (decl != NULL)
+         vlog_set_ref(v, decl);
+
+      id = decl != NULL ? vlog_ident(decl) : error_marker();
+   }
+   else
+      id = p_identifier();
+
    if (peek() == tDOT) {
       // Hierarchical task or function name resolved during elaboration
       vlog_node_t href = p_hierarchical_identifier(id);
@@ -1788,7 +1891,7 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
 
    vlog_set_loc(v, CURRENT_LOC);
 
-   if (!vlog_has_value(v))
+   if (!vlog_has_value(v) && !vlog_has_ref(v))
       vlog_symtab_lookup(symtab, v);
 
    return v;
@@ -1970,15 +2073,10 @@ static vlog_node_t p_package_identifier(void)
 
    ident_t id = p_identifier();
 
-   lib_t work = lib_work();
-   ident_t qual = ident_prefix(lib_name(work), id, '.');
-   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
-   vlog_node_t v = vlog_from_object(obj);
-   if (v == NULL || vlog_kind(v) != V_PACKAGE) {
+   vlog_node_t v = find_package(id);
+   if (v == NULL)
       parse_error(&state.last_loc, "no package named %pQ in working "
                   "library", id);
-      return NULL;
-   }
 
    return v;
 }
@@ -2003,6 +2101,46 @@ static vlog_node_t p_package_scope(void)
 }
 
 static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt);
+
+static vlog_node_t p_package_scoped_identifier(void)
+{
+   // package_scope identifier
+
+   vlog_node_t pack = p_package_scope();
+   ident_t id = p_identifier();
+
+   if (pack == NULL)
+      return NULL;
+
+   vlog_node_t v = vlog_symtab_query_package(symtab, pack, id);
+   if (v == NULL)
+      parse_error(&state.last_loc, "package %pQ does not contain a "
+                  "declaration of %pQ", vlog_ident2(pack), id);
+
+   return v;
+}
+
+static vlog_node_t p_type_identifier(void)
+{
+   // [ package_scope ] type_identifier
+
+   if (peek_scope() == 0)
+      return get_data_type(p_identifier());
+
+   vlog_node_t v = p_package_scoped_identifier();
+   if (v == NULL)
+      return logic_type();
+   else if (!is_data_type(v)) {
+      diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
+      diag_printf(d, "%pQ is not a data type", vlog_ident(v));
+      diag_hint(d, vlog_loc(v), "%pQ declared here", vlog_ident(v));
+      diag_emit(d);
+
+      return logic_type();
+   }
+
+   return v;
+}
 
 static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
 {
@@ -2151,7 +2289,7 @@ static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt)
    BEGIN("assignment pattern expression");
 
    if (dt == NULL && peek() == tID) {
-      dt = get_data_type(p_identifier());
+      dt = p_type_identifier();
       check_no_unpacked_dims(dt, "assignment patterns");
       dt = vlog_get_type(dt);
    }
@@ -2181,7 +2319,7 @@ static void p_casting_type(vlog_node_t cast, vlog_node_t head)
 
    switch (peek()) {
    case tID:
-      vlog_set_type(cast, get_data_type(p_identifier()));
+      vlog_set_type(cast, p_type_identifier());
       check_no_unpacked_dims(vlog_type(cast), "the type of a cast");
       break;
    case tBIT:
@@ -2263,32 +2401,35 @@ static vlog_node_t p_primary(void)
    vlog_node_t head;
    switch (peek()) {
    case tID:
-      switch (peek_nth(2)) {
+      switch (peek_nth(peek_scope() + 2)) {
       case tLPAREN:
       case tATTRBEGIN:
          head = p_subroutine_call(V_USER_FCALL);
          break;
       case tDOT:
-         if (peek_after_hier_name() == tLPAREN)
+         if (peek_scope())
+            head = p_package_scoped_select();
+         else if (peek_after_hier_name() == tLPAREN)
             head = p_subroutine_call(V_USER_FCALL);
          else
             head = p_select(p_identifier());
          break;
-      case tSCOPE:
-         p_package_scope();
-         // Fall-through
-      default:
-         if (peek_nth(2) == tTICK) {
+      case tTICK:
+         {
             vlog_node_t d = peek_reference();
             if (d != NULL && is_data_type(d)) {
-               if (peek_nth(3) == tLBRACE)
+               if (peek_nth(peek_scope() + 3) == tLBRACE)
                   return p_assignment_pattern_expression(NULL);
                else
                   return p_cast(NULL);
             }
          }
-
-         head = p_select(p_identifier());
+         // Fall-through
+      default:
+         if (peek_scope())
+            head = p_package_scoped_select();
+         else
+            head = p_select(p_identifier());
          break;
       }
       break;
@@ -3168,8 +3309,11 @@ static vlog_node_t p_variable_lvalue(void)
       return v;
    }
    else {
-      ident_t id = p_identifier();
-      vlog_node_t v = p_select(id);
+      vlog_node_t v;
+      if (peek_scope())
+         v = p_package_scoped_select();
+      else
+         v = p_select(p_identifier());
 
       vlog_set_loc(v, CURRENT_LOC);
       return v;
@@ -4244,7 +4388,7 @@ static vlog_node_t p_statement_item(ident_t id)
 
    switch (peek()) {
    case tID:
-      switch (peek_nth(2)) {
+      switch (peek_nth(peek_scope() + 2)) {
       case tLPAREN:
       case tSEMI:
       case tATTRBEGIN:
@@ -4900,7 +5044,8 @@ static vlog_node_t p_package_import_item(void)
    vlog_node_t pack = p_package_identifier();
 
    vlog_node_t v = vlog_new(V_IMPORT_DECL);
-   vlog_set_ref(v, pack);
+   if (pack != NULL)
+      vlog_set_ref(v, pack);
 
    consume(tSCOPE);
 
@@ -4912,6 +5057,49 @@ static vlog_node_t p_package_import_item(void)
    vlog_set_loc(v, CURRENT_LOC);
    vlog_symtab_import(symtab, v);
    return v;
+}
+
+static void p_package_export_declaration(vlog_node_t parent)
+{
+   // export *::* ;
+   //   | export package_import_item { , package_import_item } ;
+
+   BEGIN("package export declaration");
+
+   consume(tEXPORT);
+
+   do {
+      vlog_node_t v = vlog_new(V_EXPORT_DECL);
+
+      if (optional(tTIMES)) {
+         consume(tSCOPE);
+         consume(tTIMES);
+      }
+      else {
+         vlog_node_t pack = p_package_identifier();
+         if (pack != NULL)
+            vlog_set_ref(v, pack);
+
+         consume(tSCOPE);
+
+         if (peek() == tID) {
+            ident_t id = p_identifier();
+            vlog_set_ident(v, id);
+
+            if (pack != NULL
+                && vlog_symtab_query_package(symtab, pack, id) == NULL)
+               parse_error(&state.last_loc, "package %pQ does not contain a "
+                           "declaration of %pQ", vlog_ident2(pack), id);
+         }
+         else
+            one_of(tTIMES, tID);
+      }
+
+      vlog_set_loc(v, CURRENT_LOC);
+      vlog_add_decl(parent, v);
+   } while (optional(tCOMMA));
+
+   consume(tSEMI);
 }
 
 static void p_package_import_declaration(vlog_node_t parent)
@@ -4996,6 +5184,9 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
       {
          vlog_flags_t flags = kind == V_LOCAL_DECL ? lifetime : 0;
          bool is_static = false;
+
+         if (kind == V_VAR_DECL && vlog_symtab_in_package(symtab))
+            flags |= VLOG_F_PACKAGE;
 
          if (optional(tCONST))
             flags |= VLOG_F_CONST;
@@ -5208,6 +5399,7 @@ static void p_task_body_declaration(vlog_node_t task)
 
    ident_t id = p_identifier();
    vlog_set_ident(task, id);
+   vlog_set_ident2(task, vlog_symtab_qualified(symtab) ?: unit_scope);
    vlog_set_loc(task, &state.last_loc);
 
    vlog_symtab_put(symtab, task);
@@ -5280,6 +5472,8 @@ static vlog_node_t p_task_declaration(void)
    BEGIN("task declaration");
 
    vlog_node_t v = vlog_new(V_TASK_DECL);
+   if (vlog_symtab_in_package(symtab))
+      vlog_set_flags(v, VLOG_F_PACKAGE);
 
    consume(tTASK);
 
@@ -5321,7 +5515,7 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tID:
       {
          vlog_node_t dt = peek_reference();
-         if (dt != NULL && is_data_type(dt))
+         if (peek_scope() || (dt != NULL && is_data_type(dt)))
             return p_data_type();
          else
             return p_implicit_data_type();
@@ -5350,7 +5544,7 @@ static void p_function_body_declaration(vlog_node_t func)
 
    ident_t id = p_identifier();
    vlog_set_ident(func, id);
-   vlog_set_ident2(func, vlog_symtab_qualified(symtab));
+   vlog_set_ident2(func, vlog_symtab_qualified(symtab) ?: unit_scope);
    vlog_set_loc(func, &state.last_loc);
 
    vlog_symtab_put(symtab, func);
@@ -5411,6 +5605,8 @@ static vlog_node_t p_function_declaration(void)
    BEGIN("function declaration");
 
    vlog_node_t v = vlog_new(V_FUNC_DECL);
+   if (vlog_symtab_in_package(symtab))
+      vlog_set_flags(v, VLOG_F_PACKAGE);
 
    consume(tFUNCTION);
 
@@ -5799,6 +5995,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tVAR:
    case tSTATIC:
    case tAUTOMATIC:
+   case tIMPORT:
    case tID:
       p_data_declaration(parent, V_LOCAL_DECL);
       break;
@@ -8226,11 +8423,11 @@ static void p_module_or_generate_item(vlog_node_t mod)
       }
       else {
          vlog_node_t ref = peek_reference();
-         if (ref == NULL) {
+         if (ref == NULL && !peek_scope()) {
             p_module_or_udp_instantiation(mod);
             break;
          }
-         else if (is_data_type(ref) || peek_nth(2) == tID) {
+         else if (peek_scope() || is_data_type(ref) || peek_nth(2) == tID) {
             p_module_common_item(mod);
             break;
          }
@@ -8655,7 +8852,8 @@ static vlog_node_t p_module_declaration(void)
       param_kind = V_LOCALPARAM;
    }
 
-   if (peek() == tLPAREN && peek_nth(2) == tID)
+   if (peek() == tLPAREN && peek_nth(2) == tID && peek_nth(3) != tID
+       && peek_nth(3) != tSCOPE)
       p_module_nonansi_header(mod);
    else
       p_module_ansi_header(mod);
@@ -9258,7 +9456,10 @@ static void p_package_item(vlog_node_t parent)
 
    BEGIN("package item");
 
-   p_package_or_generate_item_declaration(parent);
+   if (peek() == tEXPORT)
+      p_package_export_declaration(parent);
+   else
+      p_package_or_generate_item_declaration(parent);
 }
 
 static vlog_node_t p_package_declaration(void)
@@ -9385,8 +9586,12 @@ static vlog_node_t p_program_declaration(void)
 
    vlog_node_t v = p_program_nonansi_header();
 
+   vlog_symtab_push(symtab, v);
+
    while (not_at_token(tENDPROGRAM))
       p_non_port_program_item(v);
+
+   vlog_symtab_pop(symtab);
 
    consume(tENDPROGRAM);
 
@@ -9399,6 +9604,12 @@ static vlog_node_t p_program_declaration(void)
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
+}
+
+static bool scan_package_item(void)
+{
+   return scan(tCLASS, tTYPEDEF, tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION,
+               tTASK);
 }
 
 static vlog_node_t p_description(void)
@@ -9426,8 +9637,13 @@ static vlog_node_t p_description(void)
    case tTYPEDEF:
    case tIMPORT:
    case tPARAMETER:
+   case tLOCALPARAM:
+   case tFUNCTION:
+   case tTASK:
       {
          vlog_node_t v = vlog_new(V_NAMESPACE);
+
+         param_kind = V_LOCALPARAM;
 
          char hash[SHA_HEX_LEN];
          get_hex_hash(loc_file_str(&state.last_loc), hash);
@@ -9435,16 +9651,22 @@ static vlog_node_t p_description(void)
          ident_t name = ident_sprintf("%s$%d", hash, next_namespace++);
          vlog_set_ident(v, ident_prefix(lib_name(lib_work()), name, '.'));
 
+         unit_scope = vlog_ident(v);
+
          do {
             p_package_item(v);
-         } while (scan(tCLASS, tTYPEDEF, tIMPORT, tPARAMETER));
+         } while (scan_package_item());
+
+         unit_scope = NULL;
+
+         vlog_symtab_resolve(symtab);
 
          vlog_set_loc(v, CURRENT_LOC);
          return v;
       }
    default:
       expect(tPRIMITIVE, tMODULE, tPACKAGE, tPROGRAM, tCLASS, tTYPEDEF,
-             tIMPORT, tPARAMETER);
+             tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION, tTASK);
       return NULL;
    }
 }

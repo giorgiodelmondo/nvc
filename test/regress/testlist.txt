@@ -1642,3 +1642,5 @@ vfunc1          verilog
 blockvar1       verilog
 pattern3        verilog
 signed11        verilog
+vpkg1           verilog
+vpkg2           verilog

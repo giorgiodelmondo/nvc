@@ -157,7 +157,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_STMTS),
 
    // V_TASK_DECL
-   (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_PORTS),
+   (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_PORTS | I_FLAGS),
 
    // V_FUNC_DECL
    (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_TYPE | I_PORTS | I_FLAGS),
@@ -371,6 +371,9 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_VALUE_RANGE
    (I_LEFT | I_RIGHT),
+
+   // V_EXPORT_DECL
+   (I_REF | I_IDENT),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -402,7 +405,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_METHOD_CALL",   "V_MOD_REF",      "V_ASSERT",        "V_ASSUME",
    "V_COVER",         "V_PATTERN_EXPR", "V_PATTERN_ITEM",  "V_CAST",
    "V_TCHECK",        "V_TCHECK_EVENT", "V_BREAK",         "V_CONTINUE",
-   "V_FOREACH",       "V_INSIDE",       "V_VALUE_RANGE",
+   "V_FOREACH",       "V_INSIDE",       "V_VALUE_RANGE",   "V_EXPORT_DECL",
 };
 
 static const change_allowed_t change_allowed[] = {
