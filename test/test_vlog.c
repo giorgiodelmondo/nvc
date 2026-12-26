@@ -666,6 +666,7 @@ START_TEST(test_struct2)
    input_from_file(TESTDIR "/vlog/struct2.sv");
 
    const error_t expect[] = {
+      { 14, "data type 't_pair' cannot be used in an expression" },
       { 14, "'t_pair' cannot be assigned in a procedural block" },
       { 15, "value of type 'integral' is not compatible with 'struct'" },
       { -1, NULL }
@@ -2693,6 +2694,7 @@ START_TEST(test_package3)
    input_from_file(TESTDIR "/vlog/package3.sv");
 
    const error_t expect[] = {
+      { 30, "data type 't' cannot be used in an expression" },
       { 38, "'K' cannot be assigned in a procedural block" },
       { 29, "sorry, 'next' cannot be called here as it uses variables "
         "declared in a package" },

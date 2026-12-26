@@ -1309,6 +1309,11 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
                vlog_ident(decl));
       return TM_ERROR;
    }
+   else if (vlog_kind(decl) == V_TYPE_DECL) {
+      error_at(vlog_loc(v), "data type %pQ cannot be used in an expression",
+               vlog_ident(decl));
+      return TM_ERROR;
+   }
 
    return get_type_mask(decl);
 }

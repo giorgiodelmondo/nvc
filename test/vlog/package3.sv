@@ -27,7 +27,7 @@ module m1;
   import p1::*;
   int a, b;
   localparam int c = next();  // Error
-
+  int d = p1::t;              // Error
   assign a = p1::count;       // Error
   initial begin
     b = next();               // Error
