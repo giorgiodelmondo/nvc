@@ -2422,7 +2422,6 @@ START_TEST(test_types2)
       {  8, "packed dimensions cannot be used with this type" },
       {  9, "packed dimensions cannot be used with this type" },
       { 10, "member 'v' of a packed structure cannot be an unpacked" },
-      { 12, "sorry, unpacked array types are not supported for" },
       { 14, "prefix is not a struct, union, or class" },
       { -1, NULL }
    };
@@ -2572,10 +2571,8 @@ START_TEST(test_func5)
    input_from_file(TESTDIR "/vlog/func5.sv");
 
    const error_t expect[] = {
-      {  3, "sorry, unpacked array arguments are not supported" },
-      {  6, "sorry, unpacked array arguments are not supported" },
-      {  9, "sorry, unpacked array arguments are not supported" },
-      { 10, "sorry, unpacked array arguments are not supported" },
+      {  3, "sorry, dynamic array arguments are not supported" },
+      {  9, "unpacked arrays with elements of this type are not" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2619,29 +2616,10 @@ START_TEST(test_array2)
    input_from_file(TESTDIR "/vlog/array2.sv");
 
    const error_t expect[] = {
-      {  3, "sorry, initial values for unpacked arrays are not supported" },
-      { 11, "sorry, an unpacked array cannot be used as a whole here" },
-      { 11, "sorry, an unpacked array cannot be used as a whole here" },
-      { 13, "sorry, an unpacked array cannot be used as a whole here" },
-      { 13, "sorry, an unpacked array cannot be used as a whole here" },
-      { 14, "sorry, an unpacked array cannot be used as a whole here" },
-      { 14, "sorry, an unpacked array cannot be used as a whole here" },
-      { 15, "sorry, an unpacked array cannot be used as a whole here" },
-      { 15, "sorry, an unpacked array cannot be used as a whole here" },
-      { 16, "sorry, an unpacked array cannot be used as a whole here" },
-      { 16, "sorry, an unpacked array cannot be used as a whole here" },
-      { 17, "sorry, an unpacked array cannot be used as a whole here" },
-      { 18, "sorry, an unpacked array cannot be used as a whole here" },
-      { 19, "sorry, an unpacked array cannot be used as a whole here" },
-      { 19, "sorry, an unpacked array cannot be used as a whole here" },
-      { 20, "sorry, an unpacked array cannot be used as a whole here" },
-      { 20, "sorry, an unpacked array cannot be used as a whole here" },
+      { 18, "sorry, unpacked array concatenations are not supported" },
+      { 19, "an unpacked array is not compatible with a value which is" },
       { 23, "the type of an assignment pattern must be a structure or "
         "array" },
-      { 27, "sorry, an unpacked array cannot be used as a whole here" },
-      { 27, "sorry, an unpacked array cannot be used as a whole here" },
-      { 28, "sorry, an unpacked array cannot be used as a whole here" },
-      { 29, "sorry, an unpacked array cannot be used as a whole here" },
       { -1, NULL }
    };
    expect_errors(expect);

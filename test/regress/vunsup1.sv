@@ -1,5 +1,5 @@
 module vunsup1a;
-  typedef struct { int a; logic [7:0] b; } unpacked_t;
+  typedef union { int a; int b; } unpacked_t;
   unpacked_t s;
 
   initial begin

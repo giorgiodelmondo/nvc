@@ -9,7 +9,7 @@ if nvc -e --no-save vunsup1a -r >out1 2>&1; then
 fi
 
 cat out1
-grep "sorry, unpacked struct types are not supported" out1
+grep "sorry, unpacked union types are not supported" out1
 
 if nvc -e --no-save vunsup1b -r >out2 2>&1; then
   exit 1

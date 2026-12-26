@@ -322,7 +322,11 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
    const int ldims = vlog_unpacked_dims(left);
    const int rdims = vlog_unpacked_dims(right);
 
-   if (ldims == 0 || rdims == 0) {
+   if (ldims > 0 && vlog_kind(right) == V_CONCAT) {
+      error_at(loc, "sorry, unpacked array concatenations are not supported");
+      return;
+   }
+   else if (ldims == 0 || rdims == 0) {
       error_at(loc, "an unpacked array is not compatible with a value which "
                "is not an array");
       return;
