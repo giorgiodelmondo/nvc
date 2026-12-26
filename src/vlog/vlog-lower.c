@@ -114,6 +114,8 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj);
 static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context);
+static mir_value_t vlog_widen_vector(vlog_gen_t *g, mir_value_t value,
+                                     mir_type_t context);
 static mir_value_t vlog_lower_as_type(vlog_gen_t *g, vlog_node_t v,
                                       mir_type_t type);
 static mir_value_t vlog_lower_default_value(vlog_gen_t *g,
@@ -1066,13 +1068,16 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
 
       mir_value_t cast = mir_build_cast(g->mu, type, input);
       mir_value_t result = mir_build_unary(g->mu, mop, type, cast);
-      if (!negate)
-         return result;
+      if (negate) {
+         mir_type_t otype = mir_get_type(g->mu, result);
+         assert(mir_get_size(g->mu, otype) == 1);
 
-      mir_type_t otype = mir_get_type(g->mu, result);
-      assert(mir_get_size(g->mu, otype) == 1);
+         result = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, otype, result);
+      }
 
-      return mir_build_unary(g->mu, MIR_VEC_BIT_NOT, otype, result);
+      // The one bit result of a reduction operator is extended like any
+      // other operand
+      return vlog_widen_vector(g, result, context);
    }
    else {
       mir_type_t type = mir_get_type(g->mu, input);
