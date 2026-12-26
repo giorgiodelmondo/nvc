@@ -1451,11 +1451,15 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       mir_value_t def = mir_const_vec(g->mu, t_logic, op == V_BINARY_LOG_OR, 0);
       mir_build_store(g->mu, var, def);
 
-      mir_value_t test = vlog_lower_test(g, left);
-      if (op == V_BINARY_LOG_OR)
-         mir_build_cond(g->mu, test, skip_bb, guard_bb);
-      else
-         mir_build_cond(g->mu, test, guard_bb, skip_bb);
+      // The right operand must be evaluated if the left is unknown
+      mir_value_t skip = left;
+      if (op == V_BINARY_LOG_AND && mir_is_vector(g->mu, left))
+         skip = mir_build_unary(g->mu, MIR_VEC_LOG_NOT,
+                                mir_get_type(g->mu, left), left);
+      else if (op == V_BINARY_LOG_AND)
+         skip = mir_build_not(g->mu, vlog_lower_test(g, left));
+
+      mir_build_cond(g->mu, vlog_lower_test(g, skip), skip_bb, guard_bb);
 
       mir_set_cursor(g->mu, guard_bb, MIR_APPEND);
    }
