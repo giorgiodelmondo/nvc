@@ -155,6 +155,7 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
          return get_fold_state(vlog_left(v), ctx);
    case V_SYS_FCALL:
    case V_CONCAT:
+   case V_STREAM:
       {
          fold_state_t state = FOLD_CONST;
          const int nparams = vlog_params(v);
@@ -379,6 +380,7 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          return state;
       }
    case V_CONCAT:
+   case V_STREAM:
       {
          fold_state_t state = FOLD_CONST;
          const int nparams = vlog_params(v);
@@ -1041,6 +1043,7 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    case V_BIT_SELECT:
       return fold_bit_select(v, context);
    case V_CONCAT:
+   case V_STREAM:
    case V_PARAM_ASSIGN:
    case V_ENUM_NAME:
    case V_DEFPARAM:

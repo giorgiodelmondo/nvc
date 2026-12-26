@@ -1091,6 +1091,32 @@ static void vlog_dump_func_decl(vlog_node_t v, int indent)
    print_syntax("#endfunction\n");
 }
 
+static void vlog_dump_stream(vlog_node_t v)
+{
+   switch (vlog_subkind(v)) {
+   case V_STREAM_LEFT:
+   case V_STREAM_UNPACK_LEFT:
+      print_syntax("{<<");
+      break;
+   default:
+      print_syntax("{>>");
+      break;
+   }
+
+   if (vlog_has_value(v))
+      vlog_dump(vlog_value(v), 0);
+
+   print_syntax("{");
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      if (i > 0) print_syntax(", ");
+      vlog_dump(vlog_param(v, i), 0);
+   }
+
+   print_syntax("}}");
+}
+
 static void vlog_dump_fork(vlog_node_t v, int indent)
 {
    print_syntax("#fork");
@@ -1494,6 +1520,9 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_CONCAT:
       vlog_dump_concat(v, indent);
+      break;
+   case V_STREAM:
+      vlog_dump_stream(v);
       break;
    case V_PARAM_DECL:
    case V_LOCALPARAM:

@@ -743,6 +743,7 @@ static c_vpiObject *build_expr(vlog_node_t v)
    case V_PREFIX:
    case V_POSTFIX:
    case V_CONCAT:
+   case V_STREAM:
    case V_COND_EXPR:
    case V_INSIDE:
    case V_PART_SELECT:

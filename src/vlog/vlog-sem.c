@@ -179,6 +179,7 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
       vlog_check_variable_lvalue(vlog_value(v), v);
       return;
    case V_CONCAT:
+   case V_STREAM:
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
@@ -235,6 +236,7 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
       vlog_check_net_lvalue(vlog_value(v), v);
       return;
    case V_CONCAT:
+   case V_STREAM:
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
@@ -261,6 +263,8 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
 {
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
+   else if (vlog_kind(left) == V_STREAM || vlog_kind(right) == V_STREAM)
+      return;   // Only the number of bits must match
    else if (vlog_is_array(left) || vlog_is_array(right))
       vlog_check_array_types(left, right, vlog_loc(right));
    else if (((lmask | rmask) & TM_STRICT) == 0)
@@ -1762,6 +1766,18 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
    return tmask;
 }
 
+static bool vlog_check_no_stream(vlog_node_t v)
+{
+   // See 1800-2023 section 11.4.14
+
+   if (vlog_kind(v) != V_STREAM)
+      return true;
+
+   error_at(vlog_loc(v), "a streaming concatenation must be converted with "
+            "a cast before it can be an operand");
+   return false;
+}
+
 static type_mask_t vlog_check_concat(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
@@ -1777,6 +1793,36 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
       if (pmask != TM_ERROR && (pmask & (TM_STRUCT | TM_UNION)))
          error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
                   "concatenation", type_mask_str(pmask));
+      vlog_check_no_stream(p);
+      mask &= pmask;
+   }
+
+   return TM(DT_LOGIC) | mask;
+}
+
+static type_mask_t vlog_check_stream(vlog_node_t v)
+{
+   if (vlog_has_value(v)) {
+      vlog_node_t slice = vlog_value(v);
+      vlog_check_expr(slice);
+
+      int64_t size;
+      if (vlog_kind(slice) == V_NUMBER
+          && (!vlog_get_const(slice, &size) || size <= 0))
+         error_at(vlog_loc(slice), "the slice size of a streaming "
+                  "concatenation must be a positive integer");
+   }
+
+   type_mask_t mask = TM_CONST;
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      type_mask_t pmask = vlog_check_expr_or_array(p);
+      if (pmask == TM_ERROR)
+         continue;
+      else if (!(pmask & (TM_INTEGRAL | TM_STRUCT)))
+         error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
+                  "streaming concatenation", type_mask_str(pmask));
       mask &= pmask;
    }
 
@@ -1807,6 +1853,8 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
 
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return TM_ERROR;   // Suppress cascading errors
+   else if (!vlog_check_no_stream(left) || !vlog_check_no_stream(right))
+      return TM_ERROR;
 
    if (vlog_is_array(left) || vlog_is_array(right)) {
       switch (vlog_subkind(v)) {
@@ -1951,6 +1999,9 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
 {
    type_mask_t tmask = vlog_check_expr(vlog_value(v));
 
+   if (!vlog_check_no_stream(vlog_value(v)))
+      return TM_ERROR;
+
    // See table 11-1 in 1800-2023 section 11.3 for allowed operand types
    type_mask_t allow = TM_ANY, result = tmask;
    switch (vlog_subkind(v)) {
@@ -1991,7 +2042,9 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
    type_mask_t lmask = vlog_check_expr_or_array(left);
    type_mask_t rmask = vlog_check_expr_or_array(right);
 
-   if (lmask == TM_ERROR || rmask == TM_ERROR) {
+   if (!vlog_check_no_stream(left) || !vlog_check_no_stream(right))
+      return TM_ERROR;
+   else if (lmask == TM_ERROR || rmask == TM_ERROR) {
       if (vlog_is_array(v))
          return TM_ERROR;
    }
@@ -2330,6 +2383,8 @@ static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
       return vlog_check_dynamic_new(v);
    case V_CONCAT:
       return vlog_check_concat(v);
+   case V_STREAM:
+      return vlog_check_stream(v);
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_check_prefix_postfix(v);

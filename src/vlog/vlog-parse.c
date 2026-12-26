@@ -2232,6 +2232,48 @@ static vlog_node_t p_multiple_concatenation(vlog_node_t head)
    return v;
 }
 
+static vlog_node_t p_streaming_concatenation(bool is_lvalue)
+{
+   // { stream_operator [ slice_size ] stream_concatenation }
+
+   EXTEND("streaming concatenation");   // Consumed {
+
+   vlog_node_t v = vlog_new(V_STREAM);
+   vlog_set_subkind(v, one_of(tSHIFTLL, tSHIFTRL) == tSHIFTLL
+                    ? V_STREAM_LEFT : V_STREAM_RIGHT);
+
+   if (scan_type_argument()) {
+      vlog_node_t bits = vlog_new(V_SYS_FCALL);
+      vlog_set_ident(bits, well_known(W_DLR_BITS));
+      vlog_set_subkind(bits, V_SYSTF_BITS);
+      vlog_add_param(bits, p_data_type());
+      vlog_set_loc(bits, &state.last_loc);
+
+      vlog_set_value(v, bits);
+   }
+   else if (peek() != tLBRACE)
+      vlog_set_value(v, p_expression());
+
+   consume(tLBRACE);
+
+   do {
+      vlog_add_param(v, is_lvalue ? p_variable_lvalue() : p_expression());
+
+      if (peek() == tWITH) {
+         parse_error(&state.last_loc, "sorry, streaming concatenations with "
+                     "an array range are not supported");
+         drop_tokens_until(&state, tRBRACE);
+         break;
+      }
+   } while (optional(tCOMMA));
+
+   consume(tRBRACE);
+   consume(tRBRACE);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
 static vlog_node_t p_package_identifier(void)
 {
    // identifier
@@ -2689,6 +2731,11 @@ static vlog_node_t p_primary(void)
    case tLBRACE:
       {
          consume(tLBRACE);
+
+         if (scan(tSHIFTLL, tSHIFTRL)) {
+            head = p_streaming_concatenation(false);
+            break;
+         }
 
          vlog_node_t head2 = p_expression();
          if (peek() == tLBRACE)
@@ -3536,6 +3583,9 @@ static vlog_node_t p_variable_lvalue(void)
    BEGIN("variable lvalue");
 
    if (optional(tLBRACE)) {
+      if (scan(tSHIFTLL, tSHIFTRL))
+         return p_streaming_concatenation(true);
+
       vlog_node_t v = vlog_new(V_CONCAT);
 
       do {
@@ -3568,6 +3618,9 @@ static vlog_node_t p_net_lvalue(void)
    BEGIN("net lvalue");
 
    if (optional(tLBRACE)) {
+      if (scan(tSHIFTLL, tSHIFTRL))
+         return p_streaming_concatenation(true);
+
       vlog_node_t v = vlog_new(V_CONCAT);
 
       do {

@@ -161,6 +161,7 @@ static void build_index_sensitivity(vlog_node_t ctrl, vlog_node_t v,
       build_index_sensitivity(ctrl, vlog_value(v), set, is_comb);
       break;
    case V_CONCAT:
+   case V_STREAM:
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
@@ -321,9 +322,11 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          build_sensitivity(ctrl, vlog_ref(v), set, is_comb);
       // Fall-through
    case V_CONCAT:
+   case V_STREAM:
       {
          vlog_node_t sub = NULL;
-         if (is_comb && vlog_kind(v) != V_CONCAT && vlog_has_ref(v))
+         if (is_comb && (vlog_kind(v) == V_USER_FCALL
+                         || vlog_kind(v) == V_USER_TCALL) && vlog_has_ref(v))
             sub = vlog_ref(v);
 
          const int nparams = vlog_params(v);
@@ -566,6 +569,40 @@ static vlog_node_t simp_concat(vlog_node_t v)
    return v;
 }
 
+static vlog_node_t simp_assign(vlog_node_t v)
+{
+   // The target of an assignment can be a streaming concatenation: put the
+   // bits of the value in the order of a normal concatenation instead, see
+   // 1800-2023 section 11.4.14.3
+
+   vlog_node_t target = vlog_target(v);
+   if (vlog_kind(target) != V_STREAM)
+      return v;
+
+   vlog_node_t value = vlog_new(V_STREAM);
+   vlog_set_loc(value, vlog_loc(vlog_value(v)));
+   vlog_add_param(value, vlog_value(v));
+
+   if (vlog_subkind(target) == V_STREAM_LEFT)
+      vlog_set_subkind(value, V_STREAM_UNPACK_LEFT);
+   else
+      vlog_set_subkind(value, V_STREAM_UNPACK_RIGHT);
+
+   if (vlog_has_value(target))
+      vlog_set_value(value, vlog_value(target));
+
+   vlog_node_t concat = vlog_new(V_CONCAT);
+   vlog_set_loc(concat, vlog_loc(target));
+
+   const int nparams = vlog_params(target);
+   for (int i = 0; i < nparams; i++)
+      vlog_add_param(concat, vlog_param(target, i));
+
+   vlog_set_target(v, concat);
+   vlog_set_value(v, value);
+   return v;
+}
+
 static vlog_node_t simp_call_args(vlog_node_t v)
 {
    if (vlog_has_value(v))
@@ -648,6 +685,10 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
       return simp_concat(v);
    case V_WAIT:
       return simp_wait(v);
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_ASSIGN:
+      return simp_assign(v);
    case V_USER_FCALL:
    case V_USER_TCALL:
       return simp_call_args(v);

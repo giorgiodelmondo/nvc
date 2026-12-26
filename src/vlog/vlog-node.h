@@ -75,6 +75,13 @@ typedef enum {
 } vlog_join_kind_t;
 
 typedef enum {
+   V_STREAM_RIGHT,          // {>>{...}}
+   V_STREAM_LEFT,           // {<<{...}}
+   V_STREAM_UNPACK_RIGHT,   // Value assigned to a target {>>{...}}
+   V_STREAM_UNPACK_LEFT,    // Value assigned to a target {<<{...}}
+} vlog_stream_kind_t;
+
+typedef enum {
    V_TRIGGER_BLOCKING,
    V_TRIGGER_NONBLOCKING,
 } vlog_trigger_kind_t;
@@ -203,6 +210,7 @@ typedef enum {
    V_INSIDE,
    V_VALUE_RANGE,
    V_EXPORT_DECL,
+   V_STREAM,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;

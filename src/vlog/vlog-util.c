@@ -403,6 +403,15 @@ unsigned vlog_width(vlog_node_t v)
       default:
          CANNOT_HANDLE(v);
       }
+   case V_STREAM:
+      {
+         unsigned width = 0;
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            width += vlog_width(vlog_param(v, i));
+
+         return width;
+      }
    case V_PATTERN_EXPR:
       return vlog_size(vlog_type(v));
    case V_METHOD_CALL:
@@ -1755,6 +1764,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_MOD_INST:
    case V_PART_SELECT:
    case V_CONCAT:
+   case V_STREAM:
       return NULL;
    case V_BIT_SELECT:
       {

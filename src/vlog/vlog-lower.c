@@ -1703,6 +1703,7 @@ static bool vlog_has_side_effects(vlog_node_t v)
          || vlog_has_side_effects(vlog_right(v));
    case V_BIT_SELECT:
    case V_CONCAT:
+   case V_STREAM:
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
@@ -3398,6 +3399,164 @@ static mir_value_t vlog_lower_named_event(vlog_gen_t *g, vlog_node_t v,
    return mir_build_array_ref(g->mu, lvalue.obj, offset);
 }
 
+static mir_value_t vlog_reverse_slices(vlog_gen_t *g, mir_value_t value,
+                                       int64_t slice, bool from_left)
+{
+   // Put the slices of a vector in the opposite order.  The slice that
+   // may have fewer bits is at the left or at the right with FROM_LEFT.
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   const int size = mir_get_size(g->mu, type);
+
+   if (slice >= size)
+      return value;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   const int whole = size / slice, rest = size % slice;
+   const int src_rest = from_left ? size - rest : 0;
+   const int dst_rest = from_left ? 0 : size - rest;
+   const int src_first = from_left ? 0 : rest;
+   const int dst_first = from_left ? rest : 0;
+
+   if (whole <= 16) {
+      mir_value_t result = value;
+
+      for (int i = 0; i < whole + !!rest; i++) {
+         const bool is_rest = i == whole;
+         const int part = is_rest ? rest : slice;
+         const int src = is_rest ? src_rest : src_first + i * slice;
+         const int dst =
+            is_rest ? dst_rest : dst_first + (whole - 1 - i) * slice;
+
+         mir_type_t t_part = mir_vec4_type(g->mu, part, false);
+         mir_value_t bits = mir_build_extract(g->mu, t_part, value,
+                                              mir_const(g->mu, t_offset, src));
+         result = mir_build_insert(g->mu, bits, result,
+                                   mir_const(g->mu, t_offset, dst));
+      }
+
+      return result;
+   }
+
+   mir_type_t t_array = mir_carray_type(g->mu, size, mir_logic_type(g->mu));
+   mir_value_t in = mir_add_var(g->mu, t_array, MIR_NULL_STAMP,
+                                ident_uniq("stream"), MIR_VAR_TEMP);
+   mir_value_t out = mir_add_var(g->mu, t_array, MIR_NULL_STAMP,
+                                 ident_uniq("stream"), MIR_VAR_TEMP);
+
+   mir_build_unpack(g->mu, value, 0, in);
+
+   mir_value_t count = mir_const(g->mu, t_offset, slice);
+
+   vlog_loop_t loop;
+   mir_value_t i = vlog_loop_start(g, &loop, 0);
+   mir_value_t off = mir_build_mul(g->mu, t_offset, i, count);
+   mir_value_t src =
+      mir_build_add(g->mu, t_offset, off,
+                    mir_const(g->mu, t_offset, src_first));
+   mir_value_t last =
+      mir_const(g->mu, t_offset, dst_first + (whole - 1) * slice);
+   mir_value_t dst = mir_build_sub(g->mu, t_offset, last, off);
+   mir_build_copy(g->mu, mir_build_array_ref(g->mu, out, dst),
+                  mir_build_array_ref(g->mu, in, src), count);
+   vlog_loop_end(g, &loop, whole);
+
+   if (rest > 0) {
+      mir_value_t src = mir_const(g->mu, t_offset, src_rest);
+      mir_value_t dst = mir_const(g->mu, t_offset, dst_rest);
+      mir_build_copy(g->mu, mir_build_array_ref(g->mu, out, dst),
+                     mir_build_array_ref(g->mu, in, src),
+                     mir_const(g->mu, t_offset, rest));
+   }
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   return mir_build_pack(g->mu, type, mir_build_array_ref(g->mu, out, zero));
+}
+
+static mir_value_t vlog_lower_stream(vlog_gen_t *g, vlog_node_t v,
+                                     mir_type_t context)
+{
+   // See 1800-2023 section 11.4.14
+
+   const vlog_stream_kind_t kind = vlog_subkind(v);
+   const bool unpack =
+      kind == V_STREAM_UNPACK_LEFT || kind == V_STREAM_UNPACK_RIGHT;
+
+   int64_t slice = 1;
+   if (vlog_has_value(v)) {
+      slice = vlog_must_be_const(vlog_value(v));
+      if (slice <= 0)
+         fatal_at(vlog_loc(vlog_value(v)), "the slice size of a streaming "
+                  "concatenation must be a positive integer");
+   }
+
+   const int nparams = vlog_params(v);
+   mir_value_t *inputs LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
+
+   int size = 0;
+   for (int i = 0; i < nparams; i++) {
+      inputs[i] = vlog_lower_rvalue(g, vlog_param(v, i));
+      if (!mir_is_vector(g->mu, inputs[i]))
+         fatal_at(vlog_loc(vlog_param(v, i)), "sorry, a value of this type "
+                  "cannot be used in a streaming concatenation");
+
+      const int part = mir_get_size(g->mu, mir_get_type(g->mu, inputs[i]));
+      mir_type_t t_part = mir_vec4_type(g->mu, part, false);
+      inputs[i] = mir_build_cast(g->mu, t_part, inputs[i]);
+      size += part;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t type = mir_vec4_type(g->mu, size, false);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   mir_value_t value = inputs[0];
+   if (nparams > 1) {
+      value = vlog_lower_zero(g, type);
+      for (int i = 0, pos = 0; i < nparams; i++) {
+         value = mir_build_insert(g->mu, inputs[i], value,
+                                  mir_const(g->mu, t_offset, pos));
+         pos += mir_get_size(g->mu, mir_get_type(g->mu, inputs[i]));
+      }
+   }
+
+   int width = size;
+   if (!mir_is_null(context)) {
+      switch (mir_get_class(g->mu, context)) {
+      case MIR_TYPE_VEC2:
+      case MIR_TYPE_VEC4:
+         width = mir_get_size(g->mu, context);
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (unpack && size < width)
+      fatal_at(vlog_loc(v), "value has %d bits but the target streaming "
+               "concatenation has %d", size, width);
+   else if (!unpack && size > width)
+      fatal_at(vlog_loc(v), "streaming concatenation has %d bits but the "
+               "target has only %d", size, width);
+
+   mir_type_t t_width = mir_vec4_type(g->mu, width, false);
+
+   if (unpack && size > width)   // Bits are taken from the left
+      value = mir_build_extract(g->mu, t_width, value, zero);
+
+   if (kind == V_STREAM_LEFT)
+      value = vlog_reverse_slices(g, value, slice, false);
+   else if (kind == V_STREAM_UNPACK_LEFT)
+      value = vlog_reverse_slices(g, value, slice, true);
+
+   if (size < width)   // Filled with zeros at the right
+      value = mir_build_insert(g->mu, value, vlog_lower_zero(g, t_width),
+                               zero);
+
+   return value;
+}
+
 static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
 {
    // Built-in methods of enumerations, see 1800-2023 section 6.19.5
@@ -3604,6 +3763,8 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
 
          return vlog_widen_vector(g, result, context);
       }
+   case V_STREAM:
+      return vlog_lower_stream(g, v, context);
    case V_INSIDE:
       {
          vlog_node_t value = vlog_value(v);
@@ -3893,6 +4054,7 @@ static bool vlog_is_computed_event(vlog_node_t v)
    case V_SYS_FCALL:
    case V_USER_FCALL:
    case V_CONCAT:
+   case V_STREAM:
       return !vlog_is_array(value);
    default:
       return false;
@@ -4073,6 +4235,7 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          return MIR_NULL_VALUE;   // Argument is not evaluated
       // Fall-through
    case V_CONCAT:
+   case V_STREAM:
    case V_USER_FCALL:
       {
          mir_value_t trigger = MIR_NULL_VALUE;
@@ -6213,6 +6376,7 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          break;   // Argument is not evaluated
       // Fall-through
    case V_CONCAT:
+   case V_STREAM:
    case V_USER_FCALL:
       {
          const int nparams = vlog_params(v);
