@@ -228,6 +228,7 @@ typedef struct _vpi_context {
    bool           monitor_off;
    bool           monitor_now;    // Print even if nothing changed
    bool           monitor_event;  // Will be called at end of time step
+   bool           stopped;        // A call stopped the simulation
 } vpi_context_t;
 
 static c_vpiObject *build_expr(vlog_node_t v);
@@ -1756,7 +1757,10 @@ static void end_of_step_cb(rt_model_t *m, void *user)
    c->monitor_event = false;
 
    if (c->call != NULL)
-      return;    // Stopped by an error in a system task
+      c->stopped = true;
+
+   if (c->stopped)
+      return;    // Stopped by $finish or an error in a system task
 
    deferred_call_t *strobes = c->strobes;
    c->strobes = NULL;
@@ -1903,7 +1907,12 @@ void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab)
    assert(call != NULL);
 
    vpi_context_t *c = vpi_context();
-   assert(c->call == NULL);
+
+   // Other processes can still run in the same time step after a call
+   // which did not return because it stopped the simulation
+   if (c->call != NULL)
+      c->stopped = true;
+
    c->call = call;
    c->args = args;
    c->inputs = vpi_collect_args(c, args, call->tfcall.nslots);
