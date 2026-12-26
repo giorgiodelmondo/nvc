@@ -2638,6 +2638,10 @@ START_TEST(test_array2)
       { 20, "sorry, an unpacked array cannot be used as a whole here" },
       { 23, "the type of an assignment pattern must be a structure or "
         "array" },
+      { 27, "sorry, an unpacked array cannot be used as a whole here" },
+      { 27, "sorry, an unpacked array cannot be used as a whole here" },
+      { 28, "sorry, an unpacked array cannot be used as a whole here" },
+      { 29, "sorry, an unpacked array cannot be used as a whole here" },
       { -1, NULL }
    };
    expect_errors(expect);

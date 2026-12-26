@@ -21,5 +21,11 @@ module array2;
     i = c[1][2];             // OK
     i = a[2][5:3];           // OK
     u = '{1, 2};             // Error
+    force a = '{default: 0}; // OK
+    force a = a;             // OK
+    release a;               // OK
+    force a = b;             // Error
+    release a[0:1];          // Error
+    release c[0];            // Error
   end
 endmodule

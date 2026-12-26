@@ -384,15 +384,34 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
+static bool vlog_is_whole_array(vlog_node_t v)
+{
+   return vlog_kind(v) == V_REF && vlog_is_array(v);
+}
+
 static void vlog_check_force(vlog_node_t v)
 {
-   vlog_node_t target = vlog_target(v);
-   type_mask_t lmask = vlog_check_expr(target);
+   vlog_node_t target = vlog_target(v), value = vlog_value(v);
+   type_mask_t lmask, rmask;
+
+   if (vlog_is_whole_array(target) && vlog_kind(value) == V_PATTERN_EXPR
+       && vlog_params(value) == 1 && !vlog_has_left(vlog_param(value, 0))) {
+      // The default value is assigned to each element
+      value = vlog_right(vlog_param(value, 0));
+      lmask = vlog_check_expr_or_array(target);
+      rmask = vlog_check_expr(value);
+   }
+   else if (vlog_is_whole_array(target) && vlog_kind(value) == V_REF
+            && vlog_has_ref(value) && vlog_ref(value) == vlog_ref(target)) {
+      // Holds the current value of the array
+      lmask = rmask = vlog_check_expr_or_array(target);
+   }
+   else {
+      lmask = vlog_check_expr(target);
+      rmask = vlog_check_expr(value);
+   }
 
    vlog_check_net_lvalue(target, target);
-
-   vlog_node_t value = vlog_value(v);
-   type_mask_t rmask = vlog_check_expr(value);
 
    vlog_check_same_type(target, lmask, value, rmask);
 }
@@ -401,7 +420,11 @@ static void vlog_check_release(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
 
-   vlog_check_expr(target);
+   if (vlog_is_whole_array(target))
+      vlog_check_expr_or_array(target);
+   else
+      vlog_check_expr(target);
+
    vlog_check_net_lvalue(target, target);
 }
 
