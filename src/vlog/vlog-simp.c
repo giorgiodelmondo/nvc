@@ -334,7 +334,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       break;
    case V_SYS_FCALL:
    case V_SYS_TCALL:
-      if (vlog_subkind(v) == V_SYSTF_BITS)
+      if (vlog_is_type_query(vlog_subkind(v)))
          break;   // Argument is not evaluated
       else {
          const int nparams = vlog_params(v);

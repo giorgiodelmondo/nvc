@@ -1721,3 +1721,7 @@ typar2          verilog
 typar3          verilog
 typar4          verilog
 typar5          shell
+bitfunc1        verilog
+bitfunc2        shell
+arrquery1       verilog
+pattern5        verilog

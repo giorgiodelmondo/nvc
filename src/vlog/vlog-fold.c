@@ -257,7 +257,26 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          // See 1800-2023 section 11.2.1 for list of constant system functions
          switch (vlog_subkind(v)) {
          case V_SYSTF_BITS:
-            return MAX(FOLD_POSSIBLE, get_size_state(vlog_param(v, 0), ctx));
+         case V_SYSTF_SIZE:
+         case V_SYSTF_LEFT:
+         case V_SYSTF_RIGHT:
+         case V_SYSTF_LOW:
+         case V_SYSTF_HIGH:
+         case V_SYSTF_INCREMENT:
+         case V_SYSTF_DIMENSIONS:
+         case V_SYSTF_UNPACKED_DIMENSIONS:
+            {
+               fold_state_t state = get_size_state(vlog_param(v, 0), ctx);
+               if (vlog_params(v) > 1)
+                  state = MAX(state, get_fold_state(vlog_param(v, 1), ctx));
+
+               return MAX(FOLD_POSSIBLE, state);
+            }
+         case V_SYSTF_ISUNKNOWN:
+         case V_SYSTF_COUNTONES:
+         case V_SYSTF_COUNTBITS:
+         case V_SYSTF_ONEHOT:
+         case V_SYSTF_ONEHOT0:
          case V_SYSTF_CLOG2:
          case V_SYSTF_SIGNED:
          case V_SYSTF_UNSIGNED:
@@ -675,18 +694,17 @@ static vlog_node_t fold_cast(vlog_node_t v, fold_ctx_t *ctx)
 
 static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
 {
-   if (vlog_subkind(v) != V_SYSTF_BITS)
+   if (!vlog_is_type_query(vlog_subkind(v)))
       return v;
 
-   vlog_node_t p = vlog_param(v, 0);
-   const int64_t bits =
-      get_size_state(p, ctx) == FOLD_CONST ? vlog_bits(p) : 0;
-   if (bits <= 0)
+   int64_t result;
+   if (get_size_state(vlog_param(v, 0), ctx) != FOLD_CONST
+       || !vlog_type_query(v, &result))
       return v;
 
    vlog_node_t n = vlog_new(V_NUMBER);
    vlog_set_loc(n, vlog_loc(v));
-   vlog_set_number(n, number_from_int(bits));
+   vlog_set_number(n, number_from_int(result));
    return n;
 }
 

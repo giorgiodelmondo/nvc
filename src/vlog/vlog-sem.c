@@ -1698,13 +1698,27 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
    return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
 }
 
-static type_mask_t vlog_check_bits(vlog_node_t v)
+static type_mask_t vlog_check_type_query(vlog_node_t v)
 {
-   if (vlog_params(v) != 1) {
-      error_at(vlog_loc(v), "system function %pQ takes one argument",
-               vlog_ident(v));
+   int max = 2;
+   switch (vlog_subkind(v)) {
+   case V_SYSTF_BITS:
+   case V_SYSTF_DIMENSIONS:
+   case V_SYSTF_UNPACKED_DIMENSIONS:
+      max = 1;
+      break;
+   default:
+      break;
+   }
+
+   const int nparams = vlog_params(v);
+   if (nparams < 1 || nparams > max) {
+      error_at(vlog_loc(v), "system function %pQ takes one%s argument%s",
+               vlog_ident(v), max > 1 ? " or two" : "", max > 1 ? "s" : "");
       return TM_ERROR;
    }
+   else if (nparams > 1)
+      vlog_check_expr(vlog_param(v, 1));
 
    vlog_node_t p = vlog_param(v, 0);
    type_mask_t mask =
@@ -1726,8 +1740,8 @@ static type_mask_t vlog_check_bits(vlog_node_t v)
 
 static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 {
-   if (vlog_subkind(v) == V_SYSTF_BITS)
-      return vlog_check_bits(v);
+   if (vlog_is_type_query(vlog_subkind(v)))
+      return vlog_check_type_query(v);
 
    type_mask_t mask = vlog_check_params(v);
 
@@ -1739,14 +1753,31 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
    case V_SYSTF_RTOI:
    case V_SYSTF_FLOOR:
       return TM_INTEGRAL | (TM_CONST & mask);
+   case V_SYSTF_COUNTBITS:
+      if (vlog_params(v) < 2) {
+         error_at(vlog_loc(v), "system function %pQ takes at least two "
+                  "arguments", vlog_ident(v));
+         return TM_ERROR;
+      }
+      // Fall-through
+   case V_SYSTF_ISUNKNOWN:
+   case V_SYSTF_COUNTONES:
+   case V_SYSTF_ONEHOT:
+   case V_SYSTF_ONEHOT0:
+      if (vlog_subkind(v) != V_SYSTF_COUNTBITS && vlog_params(v) != 1) {
+         error_at(vlog_loc(v), "system function %pQ takes one argument",
+                  vlog_ident(v));
+         return TM_ERROR;
+      }
+      else if (vlog_is_real(vlog_param(v, 0))) {
+         error_at(vlog_loc(v), "argument of system function %pQ cannot be "
+                  "real", vlog_ident(v));
+         return TM_ERROR;
+      }
+      return TM_INTEGRAL | (TM_CONST & mask);
    case V_SYSTF_SQRT:
    case V_SYSTF_CEIL:
       return TM_REAL | (TM_CONST & mask);
-   case V_SYSTF_ISUNKNOWN:
-      if (vlog_params(v) != 1)
-         error_at(vlog_loc(v), "system function %pQ takes one argument",
-                  vlog_ident(v));
-      return TM_INTEGRAL;
    default:
       return TM_INTEGRAL;
    }

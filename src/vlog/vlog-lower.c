@@ -2215,15 +2215,68 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
          return mir_build_cast(g->mu, type, arg);
       }
    case V_SYSTF_BITS:
+   case V_SYSTF_SIZE:
+   case V_SYSTF_LEFT:
+   case V_SYSTF_RIGHT:
+   case V_SYSTF_LOW:
+   case V_SYSTF_HIGH:
+   case V_SYSTF_INCREMENT:
+   case V_SYSTF_DIMENSIONS:
+   case V_SYSTF_UNPACKED_DIMENSIONS:
       {
          // The argument is never evaluated
-         const int64_t bits = vlog_bits(vlog_param(v, 0));
-         if (bits <= 0)
+         mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
+
+         int64_t result, nth;
+         if (vlog_type_query(v, &result))
+            return mir_const_vec(g->mu, t_integer, result & UINT32_MAX, 0);
+         else if (subk == V_SYSTF_BITS)
             fatal_at(vlog_loc(v), "cannot determine size of argument to %pQ",
                      vlog_ident(v));
+         else if (vlog_params(v) > 1
+                  && !vlog_get_const(vlog_param(v, 1), &nth))
+            fatal_at(vlog_loc(vlog_param(v, 1)), "sorry, the dimension must "
+                     "be a constant");
 
-         mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
-         return mir_const_vec(g->mu, t_integer, bits, 0);
+         return vlog_lower_x(g, t_integer);   // No such dimension
+      }
+   case V_SYSTF_ONEHOT:
+   case V_SYSTF_ONEHOT0:
+      {
+         mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+
+         const unsigned size = vlog_width(vlog_param(v, 0));
+         if (size > 64)
+            return mir_build_cast(g->mu, t_logic, vlog_lower_sys_tfcall(g, v));
+
+         // Bits that are X or Z do not count as one so are cleared with a
+         // conversion to a two-state type
+         mir_value_t arg = vlog_lower_rvalue(g, vlog_param(v, 0));
+         mir_type_t t_bits = mir_vec2_type(g->mu, size, false);
+         mir_type_t type = mir_vec4_type(g->mu, size, false);
+
+         mir_value_t bits = mir_build_cast(g->mu, t_bits, arg);
+         bits = mir_build_cast(g->mu, type, bits);
+
+         mir_value_t zero = mir_const_vec(g->mu, type, 0, 0);
+         mir_value_t one = mir_const_vec(g->mu, type, 1, 0);
+
+         // Clear the lowest bit that is one
+         mir_value_t minus1 =
+            mir_build_binary(g->mu, MIR_VEC_SUB, type, bits, one);
+         mir_value_t rest =
+            mir_build_binary(g->mu, MIR_VEC_BIT_AND, type, bits, minus1);
+         mir_value_t result =
+            mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, rest, zero);
+
+         if (subk == V_SYSTF_ONEHOT) {
+            mir_value_t any =
+               mir_build_binary(g->mu, MIR_VEC_CASE_NEQ, t_logic, bits, zero);
+            result = mir_build_binary(g->mu, MIR_VEC_BIT_AND, t_logic,
+                                      result, any);
+         }
+
+         return result;
       }
    case V_SYSTF_ISUNKNOWN:
       {
@@ -3292,9 +3345,12 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 
          return vlog_or_triggers(g, 3, value, left, right);
       }
+   case V_SYS_FCALL:
+      if (vlog_is_type_query(vlog_subkind(v)))
+         return MIR_NULL_VALUE;   // Argument is not evaluated
+      // Fall-through
    case V_CONCAT:
    case V_USER_FCALL:
-   case V_SYS_FCALL:
       {
          mir_value_t trigger = MIR_NULL_VALUE;
          const int nparams = vlog_params(v);
@@ -4759,9 +4815,12 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
       vlog_lower_sensitivity(g, vlog_left(v));
       vlog_lower_sensitivity(g, vlog_right(v));
       break;
+   case V_SYS_FCALL:
+      if (vlog_is_type_query(vlog_subkind(v)))
+         break;   // Argument is not evaluated
+      // Fall-through
    case V_CONCAT:
    case V_USER_FCALL:
-   case V_SYS_FCALL:
       {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)

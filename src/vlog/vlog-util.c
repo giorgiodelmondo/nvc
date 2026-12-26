@@ -25,6 +25,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <limits.h>
 
 bool vlog_is_net(vlog_node_t v)
 {
@@ -362,6 +363,8 @@ unsigned vlog_width(vlog_node_t v)
       case V_SYSTF_SIGNED:
          return vlog_width(vlog_param(v, 0));
       case V_SYSTF_ISUNKNOWN:
+      case V_SYSTF_ONEHOT:
+      case V_SYSTF_ONEHOT0:
          return 1;
       default:
          return vpi_func_size(vlog_ident(v));
@@ -477,6 +480,206 @@ int64_t vlog_bits(vlog_node_t v)
    }
 }
 
+bool vlog_is_type_query(vlog_systf_t subk)
+{
+   // System functions whose argument may be a data type and is never
+   // evaluated
+
+   switch (subk) {
+   case V_SYSTF_BITS:
+   case V_SYSTF_SIZE:
+   case V_SYSTF_LEFT:
+   case V_SYSTF_RIGHT:
+   case V_SYSTF_LOW:
+   case V_SYSTF_HIGH:
+   case V_SYSTF_INCREMENT:
+   case V_SYSTF_DIMENSIONS:
+   case V_SYSTF_UNPACKED_DIMENSIONS:
+      return true;
+   default:
+      return false;
+   }
+}
+
+typedef struct {
+   int     total;      // Number of dimensions
+   int     unpacked;   // How many of these are unpacked
+   int     nth;        // Find the bounds of this one, counted from zero
+   int64_t leaf;       // Width of an element of the innermost dimension
+   bool    found;
+   int64_t left;
+   int64_t right;
+} query_dims_t;
+
+static void query_range(vlog_node_t v, query_dims_t *q)
+{
+   if (q->total++ == q->nth)
+      q->found = vlog_bounds(v, &(q->left), &(q->right));
+}
+
+static void query_width(int64_t width, query_dims_t *q)
+{
+   // Like a vector [n-1:0]
+   if (q->total++ == q->nth) {
+      q->found = true;
+      q->left  = width - 1;
+      q->right = 0;
+   }
+}
+
+static bool query_dims(vlog_node_t v, query_dims_t *q)
+{
+   // Count the dimensions of a type, object, or expression from the slowest
+   // varying one and get the bounds of one of them, see 1800-2023 section
+   // 20.7.  Returns false if the type is not supported.
+
+   switch (vlog_kind(v)) {
+   case V_DATA_TYPE:
+      {
+         switch (vlog_subkind(v)) {
+         case DT_STRING:
+         case DT_EVENT:
+            return false;
+         case DT_REAL:
+         case DT_SHORTREAL:
+         case DT_REALTIME:
+            return true;
+         default:
+            break;
+         }
+
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            query_range(vlog_range(v, i), q);
+
+         if (vlog_has_type(v))
+            return query_dims(vlog_type(v), q);
+         else if (nranges == 0 && vlog_size(v) > 1)
+            query_width(vlog_size(v), q);   // Predefined integer type
+
+         q->leaf = 1;
+         return true;
+      }
+   case V_ENUM_DECL:
+      return query_dims(vlog_type(v), q);
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      if (vlog_flags(v) & VLOG_F_PACKED)
+         q->leaf = vlog_size(v);
+      return true;
+   case V_CLASS_DECL:
+      return false;
+   case V_TYPE_DECL:
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+      {
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++) {
+            query_range(vlog_range(v, i), q);
+            q->unpacked++;
+         }
+
+         // The unpacked dimensions of the type were added to the object
+         vlog_node_t dt = vlog_type(v);
+         while (vlog_kind(v) != V_TYPE_DECL && vlog_kind(dt) == V_TYPE_DECL)
+            dt = vlog_type(dt);
+
+         return query_dims(dt, q);
+      }
+   case V_PARAM_DECL:
+   case V_GENVAR_DECL:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+   case V_ENUM_NAME:
+      return query_dims(vlog_type(v), q);
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+   case V_USER_FCALL:
+      return vlog_has_ref(v) && query_dims(vlog_ref(v), q);
+   case V_BIT_SELECT:
+      {
+         // Each index removes one dimension
+         const int nparams = vlog_params(v);
+         query_dims_t sub = { .nth = q->nth + nparams };
+         if (!query_dims(vlog_value(v), &sub))
+            return false;
+
+         *q = sub;
+         q->nth     -= nparams;
+         q->total    = MAX(0, sub.total - nparams);
+         q->unpacked = MAX(0, sub.unpacked - nparams);
+         return true;
+      }
+   default:
+      if (vlog_is_real(v))
+         return true;
+
+      query_width(vlog_width(v), q);
+      return true;
+   }
+}
+
+bool vlog_type_query(vlog_node_t v, int64_t *result)
+{
+   // Result of a system function which depends only on the type of its
+   // argument.  Returns false if it is not known: this includes the bounds
+   // of a dimension which does not exist.
+
+   const vlog_systf_t subk = vlog_subkind(v);
+   vlog_node_t arg = vlog_param(v, 0);
+
+   if (subk == V_SYSTF_BITS)
+      return (*result = vlog_bits(arg)) > 0;
+
+   int64_t nth = 1;
+   if (vlog_params(v) > 1 && !vlog_get_const(vlog_param(v, 1), &nth))
+      return false;
+   else if (nth < 1 || nth > INT_MAX)
+      return false;
+
+   query_dims_t q = { .nth = nth - 1 };
+   if (!query_dims(arg, &q))
+      return false;
+
+   // A scalar or packed structure which is not an element of an array is
+   // equivalent to a vector
+   if (q.total == 0 && q.leaf > 0)
+      query_width(q.leaf, &q);
+
+   switch (subk) {
+   case V_SYSTF_DIMENSIONS:
+      *result = q.total;
+      return true;
+   case V_SYSTF_UNPACKED_DIMENSIONS:
+      *result = q.unpacked;
+      return true;
+   default:
+      break;
+   }
+
+   if (!q.found)
+      return false;
+
+   const int64_t low = MIN(q.left, q.right), high = MAX(q.left, q.right);
+
+   switch (subk) {
+   case V_SYSTF_SIZE:      *result = high - low + 1; break;
+   case V_SYSTF_LEFT:      *result = q.left; break;
+   case V_SYSTF_RIGHT:     *result = q.right; break;
+   case V_SYSTF_LOW:       *result = low; break;
+   case V_SYSTF_HIGH:      *result = high; break;
+   case V_SYSTF_INCREMENT: *result = q.left >= q.right ? 1 : -1; break;
+   default:
+      should_not_reach_here();
+   }
+
+   return true;
+}
+
 bool vlog_is_signed(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
@@ -553,6 +756,8 @@ bool vlog_is_signed(vlog_node_t v)
       case V_SYSTF_SIGNED:    return true;
       case V_SYSTF_UNSIGNED:  return false;
       case V_SYSTF_ISUNKNOWN: return false;
+      case V_SYSTF_ONEHOT:    return false;
+      case V_SYSTF_ONEHOT0:   return false;
       default:
          {
             // Integer and real functions are signed but time is not
@@ -1001,14 +1206,18 @@ static bool is_static_index(vlog_node_t v)
       break;
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
-      case V_SYSTF_BITS:
-         return true;    // Depends only on the type
       case V_SYSTF_CLOG2:
       case V_SYSTF_SIGNED:
       case V_SYSTF_UNSIGNED:
+      case V_SYSTF_ISUNKNOWN:
+      case V_SYSTF_COUNTONES:
+      case V_SYSTF_COUNTBITS:
+      case V_SYSTF_ONEHOT:
+      case V_SYSTF_ONEHOT0:
          break;
       default:
-         return false;
+         // True if it depends only on the type
+         return vlog_is_type_query(vlog_subkind(v));
       }
       break;
    case V_USER_FCALL:
