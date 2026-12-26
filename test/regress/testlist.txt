@@ -1694,3 +1694,4 @@ vfinish1        verilog
 twostate3       verilog
 vcond10         verilog
 vpower1         verilog
+vdiv5           verilog
