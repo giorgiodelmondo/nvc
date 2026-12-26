@@ -1345,6 +1345,7 @@ static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
 static tree_t shell_find_local(tree_t container, ident_t name,
                                const char **kind);
 static const void *shell_param_data(tree_t port, const void *ptr);
+static const char *shell_simple_name(const char *str, text_buf_t *tb);
 
 static bool shell_cond_path(tcl_shell_t *sh, const char *path,
                             cond_object_t *obj, bool *found)
@@ -1404,17 +1405,17 @@ static bool shell_cond_local(tcl_shell_t *sh, const char *name,
                              cond_object_t *obj, bool *found)
 {
    // Variable of a subprogram or parameter of a loop
-   const char *suffix = name + strcspn(name, "([.");
-   char *base LOCAL = xstrndup(name, suffix - name);
-   for (char *p = base; *p; p++)
-      *p = toupper_iso88591(*p);
+   LOCAL_TEXT_BUF base = tb_new();
+   const char *suffix = shell_simple_name(name, base);
 
    *found = false;
 
-   if (*base == '\0')
+   if (tb_len(base) == 0)
       return false;
+   else if (*name != '\\')
+      tb_upcase(base);
 
-   ident_t id = ident_new(base), var = id;
+   ident_t id = ident_new(tb_get(base)), var = id;
    shell_loop_search_t search = { .name = id, .line = place->line };
    tree_visit(container, shell_search_loop_cb, &search);
 
@@ -4021,17 +4022,77 @@ static bool shell_index_literal(type_t type, const char *str, size_t len,
    return false;
 }
 
+static const char *shell_simple_name(const char *str, text_buf_t *tb)
+{
+   // Read the name of a VHDL object up to its indexes and record fields
+   const char *end = *str == '\\' ? scan_extended_name(str) : NULL;
+   if (end == NULL) {
+      const size_t len = strcspn(str, "([.");
+      tb_catn(tb, str, len);
+      return str + len;
+   }
+
+   for (const char *p = str; p < end; p++) {
+      tb_append(tb, *p);
+      if (p > str && *p == '\\' && p[1] == '\\')
+         p++;   // Only written twice in the source
+   }
+
+   return end;
+}
+
+static bool shell_in_verilog(tcl_shell_t *sh, const char *path, size_t len)
+{
+   // Language of the innermost region around the path
+   for (; len > 0; len--) {
+      if (path[len - 1] != '/')
+         continue;
+
+      ident_t id = ident_new_n(path, len);
+      shell_object_t *obj = hash_get(sh->namemap, id);
+      if (obj == NULL)
+         obj = hash_get(sh->namemap, ident_downcase(id));
+
+      if (obj == NULL || obj->kind != SHELL_REGION)
+         continue;
+
+      rt_scope_t *scope = container_of(obj, shell_region_t, obj)->scope;
+      if (scope->kind != SCOPE_INSTANCE)
+         return false;
+
+      tree_t hier = tree_decl(scope->where, 0);
+      return tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG;
+   }
+
+   return false;
+}
+
 static char *shell_element_path(tcl_shell_t *sh, const char *name)
 {
    // Elements of composite signals are in regions with names such as
-   // /mem(5)/data: translate other ways to write them.  Returns NULL if
-   // there is nothing to translate.
-   if (strpbrk(name, "([.") == NULL || strchr(name, '\\') != NULL)
+   // /mem(5)/data: translate other ways to write them.  The path of an
+   // escaped identifier in Verilog has neither the backslash nor the space
+   // after it.  Returns NULL if there is nothing to translate.
+   if (strpbrk(name, "([.\\") == NULL)
       return NULL;
 
    LOCAL_TEXT_BUF tb = tb_new();
    for (const char *p = name; *p != '\0'; ) {
-      if (*p == '.') {
+      if (*p == '\\' && tb_len(tb) > 0
+          && tb_get(tb)[tb_len(tb) - 1] == '/') {
+         if (shell_in_verilog(sh, tb_get(tb), tb_len(tb))) {
+            const size_t len = strcspn(++p, " \t\r\n");
+            tb_catn(tb, p, len);
+            p += len;
+            p += strspn(p, " \t\r\n");
+         }
+         else if (scan_extended_name(p) != NULL)
+            p = shell_simple_name(p, tb);
+         else
+            tb_append(tb, *p++);
+         continue;
+      }
+      else if (*p == '.') {
          tb_append(tb, '/');
          p++;
          continue;
@@ -4586,28 +4647,27 @@ static bool shell_select(tcl_shell_t *sh, const char *name,
          return false;
       }
       else if (*suffix == '.') {
-         const size_t len = strcspn(++suffix, "([.");
+         LOCAL_TEXT_BUF tb = tb_new();
+         suffix = shell_simple_name(suffix + 1, tb);
          tree_t field = NULL;
          const int nfields = type_is_record(*type) ? type_fields(*type) : 0;
          int pos = 0;
          for (; pos < nfields; pos++) {
             tree_t f = type_field(*type, pos);
-            if (ident_len(tree_ident(f)) == len
-                && strncasecmp(istr(tree_ident(f)), suffix, len) == 0) {
+            if (strcasecmp(istr(tree_ident(f)), tb_get(tb)) == 0) {
                field = f;
                break;
             }
          }
 
          if (field == NULL) {
-            tcl_error(sh, "'%.*s' has no field '%.*s'", plen, name,
-                      (int)len, suffix);
+            tcl_error(sh, "'%.*s' has no field '%s'", plen, name,
+                      tb_get(tb));
             return false;
          }
 
          *ptr += layout_of(*type)->parts[pos].offset;
          *type = tree_type(field);
-         suffix += len;
          continue;
       }
 

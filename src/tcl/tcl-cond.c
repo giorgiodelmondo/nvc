@@ -148,7 +148,7 @@ static cond_t *parse_error(parser_t *p)
 
 static bool is_word_char(char ch)
 {
-   return isalnum_iso88591(ch) || (ch != '\0' && strchr("_/.#$@\\", ch));
+   return isalnum_iso88591(ch) || (ch != '\0' && strchr("_/.#$@", ch));
 }
 
 static bool is_keyword(const char *str, size_t len)
@@ -176,6 +176,24 @@ static bool scan_keyword(parser_t *p, const char *word, const char *sym)
    return false;
 }
 
+const char *scan_extended_name(const char *str)
+{
+   // End of the extended identifier in VHDL that starts here or NULL if
+   // there is none, such as for an escaped identifier in Verilog
+   assert(*str == '\\');
+
+   for (const char *p = str + 1; *p != '\0'; p++) {
+      if (*p != '\\')
+         continue;
+      else if (p[1] == '\\')
+         p++;
+      else if (p[1] == '\0' || strchr(" \t\r\n/.()[]'=<>!&|", p[1]) != NULL)
+         return p + 1;
+   }
+
+   return NULL;
+}
+
 static const char *scan_name(const char *ptr)
 {
    // Indexes in parentheses belong to the name
@@ -187,6 +205,17 @@ static const char *scan_name(const char *ptr)
    for (;;) {
       if (*ptr == '/' && ptr[1] == '=')
          break;
+      else if (*ptr == '\\') {
+         const char *end = scan_extended_name(ptr);
+         if (end == NULL)
+            end = ptr + strcspn(ptr, " \t\r\n");
+
+         // More of the name may follow the space after an identifier
+         ptr = end + strspn(end, " \t\r\n");
+         if (ptr > end && *ptr != '[' && *ptr != '.'
+             && (*ptr != '/' || ptr[1] == '='))
+            return end;
+      }
       else if (is_word_char(*ptr))
          ptr++;
       else if ((*ptr == '-' || *ptr == '+') && isdigit_iso88591(*start)
@@ -348,6 +377,8 @@ static cond_t *parse_primary(parser_t *p)
       tcl_error(p->sh, "expected the name of an object before '%s'", p->ptr);
       goto failed;
    }
+
+   skip_space(p);
 
    if (strncasecmp(p->ptr, "'event", 6) == 0 && !is_word_char(p->ptr[6])) {
       p->ptr += 6;

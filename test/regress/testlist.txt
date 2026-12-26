@@ -1677,3 +1677,5 @@ force6          verilog
 tclorder1       shell
 tclpath1        tcl,2008
 tclpath2        shell
+tclcond2        tcl
+tclcond3        shell

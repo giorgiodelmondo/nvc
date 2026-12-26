@@ -52,4 +52,6 @@ bool cond_eval(const cond_t *c, rt_model_t *m, bool events);
 bool cond_has_event(const cond_t *c);
 void cond_free(cond_t *c);
 
+const char *scan_extended_name(const char *str);
+
 #endif  // _TCL_COND_H
