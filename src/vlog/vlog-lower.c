@@ -5229,7 +5229,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
          else
             value = mir_build_pack(g->mu, ti->type, resolved);
 
-         resize = vlog_lower_cast(g, t_vec, value);
+         resize = vlog_lower_assign_cast(g, target, t_vec, value);
       }
       break;
 
@@ -6485,7 +6485,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             else if (lvalue.size != ti->size)
                break;
             else if (mir_get_class(mu, lvalue.type)
-                     != mir_get_class(mu, ti->type))
+                     != mir_get_class(mu, ti->type)
+                     || vlog_is_twostate(&g, value) != ti->twostate)
                break;    // Convert between two-state and four-state
             else if (vlog_subkind(port) == V_PORT_OUTPUT
                      && !vlog_is_net(value) && vlog_is_net(port))

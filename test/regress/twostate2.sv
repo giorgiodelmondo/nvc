@@ -1,4 +1,12 @@
 // Two-state variables over 64 bits
+module twosub (input logic [99:0] i, output logic [99:0] o);
+  assign o = i;
+endmodule
+
+module twoin (input bit [99:0] i, output bit [99:0] o);
+  assign o = i;
+endmodule
+
 module twostate2;
   typedef bit [99:0]        b100_t;
   typedef bit signed [64:0] s65_t;
@@ -38,12 +46,25 @@ module twostate2;
   bit [99:0] c;
   always_comb c = l;
 
+  // Conversion of the value of an output port
+  bit [99:0] p1;
+  bit [79:0] p2;
+  logic [19:0] p3;
+  twosub u1 (.i(l), .o(p1));
+  twosub u2 (.i(l), .o({p2, p3}));
+
+  logic [99:0] p4;
+  twoin u3 (.i(l), .o(p4));
+
   bit [99:0] w = {4'b1xz1, 92'h1, 4'bx1z0};
 
   initial begin
     check(`__LINE__, w, K);
     #1;
     check(`__LINE__, c, K);
+    check(`__LINE__, p1, K);
+    check(`__LINE__, {p2, p3}, {K[99:20], l[19:0]});
+    check(`__LINE__, p4, K);
     check(`__LINE__, P, {4'b1001, 96'b0});
 
     b = l;
