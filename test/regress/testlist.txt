@@ -1689,3 +1689,4 @@ vsens2          verilog
 vsens3          verilog
 vconcat1        verilog
 signed13        verilog
+mixed_var1      mixed,2008

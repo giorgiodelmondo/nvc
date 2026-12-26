@@ -4776,6 +4776,23 @@ static mir_value_t vlog_lower_transition_delay(vlog_gen_t *g,
    return mir_build_select(g->mu, t_time, is_zero, fall, other);
 }
 
+static uint8_t vlog_target_strength(vlog_node_t v)
+{
+   // The value of a variable does not include the strength
+
+   if (vlog_kind(v) == V_CONCAT) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         if (vlog_target_strength(vlog_param(v, i)) != 0)
+            return ST_STRONG;
+      }
+
+      return 0;
+   }
+   else
+      return vlog_is_net(v) ? ST_STRONG : 0;
+}
+
 static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
@@ -4827,8 +4844,8 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   uint8_t strength = ST_STRONG;
-   if (vlog_params(v) > 0) {
+   uint8_t strength = vlog_target_strength(target);
+   if (strength != 0 && vlog_params(v) > 0) {
       vlog_node_t p = vlog_param(v, 0);
       assert(vlog_kind(p) == V_STRENGTH);
       strength = vlog_subkind(p);
@@ -5174,11 +5191,14 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    unsigned nlvalues = 1, targetsz = 0;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
    mir_value_t resize;
+   uint8_t strength;
 
    switch(vlog_subkind(port)) {
    case V_PORT_OUTPUT:
       {
          vlog_node_t target = vlog_value(v);
+         strength = vlog_target_strength(target);
+
          if (vlog_kind(target) == V_CONCAT) {
             nlvalues = vlog_count_lvalues(target);
             lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
@@ -5216,6 +5236,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    case V_PORT_INPUT:
       {
          resize = vlog_lower_as_object(g, vlog_value(v), ti);
+         strength = vlog_is_net(port) ? ST_STRONG : 0;
 
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
 
@@ -5243,7 +5264,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t unpacked = resize;
    if (mir_is_vector(g->mu, resize))
-      unpacked = mir_build_unpack(g->mu, resize, ST_STRONG, tmp);
+      unpacked = mir_build_unpack(g->mu, resize, strength, tmp);
 
    for (int i = 0, offset = 0; i < nlvalues; offset += lvalues[i].size, i++) {
       mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,

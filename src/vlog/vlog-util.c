@@ -38,6 +38,7 @@ bool vlog_is_net(vlog_node_t v)
       return true;
    case V_BIT_SELECT:
    case V_PART_SELECT:
+   case V_MEMBER_REF:
       return vlog_is_net(vlog_value(v));
    case V_CONCAT:
       {
