@@ -1358,14 +1358,17 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       || op == V_BINARY_XNOR || op == V_BINARY_NAND || op == V_BINARY_NOR
       || op == V_BINARY_PLUS || op == V_BINARY_MINUS || op == V_BINARY_TIMES
       || op == V_BINARY_DIVIDE || op == V_BINARY_MOD || op == V_BINARY_EXP;
+   const bool is_logical = op == V_BINARY_LOG_AND || op == V_BINARY_LOG_OR;
    const bool rhs_self_determined =
       op == V_BINARY_SHIFT_LA || op == V_BINARY_SHIFT_LL
-      || op == V_BINARY_SHIFT_RA || op == V_BINARY_SHIFT_RL;
+      || op == V_BINARY_SHIFT_RA || op == V_BINARY_SHIFT_RL || is_logical;
 
    vlog_node_t lhs_expr = vlog_left(v), rhs_expr = vlog_right(v);
 
    mir_type_t type = context;
-   if (!rhs_self_determined) {
+   if (is_logical)
+      type = MIR_NULL_TYPE;   // Both operands are self-determined
+   else if (!rhs_self_determined) {
       int size = MAX(vlog_width(lhs_expr), vlog_width(rhs_expr));
       bool issigned = vlog_is_signed(lhs_expr)
          && (op == V_BINARY_EXP || vlog_is_signed(rhs_expr));
@@ -1385,10 +1388,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    // For short-circuiting operators check if the RHS can have side effects
    mir_block_t guard_bb = MIR_NULL_BLOCK, skip_bb = MIR_NULL_BLOCK;
    mir_value_t var = MIR_NULL_VALUE;
-   const bool is_short_circuit =
-      op == V_BINARY_LOG_AND || op == V_BINARY_LOG_OR;
-
-   if (is_short_circuit && vlog_has_side_effects(rhs_expr)) {
+   if (is_logical && vlog_has_side_effects(rhs_expr)) {
       guard_bb = mir_add_block(g->mu);
       skip_bb = mir_add_block(g->mu);
 
