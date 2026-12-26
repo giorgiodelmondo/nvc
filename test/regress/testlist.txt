@@ -1684,3 +1684,4 @@ vcond9          verilog
 vunknown1       verilog
 vpartial1       verilog
 vlogical2       verilog
+twostate2       verilog
