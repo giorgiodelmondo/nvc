@@ -332,6 +332,11 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          }
       }
       break;
+   case V_METHOD_CALL:
+      build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+      if (vlog_params(v) > 0)
+         build_sensitivity(ctrl, vlog_param(v, 0), set, is_comb);
+      break;
    case V_SYS_FCALL:
    case V_SYS_TCALL:
       if (vlog_is_type_query(vlog_subkind(v)))

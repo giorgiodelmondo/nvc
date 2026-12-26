@@ -830,10 +830,9 @@ static void vlog_check_localparam(vlog_node_t v)
       vlog_node_t value = vlog_value(v);
       vlog_check_expr(value);
 
-      if (vlog_ranges(v) > 1 || (vlog_ranges(v) == 1
-                                 && vlog_kind(value) != V_CONCAT))
-         error_at(vlog_loc(v), "sorry, only one-dimensional array parameters "
-                  "with a list of elements are supported");
+      if (vlog_ranges(v) > 0 && vlog_kind(value) != V_CONCAT)
+         error_at(vlog_loc(v), "sorry, only array parameters with a list of "
+                  "elements are supported");
    }
    else
       error_at(vlog_loc(v), "local parameter declaration must have a "
@@ -1909,9 +1908,46 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
    return tmask;
 }
 
+static type_mask_t vlog_check_method_call(vlog_node_t v)
+{
+   type_mask_t mask = vlog_check_expr(vlog_value(v));
+   if (mask == TM_ERROR)
+      return TM_ERROR;
+
+   const vlog_method_t method = vlog_subkind(v);
+   const bool has_step =
+      method == V_METHOD_ENUM_NEXT || method == V_METHOD_ENUM_PREV;
+
+   const int nparams = vlog_params(v);
+   if (nparams > (has_step ? 1 : 0)) {
+      error_at(vlog_loc(v), "too many arguments for method %pQ",
+               vlog_ident(v));
+      return TM_ERROR;
+   }
+   else if (nparams > 0)
+      mask &= vlog_check_expr(vlog_param(v, 0));
+
+   switch (method) {
+   case V_METHOD_ENUM_FIRST:
+   case V_METHOD_ENUM_LAST:
+      return TM_ENUM | TM_CONST;
+   case V_METHOD_ENUM_NEXT:
+   case V_METHOD_ENUM_PREV:
+      return TM_ENUM | (mask & TM_CONST);
+   case V_METHOD_ENUM_NUM:
+      return TM_INTEGRAL | TM_CONST;
+   case V_METHOD_ENUM_NAME:
+      return TM(DT_LOGIC) | (mask & TM_CONST);
+   default:
+      return TM_ERROR;   // Was an earlier error
+   }
+}
+
 static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
+   case V_METHOD_CALL:
+      return vlog_check_method_call(v);
    case V_BINARY:
       return vlog_check_binary(v);
    case V_UNARY:

@@ -84,6 +84,7 @@ static void p_list_of_variable_decl_assignments(vlog_node_t parent,
                                                 vlog_kind_t kind);
 static vlog_node_t p_variable_lvalue(void);
 static vlog_node_t p_select(ident_t id);
+static void p_method_call_body(vlog_node_t v);
 static vlog_net_kind_t p_net_type(void);
 static void p_module_or_generate_item(vlog_node_t mod);
 static vlog_node_t p_generate_block(void);
@@ -1579,6 +1580,24 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
    EXTEND("select");
 
    while (optional(tDOT)) {
+      vlog_node_t type = NULL;
+      if (vlog_kind(prefix) != V_HIER_REF)
+         type = vlog_get_type(prefix);
+
+      if ((type != NULL && vlog_kind(type) == V_ENUM_DECL)
+          || peek_nth(2) == tLPAREN) {
+         vlog_node_t call = vlog_new(V_METHOD_CALL);
+         vlog_set_value(call, prefix);
+
+         p_method_call_body(call);
+
+         vlog_set_loc(call, CURRENT_LOC);
+         vlog_symtab_lookup(symtab, call);
+
+         prefix = call;
+         continue;
+      }
+
       vlog_node_t ref = vlog_new(V_MEMBER_REF);
       vlog_set_ident(ref, p_identifier());
       vlog_set_value(ref, prefix);
@@ -1982,16 +2001,7 @@ static vlog_node_t p_method_call(void)
 {
    // method_call_root . method_call_body
 
-   vlog_node_t v = vlog_new(V_METHOD_CALL);
-   vlog_set_value(v, p_method_call_root());
-
-   consume(tDOT);
-
-   p_method_call_body(v);
-
-   vlog_set_loc(v, CURRENT_LOC);
-   vlog_symtab_lookup(symtab, v);
-   return v;
+   return p_member_select(p_method_call_root());
 }
 
 static vlog_node_t scale_time_function(vlog_node_t v)
@@ -5726,7 +5736,7 @@ static vlog_node_t p_constant_param_expression(void)
    return p_mintypmax_expression(NULL);
 }
 
-static vlog_node_t p_array_param_pattern(vlog_node_t dt)
+static vlog_node_t p_array_param_pattern(vlog_node_t dt, int ndims)
 {
    // Assignment pattern for an unpacked array local parameter with one
    // value for each element
@@ -5746,7 +5756,10 @@ static vlog_node_t p_array_param_pattern(vlog_node_t dt)
          consume(tCOLON);
       }
 
-      vlog_add_param(v, p_pattern_or_expression(dt));
+      if (ndims > 1 && peek() == tTICK)
+         vlog_add_param(v, p_array_param_pattern(dt, ndims - 1));
+      else
+         vlog_add_param(v, p_pattern_or_expression(dt));
 
       if (peek() == tCOLON) {
          consume(tCOLON);
@@ -5788,8 +5801,8 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
       check_no_unpacked_dims(datatype, "parameters");
 
    if (optional(tEQ)) {
-      if (peek() == tTICK && kind == V_LOCALPARAM && vlog_ranges(v) == 1)
-         vlog_set_value(v, p_array_param_pattern(datatype));
+      if (peek() == tTICK && kind == V_LOCALPARAM && vlog_ranges(v) > 0)
+         vlog_set_value(v, p_array_param_pattern(datatype, vlog_ranges(v)));
       else if (!is_implicit_data_type(datatype))
          vlog_set_value(v, p_mintypmax_expression(datatype));
       else
@@ -8306,6 +8319,24 @@ static void p_list_of_port_connections(vlog_node_t inst)
    vlog_symtab_set_implicit(symtab, V_NET_NONE);
 }
 
+static void p_name_of_instance(vlog_node_t inst)
+{
+   // instance_identifier { unpacked_dimension }
+
+   BEGIN("name of instance");
+
+   vlog_set_ident(inst, p_identifier());
+
+   while (peek() == tLSQUARE) {
+      vlog_node_t dim = p_unpacked_dimension();
+      if (vlog_ranges(inst) == 0)
+         vlog_add_range(inst, dim);
+      else
+         parse_error(vlog_loc(dim), "sorry, instance arrays with more than "
+                     "one dimension are not supported");
+   }
+}
+
 static vlog_node_t p_hierarchical_instance(void)
 {
    // name_of_instance ( [ list_of_port_connections ] )
@@ -8313,7 +8344,7 @@ static vlog_node_t p_hierarchical_instance(void)
    BEGIN("hierarchical instance");
 
    vlog_node_t v = vlog_new(V_MOD_INST);
-   vlog_set_ident(v, p_identifier());
+   p_name_of_instance(v);
 
    consume(tLPAREN);
 
@@ -8336,7 +8367,7 @@ static vlog_node_t p_udp_instance(void)
 
    vlog_node_t v = vlog_new(V_MOD_INST);
    if (peek() == tID)
-      vlog_set_ident(v, p_identifier());
+      p_name_of_instance(v);
    else
       vlog_set_ident(v, ident_uniq("$unnamed"));
 

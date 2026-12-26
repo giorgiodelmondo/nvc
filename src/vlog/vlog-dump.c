@@ -657,6 +657,12 @@ static void vlog_dump_mod_inst(vlog_node_t v, int indent)
 {
    print_syntax("%s ", istr(vlog_ident(v)));
 
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++) {
+      vlog_dump(vlog_range(v, i), 0);
+      print_syntax(" ");
+   }
+
    const int nparams = vlog_params(v);
    print_syntax("(");
    for (int i = 0; i < nparams; i++) {
@@ -1349,6 +1355,15 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_GATE_INST:
       vlog_dump_gate_inst(v, indent);
+      break;
+   case V_METHOD_CALL:
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(".%s", istr(vlog_ident(v)));
+      if (vlog_params(v) > 0) {
+         print_syntax("(");
+         vlog_dump(vlog_param(v, 0), 0);
+         print_syntax(")");
+      }
       break;
    case V_MOD_INST:
       vlog_dump_mod_inst(v, indent);

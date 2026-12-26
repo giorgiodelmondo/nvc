@@ -738,6 +738,7 @@ static c_vpiObject *build_expr(vlog_node_t v)
    case V_BINARY:
    case V_UNARY:
    case V_SYS_FCALL:
+   case V_METHOD_CALL:
    case V_EMPTY:
    case V_PREFIX:
    case V_POSTFIX:
@@ -1065,6 +1066,12 @@ vpiHandle vpi_scan(vpiHandle iterator)
 static bool is_sformatf(vlog_node_t v)
 {
    return vlog_kind(v) == V_SYS_FCALL && icmp(vlog_ident(v), "$sformatf");
+}
+
+static bool is_enum_name(vlog_node_t v)
+{
+   return vlog_kind(v) == V_METHOD_CALL
+      && vlog_subkind(v) == V_METHOD_ENUM_NAME;
 }
 
 DLLEXPORT
@@ -2254,12 +2261,13 @@ bool vpi_is_string(vpiHandle handle)
 
 bool vpi_is_formatted(vpiHandle handle)
 {
-   // True for the result of $sformatf
+   // True for the result of $sformatf and for the name of an enumeration
+   // value
 
    c_vpiObject *obj = from_handle(handle);
    c_operation *op = obj != NULL ? is_operation(obj) : NULL;
    return op != NULL && op->subtype != vpiNullOp
-      && is_sformatf(op->expr.where);
+      && (is_sformatf(op->expr.where) || is_enum_name(op->expr.where));
 }
 
 bool vpi_is_real(vpiHandle handle)

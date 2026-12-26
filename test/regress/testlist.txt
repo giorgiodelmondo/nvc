@@ -1725,3 +1725,9 @@ bitfunc1        verilog
 bitfunc2        shell
 arrquery1       verilog
 pattern5        verilog
+packslice1      verilog
+instarr1        verilog
+instarr2        shell
+enummeth1       verilog
+arrparam1       verilog
+arrparam2       verilog

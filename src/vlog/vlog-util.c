@@ -26,6 +26,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <stdlib.h>
 
 bool vlog_is_net(vlog_node_t v)
 {
@@ -151,6 +152,7 @@ unsigned vlog_size(vlog_node_t v)
    case V_PORT_DECL:
    case V_TF_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_LOCALPARAM:
       {
          unsigned size = 1;
 
@@ -166,7 +168,6 @@ unsigned vlog_size(vlog_node_t v)
    case V_PARAM_DECL:
       // TODO: this should have unpacked dimensions as above
    case V_FUNC_DECL:
-   case V_LOCALPARAM:
       return 1;  // No unpacked dimensions
    case V_PART_SELECT:
       if (vlog_subkind(v) != V_RANGE_CONST) {
@@ -273,7 +274,24 @@ unsigned vlog_width(vlog_node_t v)
          return width;
       }
    case V_PART_SELECT:
-      return vlog_size(v);
+      {
+         // Each element of a packed array may have more than one bit
+         const unsigned nelems = vlog_size(v);
+
+         vlog_node_t value = vlog_value(v);
+         if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
+            return nelems;
+
+         vlog_node_t dim = vlog_get_dim(value, 0);
+         if (dim == NULL || vlog_subkind(dim) != V_DIM_PACKED)
+            return nelems;
+
+         const unsigned dim_size = vlog_size(dim);
+         if (dim_size == 0)
+            return nelems;   // Not a constant
+
+         return nelems * MAX(1, vlog_width(value) / dim_size);
+      }
    case V_CONCAT:
       {
          unsigned width = 0;
@@ -357,6 +375,15 @@ unsigned vlog_width(vlog_node_t v)
       }
    case V_PATTERN_EXPR:
       return vlog_size(vlog_type(v));
+   case V_METHOD_CALL:
+      switch (vlog_subkind(v)) {
+      case V_METHOD_ENUM_NUM:
+         return 32;
+      case V_METHOD_ENUM_NAME:
+         return vlog_enum_name_width(vlog_get_type(vlog_value(v)));
+      default:
+         return vlog_size(vlog_get_type(v));
+      }
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
       case V_SYSTF_UNSIGNED:
@@ -751,6 +778,15 @@ bool vlog_is_signed(vlog_node_t v)
       }
    case V_COND_EXPR:
       return vlog_is_signed(vlog_left(v)) && vlog_is_signed(vlog_right(v));
+   case V_METHOD_CALL:
+      switch (vlog_subkind(v)) {
+      case V_METHOD_ENUM_NUM:
+         return true;
+      case V_METHOD_ENUM_NAME:
+         return false;
+      default:
+         return vlog_is_signed(vlog_get_type(v));
+      }
    case V_SYS_FCALL:
       switch (vlog_subkind(v)) {
       case V_SYSTF_SIGNED:    return true;
@@ -1471,6 +1507,16 @@ vlog_node_t vlog_get_type(vlog_node_t v)
          else
             return NULL;
       }
+   case V_METHOD_CALL:
+      switch (vlog_subkind(v)) {
+      case V_METHOD_ENUM_FIRST:
+      case V_METHOD_ENUM_LAST:
+      case V_METHOD_ENUM_NEXT:
+      case V_METHOD_ENUM_PREV:
+         return vlog_get_type(vlog_value(v));
+      default:
+         return NULL;
+      }
    case V_NULL:
    case V_PATTERN_EXPR:
       if (vlog_has_type(v))
@@ -1503,6 +1549,7 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
          case V_VAR_DECL:
          case V_PORT_DECL:
          case V_LOCAL_DECL:
+         case V_LOCALPARAM:
             {
                const int nunpacked = vlog_ranges(decl);
                assert(is_struct || n <= vlog_ranges(dt) + nunpacked);
@@ -1526,6 +1573,220 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
       return vlog_get_dim(vlog_value(v), vlog_params(v) + n);
    default:
       CANNOT_HANDLE(v);
+   }
+}
+
+unsigned vlog_enum_name_width(vlog_node_t v)
+{
+   // Number of bits needed for the longest name of an enumeration
+
+   assert(vlog_kind(v) == V_ENUM_DECL);
+
+   size_t max = 1;
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++)
+      max = MAX(max, ident_len(vlog_ident(vlog_decl(v, i))));
+
+   return max * 8;
+}
+
+static vlog_node_t slice_index(vlog_node_t v, vlog_node_t dim, unsigned pos)
+{
+   // Index expression for an element counted from the right bound
+
+   int64_t left = pos, right = 0;
+   if (dim != NULL && !vlog_bounds(dim, &left, &right))
+      return NULL;
+
+   vlog_node_t n = vlog_new(V_NUMBER);
+   vlog_set_loc(n, vlog_loc(v));
+   vlog_set_number(n, number_from_int(left < right ? right - pos
+                                      : right + pos));
+   return n;
+}
+
+static vlog_node_t slice_concat(vlog_node_t v, unsigned low, unsigned width)
+{
+   const int nparams = vlog_params(v);
+
+   int64_t repeat = 1;
+   if (vlog_has_value(v) && !vlog_get_const(vlog_value(v), &repeat))
+      return NULL;
+
+   unsigned total = 0;
+   for (int i = 0; i < nparams; i++)
+      total += vlog_width(vlog_param(v, i));
+
+   vlog_node_t result = vlog_new(V_CONCAT);
+   vlog_set_loc(result, vlog_loc(v));
+
+   unsigned top = total * repeat;
+   for (int64_t i = 0; i < repeat * nparams; i++) {
+      vlog_node_t p = vlog_param(v, i % nparams);
+      const unsigned pwidth = vlog_width(p);
+      top -= pwidth;
+
+      const unsigned from = MAX(low, top);
+      const unsigned to = MIN(low + width, top + pwidth);
+      if (from >= to)
+         continue;
+
+      vlog_node_t part = vlog_slice(p, from - top, to - from);
+      if (part == NULL)
+         return NULL;
+
+      vlog_add_param(result, part);
+   }
+
+   return vlog_params(result) == 1 ? vlog_param(result, 0) : result;
+}
+
+static vlog_node_t slice_object(vlog_node_t v, unsigned low, unsigned width)
+{
+   vlog_node_t base = v;
+   int nparams = 0;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      base = vlog_value(v);
+      nparams = vlog_params(v);
+   }
+
+   if (!vlog_has_ref(base) || nparams >= vlog_max_selects(base))
+      return NULL;
+
+   const unsigned total = vlog_width(v);
+   vlog_node_t dim = vlog_get_dim(v, 0);
+   const unsigned nelems = dim == NULL ? total : vlog_size(dim);
+   if (nelems == 0 || total % nelems != 0)
+      return NULL;
+
+   const unsigned stride = total / nelems;
+
+   if (low % stride == 0 && width % stride == 0 && width > stride) {
+      vlog_node_t left = slice_index(v, dim, (low + width) / stride - 1);
+      vlog_node_t right = slice_index(v, dim, low / stride);
+      if (left == NULL || right == NULL)
+         return NULL;
+
+      vlog_node_t part = vlog_new(V_PART_SELECT);
+      vlog_set_subkind(part, V_RANGE_CONST);
+      vlog_set_loc(part, vlog_loc(v));
+      vlog_set_value(part, v);
+      vlog_set_left(part, left);
+      vlog_set_right(part, right);
+      return part;
+   }
+
+   // Elements from left to right, usually only one
+   vlog_node_t concat = vlog_new(V_CONCAT);
+   vlog_set_loc(concat, vlog_loc(v));
+
+   for (int pos = (low + width - 1) / stride; pos >= (int)(low / stride);
+        pos--) {
+      vlog_node_t index = slice_index(v, dim, pos);
+      if (index == NULL)
+         return NULL;
+
+      vlog_node_t elem = vlog_new(V_BIT_SELECT);
+      vlog_set_loc(elem, vlog_loc(v));
+      vlog_set_value(elem, base);
+      for (int i = 0; i < nparams; i++)
+         vlog_add_param(elem, vlog_param(v, i));
+      vlog_add_param(elem, index);
+
+      const unsigned from = MAX(low, pos * stride);
+      const unsigned to = MIN(low + width, (pos + 1) * stride);
+
+      vlog_node_t part = vlog_slice(elem, from - pos * stride, to - from);
+      if (part == NULL)
+         return NULL;
+
+      vlog_add_param(concat, part);
+   }
+
+   return vlog_params(concat) == 1 ? vlog_param(concat, 0) : concat;
+}
+
+static vlog_node_t slice_indexed(vlog_node_t v, vlog_node_t dim, unsigned low,
+                                 unsigned width)
+{
+   // Select some of the elements of an indexed part select
+
+   const unsigned nelems = vlog_size(v), total = vlog_width(v);
+   if (nelems == 0 || total % nelems != 0)
+      return NULL;
+
+   const unsigned stride = total / nelems;
+   if (low % stride != 0 || width % stride != 0)
+      return NULL;
+
+   // The base is the most significant element if the direction of the
+   // select is not the same as the direction of the dimension
+   const bool is_up = dim != NULL && vlog_is_up(dim);
+   const bool is_pos = vlog_subkind(v) == V_RANGE_POS;
+   const unsigned offset =
+      (is_pos != is_up ? low : total - low - width) / stride;
+
+   vlog_node_t adjust = vlog_new(V_NUMBER);
+   vlog_set_loc(adjust, vlog_loc(v));
+   vlog_set_number(adjust, number_from_int(offset));
+
+   vlog_node_t base = vlog_new(V_BINARY);
+   vlog_set_loc(base, vlog_loc(v));
+   vlog_set_subkind(base, is_pos ? V_BINARY_PLUS : V_BINARY_MINUS);
+   vlog_set_left(base, vlog_left(v));
+   vlog_set_right(base, adjust);
+
+   vlog_node_t count = vlog_new(V_NUMBER);
+   vlog_set_loc(count, vlog_loc(v));
+   vlog_set_number(count, number_from_int(width / stride));
+
+   vlog_node_t part = vlog_new(V_PART_SELECT);
+   vlog_set_loc(part, vlog_loc(v));
+   vlog_set_subkind(part, vlog_subkind(v));
+   vlog_set_value(part, vlog_value(v));
+   vlog_set_left(part, base);
+   vlog_set_right(part, count);
+   return part;
+}
+
+vlog_node_t vlog_slice(vlog_node_t v, unsigned low, unsigned width)
+{
+   // Expression for some of the bits of another expression where bit zero
+   // is the least significant one.  Returns NULL if there is no select or
+   // concatenation of selects for these bits.
+
+   if (low == 0 && width == vlog_width(v))
+      return v;
+
+   switch (vlog_kind(v)) {
+   case V_CONCAT:
+      return slice_concat(v, low, width);
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+   case V_BIT_SELECT:
+      return slice_object(v, low, width);
+   case V_PART_SELECT:
+      {
+         vlog_node_t value = vlog_value(v), dim = vlog_get_dim(value, 0);
+         if (vlog_subkind(v) != V_RANGE_CONST)
+            return slice_indexed(v, dim, low, width);
+
+         int64_t left = 0, right = 0, index;
+         if ((dim != NULL && !vlog_bounds(dim, &left, &right))
+             || !vlog_get_const(vlog_right(v), &index))
+            return NULL;
+
+         const unsigned total = vlog_width(value);
+         const unsigned nelems = dim == NULL ? total : vlog_size(dim);
+         const int64_t pos = llabs(index - right);
+         if (nelems == 0 || pos >= nelems)
+            return NULL;
+
+         return vlog_slice(value, pos * (total / nelems) + low, width);
+      }
+   default:
+      return NULL;
    }
 }
 

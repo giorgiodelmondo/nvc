@@ -2456,7 +2456,100 @@ static bool elab_can_drive_from_port(vlog_node_t v)
    }
 }
 
-static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
+static vlog_node_t elab_slice_port(vlog_node_t value, vlog_node_t port,
+                                   vlog_node_t inst, int nth, const loc_t *loc)
+{
+   // The part of a port connection for one element of an array of
+   // instances where NTH is counted from the right bound of the range, see
+   // 1800-2023 section 23.3.3.5
+
+   if (vlog_kind(value) == V_NUMBER && number_is_fill(vlog_number(value)))
+      return value;
+
+   const int count = vlog_size(vlog_range(inst, 0));
+
+   if (vlog_is_array(value)) {
+      // Each instance is connected to one element unless the port is an
+      // array with the same number of dimensions
+      if (vlog_kind(value) != V_REF || vlog_ranges(port) > 0) {
+         if (vlog_kind(value) == V_REF
+             && vlog_ranges(vlog_ref(value)) == vlog_ranges(port))
+            return value;
+
+         error_at(loc, "sorry, this connection of an unpacked array to an "
+                  "array of instances is not supported");
+         return NULL;
+      }
+
+      vlog_node_t dim = vlog_get_dim(value, 0);
+
+      int64_t left, right;
+      if (vlog_ranges(vlog_ref(value)) != 1 || vlog_size(dim) != count
+          || !vlog_bounds(dim, &left, &right)) {
+         error_at(loc, "array connected to port %pQ does not have %d elements",
+                  vlog_ident(port), count);
+         return NULL;
+      }
+
+      vlog_node_t index = vlog_new(V_NUMBER);
+      vlog_set_loc(index, loc);
+      vlog_set_number(index, number_from_int(left < right ? right - nth
+                                             : right + nth));
+
+      vlog_node_t elem = vlog_new(V_BIT_SELECT);
+      vlog_set_loc(elem, loc);
+      vlog_set_value(elem, value);
+      vlog_add_param(elem, index);
+      return elem;
+   }
+
+   const unsigned pwidth = vlog_width(port), vwidth = vlog_width(value);
+   if (vwidth == pwidth)
+      return value;   // Connected to every instance
+   else if (vwidth != pwidth * count || vlog_is_real(value)) {
+      diag_t *d = diag_new(DIAG_ERROR, loc);
+      diag_printf(d, "connection to port %pQ of an array of %d instances has "
+                  "width %u but must have width %u or %u", vlog_ident(port),
+                  count, vwidth, pwidth, pwidth * count);
+      diag_hint(d, vlog_loc(port), "%pQ declared here", vlog_ident(port));
+      diag_hint(d, loc, "connection to instance %pQ", vlog_ident(inst));
+      diag_emit(d);
+      return NULL;
+   }
+
+   vlog_node_t slice = vlog_slice(value, nth * pwidth, pwidth);
+   if (slice != NULL)
+      return slice;
+   else if (vlog_subkind(port) != V_PORT_INPUT) {
+      error_at(loc, "sorry, this expression cannot be connected to port %pQ "
+               "of an array of instances", vlog_ident(port));
+      return NULL;
+   }
+
+   // Any other expression can only be an input
+   vlog_node_t low = vlog_new(V_NUMBER);
+   vlog_set_loc(low, loc);
+   vlog_set_number(low, number_from_int(nth * pwidth));
+
+   vlog_node_t shift = vlog_new(V_BINARY);
+   vlog_set_loc(shift, loc);
+   vlog_set_subkind(shift, V_BINARY_SHIFT_RL);
+   vlog_set_left(shift, value);
+   vlog_set_right(shift, low);
+
+   vlog_node_t width = vlog_new(V_NUMBER);
+   vlog_set_loc(width, loc);
+   vlog_set_number(width, number_from_int(pwidth));
+
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_loc(cast, loc);
+   vlog_set_subkind(cast, V_CAST_WIDTH);
+   vlog_set_left(cast, width);
+   vlog_set_value(cast, shift);
+   return cast;
+}
+
+static void elab_verilog_ports(vlog_node_t inst, int nth, elab_instance_t *ei,
                                const elab_ctx_t *ctx)
 {
    assert(vlog_kind(inst) == V_MOD_INST);
@@ -2533,6 +2626,12 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       }
 
       const loc_t *loc = vlog_loc(conn ?: star ?: inst);
+
+      if (vlog_ranges(inst) > 0 && (conn != NULL || star != NULL)) {
+         value = elab_slice_port(value, port, inst, nth, loc);
+         if (value == NULL)
+            continue;
+      }
 
       const v_port_kind_t kind = vlog_subkind(port);
       if (kind != V_PORT_INPUT && !vlog_is_net(value)
@@ -2687,7 +2786,7 @@ static elab_special_t *elab_type_params(vlog_node_t mod, vlog_node_t list,
 }
 
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
-                                vlog_node_t list, vlog_node_t inst,
+                                vlog_node_t list, vlog_node_t inst, int nth,
                                 const elab_ctx_t *ctx)
 {
    vlog_node_t orig = mod;
@@ -2795,7 +2894,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          elab_ports(ei->block, bind, &new_ctx);
    }
    else
-      elab_verilog_ports(inst, ei, &new_ctx);
+      elab_verilog_ports(inst, nth, ei, &new_ctx);
 
    if (elab_new_errors(&new_ctx) == 0) {
       elab_decls(ei->block, &new_ctx);
@@ -2881,7 +2980,27 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
       vlog_node_t inst = vlog_stmt(v, i);
       assert(vlog_kind(inst) == V_MOD_INST);
 
-      elab_verilog_module(NULL, vlog_ident(inst), mod, v, inst, ctx);
+      if (vlog_ranges(inst) == 0) {
+         elab_verilog_module(NULL, vlog_ident(inst), mod, v, inst, 0, ctx);
+         continue;
+      }
+
+      vlog_node_t r = vlog_range(inst, 0);
+
+      int64_t left, right;
+      if (vlog_size(r) == 0 || !vlog_bounds(r, &left, &right)) {
+         error_at(vlog_loc(r), "range of instance array %pQ is not a constant",
+                  vlog_ident(inst));
+         continue;
+      }
+
+      const int count = vlog_size(r);
+      for (int nth = count - 1; nth >= 0; nth--) {
+         const int64_t index = left < right ? right - nth : right + nth;
+         ident_t label = ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(inst)),
+                                       index);
+         elab_verilog_module(NULL, label, mod, v, inst, nth, ctx);
+      }
    }
 }
 
@@ -3360,7 +3479,8 @@ static void elab_mixed_instance(tree_t inst, tree_t comp, vlog_node_t mod,
 
    vlog_node_t list = elab_mixed_generics(comp, mod, &new_ctx);
    if (list != NULL)
-      elab_verilog_module(comp, vlog_ident2(mod), mod, list, NULL, &new_ctx);
+      elab_verilog_module(comp, vlog_ident2(mod), mod, list, NULL, 0,
+                          &new_ctx);
 
    elab_pop_scope(&new_ctx);
 }
@@ -4174,7 +4294,7 @@ static void elab_verilog_root(vlog_node_t v, const elab_ctx_t *ctx)
    vlog_add_stmt(list, stmt);
    vlog_set_loc(list, vlog_loc(v));
 
-   elab_verilog_module(NULL, label, v, list, stmt, ctx);
+   elab_verilog_module(NULL, label, v, list, stmt, 0, ctx);
 }
 
 static void elab_bind_hier_call(vlog_node_t v)
