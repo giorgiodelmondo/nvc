@@ -849,6 +849,41 @@ static mir_value_t vlog_lower_assign_cast(vlog_gen_t *g, vlog_node_t target,
    return vlog_lower_cast(g, type, value);
 }
 
+static mir_value_t vlog_unpack_temp(vlog_gen_t *g, mir_value_t value)
+{
+   const int size = mir_get_size(g->mu, mir_get_type(g->mu, value));
+   mir_type_t t_elem = mir_logic_type(g->mu);
+   mir_type_t t_array = mir_carray_type(g->mu, size, t_elem);
+   mir_value_t tmp = mir_add_var(g->mu, t_array, MIR_NULL_STAMP,
+                                 ident_uniq("tmp"), MIR_VAR_TEMP);
+
+   if (size > 1)
+      return mir_build_unpack(g->mu, value, 0, tmp);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t ptr = mir_build_array_ref(g->mu, tmp, zero);
+   mir_value_t bit = mir_build_unpack(g->mu, value, 0, MIR_NULL_VALUE);
+   mir_build_store(g->mu, ptr, bit);
+   return ptr;
+}
+
+static void vlog_lower_partial_store(vlog_gen_t *g, const vlog_select_t *lvalue,
+                                     mir_value_t value, mir_value_t pos)
+{
+   // Only some of the selected bits are inside the bounds of the variable
+
+   mir_value_t cur = mir_build_load(g->mu, lvalue->obj);
+   mir_value_t dst = vlog_unpack_temp(g, cur);
+   mir_value_t src = vlog_unpack_temp(g, value);
+
+   mir_build_copy(g->mu, mir_build_array_ref(g->mu, dst, lvalue->dst_offset),
+                  mir_build_array_ref(g->mu, src, pos), lvalue->count);
+
+   mir_value_t new = mir_build_pack(g->mu, mir_get_type(g->mu, cur), dst);
+   mir_build_store(g->mu, lvalue->obj, new);
+}
+
 static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
                                  mir_value_t value, vlog_node_t rhs)
 {
@@ -966,14 +1001,29 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
             mir_block_t guarded_bb = mir_add_block(g->mu);
             merge_bb = mir_add_block(g->mu);
 
-            mir_value_t overlaps = mir_build_cmp(g->mu, MIR_CMP_NEQ,
-                                                 lvalues[i].count,
-                                                 mir_const(g->mu, t_offset, 0));
-            mir_build_cond(g->mu, overlaps, guarded_bb, merge_bb);
+            part_type = lvalues[i].type;
+
+            const int part_size = mir_get_size(g->mu, part_type);
+            mir_value_t full = mir_const(g->mu, t_offset, part_size);
+            mir_value_t is_full = mir_build_cmp(g->mu, MIR_CMP_EQ,
+                                                lvalues[i].count, full);
+
+            if (part_size > 1) {
+               mir_block_t partial_bb = mir_add_block(g->mu);
+               mir_build_cond(g->mu, is_full, guarded_bb, partial_bb);
+
+               mir_set_cursor(g->mu, partial_bb, MIR_APPEND);
+
+               mir_value_t base = mir_const(g->mu, t_offset, offset);
+               mir_value_t pos = mir_build_add(g->mu, t_offset, base,
+                                               lvalues[i].src_offset);
+               vlog_lower_partial_store(g, &lvalues[i], cast, pos);
+               mir_build_jump(g->mu, merge_bb);
+            }
+            else
+               mir_build_cond(g->mu, is_full, guarded_bb, merge_bb);
 
             mir_set_cursor(g->mu, guarded_bb, MIR_APPEND);
-
-            part_type = lvalues[i].type;
          }
 
          mir_value_t pos = mir_build_add(g->mu, t_offset,
