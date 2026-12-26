@@ -964,17 +964,55 @@ static void p_enum_name_declaration(vlog_node_t parent)
 
    BEGIN("enum name declaration");
 
-   vlog_node_t v = vlog_new(V_ENUM_NAME);
-   vlog_set_ident(v, p_identifier());
-   vlog_set_type(v, parent);
+   ident_t id = p_identifier();
 
+   bool has_range = false;
+   int64_t left = 0, right = 0;
+   if (optional(tLSQUARE)) {
+      // Declares a sequence of names with a numeric suffix
+      has_range = true;
+      right = p_unsigned_integer();
+
+      if (optional(tCOLON)) {
+         left = right;
+         right = p_unsigned_integer();
+      }
+      else if (right == 0)
+         parse_error(&state.last_loc, "number of enumeration names must be "
+                     "positive");
+      else
+         right--;
+
+      consume(tRSQUARE);
+
+      const int64_t limit = 1 << 16;
+      if (llabs(right - left) >= limit) {
+         parse_error(CURRENT_LOC, "too many enumeration names");
+         right = left;
+      }
+   }
+
+   vlog_node_t value = NULL;
    if (optional(tEQ))
-      vlog_set_value(v, p_constant_expression());
+      value = p_constant_expression();
 
-   vlog_add_decl(parent, v);
+   const int step = left <= right ? 1 : -1;
+   for (int64_t i = left; i != right + step; i += step) {
+      vlog_node_t v = vlog_new(V_ENUM_NAME);
+      vlog_set_type(v, parent);
+      vlog_set_loc(v, CURRENT_LOC);
 
-   vlog_set_loc(v, CURRENT_LOC);
-   vlog_symtab_put(symtab, v);
+      if (has_range)
+         vlog_set_ident(v, ident_sprintf("%s%d", istr(id), (int)i));
+      else
+         vlog_set_ident(v, id);
+
+      if (i == left && value != NULL)
+         vlog_set_value(v, value);
+
+      vlog_add_decl(parent, v);
+      vlog_symtab_put(symtab, v);
+   }
 }
 
 static vlog_node_t p_integer_atom_type(void)
