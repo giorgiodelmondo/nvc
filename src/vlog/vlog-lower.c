@@ -2289,7 +2289,12 @@ static mir_value_t vlog_lower_func_call(vlog_gen_t *g, vlog_node_t v)
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
-   PUSH_DEBUG_INFO(g->mu, v);
+   // The value of a constant does not have a location as otherwise a
+   // debugger would stop at each case item for example
+   const bool is_const = vlog_kind(v) == V_NUMBER;
+   __attribute__((cleanup(_mir_pop_debug_info), unused))
+   const mir_saved_loc_t old_loc =
+      _mir_push_debug_info(g->mu, is_const ? &LOC_INVALID : vlog_loc(v));
 
    switch (vlog_kind(v)) {
    case V_REF:
