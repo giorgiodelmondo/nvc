@@ -1185,12 +1185,18 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             }
             break;
          case JIT_VEC_AND1:
-            bresult = vec2_or1(size, xb);
-            aresult = vec2_and1(size, xa) | bresult;
+            {
+               vlog_logic_t r = vec4_and1(size, xa, xb);
+               bresult = r >> 1;
+               aresult = r & 1;
+            }
             break;
          case JIT_VEC_OR1:
-            bresult = vec2_or1(size, xb);
-            aresult = vec2_or1(size, xa) | bresult;
+            {
+               vlog_logic_t r = vec4_or1(size, xa, xb);
+               bresult = r >> 1;
+               aresult = r & 1;
+            }
             break;
          case JIT_VEC_XOR1:
             bresult = vec2_or1(size, xb);
@@ -1394,12 +1400,14 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             const int msb = opos + MIN(64, part_size - i) - 1;
 
             if (msb / 64 != opos / 64) {
-               const int shift = 64 - opos;
+               const int shift = 64 - opos % 64;
                apart >>= shift;
                bpart >>= shift;
 
-               aresult[msb / 64] &= ~UINT64_C(0) >> (64 - shift);
-               bresult[msb / 64] &= ~UINT64_C(0) >> (64 - shift);
+               mask = ~UINT64_C(0) << (msb % 64) << 1;
+
+               aresult[msb / 64] &= mask;
+               bresult[msb / 64] &= mask;
 
                aresult[msb / 64] |= apart;
                bresult[msb / 64] |= bpart;
@@ -1503,8 +1511,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             for (int i = 0; i < nwords; i++) {
                const uint64_t diff =
                   (atrue[i] ^ afalse[i]) | (btrue[i] ^ bfalse[i]);
-               aresult[i] = atrue[i] | diff;
                bresult[i] = btrue[i] | bfalse[i] | diff;
+               aresult[i] = atrue[i] | bresult[i];
             }
          }
 
@@ -1581,6 +1589,9 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             break;
          case JIT_VEC_EXP:
             vec4_exp(size, aresult, bresult, a2, b2);
+            break;
+         case JIT_VEC_SEXP:
+            vec4_sexp(size, aresult, bresult, a2, b2);
             break;
          case JIT_VEC_NEGATE:
             vec4_neg(size, aresult, bresult);

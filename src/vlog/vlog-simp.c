@@ -168,6 +168,29 @@ static void build_index_sensitivity(vlog_node_t ctrl, vlog_node_t v,
    }
 }
 
+static void build_decl_sensitivity(vlog_node_t ctrl, vlog_node_t v,
+                                   hset_t *set, bool is_comb)
+{
+   // Local variables are ignored but not the expressions used to
+   // initialise them
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      hset_insert(set, d);
+
+      switch (vlog_kind(d)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+         if (vlog_has_value(d))
+            build_sensitivity(ctrl, vlog_value(d), set, is_comb);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
                               bool is_comb)
 {
@@ -244,11 +267,21 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_REPEAT:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
       // Fall-through
-   case V_CASE_ITEM:
    case V_TIMING:
    case V_FOREVER:
    case V_FOREACH:
       {
+         const int nstmts = vlog_stmts(v);
+         for (int i = 0; i < nstmts; i++)
+            build_sensitivity(ctrl, vlog_stmt(v, i), set, is_comb);
+      }
+      break;
+   case V_CASE_ITEM:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
+
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
             build_sensitivity(ctrl, vlog_stmt(v, i), set, is_comb);
@@ -270,9 +303,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_SEQ_BLOCK:
       {
          // Ignore local variables
-         const int ndecls = vlog_decls(v);
-         for (int i = 0; i < ndecls; i++)
-            hset_insert(set, vlog_decl(v, i));
+         build_decl_sensitivity(ctrl, v, set, is_comb);
 
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -341,6 +372,8 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       }
       break;
    case V_FOR_INIT:
+      build_decl_sensitivity(ctrl, v, set, is_comb);
+      // Fall-through
    case V_FOR_STEP:
       {
          const int nstmts = vlog_stmts(v);
@@ -400,7 +433,9 @@ static vlog_node_t simp_timing(vlog_node_t v)
       for (int i = 0; i < nstmts; i++)
          build_sensitivity(ctrl, vlog_stmt(v, i), set, false);
 
-      if (vlog_params(ctrl) == 0)
+      // The implicit timing control of an always_comb procedure without
+      // any inputs has no statements
+      if (vlog_params(ctrl) == 0 && nstmts > 0)
          warn_at(vlog_loc(v), "timing statement has no sensitivities and "
                  "so will never trigger");
 
@@ -512,8 +547,9 @@ static vlog_node_t simp_concat(vlog_node_t v)
       return v;
 
    vlog_node_t p0 = vlog_param(v, 0);
-   if (vlog_kind(p0) == V_NUMBER && !vlog_is_fill(p0))
-      return p0;
+   if (vlog_kind(p0) == V_NUMBER && !vlog_is_fill(p0)
+       && !number_signed(vlog_number(p0)))
+      return p0;   // The result of concatenation is always unsigned
 
    return v;
 }

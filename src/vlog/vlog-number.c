@@ -38,7 +38,7 @@ typedef enum {
 typedef struct _bignum {
    unsigned width;
    bool     issigned;
-   bool     isfill;      // Unbased unsized literal such as '1
+   bool     isfill;      // Extended with the value of the top bit
    bool     isscratch;
    uint64_t words[];
 } bignum_t;
@@ -313,8 +313,10 @@ number_t number_new(const char *str, const loc_t *loc)
    while (isspace_iso88591(*p))
       p++;
 
+   // An unsized literal is extended if the top bit is unknown but is not
+   // signed, see 1800-2023 section 5.7.1
    if (unsized && (*p == 'x' || *p == 'X' || *p == 'z' || *p == 'Z'))
-      result->issigned = true;
+      result->isfill = true;
 
    if (radix == RADIX_DEC) {
       bool is_x_digit = false;
@@ -615,7 +617,7 @@ number_t number_from_jit(int width, bool issigned, jit_scalar_t abits,
 
 void number_print(number_t val, text_buf_t *tb)
 {
-   if (val.big->isfill) {
+   if (number_is_fill(val)) {
       tb_printf(tb, "'%c", "01zx"[number_bit(val, 0)]);
       return;
    }
@@ -771,7 +773,8 @@ bool number_signed(number_t a)
 
 bool number_is_fill(number_t a)
 {
-   return a.big->isfill;
+   // True for an unbased unsized literal such as '1
+   return a.big->isfill && a.big->width == 1;
 }
 
 void number_get(number_t val, const uint64_t **abits, const uint64_t **bbits)
@@ -1149,7 +1152,7 @@ void vec2_asr(int xsize, uint64_t *x, int ysize, const uint64_t *y)
    }
 
    const bool negative = vec2_negative(size, x);
-   const int64_t fill = negative ? ~UINT64_C(0) : 0;
+   const uint64_t fill = negative ? ~UINT64_C(0) : 0;
 
    const int64_t total_bits = size;
    if (k >= total_bits) {
@@ -1158,6 +1161,9 @@ void vec2_asr(int xsize, uint64_t *x, int ysize, const uint64_t *y)
       vec2_mask(size, x);
       return;
    }
+
+   if (size % 64 != 0)
+      x[n - 1] |= fill << (size % 64);
 
    const int s = k / 64;
    const int r = k % 64;
@@ -1168,7 +1174,7 @@ void vec2_asr(int xsize, uint64_t *x, int ysize, const uint64_t *y)
    }
 
    if (r) {
-      uint64_t carry = fill << (size % 64) >> r;
+      uint64_t carry = fill << (64 - r);
       for (int i = n - 1; i >= 0; --i) {
          const uint64_t cur = x[i];
          x[i] = (cur >> r) | carry;
@@ -1339,7 +1345,7 @@ void vec2_itoa(int size, const uint64_t *a, bool is_signed, text_buf_t *tb)
    if (size <= 64) {
       if (is_signed) {
          int64_t sext = a[0];
-         if (size > 1 && size < 64 && (sext & (UINT64_C(1) << (size - 1))))
+         if (size > 0 && size < 64 && (sext & (UINT64_C(1) << (size - 1))))
             sext |= ~UINT64_C(0) << size;
 
          tb_printf(tb, "%"PRIi64, sext);
@@ -1502,6 +1508,37 @@ void vec4_exp(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
       vec2_exp(size, a1, a2);
 }
 
+void vec4_sexp(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
+               const uint64_t *b2)
+{
+   if (!vec4_arith_defined(size, a1, b1, a2, b2))
+      return;
+   else if (!vec2_negative(size, a2)) {
+      vec2_exp(size, a1, a2);
+      return;
+   }
+
+   // See 1800-2023 table 11-4 for the results with a negative exponent
+
+   const int nwords = BIGNUM_WORDS(size);
+   uint64_t abs[nwords], one[nwords];
+   const bool negative = vec2_negative(size, a1);
+
+   memset(one, 0, sizeof(one));
+   one[0] = 1;
+
+   memcpy(abs, a1, sizeof(abs));
+   if (negative)
+      vec2_neg(size, abs);
+
+   if (vec2_is_zero(size, a1))
+      vec4_make_undef(size, a1, b1);
+   else if (memcmp(abs, one, sizeof(one)) != 0)
+      memset(a1, 0, sizeof(abs));
+   else if (negative && !(a2[0] & 1))
+      memcpy(a1, one, sizeof(one));
+}
+
 void vec4_shl(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
               const uint64_t *b2)
 {
@@ -1647,12 +1684,44 @@ vlog_logic_t vec4_logor(int size, const uint64_t *xa, const uint64_t *xb,
       return LOGIC_X;
 }
 
+vlog_logic_t vec4_and1(int size, const uint64_t *a, const uint64_t *b)
+{
+   vlog_logic_t result = LOGIC_1;
+
+   for (int i = 0; i < BIGNUM_WORDS(size); i++) {
+      uint64_t mask = ~UINT64_C(0);
+      if (size - i * 64 < 64)
+         mask >>= 64 - (size - i * 64);
+
+      if ((a[i] | b[i]) != mask)
+         return LOGIC_0;
+      else if (b[i] != 0)
+         result = LOGIC_X;
+   }
+
+   return result;
+}
+
+vlog_logic_t vec4_or1(int size, const uint64_t *a, const uint64_t *b)
+{
+   vlog_logic_t result = LOGIC_0;
+
+   for (int i = 0; i < BIGNUM_WORDS(size); i++) {
+      if ((a[i] & ~b[i]) != 0)
+         return LOGIC_1;
+      else if (b[i] != 0)
+         result = LOGIC_X;
+   }
+
+   return result;
+}
+
 vlog_logic_t vec4_not(int size, const uint64_t *a, const uint64_t *b)
 {
    vlog_logic_t result = LOGIC_1;
 
    for (int i = BIGNUM_WORDS(size) - 1; i >= 0; i--) {
-      if (a[i] != 0)
+      if ((a[i] & ~b[i]) != 0)
          return LOGIC_0;
       else if (b[i] != 0)
          result = LOGIC_X;

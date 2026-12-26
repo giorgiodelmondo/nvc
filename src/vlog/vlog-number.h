@@ -145,6 +145,8 @@ void vec4_smod(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
                const uint64_t *b2);
 void vec4_exp(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
               const uint64_t *b2);
+void vec4_sexp(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
+               const uint64_t *b2);
 void vec4_shl(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
               const uint64_t *b2);
 void vec4_shr(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
@@ -161,5 +163,7 @@ void vec4_xor2(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
 void vec4_neg(int size, uint64_t *xa, uint64_t *xb);
 
 vlog_logic_t vec4_not(int size, const uint64_t *a, const uint64_t *b);
+vlog_logic_t vec4_and1(int size, const uint64_t *a, const uint64_t *b);
+vlog_logic_t vec4_or1(int size, const uint64_t *a, const uint64_t *b);
 
 #endif  // _VLOG_NUMBER_H

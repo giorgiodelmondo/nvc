@@ -2453,9 +2453,9 @@ START_TEST(test_driver1)
       { 21, "variable 'v1' is driven by an always_comb procedure and "
         "cannot also be driven by another" },
       { 22, "variable 'v2' is driven by a continuous assignment and "
-        "cannot also be driven by an always_comb procedure" },
+        "the same bits may also be driven by an always_comb procedure" },
       { 24, "variable 'v3' is driven by an always_ff procedure and "
-        "cannot also be driven by an always_comb procedure" },
+        "the same bits may also be driven by an always_comb procedure" },
       { 30, "variable 'a8' is driven by an always_comb procedure and "
         "cannot also be driven by another" },
       { 36, "variable 'a5' is driven by an output port and cannot also "
@@ -2464,6 +2464,12 @@ START_TEST(test_driver1)
         "be driven by another" },
       { 49, "variable 'g1' is driven by an always_comb procedure and "
         "cannot also be driven by another" },
+      { 58, "variable 'q' is driven by an always_ff procedure and "
+        "cannot also be driven by another" },
+      { 60, "variable 'm' is driven by an always_ff procedure and the "
+        "same bits may also be driven by another" },
+      { 63, "variable 'r' is driven by an always_ff procedure and the "
+        "same bits may also be driven by an always_comb procedure" },
       { -1, NULL }
    };
    expect_errors(expect);
