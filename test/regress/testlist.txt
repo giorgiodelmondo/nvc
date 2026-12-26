@@ -1641,3 +1641,4 @@ nettype1        verilog
 vfunc1          verilog
 blockvar1       verilog
 pattern3        verilog
+signed11        verilog

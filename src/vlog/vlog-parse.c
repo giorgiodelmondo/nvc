@@ -801,15 +801,20 @@ static vlog_node_t p_packed_array_of(vlog_node_t elem)
    vlog_node_t v = vlog_new(V_DATA_TYPE);
    vlog_set_subkind(v, is_twostate_type(elem) ? DT_BIT : DT_LOGIC);
 
+   vlog_node_t last = NULL;
    while (peek() == tLSQUARE)
-      vlog_add_range(v, p_packed_dimension());
+      vlog_add_range(v, (last = p_packed_dimension()));
+
+   // The elements are signed if the type is but the array as a whole is
+   // not, see 1800-2023 section 7.4.1
+   if (vlog_is_signed(elem))
+      vlog_set_flags(last, VLOG_F_SIGNED);
 
    switch (vlog_kind(base)) {
    case V_DATA_TYPE:
       switch (vlog_subkind(base)) {
       case DT_LOGIC:
       case DT_BIT:
-         vlog_set_flags(v, vlog_flags(base));
          break;
       case DT_INTEGER:
       case DT_INT:

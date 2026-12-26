@@ -500,7 +500,14 @@ bool vlog_is_signed(vlog_node_t v)
    case V_USER_FCALL:
       return vlog_has_ref(v) && vlog_is_signed(vlog_ref(v));
    case V_BIT_SELECT:
-      return vlog_is_element(v) && vlog_is_signed(vlog_value(v));
+      if (vlog_is_element(v))
+         return vlog_is_signed(vlog_value(v));
+      else if (!vlog_has_ref(vlog_value(v)))
+         return false;
+      else {
+         vlog_node_t d = vlog_get_dim(vlog_value(v), vlog_params(v) - 1);
+         return d != NULL && !!(vlog_flags(d) & VLOG_F_SIGNED);
+      }
    case V_PART_SELECT:
       return false;
    case V_UNARY:
