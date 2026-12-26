@@ -50,6 +50,11 @@
 #include <readline/readline.h>
 #include <readline/history.h>
 
+#ifdef __MINGW32__
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 #define TIME_BUFSZ 32
 
 static __thread tcl_shell_t *rl_shell = NULL;
@@ -183,15 +188,8 @@ static void shell_printf(tcl_shell_t *sh, const char *fmt, ...)
       };
       nvc_vfprintf(&os, fmt, ap);
    }
-   else {
-      // Keep the order with output written through the Tcl channel
-      Tcl_Channel channel = Tcl_GetStdChannel(TCL_STDOUT);
-      if (channel != NULL)
-         Tcl_Flush(channel);
-
+   else
       wrapped_vprintf(fmt, ap);
-      fflush(stdout);
-   }
 
    va_end(ap);
 }
@@ -6246,6 +6244,7 @@ static int shell_cmd_copyright(ClientData cd, Tcl_Interp *interp,
    Tcl_WriteChars(channel, copy_string, -1);
    Tcl_WriteChars(channel, "\n", 1);
    Tcl_Flush(channel);
+   fflush(stdout);
 
    return TCL_OK;
 }
@@ -6264,6 +6263,7 @@ static int shell_cmd_echo(ClientData cd, Tcl_Interp *interp,
 
    Tcl_WriteChars(channel, "\n", 1);
    Tcl_Flush(channel);
+   fflush(stdout);
 
    return TCL_OK;
 }
@@ -6365,7 +6365,9 @@ static char *shell_raw_get_line(tcl_shell_t *sh)
    size_t off = 0;
    for (;;) {
       int ch = fgetc(stdin);
-      fputc(ch, stdout);
+      if (ch != EOF)
+         fputc(ch, stdout);
+
       switch (ch) {
       case EOF:
          return (off > 0) ? tb_claim(tb) : NULL;
@@ -6396,6 +6398,199 @@ void shell_print_banner(tcl_shell_t *sh)
    shell_printf(sh, blurb);
 }
 
+static int shell_stdio_close(ClientData cd, Tcl_Interp *interp)
+{
+   shell_stdio_t *io = cd;
+   io->channel = NULL;
+   return 0;
+}
+
+#if TCL_MAJOR_VERSION >= 9
+static int shell_stdio_close2(void *cd, Tcl_Interp *interp, int flags)
+{
+   return flags == 0 ? shell_stdio_close(cd, interp) : EINVAL;
+}
+#endif
+
+static void shell_stdio_watch(ClientData cd, int mask)
+{
+}
+
+static int shell_stdio_output(ClientData cd, const char *buf, int nchars,
+                              int *error)
+{
+   shell_stdio_t *io = cd;
+
+   if (io->file == stderr)
+      fflush(stdout);   // Often redirected to the same file
+
+   bool ok = fwrite(buf, 1, nchars, io->file) == nchars;
+
+   if (io->flush == FLUSH_ALWAYS
+       || (io->flush == FLUSH_LINE && memchr(buf, '\n', nchars) != NULL))
+      ok &= fflush(io->file) == 0;
+
+   if (ok)
+      return nchars;
+
+   *error = errno;
+   return -1;
+}
+
+static int shell_stdio_handle(ClientData cd, int direction, ClientData *handle)
+{
+   shell_stdio_t *io = cd;
+
+   if (direction != TCL_WRITABLE)
+      return TCL_ERROR;
+
+   // The caller may give the handle to another program
+   fflush(io->file);
+
+#ifdef __MINGW32__
+   *handle = (ClientData)_get_osfhandle(fileno(io->file));
+#else
+   *handle = (ClientData)(intptr_t)fileno(io->file);
+#endif
+   return TCL_OK;
+}
+
+static const Tcl_ChannelType stdio_funcs = {
+   .typeName = "stdio",
+   .version = TCL_CHANNEL_VERSION_5,
+   .closeProc = shell_stdio_close,
+#if TCL_MAJOR_VERSION >= 9
+   .close2Proc = shell_stdio_close2,
+#endif
+   .watchProc = shell_stdio_watch,
+   .getHandleProc = shell_stdio_handle,
+   .outputProc = shell_stdio_output,
+};
+
+static shell_stdio_t *shell_get_stdio(Tcl_Interp *interp, Tcl_Obj *name)
+{
+   Tcl_Channel channel = Tcl_GetChannel(interp, Tcl_GetString(name), NULL);
+   if (channel == NULL || Tcl_GetChannelType(channel) != &stdio_funcs)
+      return NULL;
+
+   return Tcl_GetChannelInstanceData(channel);
+}
+
+static int shell_flush_hook(ClientData cd, Tcl_Interp *interp,
+                            int objc, Tcl_Obj *const objv[])
+{
+   const Tcl_CmdInfo *info = cd;
+
+   const int code = (*info->objProc)(info->objClientData, interp, objc, objv);
+   if (code != TCL_OK)
+      return code;
+
+   shell_stdio_t *io = shell_get_stdio(interp, objv[1]);
+   if (io != NULL)
+      fflush(io->file);
+
+   return TCL_OK;
+}
+
+static int shell_configure_hook(ClientData cd, Tcl_Interp *interp,
+                                int objc, Tcl_Obj *const objv[])
+{
+   const Tcl_CmdInfo *info = cd;
+
+   const int code = (*info->objProc)(info->objClientData, interp, objc, objv);
+   if (code != TCL_OK || objc < 4)
+      return code;
+
+   shell_stdio_t *io = shell_get_stdio(interp, objv[1]);
+   if (io == NULL)
+      return TCL_OK;
+
+   for (int i = 2; i + 1 < objc; i += 2) {
+      const char *opt = Tcl_GetString(objv[i]);
+      const char *value = Tcl_GetString(objv[i + 1]);
+
+      if (strncmp(opt, "-bufferi", 8) == 0) {
+         // The channel must not keep output back from the buffer that it
+         // shares with the simulation
+         switch (value[0]) {
+         case 'n': io->flush = FLUSH_ALWAYS; break;
+         case 'l': io->flush = FLUSH_LINE; break;
+         default:  io->flush = FLUSH_FULL; break;
+         }
+
+         Tcl_SetChannelOption(NULL, io->channel, "-buffering", "none");
+      }
+#ifdef __MINGW32__
+      else if (strncmp(opt, "-t", 2) == 0) {
+         // Lines end with CR LF unless the script asks for something else
+         const bool text =
+            strcmp(value, "auto") == 0 || strcmp(value, "crlf") == 0;
+
+         fflush(io->file);
+         _setmode(fileno(io->file), text ? _O_TEXT : _O_BINARY);
+
+         if (text)
+            Tcl_SetChannelOption(NULL, io->channel, "-translation", "lf");
+      }
+#endif
+   }
+
+   return TCL_OK;
+}
+
+static void shell_hook_cmd(tcl_shell_t *sh, const char *name,
+                           Tcl_ObjCmdProc *proc, Tcl_CmdInfo *orig)
+{
+   if (!Tcl_GetCommandInfo(sh->interp, name, orig))
+      return;
+
+   Tcl_CmdInfo hook = *orig;
+   hook.objProc = proc;
+   hook.objClientData = orig;
+   Tcl_SetCommandInfo(sh->interp, name, &hook);
+}
+
+static void shell_open_stdio(shell_stdio_t *io, FILE *f, const char *name,
+                             int type)
+{
+#ifdef __MINGW32__
+   if (isatty(fileno(f)))
+      return;   // The console channel of Tcl also converts the encoding
+#endif
+
+   if (io->channel == NULL) {
+      io->file    = f;
+      io->flush   = f == stderr ? FLUSH_ALWAYS : FLUSH_FULL;
+      io->channel = Tcl_CreateChannel(&stdio_funcs, name, io, TCL_WRITABLE);
+
+      Tcl_SetChannelOption(NULL, io->channel, "-translation", "lf");
+      Tcl_SetChannelOption(NULL, io->channel, "-buffering", "none");
+
+      Tcl_RegisterChannel(NULL, io->channel);
+   }
+
+   Tcl_SetStdChannel(io->channel, type);
+}
+
+static void shell_open_channels(tcl_shell_t *sh)
+{
+   // Output of the simulation goes through the C streams so the Tcl
+   // channels have to use the same buffers to keep it in order
+   static shell_stdio_t out, err;
+   shell_open_stdio(&out, stdout, "stdout", TCL_STDOUT);
+   shell_open_stdio(&err, stderr, "stderr", TCL_STDERR);
+
+   if (out.channel == NULL)
+      Tcl_SetChannelOption(NULL, Tcl_GetStdChannel(TCL_STDOUT),
+                           "-buffering", "none");
+
+   shell_hook_cmd(sh, "::flush", shell_flush_hook, &sh->hooks[0]);
+   shell_hook_cmd(sh, "::tcl::chan::flush", shell_flush_hook, &sh->hooks[1]);
+   shell_hook_cmd(sh, "::fconfigure", shell_configure_hook, &sh->hooks[2]);
+   shell_hook_cmd(sh, "::tcl::chan::configure", shell_configure_hook,
+                  &sh->hooks[3]);
+}
+
 static int compare_shell_cmd(const void *a, const void *b)
 {
    return strcmp(((shell_cmd_t *)a)->name, ((shell_cmd_t *)b)->name);
@@ -6424,6 +6619,8 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
                                   TCL_GLOBAL_ONLY);
    if (strcmp(vers, TCL_VERSION) != 0)
       fatal("built against TCL %s but runtime loaded %s", TCL_VERSION, vers);
+
+   shell_open_channels(sh);
 
    if (Tcl_Init(sh->interp) != 0)
       fatal("%s", Tcl_GetStringResult(sh->interp));

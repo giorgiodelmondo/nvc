@@ -113,6 +113,18 @@ typedef struct {
 } shell_when_t;
 
 typedef enum {
+   FLUSH_FULL,
+   FLUSH_LINE,
+   FLUSH_ALWAYS,
+} shell_flush_t;
+
+typedef struct {
+   FILE          *file;
+   Tcl_Channel    channel;
+   shell_flush_t  flush;
+} shell_stdio_t;
+
+typedef enum {
    STEP_NONE,
    STEP_INTO,
    STEP_OVER,
@@ -198,6 +210,7 @@ typedef struct _tcl_shell {
    unsigned            when_stop;     // Condition that ended the run
    char               *when_text;
    const char         *script_text;
+   Tcl_CmdInfo         hooks[4];      // Commands of Tcl before the change
 } tcl_shell_t;
 
 #endif  // _TCL_STRUCTS_H

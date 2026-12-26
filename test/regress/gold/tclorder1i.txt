@@ -1,0 +1,56 @@
+% run 1 ns
+design 0
+% puts "script 1"
+script 1
+% run 1 ns
+design 1
+% puts -nonewline "script "
+script % puts 2
+2
+% force /count 0010
+% force
+force /count 0010
+% noforce /count
+% when {/count == 4} {puts "when $now"}
+1
+% breakpoint add -command {puts "break [examine /count]"; run} tclorder1.v:6
+2
+% run 2 ns
+design 2
+break 0010
+design 3
+break 0011
+when 4000000
+% echo script 3
+script 3
+% breakpoint delete all
+% puts [examine -json /count]
+{"v":1,"values":[{"name":"/count","value":"0100"}]}
+% run 1 ns
+design 4
+partial % puts "script 4"
+script 4
+% exec echo program >@stdout
+program
+% run 1 ns
+design 5
+% puts stderr "script stderr"
+script stderr
+% run 1 ns
+design 6
+design stderr
+% puts [run -json 1 ns]
+design 7
+{"v":1,"now":8000000,"delta":0,"status":"paused"}
+% fconfigure stdout -buffering full
+% puts "script 5"
+script 5
+% run 1 ns
+design 8
+** Warning: 9ns+0: nine
+   Always procedure 'always#4#2' at tclorder1.v:12
+% chan configure stdout -buffering line
+% puts "script 6"
+script 6
+% flush stdout
+% exit

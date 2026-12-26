@@ -1,0 +1,26 @@
+design 0
+script 1
+design 1
+script 2
+force /count 0010
+design 2
+break 0010
+design 3
+break 0011
+when 4000000
+script 3
+{"v":1,"values":[{"name":"/count","value":"0100"}]}
+design 4
+partial script 4
+program
+design 5
+script stderr
+design 6
+design stderr
+design 7
+{"v":1,"now":8000000,"delta":0,"status":"paused"}
+script 5
+design 8
+** Warning: 9ns+0: nine
+   Always procedure 'always#4#2' at tclorder1.v:12
+script 6

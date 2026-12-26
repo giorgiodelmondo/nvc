@@ -1674,3 +1674,4 @@ vkeyword1       verilog
 typedef2        verilog
 enum8           verilog
 force6          verilog
+tclorder1       shell
