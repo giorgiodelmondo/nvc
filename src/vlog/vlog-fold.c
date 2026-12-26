@@ -784,13 +784,58 @@ static vlog_node_t fold_ref(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static void prune_if_generate(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // Discard the branches that are not taken before their contents are
+   // visited as these may not be valid with the current parameters.  The
+   // branches themselves may be shared with other instances and must not
+   // be modified.
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+
+      if (vlog_has_value(c)) {
+         vlog_node_t value = vlog_value(c);
+
+         switch (get_fold_state(value, ctx)) {
+         case FOLD_CONST:
+            break;
+         case FOLD_POSSIBLE:
+            value = fold_call_thunk(value, ctx);
+            break;
+         default:
+            return;   // Try again after the condition is folded
+         }
+
+         int64_t ival;
+         if (value == NULL)
+            return;
+         else if (!vlog_get_const(value, &ival) || ival == 0)
+            continue;
+      }
+
+      vlog_trim_conds(v, i, 1);
+      return;
+   }
+
+   vlog_trim_conds(v, 0, 0);   // None of the conditions are true
+}
+
 static void vlog_fold_pre_cb(vlog_node_t v, void *context)
 {
    fold_ctx_t *ctx = context;
 
-   if (vlog_kind(v) == V_FUNC_DECL) {
+   switch (vlog_kind(v)) {
+   case V_FUNC_DECL:
       ctx->func = v;
       ctx->later = 0;
+      break;
+   case V_IF_GENERATE:
+      prune_if_generate(v, ctx);
+      break;
+   default:
+      break;
    }
 }
 

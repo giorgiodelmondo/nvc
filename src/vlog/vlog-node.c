@@ -648,6 +648,21 @@ void vlog_add_cond(vlog_node_t v, vlog_node_t c)
    object_write_barrier(&(v->object), &(c->object));
 }
 
+void vlog_trim_conds(vlog_node_t v, unsigned first, unsigned count)
+{
+   item_t *item = lookup_item(&vlog_object, v, I_CONDS);
+   obj_array_t *a = item->obj_array;
+   if (a == NULL)
+      return;
+
+   assert(first + count <= a->count);
+
+   for (unsigned i = 0; i < count; i++)
+      a->items[i] = a->items[first + i];
+
+   a->count = count;
+}
+
 unsigned vlog_subkind(vlog_node_t v)
 {
    return lookup_item(&vlog_object, v, I_SUBKIND)->ival;

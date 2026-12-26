@@ -8593,10 +8593,11 @@ static void p_module_or_generate_item(vlog_node_t mod)
              tWAND, tWOR, tINTERCONNECT, tREG, tSTRUCT, tUNION, tASSIGN,
              tINITIAL, tTYPEDEF, tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL,
              tREALTIME, tTIME, tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tIF,
-             tFOR, tEVENT, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT,
-             tBYTE, tSTRINGK, tIMPORT, tFINAL, tASSERT, tASSUME, tCOVER,
-             tPULLDOWN, tPULLUP, tID, tAND, tNAND, tOR, tNOR, tXOR, tXNOR,
-             tNOT, tBUF, tBUFIF0, tBUFIF1, tNOTIF0, tNOTIF1, tDEFPARAM, tID);
+             tCASE, tFOR, tEVENT, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT,
+             tLONGINT, tBYTE, tSTRINGK, tIMPORT, tFINAL, tASSERT, tASSUME,
+             tCOVER, tPULLDOWN, tPULLUP, tID, tAND, tNAND, tOR, tNOR,
+             tXOR, tXNOR, tNOT, tBUF, tBUFIF0, tBUFIF1, tNOTIF0, tNOTIF1,
+             tDEFPARAM, tID);
       drop_tokens_until(&state, tSEMI);
    }
 }
@@ -8715,6 +8716,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tPARAMETER:
    case tEVENT:
    case tIF:
+   case tCASE:
    case tFOR:
    case tGENVAR:
    case tVAR:
@@ -8748,10 +8750,10 @@ static void p_non_port_module_item(vlog_node_t mod)
              tPULLDOWN, tPULLUP, tID, tATTRBEGIN, tAND, tNAND, tOR, tNOR, tXOR,
              tXNOR, tNOT, tBUF, tBUFIF0, tBUFIF1, tNOTIF0, tNOTIF1, tTYPEDEF,
              tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME,
-             tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tFOR,
-             tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE, tSTRINGK,
-             tIMPORT, tDEFPARAM, tFINAL, tASSERT, tASSUME, tCOVER, tSPECIFY,
-             tGENERATE);
+             tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tCASE,
+             tFOR, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE,
+             tSTRINGK, tIMPORT, tDEFPARAM, tFINAL, tASSERT, tASSUME, tCOVER,
+             tSPECIFY, tGENERATE);
       drop_tokens_until(&state, tSEMI);
    }
 }

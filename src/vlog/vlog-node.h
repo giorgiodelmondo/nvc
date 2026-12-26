@@ -428,6 +428,7 @@ void vlog_add_decl(vlog_node_t v, vlog_node_t d);
 unsigned vlog_conds(vlog_node_t v);
 vlog_node_t vlog_cond(vlog_node_t v, unsigned n);
 void vlog_add_cond(vlog_node_t v, vlog_node_t c);
+void vlog_trim_conds(vlog_node_t v, unsigned first, unsigned count);
 
 unsigned vlog_subkind(vlog_node_t v);
 void vlog_set_subkind(vlog_node_t v, unsigned sub);

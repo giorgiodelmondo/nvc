@@ -1712,3 +1712,4 @@ vfinish9        verilog
 tclexit1        shell,tcl
 constpat1       verilog
 constmem1       verilog
+genif1          verilog
