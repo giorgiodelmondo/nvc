@@ -274,6 +274,7 @@ typedef enum {
    MIR_OP_FORK_PROCESS,
    MIR_OP_FORK_CONTROL,
    MIR_OP_TRIGGER_EVENT,
+   MIR_OP_TRIGGER_COUNT,
 } mir_op_t;
 
 typedef enum {
@@ -763,6 +764,7 @@ void mir_build_sched_inactive(mir_unit_t *mu);
 void mir_build_fork_process(mir_unit_t *mu, mir_value_t closure);
 mir_value_t mir_build_fork_control(mir_unit_t *mu, mir_value_t op,
                                    mir_value_t arg0, mir_value_t arg1);
+mir_value_t mir_build_trigger_count(mir_unit_t *mu, mir_value_t trigger);
 void mir_build_trigger_event(mir_unit_t *mu, mir_value_t signal,
                              mir_value_t after);
 

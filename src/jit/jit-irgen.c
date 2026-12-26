@@ -2873,6 +2873,14 @@ static void irgen_op_fork_control(jit_irgen_t *g, mir_value_t n)
    j_recv(g, g->map[n.id], 0);
 }
 
+static void irgen_op_trigger_count(jit_irgen_t *g, mir_value_t n)
+{
+   j_send(g, 0, irgen_get_arg(g, n, 0));
+   macro_exit(g, JIT_EXIT_TRIGGER_COUNT);
+
+   j_recv(g, g->map[n.id], 0);
+}
+
 static void irgen_op_trigger_event(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t shared = irgen_get_arg_slot(g, n, 0, 0);
@@ -5288,6 +5296,9 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
          break;
       case MIR_OP_FORK_CONTROL:
          irgen_op_fork_control(g, n);
+         break;
+      case MIR_OP_TRIGGER_COUNT:
+         irgen_op_trigger_count(g, n);
          break;
       case MIR_OP_TRIGGER_EVENT:
          irgen_op_trigger_event(g, n);

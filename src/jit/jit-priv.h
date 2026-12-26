@@ -184,6 +184,7 @@ typedef enum {
    JIT_EXIT_FORK_PROCESS,
    JIT_EXIT_FORK_CONTROL,
    JIT_EXIT_TRIGGER_EVENT,
+   JIT_EXIT_TRIGGER_COUNT,
 } jit_exit_t;
 
 typedef uint16_t jit_reg_t;

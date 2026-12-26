@@ -63,6 +63,7 @@ typedef struct _rt_trigger {
    rt_trigger_t   *chain;
    trigger_kind_t  kind;
    bool            level_only;
+   unsigned        count;       // Number of times this was true
    jit_scalar_t    result;
    jit_scalar_t    args[];
 } rt_trigger_t;

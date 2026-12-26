@@ -947,6 +947,13 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
       }
       break;
 
+   case JIT_EXIT_TRIGGER_COUNT:
+      {
+         rt_trigger_t *trigger = args[0].pointer;
+         args[0].integer = x_trigger_count(trigger);
+      }
+      break;
+
    case JIT_EXIT_TRIGGER_EVENT:
       {
          sig_shared_t *shared = args[0].pointer;

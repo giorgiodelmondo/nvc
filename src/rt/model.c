@@ -3020,8 +3020,10 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
             deferq_do(&m->triggerq, async_run_trigger, t);
             set_pending(obj);
          }
-         else if (t->level_only || run_trigger(m, t))
+         else if (t->level_only || run_trigger(m, t)) {
+            t->count++;
             wakeup_all(m, &(t->pending));
+         }
       }
       break;
    }
@@ -3391,8 +3393,10 @@ static void async_run_trigger(rt_model_t *m, void *arg)
    assert(t->wakeable.pending);
    t->wakeable.pending = false;
 
-   if (t->level_only || run_trigger(m, t))
+   if (t->level_only || run_trigger(m, t)) {
+      t->count++;
       wakeup_all(m, &(t->pending));
+   }
 }
 
 static void iteration_limit_proc_cb(void *fn, void *arg, void *extra)
@@ -5828,6 +5832,11 @@ static void async_named_event(rt_model_t *m, void *arg)
    named_event_t *ne = arg;
    trigger_named_event(m, ne->signal, ne->offset);
    free(ne);
+}
+
+int32_t x_trigger_count(rt_trigger_t *trigger)
+{
+   return trigger->count & INT32_MAX;
 }
 
 void x_trigger_event(sig_shared_t *ss, uint32_t offset, int64_t after)

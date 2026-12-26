@@ -98,6 +98,7 @@ void x_cover_setup_state_cb(sig_shared_t *ss, int64_t low, int32_t tag);
 void x_process_init(const ffi_closure_t *closure, tree_t where);
 void x_fork_process(const ffi_closure_t *closure);
 int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1);
+int32_t x_trigger_count(rt_trigger_t *trigger);
 void x_trigger_event(sig_shared_t *ss, uint32_t offset, int64_t after);
 void x_clear_event(sig_shared_t *ss, uint32_t offset, int32_t count);
 void x_enter_state(int32_t state, bool strong);

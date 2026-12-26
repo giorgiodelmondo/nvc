@@ -3864,6 +3864,41 @@ static bool is_select(vlog_node_t v)
    }
 }
 
+static bool vlog_is_computed_event(vlog_node_t v)
+{
+   // True if the value of the expression in an event control may be the
+   // same after one of the objects used in it has changed
+
+   assert(vlog_kind(v) == V_EVENT);
+
+   vlog_node_t value = vlog_value(v);
+   switch (vlog_kind(value)) {
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      if (vlog_longest_static_prefix(value) == value)
+         return false;
+      else if (vlog_is_array(value))
+         return false;   // Has no vector value
+      else {
+         vlog_node_t type = vlog_get_type(value);
+         return type == NULL || vlog_kind(type) != V_DATA_TYPE
+            || vlog_subkind(type) != DT_EVENT;
+      }
+   case V_UNARY:
+   case V_BINARY:
+   case V_COND_EXPR:
+   case V_INSIDE:
+   case V_CAST:
+   case V_SYS_FCALL:
+   case V_USER_FCALL:
+   case V_CONCAT:
+      return !vlog_is_array(value);
+   default:
+      return false;
+   }
+}
+
 static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -3945,7 +3980,8 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
    case V_EVENT:
       {
          const v_event_kind_t kind = vlog_subkind(v);
-         if (kind == V_EVENT_LEVEL || kind == V_EVENT_EDGE)
+         if (kind == V_EVENT_LEVEL || kind == V_EVENT_EDGE
+             || vlog_is_computed_event(v))
             return vlog_lower_trigger(g, vlog_value(v));
          else {
             vlog_select_t lvalue = vlog_lower_select(g, vlog_value(v));
@@ -4198,6 +4234,155 @@ static void vlog_lower_wait_variable_event(vlog_gen_t *g, vlog_node_t v)
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
 }
 
+static mir_value_t vlog_lower_event_value(vlog_gen_t *g, vlog_node_t v)
+{
+   mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
+
+   if (vlog_subkind(v) != V_EVENT_LEVEL && mir_is_vector(g->mu, value)) {
+      // Edges are detected only on the least significant bit
+      mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+      return mir_build_cast(g->mu, t_logic, value);
+   }
+
+   return value;
+}
+
+static mir_value_t vlog_lower_event_test(vlog_gen_t *g, vlog_node_t v,
+                                         mir_value_t old, mir_value_t new)
+{
+   if (!mir_is_vector(g->mu, new))
+      return mir_build_cmp(g->mu, MIR_CMP_NEQ, old, new);
+
+   mir_type_t type = mir_get_type(g->mu, new);
+   mir_value_t change = vlog_lower_test(
+      g, mir_build_binary(g->mu, MIR_VEC_CASE_NEQ, type, old, new));
+
+   const v_event_kind_t kind = vlog_subkind(v);
+   if (kind == V_EVENT_LEVEL)
+      return change;
+
+   // Any change to one or from zero is a positive edge and any change to
+   // zero or from one is a negative edge, see 1800-2023 section 9.4.2
+   mir_value_t zero = mir_const_vec(g->mu, type, 0, 0);
+   mir_value_t one = mir_const_vec(g->mu, type, 1, 0);
+
+   mir_value_t edge = MIR_NULL_VALUE;
+   if (kind != V_EVENT_NEGEDGE) {
+      mir_value_t to = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, new, one));
+      mir_value_t from = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, old, zero));
+      edge = mir_build_or(g->mu, to, from);
+   }
+
+   if (kind != V_EVENT_POSEDGE) {
+      mir_value_t to = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, new, zero));
+      mir_value_t from = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, old, one));
+      mir_value_t neg = mir_build_or(g->mu, to, from);
+      edge = mir_is_null(edge) ? neg : mir_build_or(g->mu, edge, neg);
+   }
+
+   return mir_build_and(g->mu, change, edge);
+}
+
+static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
+{
+   // Wait until the value of an expression changes and not just the value
+   // of one of its operands, see 1800-2023 section 9.4.2
+
+   assert(vlog_kind(v) == V_EVENT_CONTROL);
+
+   const int nparams = vlog_params(v);
+
+   int ncomputed = 0;
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_is_computed_event(vlog_param(v, i)))
+         ncomputed++;
+   }
+
+   if (ncomputed == 0)
+      return false;
+
+   mir_value_t trigger_var = vlog_lower_trigger_var(g, v);
+   if (mir_is_null(trigger_var))
+      return false;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_trigger = mir_trigger_type(g->mu);
+
+   mir_value_t *vars LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
+   mir_value_t other = MIR_NULL_VALUE;
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_is_computed_event(p)) {
+         mir_value_t value = vlog_lower_event_value(g, p);
+         vars[i] = mir_add_var(g->mu, mir_get_type(g->mu, value),
+                               MIR_NULL_STAMP, ident_uniq("event"), 0);
+         mir_build_store(g->mu, vars[i], value);
+      }
+      else
+         other = vlog_or_triggers(g, 2, other, vlog_lower_trigger(g, p));
+   }
+
+   // The other events in the list always resume the process
+   mir_value_t other_var = MIR_NULL_VALUE, count_var = MIR_NULL_VALUE;
+   if (!mir_is_null(other)) {
+      other_var = mir_add_var(g->mu, t_trigger, MIR_NULL_STAMP,
+                              ident_uniq("trigger"), 0);
+      mir_build_store(g->mu, other_var, other);
+
+      count_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                              ident_uniq("count"), 0);
+      mir_build_store(g->mu, count_var, mir_build_trigger_count(g->mu, other));
+   }
+
+   mir_block_t loop_bb = mir_add_block(g->mu);
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t cont_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, loop_bb);
+
+   mir_set_cursor(g->mu, loop_bb, MIR_APPEND);
+
+   mir_value_t enable = mir_build_load(g->mu, trigger_var);
+   mir_build_sched_event(g->mu, enable, MIR_NULL_VALUE);
+   mir_build_wait(g->mu, wait_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+
+   mir_value_t disable = mir_build_load(g->mu, trigger_var);
+   mir_build_clear_event(g->mu, disable, MIR_NULL_VALUE);
+
+   mir_value_t test = MIR_NULL_VALUE;
+   if (!mir_is_null(other)) {
+      mir_value_t trigger = mir_build_load(g->mu, other_var);
+      mir_value_t old = mir_build_load(g->mu, count_var);
+      mir_value_t count = mir_build_trigger_count(g->mu, trigger);
+      test = mir_build_cmp(g->mu, MIR_CMP_NEQ, old, count);
+   }
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (!vlog_is_computed_event(p))
+         continue;
+
+      mir_value_t new = vlog_lower_event_value(g, p);
+      mir_value_t old = mir_build_load(g->mu, vars[i]);
+      mir_value_t change = vlog_lower_event_test(g, p, old, new);
+      mir_build_store(g->mu, vars[i], new);
+
+      test = mir_is_null(test) ? change : mir_build_or(g->mu, test, change);
+   }
+
+   mir_build_cond(g->mu, test, cont_bb, loop_bb);
+
+   mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+   return true;
+}
+
 static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    vlog_node_t ctrl = vlog_value(v);
@@ -4225,6 +4410,8 @@ static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
             vlog_lower_wait_variable_event(g, variable);
             break;
          }
+         else if (vlog_lower_wait_computed_event(g, ctrl))
+            break;
 
          mir_value_t trigger_var = vlog_lower_trigger_var(g, ctrl);
          if (!mir_is_null(trigger_var)) {

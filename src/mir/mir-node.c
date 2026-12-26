@@ -3309,6 +3309,18 @@ mir_value_t mir_build_fork_control(mir_unit_t *mu, mir_value_t op,
    return result;
 }
 
+mir_value_t mir_build_trigger_count(mir_unit_t *mu, mir_value_t trigger)
+{
+   mir_type_t type = mir_offset_type(mu);
+   mir_value_t result = mir_build_1(mu, MIR_OP_TRIGGER_COUNT, type,
+                                    MIR_NULL_STAMP, trigger);
+
+   MIR_ASSERT(mir_is(mu, trigger, MIR_TYPE_TRIGGER),
+              "argument must be trigger");
+
+   return result;
+}
+
 void mir_build_trigger_event(mir_unit_t *mu, mir_value_t signal,
                              mir_value_t after)
 {

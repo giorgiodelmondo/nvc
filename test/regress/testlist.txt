@@ -1745,3 +1745,5 @@ fork3           verilog,gold
 fork4           verilog,gold
 fork5           verilog
 fork6           shell
+evexpr1         verilog,gold
+evexpr2         verilog,gold

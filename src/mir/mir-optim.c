@@ -835,6 +835,7 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
       case MIR_OP_NEW:
       case MIR_OP_ALL:
       case MIR_OP_FORK_CONTROL:
+      case MIR_OP_TRIGGER_COUNT:
       case MIR_OP_LAST_VALUE:
       case MIR_OP_LAST_EVENT:
       case MIR_OP_LAST_ACTIVE:
