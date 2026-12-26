@@ -41,6 +41,13 @@ module uarray2;
     a = '{default: v};
   endtask
 
+  task last;
+    input [7:0] x [0:3];
+    input time t [2];
+    output [7:0] y;
+    y = x[3] + t[1];
+  endtask
+
   localparam int SUM = sum('{1, 2, 3, 4});
 
   arr_t g;
@@ -75,6 +82,8 @@ module uarray2;
     foreach (wl[k]) wl[k] = wide[k];
     check(wl[1][99:60], 40'hffffffffff, 17);
     check(wl[2][71:8], 64'hdeadbeef01234567, 18);
+
+    last(g, '{1, 2}, r[0][0]); check(r[0][0], 15, 19);
 
     if (fails == 0) $display("PASSED");
   end

@@ -1272,6 +1272,10 @@ bool vlog_make_packed_array(vlog_node_t v, vlog_node_t elem)
          // Allowed only if this is the base type of an enumeration
          valid &= base != vlog_get_type(elem);
          break;
+      case DT_IMPLICIT:
+      case DT_TIME:
+         valid = false;   // Unless this is an unpacked array
+         break;
       default:
          vlog_set_subkind(v, vlog_subkind(base));   // Such as real
          valid = false;
