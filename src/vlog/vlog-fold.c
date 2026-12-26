@@ -947,7 +947,14 @@ static vlog_node_t fold_message_arg(vlog_node_t v, fold_ctx_t *ctx)
    switch (get_fold_state(v, ctx)) {
    case FOLD_CONST:
    case FOLD_POSSIBLE:
-      return fold_call_thunk(v, ctx);
+      {
+         const int base_errors = error_count();
+         vlog_node_t value = fold_call_thunk(v, ctx);
+         if (value == NULL && error_count() == base_errors)
+            error_at(vlog_loc(v), "sorry, a value of this type is not "
+                     "supported here");
+         return value;
+      }
    default:
       fold_report_non_const(v, ctx);
       return NULL;
