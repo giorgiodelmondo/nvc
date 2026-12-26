@@ -74,6 +74,7 @@ void *jit_link(jit_t *j, jit_handle_t handle);
 void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name);
 bool jit_get_frame_var_info(jit_t *j, jit_handle_t handle, int nth,
                             ident_t *name, ptrdiff_t *offset);
+extern int jit_debug_hooks;   // Non-zero while a hook is installed
 void jit_set_debug_hook(jit_t *j, jit_debug_fn_t fn, void *ctx);
 void jit_set_silent(jit_t *j, bool silent);
 mspace_t *jit_get_mspace(jit_t *j);
@@ -112,6 +113,8 @@ bool jit_vfastcall(jit_t *j, jit_handle_t handle, const jit_scalar_t *inargs,
                    tlab_t *tlab);
 bool jit_call_closure(jit_t *j, ffi_closure_t *closure, jit_scalar_t *result,
                       jit_scalar_t arg, tlab_t *tlab);
+bool jit_debug_closure(jit_t *j, ffi_closure_t *closure, jit_scalar_t arg,
+                       tlab_t *tlab, const loc_t *loc);
 
 tlab_t jit_null_tlab(jit_t *j);
 

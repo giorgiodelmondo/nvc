@@ -1638,3 +1638,5 @@ tclwhen1        tcl
 tclwhen2        shell,tcl
 tclcond1        tcl
 tclwhen3        shell,tcl
+tclbreak2       tcl
+tclbreak3       shell,tcl

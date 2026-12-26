@@ -983,6 +983,30 @@ static void reset_property(rt_model_t *m, rt_prop_t *prop)
    thread->active_scope = NULL;
 }
 
+__attribute__((cold, noinline))
+static void debug_process(rt_model_t *m, rt_proc_t *proc)
+{
+   // The code of this process does not contain its first statement as the
+   // kernel executes that itself so a debugger has to be told about it
+   assert(tree_kind(proc->where) == T_PROCESS);
+
+   model_thread_t *thread = model_thread(m);
+
+   thread->active_obj = &(proc->wakeable);
+   thread->active_scope = proc->scope;
+
+   jit_scalar_t state = {
+      .pointer = *mptr_get(proc->privdata) ?: (void *)-1
+   };
+
+   if (!jit_debug_closure(m->jit, &proc->closure, state, thread->tlab,
+                          tree_loc(tree_stmt(proc->where, 0))))
+      m->force_stop = true;
+
+   thread->active_obj = NULL;
+   thread->active_scope = NULL;
+}
+
 static void run_process(rt_model_t *m, rt_proc_t *proc)
 {
    TRACE("run %sprocess %s", *mptr_get(proc->privdata) ? "" :  "stateless ",
@@ -990,8 +1014,13 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
 
    rt_wakeable_t *obj = &(proc->wakeable);
 
-   if (obj->trigger != NULL && !run_trigger(m, obj->trigger))
-      return;   // Filtered
+   if (obj->trigger != NULL) {
+      if (unlikely(jit_debug_hooks > 0))
+         debug_process(m, proc);
+
+      if (!run_trigger(m, obj->trigger))
+         return;   // Filtered
+   }
 
    model_thread_t *thread = model_thread(m);
    assert(thread->tlab != NULL);
@@ -3204,6 +3233,9 @@ static void async_transfer_signal(rt_model_t *m, void *arg)
 
    assert(t->wakeable.pending);
    t->wakeable.pending = false;
+
+   if (unlikely(jit_debug_hooks > 0))
+      debug_process(m, t->proc);
 
    rt_nexus_t *n = t->target;
    char *vptr = nexus_effective(t->source);
