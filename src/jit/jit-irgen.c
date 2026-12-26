@@ -4721,6 +4721,8 @@ static void irgen_op_unary(jit_irgen_t *g, mir_value_t n)
    case MIR_VEC_SUB:
       j_neg(g, abits, input);
       j_and(g, abits, abits, imask);
+      if (mir_is(g->mu, arg1, MIR_TYPE_VEC4))
+         xbits = irgen_arith_xbits(g, xbits, jit_value_from_int64(0), imask);
       break;
    case MIR_VEC_BIT_OR:
       {

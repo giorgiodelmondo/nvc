@@ -1647,12 +1647,44 @@ vlog_logic_t vec4_logor(int size, const uint64_t *xa, const uint64_t *xb,
       return LOGIC_X;
 }
 
+vlog_logic_t vec4_and1(int size, const uint64_t *a, const uint64_t *b)
+{
+   vlog_logic_t result = LOGIC_1;
+
+   for (int i = 0; i < BIGNUM_WORDS(size); i++) {
+      uint64_t mask = ~UINT64_C(0);
+      if (size - i * 64 < 64)
+         mask >>= 64 - (size - i * 64);
+
+      if ((a[i] | b[i]) != mask)
+         return LOGIC_0;
+      else if (b[i] != 0)
+         result = LOGIC_X;
+   }
+
+   return result;
+}
+
+vlog_logic_t vec4_or1(int size, const uint64_t *a, const uint64_t *b)
+{
+   vlog_logic_t result = LOGIC_0;
+
+   for (int i = 0; i < BIGNUM_WORDS(size); i++) {
+      if ((a[i] & ~b[i]) != 0)
+         return LOGIC_1;
+      else if (b[i] != 0)
+         result = LOGIC_X;
+   }
+
+   return result;
+}
+
 vlog_logic_t vec4_not(int size, const uint64_t *a, const uint64_t *b)
 {
    vlog_logic_t result = LOGIC_1;
 
    for (int i = BIGNUM_WORDS(size) - 1; i >= 0; i--) {
-      if (a[i] != 0)
+      if ((a[i] & ~b[i]) != 0)
          return LOGIC_0;
       else if (b[i] != 0)
          result = LOGIC_X;

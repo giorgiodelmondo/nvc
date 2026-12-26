@@ -1185,12 +1185,18 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             }
             break;
          case JIT_VEC_AND1:
-            bresult = vec2_or1(size, xb);
-            aresult = vec2_and1(size, xa) | bresult;
+            {
+               vlog_logic_t r = vec4_and1(size, xa, xb);
+               bresult = r >> 1;
+               aresult = r & 1;
+            }
             break;
          case JIT_VEC_OR1:
-            bresult = vec2_or1(size, xb);
-            aresult = vec2_or1(size, xa) | bresult;
+            {
+               vlog_logic_t r = vec4_or1(size, xa, xb);
+               bresult = r >> 1;
+               aresult = r & 1;
+            }
             break;
          case JIT_VEC_XOR1:
             bresult = vec2_or1(size, xb);
