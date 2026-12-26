@@ -1703,3 +1703,4 @@ tclcond3        shell,tcl
 shellbreak2     shell,tcl
 mixtcl1         mixed,tcl,2008
 erange1         verilog
+vindex1         verilog
