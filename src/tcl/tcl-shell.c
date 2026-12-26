@@ -3807,6 +3807,9 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
          rt_proc_t *proc = r->scope->procs.items[i];
          if (strcmp(shell_proc_name(proc), slash + 1) != 0)
             continue;
+         else if (tree_kind(proc->where) == T_VERILOG
+                  && vlog_kind(tree_vlog(proc->where)) == V_PORT_MAP)
+            continue;   // Has the name of the port
 
          found = true;
          shell_scan_region(sh, r);
