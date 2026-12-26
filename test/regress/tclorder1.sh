@@ -37,7 +37,8 @@ echo exit >>script.tcl
 nvc -e tclorder1 -i <script.tcl >inter.txt 2>&1
 
 check () {
-    tr -d '\001\002\r' <$1 | sed -e 's|at /.*/|at |' -e 's|at [A-Z]:.*/|at |' \
+    tr -d '\001\002\r' <$1 \
+        | sed -e '/^\*\* Debug:/d' -e 's|at /.*/|at |' -e 's|at [A-Z]:.*/|at |' \
         | diff -u $TESTDIR/regress/gold/$2 -
 }
 
