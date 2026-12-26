@@ -1679,3 +1679,4 @@ tclpath1        tcl,2008
 tclpath2        shell,tcl
 tclcond2        tcl
 tclcond3        shell,tcl
+shellbreak2     shell,tcl

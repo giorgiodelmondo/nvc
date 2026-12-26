@@ -479,29 +479,59 @@ static void shell_ctrl_c_handler(void *arg)
    // Runs in a signal handler or in the console control thread
    tcl_shell_t *sh = arg;
 
-   if (!relaxed_load(&sh->breakable) && sh->interactive_var)
+   const bool breakable = relaxed_load(&sh->breakable);
+
+   if (!breakable && !relaxed_load(&sh->evaluating) && sh->interactive_var)
       return;   // Idle at the prompt or stopped in a process
-   else if (!relaxed_load(&sh->breakable)
+   else if ((!breakable && !relaxed_load(&sh->evaluating))
             || atomic_fetch_add(&sh->break_requests, 1) > 0)
-      _exit(130);   // Not in a run of a script, or a second Ctrl-C
-   else
+      _exit(130);   // A script reads commands, or a second Ctrl-C
+   else if (breakable)
       model_break(sh->model);
+   else
+      Tcl_AsyncMark(sh->interrupt);
+}
+
+static int shell_interrupt_cb(ClientData cd, Tcl_Interp *interp, int code)
+{
+   // Called by the interpreter after Ctrl-C when it is safe to do so
+   tcl_shell_t *sh = cd;
+
+   atomic_store(&sh->break_requests, 0);
+
+   if (!relaxed_load(&sh->evaluating))
+      return code;   // The command ended before
+   else if (interp == NULL) {
+      // Waiting for an event
+      Tcl_CancelEval(sh->interp, Tcl_NewStringObj("interrupted", -1), NULL, 0);
+      return code;
+   }
+
+   Tcl_ResetResult(interp);
+   return tcl_error(sh, "interrupted");
+}
+
+static bool shell_begin_eval(tcl_shell_t *sh)
+{
+   const bool nested = relaxed_load(&sh->evaluating);
+   if (!nested) {
+      if (Tcl_AsyncReady())
+         Tcl_AsyncInvoke(sh->interp, TCL_OK);   // Too late for the last one
+
+      atomic_store(&sh->break_requests, 0);
+      relaxed_store(&sh->evaluating, true);
+   }
+
+   return nested;
 }
 
 static bool shell_model_run(tcl_shell_t *sh, uint64_t stop_time)
 {
-   // Ctrl-C ends the run before the next time step; the interactive
-   // shell keeps the handler while it reads commands
-   if (!sh->interactive_var)
-      set_ctrl_c_handler(shell_ctrl_c_handler, sh);
-
+   // Ctrl-C ends the run before the next time step
    atomic_store(&sh->break_requests, 0);
    relaxed_store(&sh->breakable, true);
    model_run(sh->model, stop_time);
    relaxed_store(&sh->breakable, false);
-
-   if (!sh->interactive_var)
-      set_ctrl_c_handler(NULL, NULL);
 
    return model_interrupted(sh->model);
 }
@@ -789,6 +819,8 @@ static void shell_stop_process(tcl_shell_t *sh, shell_stop_t *stop,
    sh->resume = false;
 
    const bool breakable = relaxed_load(&sh->breakable);
+   const bool evaluating = relaxed_load(&sh->evaluating);
+   relaxed_store(&sh->evaluating, false);
    relaxed_store(&sh->breakable, false);   // Ctrl-C while stopped
 
    shell_update_now(sh);
@@ -834,6 +866,7 @@ static void shell_stop_process(tcl_shell_t *sh, shell_stop_t *stop,
 
    atomic_store(&sh->break_requests, 0);
    relaxed_store(&sh->breakable, breakable);
+   relaxed_store(&sh->evaluating, evaluating);
 }
 
 static void shell_update_debug_hook(tcl_shell_t *sh)
@@ -954,7 +987,8 @@ static const char run_help[] =
    "\n"
    "Ctrl-C (Ctrl-Break on Windows) ends a run before the next time "
    "step and the next run starts from there; a second one before that "
-   "ends nvc. The interactive shell ignores it at the prompt.\n"
+   "ends nvc. While other commands run it raises an error that a script "
+   "can catch. The interactive shell ignores it at the prompt.\n"
    "\n"
    "Examples:\n"
    "  run\n"
@@ -6893,6 +6927,8 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    sh->model   = m;
    sh->printer = printer_new();
 
+   sh->interrupt = Tcl_AsyncCreate(shell_interrupt_cb, sh);
+
    if (isatty(fileno(stdin)))
       sh->getline = shell_completing_get_line;
    else
@@ -6968,6 +7004,7 @@ static void shell_free_when(shell_when_t *w);
 void shell_free(tcl_shell_t *sh)
 {
    printer_free(sh->printer);
+   Tcl_AsyncDelete(sh->interrupt);
    Tcl_DeleteInterp(sh->interp);
 
    for (unsigned i = 0; i < sh->nlbreaks; i++)
@@ -6999,7 +7036,9 @@ void shell_free(tcl_shell_t *sh)
 
 bool shell_eval(tcl_shell_t *sh, const char *script, const char **result)
 {
+   const bool nested = shell_begin_eval(sh);
    const int code = Tcl_Eval(sh->interp, script);
+   relaxed_store(&sh->evaluating, nested);
 
    switch (code) {
    case TCL_OK:
@@ -7512,7 +7551,14 @@ bool shell_do(tcl_shell_t *sh, const char *file)
 {
    Tcl_SetVar2(sh->interp, "argv0", NULL, file, TCL_GLOBAL_ONLY);
 
+   // Ctrl-C raises an error in the script
+   set_ctrl_c_handler(shell_ctrl_c_handler, sh);
+
+   const bool nested = shell_begin_eval(sh);
    const int code = Tcl_EvalFile(sh->interp, file);
+   relaxed_store(&sh->evaluating, nested);
+
+   set_ctrl_c_handler(NULL, NULL);
 
    switch (code) {
    case TCL_OK:

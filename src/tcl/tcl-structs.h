@@ -203,6 +203,8 @@ typedef struct _tcl_shell {
    uint64_t            run_stop;
    bool                debugging;
    bool                breakable;
+   bool                evaluating;    // Between the prompts or in a script
+   Tcl_AsyncHandler    interrupt;
    unsigned            break_requests;
    shell_when_t       *whens;
    unsigned            nwhens;
