@@ -665,6 +665,8 @@ static void interp_debug(jit_interp_t *state, jit_ir_t *ir)
    const loc_t *loc = &(ir->arg1.loc);
    if (loc->first_line == LINE_INVALID)
       return;
+   else if (ir->arg2.kind == JIT_VALUE_VPOS)
+      return;   // Only for stack traces, not the start of a line
    else if (loc->first_line == state->line
             && loc->file_ref == state->file_ref)
       return;
