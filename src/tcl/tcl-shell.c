@@ -2984,6 +2984,38 @@ static unsigned shell_signal_width(tcl_shell_t *sh, const shell_signal_t *ss)
    return width <= full - ss->offset ? width : full - ss->offset;
 }
 
+static bool shell_is_verilog(rt_scope_t *scope)
+{
+   if (scope->kind != SCOPE_INSTANCE || tree_kind(scope->where) != T_BLOCK
+       || tree_decls(scope->where) == 0)
+      return false;
+
+   tree_t hier = tree_decl(scope->where, 0);
+   return tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG;
+}
+
+static tree_t shell_port_net(rt_scope_t *scope, tree_t where)
+{
+   // The ports of a module instantiated from VHDL have an internal type:
+   // use the declaration of the net or variable with the same name
+   if (tree_kind(where) != T_PORT_DECL || !shell_is_verilog(scope))
+      return where;
+
+   const int ndecls = tree_decls(scope->where);
+   for (int i = 1; i < ndecls; i++) {
+      tree_t d = tree_decl(scope->where, i);
+      if (tree_kind(d) == T_VERILOG && tree_ident(d) == tree_ident(where))
+         return d;
+   }
+
+   return where;
+}
+
+static tree_t shell_signal_decl(rt_signal_t *s)
+{
+   return shell_port_net(s->parent, s->where);
+}
+
 static bool shell_get_target(tcl_shell_t *sh, const char *name,
                              shell_target_t *t)
 {
@@ -3005,7 +3037,7 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
 
    shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
 
-   tree_t where = ss->signal->where;
+   tree_t where = shell_signal_decl(ss->signal);
    if ((tree_kind(where) == T_VERILOG) == (tree_kind(ss->where) == T_VERILOG))
       where = ss->where;
 
@@ -3210,7 +3242,7 @@ static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
       uint8_t map[4];
       shell_bit_map(NULL, map);
 
-      if (vlog_is_net(tree_vlog(t->ss->signal->where))) {
+      if (vlog_is_net(tree_vlog(shell_signal_decl(t->ss->signal)))) {
          // Same encoding as a force statement
          for (int i = 0; i < ARRAY_LEN(map); i++)
             map[i] |= ST_STRONG;
@@ -3282,7 +3314,8 @@ static release_mode_t shell_release_mode(rt_signal_t *s)
 {
    // A Verilog variable with no driver keeps the forced value until it is
    // next assigned as after a release statement
-   if (tree_kind(s->where) != T_VERILOG || vlog_is_net(tree_vlog(s->where)))
+   tree_t where = shell_signal_decl(s);
+   if (tree_kind(where) != T_VERILOG || vlog_is_net(tree_vlog(where)))
       return RELEASE_RECOMPUTE;
 
    rt_nexus_t *n = &(s->nexus);
@@ -4091,11 +4124,7 @@ static bool shell_in_verilog(tcl_shell_t *sh, const char *path, size_t len)
          continue;
 
       rt_scope_t *scope = container_of(obj, shell_region_t, obj)->scope;
-      if (scope->kind != SCOPE_INSTANCE)
-         return false;
-
-      tree_t hier = tree_decl(scope->where, 0);
-      return tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG;
+      return shell_is_verilog(scope);
    }
 
    return false;
@@ -5847,8 +5876,8 @@ static int shell_list_forces(tcl_shell_t *sh, bool json)
 
       // Arrays forced in part or that cannot be printed as a whole are
       // listed by element
-      vlog_node_t v =
-         tree_kind(s->where) == T_VERILOG ? tree_vlog(s->where) : NULL;
+      tree_t where = shell_signal_decl(s);
+      vlog_node_t v = tree_kind(where) == T_VERILOG ? tree_vlog(where) : NULL;
       const bool whole = shell_is_forced(s, t.offset, t.width, true)
          && !shell_partly_pending(sh, &t)
          && (t.type == NULL || printer_for(sh->printer, t.type) != NULL);
@@ -6265,7 +6294,7 @@ static int shell_cmd_readmem(ClientData cd, Tcl_Interp *interp,
       return TCL_ERROR;
 
    rt_signal_t *s = t.ss->signal;
-   vlog_node_t v = t.type == NULL ? tree_vlog(s->where) : NULL;
+   vlog_node_t v = t.type == NULL ? tree_vlog(shell_signal_decl(s)) : NULL;
 
    int64_t left, length;
    bool up;
@@ -7269,10 +7298,10 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
    for (int i = 0; i < scope->signals.count; i++) {
       shell_signal_t *ss = (*sptr)++;
       ss->signal = scope->signals.items[i];
-      ss->where = ss->signal->where;
+      ss->where = shell_port_net(scope, ss->signal->where);
       ss->scope = scope;
       ss->port = find_port_decl(scope, ss->signal->where);
-      ss->vport = find_vlog_port(scope, ss->signal->where);
+      ss->vport = find_vlog_port(scope, ss->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = shell_unique_name(&names, tree_ident(ss->where));
       ss->owner = sh;
@@ -7289,11 +7318,11 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
 
       shell_signal_t *ss = (*sptr)++;
       ss->signal = a->signal;
-      ss->where = a->where;
+      ss->where = shell_port_net(scope, a->where);
       ss->scope = scope;
       ss->offset = a->offset;
       ss->port = find_port_decl(scope, a->where);
-      ss->vport = find_vlog_port(scope, a->where);
+      ss->vport = find_vlog_port(scope, ss->where);
       ss->obj.kind = SHELL_SIGNAL;
       ss->obj.name = shell_unique_name(&names, tree_ident(a->where));
       ss->owner = sh;
