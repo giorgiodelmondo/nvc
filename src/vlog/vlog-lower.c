@@ -1420,17 +1420,13 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
    const int lsize = mir_get_size(g->mu, ltype);
    const int rsize = mir_get_size(g->mu, rtype);
 
-   const bool is_exp = binop == V_BINARY_EXP;
-
-   // The result of these is X if the right operand is zero, or for the
-   // power operator if zero is raised to a negative power
-   const bool maybe_x =
-      is_exp || binop == V_BINARY_DIVIDE || binop == V_BINARY_MOD;
+   // The result of these is X if the right operand is zero
+   const bool maybe_x = binop == V_BINARY_DIVIDE || binop == V_BINARY_MOD;
 
    const bool lsigned = mir_get_signed(g->mu, ltype);
    const bool rsigned = mir_get_signed(g->mu, rtype);
 
-   bool is_signed = lsigned && (is_exp || rsigned);
+   bool is_signed = lsigned && rsigned;
 
    int size = MAX(lsize, rsize);
    if (!mir_is_null(context)) {
@@ -1490,7 +1486,6 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
    case V_BINARY_TIMES:    mop = MIR_VEC_MUL; break;
    case V_BINARY_DIVIDE:   mop = MIR_VEC_DIV; break;
    case V_BINARY_MOD:      mop = MIR_VEC_MOD; break;
-   case V_BINARY_EXP:      mop = MIR_VEC_EXP; break;
    default:                should_not_reach_here();
    }
 
@@ -1501,6 +1496,40 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
    }
 
    return result;
+}
+
+static mir_value_t vlog_lower_power(vlog_gen_t *g, mir_value_t left,
+                                    mir_value_t right, mir_type_t context)
+{
+   // The exponent is self-determined and only the sign of the base
+   // determines the sign of the result
+
+   mir_type_t ltype = mir_get_type(g->mu, left);
+   mir_type_t rtype = mir_get_type(g->mu, right);
+
+   const bool lsigned = mir_get_signed(g->mu, ltype);
+   const bool rsigned = mir_get_signed(g->mu, rtype);
+
+   int size = mir_get_size(g->mu, ltype);
+   if (!mir_is_null(context)) {
+      mir_class_t class = mir_get_class(g->mu, context);
+      if (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)
+         size = MAX(mir_get_size(g->mu, context), size);
+   }
+
+   // An unsigned base needs one more bit to not be taken as negative
+   int op_size = MAX(size, mir_get_size(g->mu, rtype));
+   if (rsigned && !lsigned)
+      op_size = MAX(op_size, mir_get_size(g->mu, ltype) + 1);
+
+   mir_type_t t_op = mir_vec4_type(g->mu, op_size, rsigned);
+   mir_value_t lcast = mir_build_cast(g->mu, t_op, left);
+   mir_value_t rcast = mir_build_cast(g->mu, t_op, right);
+
+   mir_value_t result =
+      mir_build_binary(g->mu, MIR_VEC_EXP, t_op, lcast, rcast);
+
+   return mir_build_cast(g->mu, mir_vec4_type(g->mu, size, lsigned), result);
 }
 
 static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
@@ -1523,9 +1552,12 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    if (is_logical)
       type = MIR_NULL_TYPE;   // Both operands are self-determined
    else if (!rhs_self_determined) {
-      int size = MAX(vlog_width(lhs_expr), vlog_width(rhs_expr));
-      bool issigned = vlog_is_signed(lhs_expr)
-         && (op == V_BINARY_EXP || vlog_is_signed(rhs_expr));
+      int size = vlog_width(lhs_expr);
+      bool issigned = vlog_is_signed(lhs_expr);
+      if (op != V_BINARY_EXP) {
+         size = MAX(size, vlog_width(rhs_expr));
+         issigned &= vlog_is_signed(rhs_expr);
+      }
       if (propagate_context && !mir_is_null(context)) {
          mir_class_t class = mir_get_class(g->mu, context);
          if (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4) {
@@ -1568,7 +1600,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    }
 
    mir_value_t right;
-   if (rhs_self_determined)
+   if (rhs_self_determined || op == V_BINARY_EXP)
       right = vlog_lower_rvalue(g, rhs_expr);
    else
       right = vlog_lower_with_context(g, rhs_expr, type);
@@ -1581,6 +1613,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       case V_BINARY_SHIFT_RL:
       case V_BINARY_SHIFT_RA:
          result = vlog_lower_vector_shift(g, op, left, right, context);
+         break;
+      case V_BINARY_EXP:
+         result = vlog_lower_power(g, left, right, context);
          break;
       default:
          result = vlog_lower_vector_binary(g, op, left, right, context);

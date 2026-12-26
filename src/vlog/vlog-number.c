@@ -1508,6 +1508,37 @@ void vec4_exp(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
       vec2_exp(size, a1, a2);
 }
 
+void vec4_sexp(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
+               const uint64_t *b2)
+{
+   if (!vec4_arith_defined(size, a1, b1, a2, b2))
+      return;
+   else if (!vec2_negative(size, a2)) {
+      vec2_exp(size, a1, a2);
+      return;
+   }
+
+   // See 1800-2023 table 11-4 for the results with a negative exponent
+
+   const int nwords = BIGNUM_WORDS(size);
+   uint64_t abs[nwords], one[nwords];
+   const bool negative = vec2_negative(size, a1);
+
+   memset(one, 0, sizeof(one));
+   one[0] = 1;
+
+   memcpy(abs, a1, sizeof(abs));
+   if (negative)
+      vec2_neg(size, abs);
+
+   if (vec2_is_zero(size, a1))
+      vec4_make_undef(size, a1, b1);
+   else if (memcmp(abs, one, sizeof(one)) != 0)
+      memset(a1, 0, sizeof(abs));
+   else if (negative && !(a2[0] & 1))
+      memcpy(a1, one, sizeof(one));
+}
+
 void vec4_shl(int size, uint64_t *a1, uint64_t *b1, const uint64_t *a2,
               const uint64_t *b2)
 {

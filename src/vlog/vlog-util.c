@@ -323,7 +323,6 @@ unsigned vlog_width(vlog_node_t v)
       case V_BINARY_TIMES:
       case V_BINARY_DIVIDE:
       case V_BINARY_MOD:
-      case V_BINARY_EXP:
       case V_BINARY_OR:
       case V_BINARY_AND:
       case V_BINARY_XOR:
@@ -335,6 +334,7 @@ unsigned vlog_width(vlog_node_t v)
       case V_BINARY_SHIFT_RL:
       case V_BINARY_SHIFT_LA:
       case V_BINARY_SHIFT_RA:
+      case V_BINARY_EXP:
          return vlog_width(vlog_left(v));
       case V_BINARY_LOG_OR:
       case V_BINARY_LOG_AND:
