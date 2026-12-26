@@ -168,6 +168,29 @@ static void build_index_sensitivity(vlog_node_t ctrl, vlog_node_t v,
    }
 }
 
+static void build_decl_sensitivity(vlog_node_t ctrl, vlog_node_t v,
+                                   hset_t *set, bool is_comb)
+{
+   // Local variables are ignored but not the expressions used to
+   // initialise them
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      hset_insert(set, d);
+
+      switch (vlog_kind(d)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+         if (vlog_has_value(d))
+            build_sensitivity(ctrl, vlog_value(d), set, is_comb);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
                               bool is_comb)
 {
@@ -280,9 +303,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_SEQ_BLOCK:
       {
          // Ignore local variables
-         const int ndecls = vlog_decls(v);
-         for (int i = 0; i < ndecls; i++)
-            hset_insert(set, vlog_decl(v, i));
+         build_decl_sensitivity(ctrl, v, set, is_comb);
 
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
@@ -351,6 +372,8 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       }
       break;
    case V_FOR_INIT:
+      build_decl_sensitivity(ctrl, v, set, is_comb);
+      // Fall-through
    case V_FOR_STEP:
       {
          const int nstmts = vlog_stmts(v);
