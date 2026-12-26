@@ -433,7 +433,9 @@ static vlog_node_t simp_timing(vlog_node_t v)
       for (int i = 0; i < nstmts; i++)
          build_sensitivity(ctrl, vlog_stmt(v, i), set, false);
 
-      if (vlog_params(ctrl) == 0)
+      // The implicit timing control of an always_comb procedure without
+      // any inputs has no statements
+      if (vlog_params(ctrl) == 0 && nstmts > 0)
          warn_at(vlog_loc(v), "timing statement has no sensitivities and "
                  "so will never trigger");
 

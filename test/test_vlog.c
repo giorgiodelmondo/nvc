@@ -2655,6 +2655,24 @@ START_TEST(test_array2)
 }
 END_TEST
 
+START_TEST(test_comb1)
+{
+   input_from_file(TESTDIR "/vlog/comb1.sv");
+
+   const error_t expect[] = {
+      {  4, "timing statement has no sensitivities and so will never "
+        "trigger" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_check(V_MODULE);
+   vlog_simp(m);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_package2)
 {
    input_from_file(TESTDIR "/vlog/package2.sv");
@@ -2821,6 +2839,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_func5);
    tcase_add_test(tc, test_blockvar2);
    tcase_add_test(tc, test_array2);
+   tcase_add_test(tc, test_comb1);
    tcase_add_test(tc, test_package2);
    tcase_add_test(tc, test_package3);
    suite_add_tcase(s, tc);
