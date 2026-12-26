@@ -1645,3 +1645,4 @@ signed11        verilog
 vpkg1           verilog
 vpkg2           verilog
 vgenop1         verilog
+vdriver1        verilog

@@ -104,6 +104,7 @@ typedef struct _elab_ctx {
    href_list_t      *hrefs;
    const defparam_list_t *defparams;
    hash_t           *sdfmap;
+   vlog_drivers_t   *drivers;
 } elab_ctx_t;
 
 typedef struct {
@@ -2547,6 +2548,9 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_value(map, value);
       vlog_set_loc(map, loc);
 
+      if (kind == V_PORT_OUTPUT && ctx->parent->drivers != NULL)
+         vlog_drivers_add_port(ctx->parent->drivers, map);
+
       tree_t wrap = tree_new(T_VERILOG);
       tree_set_ident(wrap, vlog_ident(port));
       tree_set_vlog(wrap, map);
@@ -2731,6 +2735,11 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       elab_verilog_processes(ei->body, &new_ctx);
    }
 
+   if (fresh) {
+      new_ctx.drivers = vlog_drivers_new();
+      vlog_drivers_add(new_ctx.drivers, ei->body);
+   }
+
    if (elab_new_errors(&new_ctx) == 0)
       elab_lower(b, &new_ctx);
 
@@ -2747,6 +2756,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    if (new_ctx.sdfmap != NULL)
       hash_free(new_ctx.sdfmap);
+
+   if (new_ctx.drivers != NULL)
+      vlog_drivers_free(new_ctx.drivers);
 
    ACLEAR(defparams);
 }
@@ -2822,6 +2834,7 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
       .out    = b,
       .dotted = ndotted,
       .generate = true,
+      .drivers = ctx->drivers,
    };
    elab_inherit_context(&new_ctx, ctx);
 
@@ -2856,6 +2869,9 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    elab_decls(block, &new_ctx);
    elab_verilog_processes(body, &new_ctx);
 
+   if (ctx->drivers != NULL)
+      vlog_drivers_add(ctx->drivers, body);
+
    elab_lower(b, &new_ctx);
 
    const elab_href_t href = { body, new_ctx.scope };
@@ -2863,6 +2879,9 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
 
    if (elab_new_errors(&new_ctx) == 0)
       elab_verilog_sub_blocks(v, &new_ctx);
+
+   if (ctx->drivers != NULL)
+      vlog_drivers_remove(ctx->drivers, body);
 
    elab_pop_scope(&new_ctx);
 

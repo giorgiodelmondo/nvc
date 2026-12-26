@@ -410,19 +410,33 @@ static vlog_node_t simp_timing(vlog_node_t v)
    return v;
 }
 
+static bool has_final_timing(vlog_node_t v)
+{
+   if (vlog_kind(v) != V_SEQ_BLOCK)
+      return false;
+
+   const int nstmts = vlog_stmts(v);
+   return nstmts > 0 && vlog_kind(vlog_stmt(v, nstmts - 1)) == V_TIMING;
+}
+
 static vlog_node_t simp_always(vlog_node_t v)
 {
    switch (vlog_subkind(v)) {
    case V_ALWAYS_COMB:
    case V_ALWAYS_LATCH:
       {
+         // Timing controls are not allowed in these procedures so if there
+         // is one then it was added below
+         vlog_node_t s0 = vlog_stmt(v, 0);
+         if (has_final_timing(s0))
+            return v;
+
          // See 1800-2023 section 9.2.2.2.1
          vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
          vlog_set_loc(ctrl, vlog_loc(v));
 
          hset_t *set = hset_new(16);
 
-         vlog_node_t s0 = vlog_stmt(v, 0);
          build_sensitivity(ctrl, s0, set, true);
 
          hset_free(set);
@@ -438,7 +452,7 @@ static vlog_node_t simp_always(vlog_node_t v)
 
          vlog_node_t new = vlog_new(V_ALWAYS);
          vlog_set_loc(new, vlog_loc(v));
-         vlog_set_subkind(new, V_ALWAYS_PLAIN);
+         vlog_set_subkind(new, vlog_subkind(v));
          vlog_set_ident(new, vlog_ident(v));
          vlog_add_stmt(new, b);
 
