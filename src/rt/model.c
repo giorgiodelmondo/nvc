@@ -2991,7 +2991,7 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
             deferq_do(&m->triggerq, async_run_trigger, t);
             set_pending(obj);
          }
-         else if (run_trigger(m, t))
+         else if (t->level_only || run_trigger(m, t))
             wakeup_all(m, &(t->pending));
       }
       break;
@@ -3268,7 +3268,7 @@ static void async_run_trigger(rt_model_t *m, void *arg)
    assert(t->wakeable.pending);
    t->wakeable.pending = false;
 
-   if (run_trigger(m, t))
+   if (t->level_only || run_trigger(m, t))
       wakeup_all(m, &(t->pending));
 }
 
@@ -4557,6 +4557,22 @@ static rt_trigger_t *new_trigger(rt_model_t *m, trigger_kind_t kind,
    t->kind   = kind;
    t->chain  = *bucket;
    memcpy(t->args, args, argsz);
+
+   // These are only woken by an event so the result is always true
+   switch (kind) {
+   case LEVEL_TRIGGER:
+      t->level_only = true;
+      break;
+   case OR_TRIGGER:
+      {
+         const rt_trigger_t *left = args[0].pointer;
+         const rt_trigger_t *right = args[1].pointer;
+         t->level_only = left->level_only && right->level_only;
+      }
+      break;
+   default:
+      break;
+   }
 
    arm_trigger(m, t, &(t->wakeable));
 
