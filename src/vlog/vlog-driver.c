@@ -40,19 +40,24 @@ typedef enum {
    DRIVER_FF,
    DRIVER_ASSIGN,
    DRIVER_PORT,
+   DRIVER_LAST_KIND,
 } driver_kind_t;
 
 typedef struct {
    vlog_node_t   where;
    vlog_node_t   process;
+   vlog_node_t   decl;
    driver_kind_t kind;
+   bool          partial;    // Only some of the bits are written
    int           next;
    int64_t       low;
    int64_t       high;
 } driver_t;
 
+typedef A(driver_t) driver_array_t;
+
 typedef struct _vlog_drivers {
-   A(driver_t)    drivers;
+   driver_array_t drivers;
    hash_t        *map;       // Declaration to index of last driver plus one
    hset_t        *reported;
    hset_t        *subrs;
@@ -244,40 +249,114 @@ static bool can_share_variable(driver_kind_t a, driver_kind_t b)
    return a <= DRIVER_ALWAYS && b <= DRIVER_ALWAYS;
 }
 
-static void check_driver(vlog_drivers_t *vd, vlog_node_t decl,
-                         const driver_t *new)
+static bool is_certain(const driver_t *a, const driver_t *b)
 {
-   for (int i = (intptr_t)hash_get(vd->map, decl); i > 0; ) {
-      const driver_t *old = AREF(vd->drivers, i - 1);
-      i = old->next;
+   // Many designs initialise registers with an initial procedure
+   if (a->kind == DRIVER_ONCE && b->kind < DRIVER_ASSIGN)
+      return false;
+   else if (b->kind == DRIVER_ONCE && a->kind < DRIVER_ASSIGN)
+      return false;
+   else
+      return !a->partial && !b->partial;
+}
 
-      if (old->process == new->process)
-         continue;
-      else if (can_share_variable(old->kind, new->kind))
-         continue;
-      else if (new->low >= old->high || old->low >= new->high)
-         continue;
+static void report_drivers(vlog_node_t decl, const driver_t *a,
+                           const driver_t *b)
+{
+   // Name the driver with the stronger restriction or which is declared
+   // earlier first
+   if (b->kind > a->kind || (b->kind == a->kind && b < a)) {
+      const driver_t *tmp = a;
+      a = b;
+      b = tmp;
+   }
 
-      // Name the driver with the stronger restriction first
-      const driver_t *a = new->kind > old->kind ? new : old;
-      const driver_t *b = a == new ? old : new;
+   diag_t *d = diag_new(is_certain(a, b) ? DIAG_ERROR : DIAG_WARN,
+                        vlog_loc(b->where));
+   diag_printf(d, "variable %pQ is driven by %s and ", vlog_ident(decl),
+               driver_kind_str(a->kind));
+   if (a->partial || b->partial)
+      diag_printf(d, "the same bits may also be driven by ");
+   else
+      diag_printf(d, "cannot also be driven by ");
+   diag_printf(d, "%s", a->kind == b->kind ? "another"
+               : driver_kind_str(b->kind));
+   diag_hint(d, vlog_loc(a->where), "driven by %s here",
+             driver_kind_str(a->kind));
+   diag_hint(d, vlog_loc(b->where), "also driven here");
+   diag_emit(d);
+}
 
-      // Many designs initialise registers with an initial procedure
-      const bool is_init = b->kind == DRIVER_ONCE && a->kind < DRIVER_ASSIGN;
+static int driver_cmp(const void *pa, const void *pb)
+{
+   const driver_t *a = *(const driver_t **)pa, *b = *(const driver_t **)pb;
 
-      diag_t *d = diag_new(is_init ? DIAG_WARN : DIAG_ERROR,
-                           vlog_loc(b->where));
-      diag_printf(d, "variable %pQ is driven by %s and cannot also be "
-                  "driven by %s", vlog_ident(decl), driver_kind_str(a->kind),
-                  a->kind == b->kind ? "another"
-                  : driver_kind_str(b->kind));
-      diag_hint(d, vlog_loc(a->where), "driven by %s here",
-                driver_kind_str(a->kind));
-      diag_hint(d, vlog_loc(b->where), "also driven here");
-      diag_emit(d);
+   if (a->low != b->low)
+      return a->low < b->low ? -1 : 1;
+   else
+      return a < b ? -1 : a > b;
+}
 
+static void check_variable(vlog_drivers_t *vd, vlog_node_t decl)
+{
+   int count = 0;
+   for (int i = (intptr_t)hash_get(vd->map, decl); i > 0; count++)
+      i = AREF(vd->drivers, i - 1)->next;
+
+   if (count < 2 || hset_contains(vd->reported, decl))
+      return;
+
+   const driver_t **sorted LOCAL = xmalloc_array(count, sizeof(driver_t *));
+   for (int i = (intptr_t)hash_get(vd->map, decl), pos = 0; i > 0; pos++) {
+      sorted[pos] = AREF(vd->drivers, i - 1);
+      i = sorted[pos]->next;
+   }
+
+   qsort(sorted, count, sizeof(driver_t *), driver_cmp);
+
+   // Visit the drivers in order of the lowest bit and remember for each
+   // kind the two processes which extend the furthest
+   const driver_t *last[DRIVER_LAST_KIND][2][2] = {};
+   const driver_t *warn[2] = {};
+
+   for (int i = 0; i < count; i++) {
+      const driver_t *new = sorted[i];
+
+      for (int j = 0; j < DRIVER_LAST_KIND * 4; j++) {
+         const driver_t *old = last[j / 4][(j / 2) % 2][j % 2];
+         if (old == NULL || old->high <= new->low)
+            continue;
+         else if (old->process == new->process)
+            continue;
+         else if (can_share_variable(old->kind, new->kind))
+            continue;
+         else if (is_certain(old, new)) {
+            report_drivers(decl, old, new);
+            hset_insert(vd->reported, decl);
+            return;
+         }
+         else if (warn[0] == NULL) {
+            warn[0] = old;
+            warn[1] = new;
+         }
+      }
+
+      const driver_t **slot = last[new->kind][new->partial];
+      if (slot[0] != NULL && slot[0]->process == new->process) {
+         if (new->high > slot[0]->high)
+            slot[0] = new;
+      }
+      else if (slot[0] == NULL || new->high > slot[0]->high) {
+         slot[1] = slot[0];
+         slot[0] = new;
+      }
+      else if (slot[1] == NULL || new->high > slot[1]->high)
+         slot[1] = new;
+   }
+
+   if (warn[0] != NULL) {
+      report_drivers(decl, warn[0], warn[1]);
       hset_insert(vd->reported, decl);
-      break;
    }
 }
 
@@ -294,9 +373,9 @@ static void add_driver(vlog_drivers_t *vd, vlog_node_t target,
 
    vlog_node_t decl = NULL;
    int64_t low, high;
-   if (driven_bits(vd, target, &decl, &low, &high) == PREFIX_UNKNOWN)
-      return;
-   else if (hset_contains(vd->reported, decl))
+   const prefix_t prefix = driven_bits(vd, target, &decl, &low, &high);
+   const bool partial = prefix == PREFIX_PARTIAL;
+   if (prefix == PREFIX_UNKNOWN)
       return;
    else if (strchr(istr(vlog_ident(decl)), '#') != NULL)
       return;    // Static variable declared in a block or subroutine
@@ -305,20 +384,20 @@ static void add_driver(vlog_drivers_t *vd, vlog_node_t target,
    if (head > 0) {
       const driver_t *last = AREF(vd->drivers, head - 1);
       if (last->process == vd->process && last->low <= low
-          && last->high >= high)
-         return;    // Already checked
+          && last->high >= high && (partial || !last->partial))
+         return;    // Already covered
    }
 
    const driver_t new = {
       .where   = where,
       .process = vd->process,
+      .decl    = decl,
       .kind    = vd->kind,
+      .partial = partial,
       .next    = head,
       .low     = low,
       .high    = high,
    };
-
-   check_driver(vd, decl, &new);
 
    APUSH(vd->drivers, new);
    hash_put(vd->map, decl, (void *)(intptr_t)vd->drivers.count);
@@ -376,6 +455,13 @@ vlog_drivers_t *vlog_drivers_new(mir_context_t *mc, jit_t *j)
 
 void vlog_drivers_free(vlog_drivers_t *vd)
 {
+   // Report any conflicts now that all the drivers are known
+   for (int i = 0; i < vd->drivers.count; i++) {
+      const driver_t *first = AREF(vd->drivers, i);
+      if (first->next == 0)
+         check_variable(vd, first->decl);
+   }
+
    ACLEAR(vd->drivers);
    hash_free(vd->map);
    hset_free(vd->reported);
@@ -423,14 +509,16 @@ void vlog_drivers_add(vlog_drivers_t *vd, vlog_node_t body)
 
 void vlog_drivers_remove(vlog_drivers_t *vd, vlog_node_t body)
 {
-   // Forget the variables in a generate block as each iteration of a loop
-   // has its own copy
+   // Check and then forget the variables in a generate block as each
+   // iteration of a loop has its own copy
 
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
-      if (vlog_kind(d) == V_VAR_DECL)
+      if (vlog_kind(d) == V_VAR_DECL) {
+         check_variable(vd, d);
          hash_delete(vd->map, d);
+      }
    }
 }
 

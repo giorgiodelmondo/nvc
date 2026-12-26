@@ -20,9 +20,9 @@ module drv1;
   always_comb v1[2:0] = b;
   always_comb v1[3:2] = b;           // Error
   always_comb v2 = b;
-  assign v2[n] = b;                  // Error
+  assign v2[n] = b;                  // Warning
   always_comb v3[1] = b;
-  always_ff @(posedge clk) v3[n] <= b; // Error
+  always_ff @(posedge clk) v3[n] <= b; // Warning
   function void set(input logic x);
     a8 = x;
   endfunction
@@ -50,9 +50,23 @@ module drv3;
   end
 endmodule
 
+module drv4;
+  parameter W = 8;
+  logic clk; logic [1:0] a; logic [7:0] d;
+  logic [W-1:0] q, m [4], r;
+  always_ff @(posedge clk) q[W-1] <= d[0];
+  always_ff @(posedge clk) q[W/2 +: W/2] <= 0;  // Error
+  always_ff @(posedge clk) m[a] <= d;
+  always_ff @(posedge clk) m[a+1] <= d;         // Warning
+  always_ff @(posedge clk) for (int i = 0; i < 4; i++) r[i] <= d[i];
+  always_ff @(posedge clk) r[7:4] <= d[7:4];    // Warning
+  always_comb r[a] = 1;                         // Reported once
+endmodule
+
 module driver1;
   drv1 u1 ();
   drv2 u2 ();
   drv3 u3 ();
   drv3 u4 ();                        // Reported once
+  drv4 u5 ();
 endmodule
