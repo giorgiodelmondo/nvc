@@ -845,13 +845,21 @@ static FILE *get_file_stream(vpiHandle arg)
    return of->file;
 }
 
+static void write_stderr(const char *buf, size_t len)
+{
+   // Often redirected to the same file as the standard output
+   fflush(stdout);
+   fwrite(buf, 1, len, stderr);
+   fflush(stderr);
+}
+
 static void write_file(uint32_t fd, const char *buf, size_t len)
 {
    if (fd & FD_FLAG) {
       if (fd == FD_STDOUT)
          ostream_write(nvc_stdout(), buf, len);
       else if (fd == FD_STDERR)
-         fwrite(buf, 1, len, stderr);
+         write_stderr(buf, len);
       else {
          open_file_t *of = find_file(fd);
          if (of == NULL)
@@ -872,7 +880,7 @@ static void write_file(uint32_t fd, const char *buf, size_t len)
       ostream_write(nvc_stdout(), buf, len);
 
    if (fd & MCD_STDERR)
-      fwrite(buf, 1, len, stderr);
+      write_stderr(buf, len);
 
    for (int i = MCD_FIRST; i < MCD_BITS; i++) {
       if (!(fd & (UINT32_C(1) << i)))
