@@ -1422,6 +1422,11 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
 
    const bool is_exp = binop == V_BINARY_EXP;
 
+   // The result of these is X if the right operand is zero, or for the
+   // power operator if zero is raised to a negative power
+   const bool maybe_x =
+      is_exp || binop == V_BINARY_DIVIDE || binop == V_BINARY_MOD;
+
    const bool lsigned = mir_get_signed(g->mu, ltype);
    const bool rsigned = mir_get_signed(g->mu, rtype);
 
@@ -1435,7 +1440,7 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
    }
 
    mir_type_t type;
-   if (lclass == MIR_TYPE_VEC4 || rclass == MIR_TYPE_VEC4)
+   if (lclass == MIR_TYPE_VEC4 || rclass == MIR_TYPE_VEC4 || maybe_x)
       type = mir_vec4_type(g->mu, size, is_signed);
    else
       type = vlog_twostate_type(g, size, is_signed);
