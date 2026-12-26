@@ -40,7 +40,7 @@ END
 ! nvc -a bad1.sv 2>err1.txt
 ! nvc -a bad2.sv 2>err2.txt
 nvc -a bad3.sv
-! nvc -e bad3 2>err3.txt
+! nvc -e bad3 -r bad3 2>err3.txt
 cat err1.txt err2.txt err3.txt
 
 grep "argument of system function '\$onehot' cannot be real" err1.txt

@@ -350,18 +350,18 @@ static void resolve_pattern(vlog_node_t v, vlog_node_t dt)
    }
 }
 
-static void resolve_operand(vlog_node_t v, vlog_node_t dt)
+static void resolve_operand(vlog_node_t v, vlog_node_t target)
 {
    // Assignment pattern on the right hand side of an assignment, also as an
    // operand of the conditional operator
 
    if (vlog_kind(v) == V_COND_EXPR) {
-      resolve_operand(vlog_left(v), dt);
-      resolve_operand(vlog_right(v), dt);
+      resolve_operand(vlog_left(v), target);
+      resolve_operand(vlog_right(v), target);
    }
    else if (vlog_kind(v) == V_PATTERN_EXPR && vlog_has_type(v)
             && vlog_kind(vlog_type(v)) == V_TYPE_DECL)
-      resolve_pattern(v, dt);
+      resolve_pattern(v, vlog_get_type(target));
 }
 
 static void resolve_patterns_cb(vlog_node_t v, void *ctx)
@@ -372,7 +372,7 @@ static void resolve_patterns_cb(vlog_node_t v, void *ctx)
    case V_BASSIGN:
    case V_NBASSIGN:
    case V_ASSIGN:
-      resolve_operand(vlog_value(v), vlog_get_type(vlog_target(v)));
+      resolve_operand(vlog_value(v), vlog_target(v));
       break;
    case V_PATTERN_EXPR:
       if (!vlog_has_type(v))
