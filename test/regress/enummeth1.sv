@@ -75,4 +75,3 @@ module enummeth1;
     else $display("FAILED %0d", errors);
   end
 endmodule
-
