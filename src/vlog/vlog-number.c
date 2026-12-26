@@ -1345,7 +1345,7 @@ void vec2_itoa(int size, const uint64_t *a, bool is_signed, text_buf_t *tb)
    if (size <= 64) {
       if (is_signed) {
          int64_t sext = a[0];
-         if (size > 1 && size < 64 && (sext & (UINT64_C(1) << (size - 1))))
+         if (size > 0 && size < 64 && (sext & (UINT64_C(1) << (size - 1))))
             sext |= ~UINT64_C(0) << size;
 
          tb_printf(tb, "%"PRIi64, sext);
