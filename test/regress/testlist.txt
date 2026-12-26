@@ -1681,3 +1681,4 @@ vunary2         verilog
 signed12        verilog
 vlogical1       verilog
 vcond9          verilog
+vunknown1       verilog

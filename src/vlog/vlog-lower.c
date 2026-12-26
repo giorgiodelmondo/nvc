@@ -316,7 +316,8 @@ static mir_value_t vlog_lower_x(vlog_gen_t *g, mir_type_t type)
    else if (mir_get_size(g->mu, type) <= 64)
       return mir_const_vec(g->mu, type, ~UINT64_C(0), ~UINT64_C(0));
    else {
-      mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+      // The X bit is extended to the full width
+      mir_type_t t_logic = mir_vec4_type(g->mu, 1, true);
       mir_value_t x = mir_const_vec(g->mu, t_logic, 1, 1);
       return mir_build_cast(g->mu, type, x);
    }
