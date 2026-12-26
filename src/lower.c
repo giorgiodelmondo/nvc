@@ -6687,6 +6687,9 @@ static void lower_if(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
       gen_stack_t this = lower_push_cscope(lu, gs, c, i);
 
       if (tree_has_value(c)) {
+         if (i > 0)
+            emit_debug_info(tree_loc(tree_value(c)));   // Line of the elsif
+
          int nexpr = 0;
          vcode_reg_t test = lower_logical(lu, tree_value(c), &nexpr, &this);
          vcode_block_t btrue = emit_block();

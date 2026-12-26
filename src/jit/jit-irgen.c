@@ -1121,6 +1121,16 @@ static void irgen_line_start(jit_irgen_t *g, mir_value_t n)
    else if (loc->first_line == g->line && loc->file_ref == g->file_ref)
       return;
 
+   if (mir_get_op(g->mu, n) == MIR_OP_JUMP) {
+      // The end of a branch does not start the enclosing statement again
+      for (int i = g->nlines - 1; i >= 0; i--) {
+         const loc_t *prev = &(g->lines[i].loc);
+         if (prev->first_line == loc->first_line
+             && prev->file_ref == loc->file_ref)
+            return;
+      }
+   }
+
    g->line = loc->first_line;
    g->file_ref = loc->file_ref;
 

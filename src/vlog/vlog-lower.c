@@ -2960,6 +2960,9 @@ static void vlog_lower_if(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       mir_block_t next_bb = MIR_NULL_BLOCK;
 
       if (vlog_has_value(c)) {
+         if (i > 0)
+            mir_set_loc(g->mu, vlog_loc(vlog_value(c)));   // The else if
+
          mir_value_t value = vlog_lower_rvalue(g, vlog_value(c));
          mir_value_t cmp = vlog_lower_test(g, value);
 
