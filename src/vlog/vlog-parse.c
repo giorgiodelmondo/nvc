@@ -6433,6 +6433,9 @@ static vlog_node_t p_genvar_iteration(void)
 
       vlog_add_stmt(v, prefix);
    }
+   else if (scan(tPLUSEQ, tMINUSEQ, tTIMESEQ, tDIVEQ, tPERCENTEQ, tAMPEQ,
+                 tBAREQ, tCARETEQ, tLSLEQ, tLSREQ, tASLEQ, tASREQ))
+      vlog_add_stmt(v, p_operator_assignment(ref));
    else if (optional(tEQ)) {
       vlog_node_t a = vlog_new(V_BASSIGN);
       vlog_set_target(a, ref);
