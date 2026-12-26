@@ -1687,3 +1687,4 @@ vlogical2       verilog
 twostate2       verilog
 vsens2          verilog
 vsens3          verilog
+vconcat1        verilog
