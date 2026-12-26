@@ -1674,7 +1674,6 @@ vkeyword1       verilog
 typedef2        verilog
 enum8           verilog
 force6          verilog
-tclorder1       shell
 vunary1         verilog
 vinsert2        verilog
 vasr1           verilog
@@ -1696,3 +1695,9 @@ twostate3       verilog
 vcond10         verilog
 vpower1         verilog
 vdiv5           verilog
+tclorder1       shell,tcl
+tclpath1        tcl,2008
+tclpath2        shell,tcl
+tclcond2        tcl
+tclcond3        shell,tcl
+shellbreak2     shell,tcl

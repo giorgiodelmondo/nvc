@@ -171,6 +171,7 @@ typedef struct _tcl_shell {
    shell_region_t  *regions;
    unsigned         nregions;
    hash_t          *namemap;
+   hash_t          *foldmap;       // Paths that are not in lower case
    jit_t           *jit;
    int64_t          now_var;
    unsigned         deltas_var;
@@ -202,6 +203,8 @@ typedef struct _tcl_shell {
    uint64_t            run_stop;
    bool                debugging;
    bool                breakable;
+   bool                evaluating;    // Between the prompts or in a script
+   Tcl_AsyncHandler    interrupt;
    unsigned            break_requests;
    shell_when_t       *whens;
    unsigned            nwhens;
