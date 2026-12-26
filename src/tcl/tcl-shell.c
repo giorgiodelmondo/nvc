@@ -525,13 +525,40 @@ static bool shell_begin_eval(tcl_shell_t *sh)
    return nested;
 }
 
+static void shell_update_status(tcl_shell_t *sh)
+{
+   // Keep the status if a failure ended the simulation
+   const int status = model_stop_status(sh->model);
+   if (status != EXIT_SUCCESS)
+      sh->exit_status = status;
+}
+
+int shell_exit_status(tcl_shell_t *sh)
+{
+   return sh->exit_status;
+}
+
+void shell_finish(tcl_shell_t *sh)
+{
+   if (sh->model == NULL)
+      return;
+
+   jit_reset_exit_status(sh->jit);
+   model_finish(sh->model);
+   shell_update_status(sh);
+}
+
 static bool shell_model_run(tcl_shell_t *sh, uint64_t stop_time)
 {
+   // This may be the status of a command which failed
+   jit_reset_exit_status(sh->jit);
+
    // Ctrl-C ends the run before the next time step
    atomic_store(&sh->break_requests, 0);
    relaxed_store(&sh->breakable, true);
    model_run(sh->model, stop_time);
    relaxed_store(&sh->breakable, false);
+   shell_update_status(sh);
 
    return model_interrupted(sh->model);
 }
@@ -6649,7 +6676,9 @@ static const char exit_help[] =
    "  exit [-code <integer>]\n"
    "\n"
    "Options:\n"
-   "  -code <integer>\tStatus code to return to shell.\n";
+   "  -code <integer>\tStatus code to return to shell.\n"
+   "\n"
+   "Without -code this is not zero if a failure ended the simulation.\n";
 
 static int shell_cmd_exit(ClientData cd, Tcl_Interp *interp,
                           int objc, Tcl_Obj *const objv[])
@@ -6657,15 +6686,23 @@ static int shell_cmd_exit(ClientData cd, Tcl_Interp *interp,
    tcl_shell_t *sh = cd;
 
    int pos = 1, status = EXIT_SUCCESS;
+   bool have_status = false;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
-      if (strcmp(opt, "-code") == 0 && pos < objc)
+      if (strcmp(opt, "-code") == 0 && pos < objc) {
          status = atoi(Tcl_GetString(objv[pos++]));
+         have_status = true;
+      }
       else
          goto usage;
    }
 
    if (pos != objc)
       goto usage;
+
+   shell_finish(sh);
+
+   if (!have_status)
+      status = shell_exit_status(sh);
 
    if (sh->handler.exit != NULL)
       (*sh->handler.exit)(status, sh->handler.context);
@@ -7560,6 +7597,7 @@ void shell_reset(tcl_shell_t *sh)
 {
    model_set_pause_cb(sh->model, shell_pause_cb, sh);
    model_reset(sh->model);
+   shell_update_status(sh);
    shell_create_objects(sh);
    shell_update_now(sh);
 }
@@ -7660,6 +7698,8 @@ static int shell_restart(tcl_shell_t *sh, bool json)
 
    // The host replaces the model with a new one that has been reset
    sh->model = (*sh->handler.restart)(sh->handler.context);
+   sh->exit_status = EXIT_SUCCESS;
+   shell_update_status(sh);
    model_set_pause_cb(sh->model, shell_pause_cb, sh);
 
    shell_create_objects(sh);

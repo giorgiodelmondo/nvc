@@ -4372,6 +4372,18 @@ void model_interrupt(rt_model_t *m)
    jit_interrupt(m->jit, handle_interrupt_cb, m);
 }
 
+int model_stop_status(rt_model_t *m)
+{
+   // Not zero if a failure ended the simulation
+   int status;
+   if (jit_exit_status(m->jit, &status))
+      return status;
+   else if (m->stop_delta > 0 && m->iteration == m->stop_delta)
+      return EXIT_FAILURE;
+   else
+      return EXIT_SUCCESS;
+}
+
 int model_exit_status(rt_model_t *m)
 {
    int status;

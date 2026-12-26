@@ -1977,7 +1977,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
 
    for (int i = optind; i < next_cmd; i++) {
       if (!shell_do(sh, argv[i])) {
-         shell_finish_model(&session);
+         shell_finish(sh);
 
          if (dumper != NULL) {
             wave_dumper_finish(dumper);
@@ -1989,7 +1989,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       }
    }
 
-   shell_finish_model(&session);
+   shell_finish(sh);
 
    if (dumper != NULL) {
       wave_dumper_finish(dumper);
@@ -1997,8 +1997,10 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    shell_emit_coverage(&session);
+   const int status = shell_exit_status(sh);
    shell_free(sh);
 #else
+   const int status = EXIT_FAILURE;
    fatal("compiled without TCL support");
 #endif
 
@@ -2008,7 +2010,9 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    vpi_context_free(state->vpi);
    state->vpi = NULL;
 
-   if (get_vhdl_assert_exit_status() != 0)
+   if (status != EXIT_SUCCESS)
+      return status;
+   else if (get_vhdl_assert_exit_status() != 0)
       return EXIT_FAILURE;
 
    argc -= next_cmd - 1;
@@ -2086,7 +2090,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
 
    shell_interact(sh);
 
-   shell_finish_model(&session);
+   shell_finish(sh);
 
    if (dumper != NULL) {
       wave_dumper_finish(dumper);
@@ -2094,8 +2098,10 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    shell_emit_coverage(&session);
+   const int status = shell_exit_status(sh);
    shell_free(sh);
 #else
+   const int status = EXIT_FAILURE;
    fatal("compiled without TCL support");
 #endif
 
@@ -2104,6 +2110,9 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
 
    vpi_context_free(state->vpi);
    state->vpi = NULL;
+
+   if (status != EXIT_SUCCESS)
+      return status;
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;

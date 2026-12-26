@@ -200,6 +200,7 @@ typedef struct _tcl_shell {
    unsigned            nforces;
    unsigned            forcealloc;
    unsigned            restart;
+   int                 exit_status;
    uint64_t            run_stop;
    bool                debugging;
    bool                breakable;
