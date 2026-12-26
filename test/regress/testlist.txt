@@ -1679,3 +1679,4 @@ vinsert2        verilog
 vasr1           verilog
 vunary2         verilog
 signed12        verilog
+vlogical1       verilog
