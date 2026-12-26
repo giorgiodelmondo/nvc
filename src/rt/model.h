@@ -46,6 +46,7 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover);
 void model_free(rt_model_t *m);
 void model_reset(rt_model_t *m);
 void model_run(rt_model_t *m, uint64_t stop_time);
+void model_finish(rt_model_t *m);
 bool model_step(rt_model_t *m);
 bool model_step_cycle(rt_model_t *m, bool finish_time_step);
 bool model_can_create_delta(rt_model_t *m);

@@ -1268,6 +1268,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
                          enable_ieee_warnings_cb, state);
 
    model_run(state->model, stop_time);
+   model_finish(state->model);
 
    set_ctrl_c_handler(NULL, NULL);
 
@@ -1775,12 +1776,20 @@ static void shell_emit_coverage(shell_session_t *ss)
       emit_coverage(ss->meta, ss->state->jit, ss->state->cover);
 }
 
+static void shell_finish_model(shell_session_t *ss)
+{
+   if (ss->state->model != NULL)
+      model_finish(ss->state->model);
+}
+
 static void shell_wave_exit(int status, void *ctx)
 {
    shell_session_t *ss = ctx;
 
    // Tcl_Exit terminates the process so the waveform and the coverage
    // data must be written here
+   shell_finish_model(ss);
+
    if (ss->dumper != NULL)
       wave_dumper_finish(ss->dumper);
 
@@ -1968,6 +1977,8 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
 
    for (int i = optind; i < next_cmd; i++) {
       if (!shell_do(sh, argv[i])) {
+         shell_finish_model(&session);
+
          if (dumper != NULL) {
             wave_dumper_finish(dumper);
             wave_dumper_free(dumper);
@@ -1977,6 +1988,8 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
          return EXIT_FAILURE;
       }
    }
+
+   shell_finish_model(&session);
 
    if (dumper != NULL) {
       wave_dumper_finish(dumper);
@@ -2072,6 +2085,8 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
    wave_dumper_t *dumper = shell_wave_attach(&session, sh, &wo);
 
    shell_interact(sh);
+
+   shell_finish_model(&session);
 
    if (dumper != NULL) {
       wave_dumper_finish(dumper);
