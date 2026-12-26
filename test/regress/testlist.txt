@@ -1713,3 +1713,6 @@ tclexit1        shell,tcl
 constpat1       verilog
 constmem1       verilog
 genif1          verilog
+elabmsg1        verilog,gold
+elabmsg2        shell
+elabmsg3        verilog,gold
