@@ -1337,8 +1337,11 @@ static mir_value_t vlog_widen_vector(vlog_gen_t *g, mir_value_t value,
    if (!context_issigned && value_issigned)
       value = vlog_cast_unsigned(g, value);
 
+   // The X and Z bits of the operands must be kept until the result is
+   // converted to a two-state type
+
    mir_type_t wide;
-   if (class == MIR_TYPE_VEC2)
+   if (mir_is(g->mu, value, MIR_TYPE_VEC2) && class == MIR_TYPE_VEC2)
       wide = vlog_twostate_type(g, size, context_issigned);
    else
       wide = mir_vec4_type(g->mu, size, context_issigned);
