@@ -945,6 +945,8 @@ static bool run_test(test_t *test)
 
       if (file_exists("%s/regress/%s.vhd", test_dir, test->name)) {
          push_arg(&args, "-a");
+         if (test->flags & F_MIXED)
+            push_arg(&args, "%s/regress/%s.v", test_dir, test->name);
          push_arg(&args, "%s/regress/%s.vhd", test_dir, test->name);
 
          if (test->flags & F_VHPI)

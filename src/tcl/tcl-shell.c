@@ -3531,6 +3531,9 @@ static bool shell_print_target(tcl_shell_t *sh, const shell_target_t *t,
 
 static shell_region_t *shell_find_region(tcl_shell_t *sh, const char *path,
                                          size_t len);
+static shell_region_t *shell_inner_region(tcl_shell_t *sh, shell_region_t *r);
+static shell_object_t *shell_lookup(tcl_shell_t *sh, const char *name,
+                                    size_t len);
 static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r);
 static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
                               type_t type, const void *ptr,
@@ -3617,6 +3620,8 @@ typedef struct {
    shell_format_t fmt;
    unsigned       kinds;
    bool           recursive;
+   shell_region_t *outer;    // Component instance around the inner region
+   shell_region_t *inner;
 } shell_select_t;
 
 typedef A(shell_object_t *) object_list_t;
@@ -3676,7 +3681,22 @@ static bool shell_select_option(const char *opt, int *pos, int objc,
    return true;
 }
 
-static void shell_select_object(shell_object_t *obj, const shell_select_t *sel,
+static bool shell_is_repeated(tcl_shell_t *sh, const shell_object_t *obj,
+                              const shell_select_t *sel, const char *glob)
+{
+   // Ports and generics are declared again in the component instance
+   if (sel->outer == NULL)
+      return false;
+
+   const char *name = istr(obj->path) + ident_len(sel->inner->obj.path);
+   char *path LOCAL = xasprintf("%s%s", istr(sel->outer->obj.path), name);
+   const shell_object_t *other = shell_lookup(sh, path, strlen(path));
+   return other != NULL && other->kind == obj->kind
+      && (glob == NULL || ident_glob(other->path, glob, -1));
+}
+
+static void shell_select_object(tcl_shell_t *sh, shell_object_t *obj,
+                                const shell_select_t *sel,
                                 const char *glob, object_list_t *list)
 {
    unsigned kind;
@@ -3688,6 +3708,10 @@ static void shell_select_object(shell_object_t *obj, const shell_select_t *sel,
       if (ss->port != NULL || ss->vport != NULL)
          kind |= KIND_PORT;
    }
+
+   if ((kind & (KIND_PORT | KIND_GENERIC | KIND_PARAMETER))
+       && shell_is_repeated(sh, obj, sel, glob))
+      return;
 
    if ((kind & sel->kinds) && (glob == NULL || ident_glob(obj->path, glob, -1)))
       APUSH(*list, obj);
@@ -3709,7 +3733,7 @@ static void shell_select_region(tcl_shell_t *sh, shell_region_t *r,
    }
 
    for (unsigned i = r->first; i < r->first + r->count; i++)
-      shell_select_object(&(sh->signals[i].obj), sel, glob, list);
+      shell_select_object(sh, &(sh->signals[i].obj), sel, glob, list);
 
    // The elements of a record signal are in a region of their own
    for (unsigned i = r - sh->regions + 1; i < r->next;
@@ -3722,17 +3746,38 @@ static void shell_select_region(tcl_shell_t *sh, shell_region_t *r,
       shell_scan_region(sh, r);
 
       for (unsigned i = 0; i < r->nvalues; i++)
-         shell_select_object(&(r->values[i].obj), sel, glob, list);
+         shell_select_object(sh, &(r->values[i].obj), sel, glob, list);
    }
 
-   if (!sel->recursive && glob == NULL)
+   // The objects of the design unit bound to a component belong to the
+   // instance as well
+   shell_select_t sub = *sel;
+   shell_region_t *inner = shell_inner_region(sh, r);
+   if (inner != NULL) {
+      sub.outer = r;
+      sub.inner = inner;
+   }
+   else if (!sel->recursive && glob == NULL)
       return;
 
    for (unsigned i = r - sh->regions + 1; i < r->next;
         i = sh->regions[i].next) {
       if (!is_signal_scope(sh->regions[i].scope))
-         shell_select_region(sh, &(sh->regions[i]), sel, glob, list);
+         shell_select_region(sh, &(sh->regions[i]), &sub, glob, list);
    }
+}
+
+static shell_region_t *shell_named_region(tcl_shell_t *sh, const char *name)
+{
+   // The slash at the end may be left out
+   const size_t len = strlen(name);
+   shell_region_t *r = shell_find_region(sh, name, len);
+   if (r == NULL && len > 0) {
+      char *path LOCAL = xasprintf("%s/", name);
+      r = shell_find_region(sh, path, len + 1);
+   }
+
+   return r;
 }
 
 static bool shell_select_objects(tcl_shell_t *sh, const char *name,
@@ -3745,13 +3790,7 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
       return true;
    }
 
-   const size_t len = strlen(name);
-   shell_region_t *r = shell_find_region(sh, name, len);
-   if (r == NULL && len > 0) {
-      char *path LOCAL = xasprintf("%s/", name);
-      r = shell_find_region(sh, path, len + 1);
-   }
-
+   shell_region_t *r = shell_named_region(sh, name);
    if (r != NULL) {
       shell_select_region(sh, r, sel, NULL, list);
       return true;
@@ -3759,8 +3798,10 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
 
    // Constants and variables of one process
    const char *slash = strrchr(name, '/');
-   if (slash != NULL
-       && (r = shell_find_region(sh, name, slash - name + 1)) != NULL) {
+   if (slash != NULL)
+      r = shell_find_region(sh, name, slash - name + 1);
+
+   for (; r != NULL; r = shell_inner_region(sh, r)) {
       bool found = false;
       for (int i = 0; i < r->scope->procs.count; i++) {
          rt_proc_t *proc = r->scope->procs.items[i];
@@ -3772,7 +3813,7 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
 
          for (unsigned j = 0; j < r->nvalues; j++) {
             if (r->values[j].proc == proc)
-               shell_select_object(&(r->values[j].obj), sel, NULL, list);
+               shell_select_object(sh, &(r->values[j].obj), sel, NULL, list);
          }
       }
 
@@ -3784,7 +3825,7 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
    if (obj == NULL)
       return false;
 
-   shell_select_object(obj, sel, NULL, list);
+   shell_select_object(sh, obj, sel, NULL, list);
    return true;
 }
 
@@ -4354,13 +4395,67 @@ static void shell_region_names(rt_scope_t *scope, shell_names_t *names)
    } while (shell_need_names(names, scope->children.count));
 }
 
+static shell_region_t *shell_inner_region(tcl_shell_t *sh, shell_region_t *r)
+{
+   // The implicit block of a component instance only holds the block of the
+   // bound design unit.  There is just one scope for both in waveforms.
+   tree_t block = r->scope->where;
+   if (r->scope->kind != SCOPE_INSTANCE || tree_kind(block) != T_BLOCK
+       || tree_decls(block) == 0 || tree_stmts(block) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_COMPONENT)
+      return NULL;
+
+   for (unsigned i = r - sh->regions + 1; i < r->next;
+        i = sh->regions[i].next) {
+      if (sh->regions[i].scope->where == tree_stmt(block, 0))
+         return &(sh->regions[i]);
+   }
+
+   return NULL;
+}
+
+static shell_object_t *shell_find_inner(tcl_shell_t *sh, const char *name,
+                                        size_t len, size_t start)
+{
+   // Look for a path without the names of the blocks inside component
+   // instances, which is the path in waveforms.  Only blocks after the start
+   // are added.
+   for (size_t pos = len - 1; pos > start; pos--) {
+      if (name[pos - 1] != '/')
+         continue;
+
+      shell_object_t *obj = shell_lookup(sh, name, pos);
+      if (obj == NULL || obj->kind != SHELL_REGION)
+         continue;
+
+      shell_region_t *r = container_of(obj, shell_region_t, obj);
+      if ((r = shell_inner_region(sh, r)) == NULL)
+         continue;
+
+      char *path LOCAL =
+         xasprintf("%s%.*s", istr(r->obj.path), (int)(len - pos), name + pos);
+      const size_t plen = strlen(path);
+      if ((obj = shell_find_exact(sh, path)) != NULL
+          || (obj = shell_lookup(sh, path, plen)) != NULL
+          || (obj = shell_find_inner(sh, path, plen,
+                                     ident_len(r->obj.path) - 1)) != NULL)
+         return obj;
+   }
+
+   return NULL;
+}
+
 static shell_region_t *shell_find_region(tcl_shell_t *sh, const char *path,
                                          size_t len)
 {
    if (len == 0)
       return NULL;
 
-   shell_object_t *obj = shell_lookup(sh, path, len);
+   shell_object_t *obj = shell_lookup(sh, path, len)
+      ?: shell_find_inner(sh, path, len, 0);
    if (obj == NULL || obj->kind != SHELL_REGION)
       return NULL;
 
@@ -4652,7 +4747,21 @@ static shell_object_t *shell_find_exact(tcl_shell_t *sh, const char *name)
 
 static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name)
 {
-   return shell_find_exact(sh, name) ?: shell_lookup(sh, name, strlen(name));
+   shell_object_t *obj = shell_find_exact(sh, name);
+   if (obj != NULL || *name == '\0')
+      return obj;
+
+   const size_t len = strlen(name);
+   obj = shell_lookup(sh, name, len);
+
+   shell_object_t *inner = shell_find_inner(sh, name, len, 0);
+   if (obj == NULL || inner == NULL)
+      return obj ?: inner;
+
+   // Prefer the same spelling over a name in the component instance that
+   // differs in case
+   const char *slash = strrchr(name, '/');
+   return inner->name == ident_new(slash + 1) ? inner : obj;
 }
 
 static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
@@ -5350,6 +5459,35 @@ static void shell_json_object(tcl_shell_t *sh, shell_object_t *obj,
       tb_cat(tb, ",\"shared\":true");
 }
 
+static void json_regions(tcl_shell_t *sh, const char *name, text_buf_t *tb)
+{
+   // Paths of the objects below an instance start with these if they are
+   // not the path that was given
+   shell_region_t *r = shell_named_region(sh, name);
+   if (r == NULL)
+      return;
+
+   shell_region_t *inner = shell_inner_region(sh, r);
+   const size_t len = ident_len(r->obj.path);
+   if (inner != NULL || strncmp(istr(r->obj.path), name, strlen(name)) != 0) {
+      json_key(tb, "region");
+      json_string(tb, istr(r->obj.path), len);
+   }
+
+   if (inner != NULL) {
+      json_key(tb, "block");
+      json_string(tb, istr(inner->obj.path), ident_len(inner->obj.path));
+   }
+
+   // An instance inside that has the name of the block is at the same path
+   // in waveforms
+   shell_object_t *child = shell_find_inner(sh, istr(r->obj.path), len, 0);
+   if (child != NULL && child->kind == SHELL_REGION) {
+      json_key(tb, "child");
+      json_string(tb, istr(child->path), ident_len(child->path));
+   }
+}
+
 static int shell_find_objects(tcl_shell_t *sh, int objc,
                               Tcl_Obj *const objv[])
 {
@@ -5379,6 +5517,7 @@ static int shell_find_objects(tcl_shell_t *sh, int objc,
       json_begin(tb);
       if (values)
          json_now(sh, tb);
+      json_regions(sh, Tcl_GetString(objv[pos]), tb);
       json_key(tb, "objects");
       tb_append(tb, '[');
 
