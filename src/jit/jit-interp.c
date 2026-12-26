@@ -1201,6 +1201,8 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       .mspace   = jit_get_mspace(f->jit),
       .anchor   = &anchor.anchor,
       .tlab     = tlab,
+      .line     = f->entry_line,
+      .file_ref = f->entry_file,
    };
 
    anchor.state = &state;

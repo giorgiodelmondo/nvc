@@ -361,6 +361,8 @@ typedef struct _jit_func {
    unsigned        nlines;
    jit_ir_t       *saved_irbuf;   // Code without line markers
    unsigned        saved_nirs;
+   unsigned        entry_line;    // Line reported before the code starts
+   unsigned        entry_file;
 } jit_func_t;
 
 // The code generator knows the layout of this struct
@@ -425,7 +427,6 @@ jit_thread_local_t *jit_attach_thread(jit_anchor_t *anchor);
 bool jit_trampoline(jit_thread_local_t *thread, jit_func_t *f,
                     jit_scalar_t *args, tlab_t *tlab);
 
-extern int jit_debug_hooks;
 void jit_debug_line(jit_t *j, jit_anchor_t *anchor, const loc_t *loc);
 void *jit_interp_frame_context(jit_anchor_t *anchor);
 

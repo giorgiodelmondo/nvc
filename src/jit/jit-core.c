@@ -882,6 +882,46 @@ bool jit_call_closure(jit_t *j, ffi_closure_t *closure, jit_scalar_t *result,
    return true;
 }
 
+bool jit_debug_closure(jit_t *j, ffi_closure_t *closure, jit_scalar_t arg,
+                       tlab_t *tlab, const loc_t *loc)
+{
+   // Call the debug hook for a line that the caller executes itself as
+   // though the closure had reached it
+   jit_func_t *f = jit_get_func(j, closure->handle);
+   jit_fill_irbuf(f);
+
+   // The code of the function does not report the same line again
+   f->entry_line = loc->first_line;
+   f->entry_file = loc->file_ref;
+
+   const bool has_state = f->statereg != JIT_REG_INVALID;
+
+   jit_ir_t irbuf[] = {
+      { .op     = J_RECV,
+        .result = has_state ? f->statereg : 0,
+        .arg1   = { .kind = JIT_VALUE_INT64, .int64 = closure->nargs } },
+      { .op     = J_DEBUG,
+        .result = JIT_REG_INVALID,
+        .arg1   = { .kind = JIT_VALUE_LOC, .loc = *loc } },
+      { .op     = J_RET,
+        .result = JIT_REG_INVALID },
+   };
+
+   jit_func_t stub = *f;
+   stub.entry      = jit_interp;
+   stub.irbuf      = irbuf;
+   stub.nirs       = ARRAY_LEN(irbuf);
+   stub.next_tier  = NULL;
+   stub.entry_line = 0;
+
+   jit_scalar_t args[JIT_MAX_ARGS];
+   assert(closure->nargs + 2 <= JIT_MAX_ARGS);
+   memcpy(args, closure->args, closure->nargs * sizeof(jit_scalar_t));
+   args[closure->nargs] = arg;
+
+   return jit_try_vcall(j, &stub, args, tlab);
+}
+
 void *jit_call_thunk(jit_t *j, vcode_unit_t unit, void *context,
                      thunk_result_fn_t fn, void *arg)
 {
