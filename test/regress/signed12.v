@@ -31,6 +31,17 @@ module signed12;
     check(`__LINE__, 4'sbx001 === (u | 4'bx001), 1);
     check(`__LINE__, 8'b0000x001 === 4'sbx001, 1);
 
+    // Unsized literals are extended if the first digit is unknown
+    w = 'hx;
+    check(`__LINE__, w, {100{1'bx}});
+    w = 'bz01 | u;
+    check(`__LINE__, w, {{92{1'bx}}, 8'bxxxxxx01});
+    w = 32'hx;
+    check(`__LINE__, w, {{68{1'b0}}, {32{1'bx}}});
+    check(`__LINE__, w[99:32] === 'hx, 0);
+    r = -1;
+    check(`__LINE__, ($signed(r[3:0]) + 'bx0) === 'bx, 1);
+
     if (errors == 0)
       $display("PASSED");
     else

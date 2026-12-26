@@ -38,7 +38,7 @@ typedef enum {
 typedef struct _bignum {
    unsigned width;
    bool     issigned;
-   bool     isfill;      // Unbased unsized literal such as '1
+   bool     isfill;      // Extended with the value of the top bit
    bool     isscratch;
    uint64_t words[];
 } bignum_t;
@@ -313,8 +313,10 @@ number_t number_new(const char *str, const loc_t *loc)
    while (isspace_iso88591(*p))
       p++;
 
+   // An unsized literal is extended if the top bit is unknown but is not
+   // signed, see 1800-2023 section 5.7.1
    if (unsized && (*p == 'x' || *p == 'X' || *p == 'z' || *p == 'Z'))
-      result->issigned = true;
+      result->isfill = true;
 
    if (radix == RADIX_DEC) {
       bool is_x_digit = false;
@@ -615,7 +617,7 @@ number_t number_from_jit(int width, bool issigned, jit_scalar_t abits,
 
 void number_print(number_t val, text_buf_t *tb)
 {
-   if (val.big->isfill) {
+   if (number_is_fill(val)) {
       tb_printf(tb, "'%c", "01zx"[number_bit(val, 0)]);
       return;
    }
@@ -771,7 +773,8 @@ bool number_signed(number_t a)
 
 bool number_is_fill(number_t a)
 {
-   return a.big->isfill;
+   // True for an unbased unsized literal such as '1
+   return a.big->isfill && a.big->width == 1;
 }
 
 void number_get(number_t val, const uint64_t **abits, const uint64_t **bbits)
