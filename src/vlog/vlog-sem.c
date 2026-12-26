@@ -69,6 +69,8 @@ static type_mask_t get_type_mask(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_DATA_TYPE:
+      if (is_dependent_type(v))
+         return TM_ERROR;   // Checked when the type is known
       return TM(vlog_subkind(v));
    case V_STRUCT_DECL:
       return (vlog_flags(v) & VLOG_F_PACKED) ? TM_INTEGRAL : TM_STRUCT;
@@ -83,14 +85,20 @@ static type_mask_t get_type_mask(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_GENVAR_DECL:
-      return get_type_mask(vlog_type(v)) | TM_CONST;
+      {
+         type_mask_t mask = get_type_mask(vlog_type(v));
+         return mask == TM_ERROR ? TM_ERROR : mask | TM_CONST;
+      }
    case V_VAR_DECL:
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_TF_PORT_DECL:
-   case V_TYPE_DECL:
    case V_FUNC_DECL:
    case V_LOCAL_DECL:
+      return get_type_mask(vlog_type(v));
+   case V_TYPE_DECL:
+      if (is_dependent_type(v))
+         return TM_ERROR;
       return get_type_mask(vlog_type(v));
    case V_SPECPARAM:
       {
@@ -1309,8 +1317,14 @@ static void vlog_check_port_conn(vlog_node_t v)
 
 static void vlog_check_param_assign(vlog_node_t v)
 {
-   if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+   if (!vlog_has_value(v))
+      return;
+
+   vlog_node_t value = vlog_value(v);
+   if (!is_data_type(value))
+      vlog_check_expr(value);
+   else if (vlog_kind(value) == V_DATA_TYPE)
+      vlog_check(value);
 }
 
 static void vlog_check_enum_name(vlog_node_t v)
@@ -1353,6 +1367,9 @@ static type_mask_t vlog_check_hier_ref(vlog_node_t v)
 static type_mask_t vlog_check_member_ref(vlog_node_t v)
 {
    vlog_check_expr(vlog_value(v));
+
+   if (!vlog_has_ref(v))
+      return TM_ERROR;   // Member of a type parameter
 
    return get_type_mask(vlog_ref(v));
 }
@@ -1791,6 +1808,14 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
       return TM_ERROR;
 
    vlog_node_t dt = vlog_type(v);
+   if (is_dependent_type(dt)) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         vlog_check_expr(vlog_right(vlog_param(v, i)));
+
+      return TM_ERROR;
+   }
+
    switch (vlog_kind(dt)) {
    case V_STRUCT_DECL:
       break;
@@ -1998,6 +2023,11 @@ void vlog_check(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_MODULE:
+      if (vlog_has_type_params(v)) {
+         // Checked again with the actual types during elaboration so leave
+         // the original as it is
+         v = vlog_copy(v, NULL, NULL);
+      }
       vlog_check_module(v);
       vlog_visit(v, vlog_package_ref_cb, NULL);
       break;

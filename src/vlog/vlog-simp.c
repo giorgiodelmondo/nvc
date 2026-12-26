@@ -643,5 +643,8 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
 
 void vlog_simp(vlog_node_t mod)
 {
+   if (vlog_has_type_params(mod))
+      return;   // Simplified when the types are known
+
    vlog_rewrite(mod, NULL, vlog_simp_cb, mod);
 }

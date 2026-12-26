@@ -244,6 +244,8 @@ static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
       assert(error_count() > 0);
       return;
    }
+   else if (is_dependent_type(type))
+      return;   // Resolved when the type parameter has a value
 
    const vlog_kind_t kind = vlog_kind(type);
    if (kind != V_STRUCT_DECL && kind != V_UNION_DECL && kind != V_CLASS_DECL) {
@@ -343,6 +345,11 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
    const vlog_kind_t kind = vlog_kind(type);
    if (kind == V_CLASS_DECL) {
       error_at(vlog_loc(v), "sorry, class method calls are not yet supported");
+      return;
+   }
+   else if (is_dependent_type(type)) {
+      error_at(vlog_loc(v), "sorry, methods of type parameters are not "
+               "supported");
       return;
    }
 

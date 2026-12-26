@@ -135,8 +135,14 @@ typedef struct _generic_list {
 } generic_list_t;
 
 typedef struct {
+   vlog_node_t module;
+   vlog_node_t list;
+} elab_special_t;
+
+typedef struct {
    object_t *object;
    ghash_t  *instances;
+   ghash_t  *specials;
    unsigned  count;
    unsigned  unique;
 } mod_cache_t;
@@ -2632,10 +2638,68 @@ static void elab_apply_defparams(vlog_node_t mod, vlog_node_t body,
    }
 }
 
+static void elab_special_hint_fn(diag_t *d, void *arg)
+{
+   vlog_node_t list = arg;
+   if (!loc_invalid_p(vlog_loc(list)))
+      diag_hint(d, vlog_loc(list), "while elaborating this instance of %pQ "
+                "with its type parameters", vlog_ident(list));
+}
+
+static elab_special_t *elab_type_params(vlog_node_t mod, vlog_node_t list,
+                                        const elab_ctx_t *ctx)
+{
+   // Make a copy of the module for the values of its type parameters and
+   // analyse it again.  Returns NULL if this failed.
+
+   mod_cache_t *mc = elab_cached_module(vlog_to_object(mod), ctx);
+   if (mc->specials == NULL)
+      mc->specials = ghash_new(4, elab_hash_inst, elab_cmp_inst);
+
+   elab_special_t *es = ghash_get(mc->specials, list);
+   if (es == NULL) {
+      es = pool_calloc(ctx->pool, sizeof(elab_special_t));
+      es->list = list;
+
+      const int base_errors = error_count();
+
+      diag_add_hint_fn(elab_special_hint_fn, list);
+
+      vlog_node_t copy = vlog_specialise(mod, &(es->list));
+
+      if (error_count() == base_errors)
+         vlog_check(copy);
+
+      if (error_count() == base_errors) {
+         vlog_simp(copy);
+         vlog_fold(copy, ctx->mir, ctx->jit);
+      }
+
+      diag_remove_hint_fn(elab_special_hint_fn, list);
+
+      if (error_count() == base_errors)
+         es->module = copy;
+
+      ghash_put(mc->specials, list, es);
+   }
+
+   return es->module != NULL ? es : NULL;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 const elab_ctx_t *ctx)
 {
+   vlog_node_t orig = mod;
+   if (vlog_has_type_params(mod)) {
+      const elab_special_t *es = elab_type_params(mod, list, ctx);
+      if (es == NULL)
+         return;
+
+      mod = es->module;
+      list = es->list;
+   }
+
    ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
 
    elab_ctx_t new_ctx = {
@@ -2659,6 +2723,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    mod_cache_t *mc = elab_cached_module(vlog_to_object(mod), &new_ctx);
    mc->count++;
 
+   // The copies for different type parameters have the same name
+   mod_cache_t *mc0 = elab_cached_module(vlog_to_object(orig), &new_ctx);
+
    defparam_list_t defparams = AINIT;
    elab_match_defparams(label, ctx, &defparams);
 
@@ -2681,7 +2748,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    if (!elab_can_clone_instance(ei, &new_ctx)) {
       fresh = true;
 
-      ident_t id = ident_sprintf("%s#%d", istr(vlog_ident(mod)), mc->unique);
+      ident_t id = ident_sprintf("%s#%d", istr(vlog_ident(mod)), mc0->unique);
 
       ei = pool_calloc(ctx->pool, sizeof(elab_instance_t));
       ei->body = vlog_new_instance(mod, list, id);
@@ -2715,7 +2782,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       if (defparams.count == 0 && ncells == 0)
          ghash_put(mc->instances, list, ei);   // Shared with other instances
 
-      mc->unique++;
+      mc0->unique++;
    }
 
    new_ctx.cloned = vlog_ident(ei->body);
@@ -2744,7 +2811,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       elab_lower(b, &new_ctx);
 
    if (fresh && new_ctx.scope != NULL
-       && (vlog_global_flags(mod) & VLOG_GF_HIER_REF)) {
+       && (vlog_global_flags(orig) & VLOG_GF_HIER_REF)) {
       const elab_href_t href = { ei->body, new_ctx.scope };
       APUSH(*ctx->hrefs, href);
    }
@@ -3177,7 +3244,7 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
    LOCAL_BIT_MASK have;
    mask_init(&have, vhdl_ngenerics);
 
-   bool named = false;
+   bool named = vlog_has_type_params(mod);   // These use the default
    for (int i = 0; i < vlog_ndecls; i++) {
       vlog_node_t d = vlog_decl(mod, i);
       if (vlog_kind(d) != V_PARAM_DECL)
@@ -4417,8 +4484,12 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    const void *key;
    void *value;
    for (hash_iter_t it = HASH_BEGIN;
-        hash_iter(ctx.modcache, &it, &key, &value); )
-      ghash_free(((mod_cache_t *)value)->instances);
+        hash_iter(ctx.modcache, &it, &key, &value); ) {
+      mod_cache_t *mc = value;
+      ghash_free(mc->instances);
+      if (mc->specials != NULL)
+         ghash_free(mc->specials);
+   }
 
    hash_free(ctx.modcache);
    hash_free(ctx.mracache);

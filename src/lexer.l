@@ -831,6 +831,7 @@ PROTECT           ?i:protect
 <VLOG>"realtime"         { return tREALTIME; }
 <VLOG>"time"             { return tTIME; }
 <VLOG>"typedef"          { return KEYWORD_2005(tTYPEDEF); }
+<VLOG>"type"             { return KEYWORD_2005(tTYPE); }
 <VLOG>"bit"              { return KEYWORD_2005(tBIT); }
 <VLOG>"logic"            { return KEYWORD_2005(tLOGIC); }
 <VLOG>"enum"             { return KEYWORD_2005(tENUM); }

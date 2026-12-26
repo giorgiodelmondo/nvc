@@ -71,6 +71,7 @@ static vlog_node_t p_expression(void);
 static vlog_node_t p_constant_expression(void);
 static vlog_node_t p_mintypmax_expression(void);
 static vlog_node_t p_primary(void);
+static bool scan_type_argument(void);
 static vlog_node_t p_data_type(void);
 static void p_list_of_variable_decl_assignments(vlog_node_t parent,
                                                 vlog_node_t datatype,
@@ -783,54 +784,9 @@ static vlog_node_t p_unpacked_dimension(void)
    return v;
 }
 
-static bool is_twostate_type(vlog_node_t dt)
-{
-   switch (vlog_kind(dt)) {
-   case V_TYPE_DECL:
-   case V_ENUM_DECL:
-      return is_twostate_type(vlog_type(dt));
-   case V_STRUCT_DECL:
-   case V_UNION_DECL:
-      {
-         const int ndecls = vlog_decls(dt);
-         for (int i = 0; i < ndecls; i++) {
-            if (!is_twostate_type(vlog_type(vlog_decl(dt, i))))
-               return false;
-         }
-
-         return true;
-      }
-   case V_DATA_TYPE:
-      switch (vlog_subkind(dt)) {
-      case DT_BIT:
-      case DT_INT:
-      case DT_SHORTINT:
-      case DT_LONGINT:
-      case DT_BYTE:
-         return true;
-      default:
-         return false;
-      }
-   default:
-      return false;
-   }
-}
-
-static bool has_unpacked_dims(vlog_node_t dt)
-{
-   while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL) {
-      if (vlog_ranges(dt) > 0)
-         return true;
-
-      dt = vlog_type(dt);
-   }
-
-   return false;
-}
-
 static void check_no_unpacked_dims(vlog_node_t dt, const char *what)
 {
-   if (has_unpacked_dims(dt))
+   if (vlog_has_unpacked_dims(dt))
       parse_error(&state.last_loc, "sorry, unpacked array types are not "
                   "supported for %s", what);
 }
@@ -857,59 +813,12 @@ static vlog_node_t p_packed_array_of(vlog_node_t elem)
 
    EXTEND("packed dimension");
 
-   vlog_node_t base = elem;
-   while (vlog_kind(base) == V_TYPE_DECL || vlog_kind(base) == V_ENUM_DECL)
-      base = vlog_type(base);
-
-   bool valid = !has_unpacked_dims(elem);
-
    vlog_node_t v = vlog_new(V_DATA_TYPE);
-   vlog_set_subkind(v, is_twostate_type(elem) ? DT_BIT : DT_LOGIC);
 
-   vlog_node_t last = NULL;
    while (peek() == tLSQUARE)
-      vlog_add_range(v, (last = p_packed_dimension()));
+      vlog_add_range(v, p_packed_dimension());
 
-   // The elements are signed if the type is but the array as a whole is
-   // not, see 1800-2023 section 7.4.1
-   if (vlog_is_signed(elem))
-      vlog_set_flags(last, VLOG_F_SIGNED);
-
-   switch (vlog_kind(base)) {
-   case V_DATA_TYPE:
-      switch (vlog_subkind(base)) {
-      case DT_LOGIC:
-      case DT_BIT:
-         break;
-      case DT_INTEGER:
-      case DT_INT:
-      case DT_SHORTINT:
-      case DT_LONGINT:
-      case DT_BYTE:
-         // Allowed only if this is the base type of an enumeration
-         valid &= base != vlog_get_type(elem);
-         break;
-      default:
-         valid = false;
-         break;
-      }
-
-      if (vlog_has_type(base))
-         vlog_set_type(v, vlog_type(base));
-
-      const int nranges = vlog_ranges(base);
-      for (int i = 0; i < nranges; i++)
-         vlog_add_range(v, vlog_range(base, i));
-      break;
-   case V_STRUCT_DECL:
-   case V_UNION_DECL:
-      valid &= !!(vlog_flags(base) & VLOG_F_PACKED);
-      vlog_set_type(v, elem);
-      break;
-   default:
-      valid = false;
-      break;
-   }
+   const bool valid = vlog_make_packed_array(v, elem);
 
    vlog_set_loc(v, CURRENT_LOC);
 
@@ -2286,24 +2195,15 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
       return p_expression();
 }
 
-static vlog_node_t get_element_type(vlog_node_t dt, unsigned nth)
+static vlog_node_t get_type_parameter(vlog_node_t dt)
 {
-   // Type of the nth element or member of the data type if this is known
+   // The type parameter which a dependent type is made from: this marks a
+   // nested pattern as incomplete until the type is known
 
-   if (dt == NULL)
-      return NULL;
+   while (vlog_kind(dt) != V_TYPE_DECL || !(vlog_flags(dt) & VLOG_F_TYPE_PARAM))
+      dt = vlog_type(dt);
 
-   switch (vlog_kind(dt)) {
-   case V_STRUCT_DECL:
-      return nth < vlog_decls(dt) ? vlog_decl(dt, nth) : NULL;
-   case V_DATA_TYPE:
-      if (vlog_ranges(dt) == 1 && vlog_has_type(dt))
-         return vlog_type(dt);   // Packed array of structures
-      else
-         return NULL;
-   default:
-      return NULL;
-   }
+   return dt;
 }
 
 static void p_assignment_pattern(vlog_node_t expr)
@@ -2343,7 +2243,9 @@ static void p_assignment_pattern(vlog_node_t expr)
          vlog_set_ident(ref, id);
          vlog_set_loc(ref, &state.last_loc);
 
-         if (dt != NULL) {
+         if (dt != NULL && is_dependent_type(dt))
+            member = get_type_parameter(dt);
+         else if (dt != NULL) {
             switch (vlog_kind(dt)) {
             case V_UNION_DECL:
             case V_STRUCT_DECL:
@@ -2387,7 +2289,10 @@ static void p_assignment_pattern(vlog_node_t expr)
          vlog_set_right(v, p_pattern_or_expression(member));
       }
       else {
-         vlog_node_t type = get_element_type(dt, vlog_params(expr));
+         vlog_node_t type = vlog_element_type(dt, vlog_params(expr));
+         if (dt != NULL && is_dependent_type(dt))
+            type = get_type_parameter(dt);
+
          vlog_node_t head = p_pattern_or_expression(type);
          vlog_set_loc(v, vlog_loc(head));
 
@@ -5403,7 +5308,7 @@ static void p_tf_port_dimensions(vlog_node_t port)
 {
    // { variable_dimension }
 
-   if (peek() != tLSQUARE && !has_unpacked_dims(vlog_type(port)))
+   if (peek() != tLSQUARE && !vlog_has_unpacked_dims(vlog_type(port)))
       return;
 
    const loc_t loc = state.last_loc;
@@ -5868,13 +5773,52 @@ static void p_list_of_param_assignments(vlog_node_t parent,
    } while (peek_nth(2) == tID && optional(tCOMMA));
 }
 
+static void p_list_of_type_assignments(vlog_node_t parent, bool is_param)
+{
+   // type_assignment { , type_assignment }
+   //
+   // type_assignment ::= type_identifier [ = data_type ]
+
+   BEGIN("list of type assignments");
+
+   do {
+      vlog_node_t v = vlog_new(V_TYPE_DECL);
+      vlog_set_ident(v, p_identifier());
+
+      if (is_param)
+         vlog_set_flags(v, VLOG_F_TYPE_PARAM);
+
+      if (optional(tEQ)) {
+         vlog_node_t dt = p_data_type();
+         check_no_unpacked_dims(dt, "parameters");
+         vlog_set_type(v, dt);
+      }
+      else {
+         vlog_set_type(v, implicit_type());   // No default
+
+         if (!is_param)
+            parse_error(&state.last_loc, "local parameter must have a value");
+      }
+
+      vlog_set_loc(v, CURRENT_LOC);
+      vlog_symtab_put(symtab, v);
+      vlog_add_decl(parent, v);
+   } while (peek_nth(2) == tID && peek_nth(3) != tID && optional(tCOMMA));
+}
+
 static void p_parameter_declaration(vlog_node_t mod)
 {
    // parameter data_type_or_implicit list_of_param_assignments
+   //   | parameter type list_of_type_assignments
 
    BEGIN("parameter declaration");
 
    consume(tPARAMETER);
+
+   if (optional(tTYPE)) {
+      p_list_of_type_assignments(mod, param_kind == V_PARAM_DECL);
+      return;
+   }
 
    vlog_node_t dt = p_data_type_or_implicit();
    p_list_of_param_assignments(mod, dt, param_kind);
@@ -5883,10 +5827,16 @@ static void p_parameter_declaration(vlog_node_t mod)
 static void p_local_parameter_declaration(vlog_node_t parent)
 {
    // localparam data_type_or_implicit list_of_param_assignments
+   //   | localparam type list_of_type_assignments
 
    BEGIN("local parameter declaration");
 
    consume(tLOCALPARAM);
+
+   if (optional(tTYPE)) {
+      p_list_of_type_assignments(parent, false);
+      return;
+   }
 
    vlog_node_t dt = p_data_type_or_implicit();
    p_list_of_param_assignments(parent, dt, V_LOCALPARAM);
@@ -8364,7 +8314,10 @@ static vlog_node_t p_param_expression(void)
 
    BEGIN("param expression");
 
-   return p_expression();   // TODO
+   if (scan_type_argument())
+      return p_data_type();
+   else
+      return p_expression();   // TODO
 }
 
 static vlog_node_t p_named_parameter_assignment(void)
@@ -8892,8 +8845,11 @@ static void p_parameter_port_declaration(vlog_node_t mod)
    case tLOCALPARAM:
       p_local_parameter_declaration(mod);
       break;
+   case tTYPE:
+      consume(tTYPE);
+      p_list_of_type_assignments(mod, true);
+      break;
    default:
-      // TODO: Add parsing of "type" declarations example #(type T = bit)
       {
          vlog_node_t datatype = p_data_type();
          p_list_of_param_assignments(mod, datatype, V_PARAM_DECL);

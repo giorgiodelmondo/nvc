@@ -127,7 +127,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_SUBKIND | I_RANGES | I_FLAGS | I_TYPE),
 
    // V_TYPE_DECL
-   (I_IDENT | I_TYPE | I_RANGES),
+   (I_IDENT | I_TYPE | I_RANGES | I_FLAGS),
 
    // V_ENUM_DECL
    (I_IDENT | I_TYPE | I_RANGES | I_DECLS),
@@ -863,6 +863,11 @@ vlog_node_t vlog_rewrite(vlog_node_t v, vlog_rewrite_pre_fn_t pre_fn,
    return container_of(result, struct _vlog_node, object);
 }
 
+static bool vlog_copy_all_cb(object_t *object, void *ctx)
+{
+   return true;
+}
+
 vlog_node_t vlog_copy(vlog_node_t v, vlog_copy_pred_t pred, void *ctx)
 {
    object_copy_ctx_t *copy LOCAL = xcalloc_flex(sizeof(object_copy_ctx_t),
@@ -872,7 +877,10 @@ vlog_node_t vlog_copy(vlog_node_t v, vlog_copy_pred_t pred, void *ctx)
    copy->nroots       = 1;
    copy->roots[0]     = &(v->object);
 
-   copy->should_copy[OBJECT_TAG_VLOG] = (object_copy_pred_t)pred;
+   if (pred != NULL)
+      copy->should_copy[OBJECT_TAG_VLOG] = (object_copy_pred_t)pred;
+   else
+      copy->should_copy[OBJECT_TAG_VLOG] = vlog_copy_all_cb;
 
    object_copy_begin(copy);
    object_copy_finish(copy);

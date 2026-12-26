@@ -794,6 +794,175 @@ bool is_data_type(vlog_node_t v)
    }
 }
 
+bool is_dependent_type(vlog_node_t v)
+{
+   // True if the type is a type parameter without a value yet or a packed
+   // array of one
+
+   while (v != NULL) {
+      switch (vlog_kind(v)) {
+      case V_TYPE_DECL:
+      case V_DATA_TYPE:
+         if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
+            return true;
+         else if (!vlog_has_type(v))
+            return false;
+
+         v = vlog_type(v);
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
+bool vlog_has_type_params(vlog_node_t v)
+{
+   if (vlog_kind(v) != V_MODULE)
+      return false;
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_TYPE_DECL && (vlog_flags(d) & VLOG_F_TYPE_PARAM))
+         return true;
+   }
+
+   return false;
+}
+
+static bool is_twostate_type(vlog_node_t dt)
+{
+   switch (vlog_kind(dt)) {
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+      return is_twostate_type(vlog_type(dt));
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++) {
+            if (!is_twostate_type(vlog_type(vlog_decl(dt, i))))
+               return false;
+         }
+
+         return true;
+      }
+   case V_DATA_TYPE:
+      switch (vlog_subkind(dt)) {
+      case DT_BIT:
+      case DT_INT:
+      case DT_SHORTINT:
+      case DT_LONGINT:
+      case DT_BYTE:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_has_unpacked_dims(vlog_node_t dt)
+{
+   while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL) {
+      if (vlog_ranges(dt) > 0)
+         return true;
+
+      dt = vlog_type(dt);
+   }
+
+   return false;
+}
+
+vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth)
+{
+   // Type of the nth element or member of the data type if this is known
+
+   if (dt == NULL)
+      return NULL;
+
+   switch (vlog_kind(dt)) {
+   case V_STRUCT_DECL:
+      return nth < vlog_decls(dt) ? vlog_decl(dt, nth) : NULL;
+   case V_DATA_TYPE:
+      if (vlog_ranges(dt) == 1 && vlog_has_type(dt))
+         return vlog_type(dt);   // Packed array of structures
+      else
+         return NULL;
+   default:
+      return NULL;
+   }
+}
+
+bool vlog_make_packed_array(vlog_node_t v, vlog_node_t elem)
+{
+   // Complete the type of a packed array which has only the ranges
+   // between the name and the element type.  Returns false if a packed
+   // array cannot have elements of this type.
+
+   bool valid = !vlog_has_unpacked_dims(elem);
+
+   if (is_dependent_type(elem)) {
+      // Completed when the type parameter has a value
+      vlog_set_subkind(v, DT_LOGIC);
+      vlog_set_flags(v, VLOG_F_TYPE_PARAM);
+      vlog_set_type(v, elem);
+      return valid;
+   }
+
+   vlog_node_t base = elem;
+   while (vlog_kind(base) == V_TYPE_DECL || vlog_kind(base) == V_ENUM_DECL)
+      base = vlog_type(base);
+
+   vlog_set_subkind(v, is_twostate_type(elem) ? DT_BIT : DT_LOGIC);
+
+   // The elements are signed if the type is but the array as a whole is
+   // not, see 1800-2023 section 7.4.1
+   if (vlog_is_signed(elem))
+      vlog_set_flags(vlog_range(v, vlog_ranges(v) - 1), VLOG_F_SIGNED);
+
+   switch (vlog_kind(base)) {
+   case V_DATA_TYPE:
+      switch (vlog_subkind(base)) {
+      case DT_LOGIC:
+      case DT_BIT:
+         break;
+      case DT_INTEGER:
+      case DT_INT:
+      case DT_SHORTINT:
+      case DT_LONGINT:
+      case DT_BYTE:
+         // Allowed only if this is the base type of an enumeration
+         valid &= base != vlog_get_type(elem);
+         break;
+      default:
+         valid = false;
+         break;
+      }
+
+      vlog_set_type(v, vlog_has_type(base) ? vlog_type(base) : NULL);
+
+      const int nranges = vlog_ranges(base);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(v, vlog_range(base, i));
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      valid &= !!(vlog_flags(base) & VLOG_F_PACKED);
+      vlog_set_type(v, elem);
+      break;
+   default:
+      valid = false;
+      break;
+   }
+
+   return valid;
+}
+
 bool is_implicit_data_type(vlog_node_t v)
 {
    return vlog_kind(v) == V_DATA_TYPE && vlog_subkind(v) == DT_IMPLICIT;
@@ -954,6 +1123,30 @@ bool vlog_equal_node(vlog_node_t a, vlog_node_t b)
          return true;   // Suppress cascading errors
       else
          return vlog_ref(a) == vlog_ref(b);
+   case V_DATA_TYPE:
+      {
+         // An anonymous type given for a type parameter
+         const int nranges = vlog_ranges(a);
+         if (vlog_subkind(a) != vlog_subkind(b)
+             || vlog_flags(a) != vlog_flags(b)
+             || vlog_has_type(a) != vlog_has_type(b)
+             || nranges != vlog_ranges(b))
+            return false;
+         else if (vlog_has_type(a)
+                  && !vlog_equal_node(vlog_type(a), vlog_type(b)))
+            return false;
+
+         for (int i = 0; i < nranges; i++) {
+            vlog_node_t ra = vlog_range(a, i), rb = vlog_range(b, i);
+            if (vlog_subkind(ra) != vlog_subkind(rb)
+                || vlog_flags(ra) != vlog_flags(rb)
+                || !vlog_equal_node(vlog_left(ra), vlog_left(rb))
+                || !vlog_equal_node(vlog_right(ra), vlog_right(rb)))
+               return false;
+         }
+
+         return true;
+      }
    case V_PARAM_ASSIGN:
       {
          // TODO: should handle parameter assignment in different order
@@ -983,6 +1176,8 @@ uint32_t vlog_hash_node(vlog_node_t v)
       return number_hash(vlog_number(v));
    case V_REF:
       return vlog_hash_node(vlog_ref(v));
+   case V_DATA_TYPE:
+      return knuth_hash(vlog_subkind(v) + vlog_ranges(v));
    case V_PARAM_ASSIGN:
       {
          uint32_t h = 0;
@@ -1006,11 +1201,14 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_DATA_TYPE:
    case V_CLASS_DECL:
       return v;
+   case V_TYPE_DECL:
+      if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
+         return v;    // Not known until the parameter has a value
+      // Fall-through
    case V_VAR_DECL:
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_TF_PORT_DECL:
-   case V_TYPE_DECL:
    case V_CLASS_NEW:
    case V_DYNAMIC_NEW:
    case V_LOCAL_DECL:
@@ -1019,8 +1217,13 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_FUNC_DECL:
    case V_CAST:
       return vlog_get_type(vlog_type(v));
-   case V_REF:
    case V_MEMBER_REF:
+      if (!vlog_has_ref(v)) {
+         vlog_node_t prefix = vlog_get_type(vlog_value(v));
+         return prefix != NULL && is_dependent_type(prefix) ? prefix : NULL;
+      }
+      // Fall-through
+   case V_REF:
    case V_USER_FCALL:
       if (vlog_has_ref(v))
          return vlog_get_type(vlog_ref(v));
@@ -1035,8 +1238,12 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       {
          // Only a whole element of an array has a type that can be named
          vlog_node_t value = vlog_value(v);
-         if (!vlog_has_ref(value))
+         if (!vlog_has_ref(value)) {
+            if (vlog_kind(value) == V_MEMBER_REF)
+               return vlog_get_type(value);   // May be a dependent type
+
             return NULL;
+         }
 
          const int nparams = vlog_params(v);
 
@@ -1047,6 +1254,10 @@ vlog_node_t vlog_get_type(vlog_node_t v)
             return type;
          else if (vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type)
                   && nparams == vlog_max_selects(value) - 1)
+            return vlog_get_type(vlog_type(type));
+         else if (vlog_kind(type) == V_TYPE_DECL)
+            return type;   // May be an array when the type is known
+         else if (vlog_kind(type) == V_DATA_TYPE && is_dependent_type(type))
             return vlog_get_type(vlog_type(type));
          else
             return NULL;

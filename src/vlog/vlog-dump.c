@@ -693,7 +693,9 @@ static void vlog_dump_param_assign(vlog_node_t v, int indent)
 {
    if (vlog_has_ident(v)) {
       print_syntax(".%s(", istr(vlog_ident(v)));
-      if (vlog_has_value(v))
+      if (vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_TYPE_DECL)
+         print_syntax("%pi", vlog_ident(vlog_value(v)));
+      else if (vlog_has_value(v))
          vlog_dump(vlog_value(v), indent);
       print_syntax(")");
    }

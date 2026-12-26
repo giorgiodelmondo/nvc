@@ -1716,3 +1716,8 @@ genif1          verilog
 elabmsg1        verilog,gold
 elabmsg2        shell
 elabmsg3        verilog,gold
+typar1          verilog
+typar2          verilog
+typar3          verilog
+typar4          verilog
+typar5          shell

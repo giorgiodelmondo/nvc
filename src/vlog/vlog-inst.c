@@ -19,9 +19,11 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "mask.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-symtab.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -57,6 +59,15 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
    if (value == NULL) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
       diag_printf(d, "missing value for parameter %s", istr(vlog_ident(decl)));
+      diag_hint(d, vlog_loc(decl), "parameter declared here");
+      diag_emit(d);
+      return NULL;
+   }
+
+   if (is_data_type(value)) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
+      diag_printf(d, "the value of parameter %pQ cannot be a data type",
+                  vlog_ident(decl));
       diag_hint(d, vlog_loc(decl), "parameter declared here");
       diag_emit(d);
       return NULL;
@@ -252,5 +263,228 @@ vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
    vlog_rewrite(copy, NULL, fixup_refs_cb, map);
 
    hash_free(map);
+   return copy;
+}
+
+static vlog_node_t complete_types_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) != V_DATA_TYPE)
+      return v;
+
+   const vlog_flags_t flags = vlog_flags(v);
+   if (!(flags & VLOG_F_TYPE_PARAM))
+      return v;
+
+   vlog_clear_flags(v, VLOG_F_TYPE_PARAM);
+
+   vlog_node_t elem = vlog_type(v);
+   if (!vlog_make_packed_array(v, elem)) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "packed dimensions cannot be used with this type");
+      diag_hint(d, vlog_loc(elem), "type of the elements");
+      diag_emit(d);
+   }
+
+   return v;
+}
+
+static void resolve_members_cb(vlog_node_t v, void *ctx)
+{
+   // The prefix is resolved first as the nodes are visited in post-order
+   if (!vlog_has_ref(v) && vlog_get_type(vlog_value(v)) != NULL)
+      vlog_symtab_lookup(NULL, v);
+   else if (!vlog_has_ref(v) && error_count() == 0)
+      error_at(vlog_loc(v), "prefix is not a struct, union, or class");
+}
+
+static void resolve_pattern(vlog_node_t v, vlog_node_t dt)
+{
+   vlog_set_type(v, dt);
+
+   if (dt == NULL) {
+      if (error_count() == 0)
+         error_at(vlog_loc(v), "cannot determine type of assignment pattern");
+      return;
+   }
+
+   const vlog_kind_t kind = vlog_kind(dt);
+   const bool is_record = kind == V_STRUCT_DECL || kind == V_UNION_DECL;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i), elem = vlog_element_type(dt, i);
+
+      if (vlog_has_left(item)) {
+         vlog_node_t key = vlog_left(item);
+         if (vlog_kind(key) == V_REF && !vlog_has_ref(key)) {
+            if (!is_record) {
+               error_at(vlog_loc(key), "cannot use structure pattern key with "
+                        "this data type");
+               return;
+            }
+
+            const int ndecls = vlog_decls(dt);
+            for (int j = 0; j < ndecls; j++) {
+               vlog_node_t d = vlog_decl(dt, j);
+               if (vlog_ident(d) == vlog_ident(key)) {
+                  vlog_set_ref(key, (elem = d));
+                  break;
+               }
+            }
+
+            if (!vlog_has_ref(key)) {
+               diag_t *d = diag_new(DIAG_ERROR, vlog_loc(key));
+               diag_printf(d, "struct or union has no field %pQ",
+                           vlog_ident(key));
+               diag_hint(d, vlog_loc(dt), "data type declared here");
+               diag_emit(d);
+               return;
+            }
+         }
+      }
+
+      vlog_node_t right = vlog_right(item);
+      if (vlog_kind(right) == V_PATTERN_EXPR
+          && (!vlog_has_type(right) || vlog_kind(vlog_type(right)) == V_TYPE_DECL))
+         resolve_pattern(right, elem ? vlog_get_type(elem) : NULL);
+   }
+}
+
+static void resolve_patterns_cb(vlog_node_t v, void *ctx)
+{
+   // The type of an incomplete pattern is that of the type parameter
+
+   switch (vlog_kind(v)) {
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_ASSIGN:
+      {
+         vlog_node_t value = vlog_value(v);
+         if (vlog_kind(value) == V_PATTERN_EXPR && vlog_has_type(value)
+             && vlog_kind(vlog_type(value)) == V_TYPE_DECL)
+            resolve_pattern(value, vlog_get_type(vlog_target(v)));
+      }
+      break;
+   case V_PATTERN_EXPR:
+      if (!vlog_has_type(v))
+         break;
+      else if (vlog_kind(vlog_type(v)) == V_TYPE_DECL)
+         resolve_pattern(v, vlog_get_type(vlog_type(v)));
+      else if (vlog_kind(vlog_type(v)) == V_DATA_TYPE)
+         resolve_pattern(v, vlog_type(v));   // May have incomplete elements
+      break;
+   default:
+      break;
+   }
+}
+
+static bool has_parameter(vlog_node_t mod, ident_t name)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_kind(d) == V_PARAM_DECL && vlog_ident(d) == name)
+         return true;
+   }
+
+   return false;
+}
+
+vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
+{
+   // Make a copy of a module with type parameters where these have the
+   // values from the instance.  The instance is replaced by one without the
+   // values of the type parameters.
+
+   assert(vlog_has_type_params(mod));
+
+   vlog_node_t copy = vlog_copy(mod, NULL, NULL);
+
+   vlog_node_t list = vlog_new(V_INST_LIST);
+   vlog_set_loc(list, vlog_loc(*inst));
+   vlog_set_ident(list, vlog_ident(*inst));
+
+   const int nstmts = vlog_stmts(*inst);
+   for (int i = 0; i < nstmts; i++)
+      vlog_add_stmt(list, vlog_stmt(*inst, i));
+
+   const int nparams = vlog_params(*inst);
+   LOCAL_BIT_MASK used;
+   mask_init(&used, nparams);
+
+   int pos = 0;
+   const int ndecls = vlog_decls(copy);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(copy, i);
+      const vlog_kind_t kind = vlog_kind(d);
+      if (kind == V_PARAM_DECL) {
+         pos++;
+         continue;
+      }
+      else if (kind != V_TYPE_DECL || !(vlog_flags(d) & VLOG_F_TYPE_PARAM))
+         continue;
+
+      const int nth = pos++;
+
+      vlog_node_t value = NULL;
+      for (int j = 0; j < nparams; j++) {
+         vlog_node_t p = vlog_param(*inst, j);
+         if (vlog_has_ident(p) ? vlog_ident(p) == vlog_ident(d) : j == nth) {
+            mask_set(&used, j);
+
+            if (vlog_has_value(p))
+               value = vlog_value(p);
+            break;
+         }
+      }
+
+      if (value != NULL && !is_data_type(value)) {
+         diag_t *e = diag_new(DIAG_ERROR, vlog_loc(value));
+         diag_printf(e, "the value of parameter %pQ must be a data type",
+                     vlog_ident(d));
+         diag_hint(e, vlog_loc(d), "parameter declared here");
+         diag_emit(e);
+      }
+      else if (value != NULL && vlog_has_unpacked_dims(value))
+         error_at(vlog_loc(*inst), "sorry, unpacked array types are not "
+                  "supported for parameters");
+      else if (value != NULL)
+         vlog_set_type(d, value);
+      else if (is_implicit_data_type(vlog_type(d))) {
+         diag_t *e = diag_new(DIAG_ERROR, vlog_loc(*inst));
+         diag_printf(e, "missing value for parameter %pQ", vlog_ident(d));
+         diag_hint(e, vlog_loc(d), "parameter declared here");
+         diag_emit(e);
+      }
+
+      vlog_clear_flags(d, VLOG_F_TYPE_PARAM);
+   }
+
+   for (int i = 0; i < nparams; i++) {
+      if (mask_test(&used, i))
+         continue;
+
+      vlog_node_t p = vlog_param(*inst, i);
+      if (!vlog_has_ident(p) && i >= pos) {
+         error_at(vlog_loc(*inst), "module %s has %d parameter%s but %d "
+                  "values given", istr(vlog_ident2(mod)), pos,
+                  pos != 1 ? "s" : "", nparams);
+         break;
+      }
+      else if (vlog_has_ident(p) && !has_parameter(mod, vlog_ident(p))) {
+         error_at(vlog_loc(p), "module %s has no parameter %pQ",
+                  istr(vlog_ident2(mod)), vlog_ident(p));
+         break;
+      }
+
+      vlog_add_param(list, p);
+   }
+
+   *inst = list;
+
+   copy = vlog_rewrite(copy, NULL, complete_types_cb, NULL);
+   vlog_visit_only(copy, resolve_members_cb, NULL, V_MEMBER_REF);
+   copy = vlog_rewrite(copy, resolve_patterns_cb, NULL, NULL);
+
    return copy;
 }

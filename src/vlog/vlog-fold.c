@@ -646,7 +646,7 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
 
 static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx)
 {
-   if (vlog_has_value(v)) {
+   if (vlog_has_value(v) && !is_data_type(vlog_value(v))) {
       vlog_node_t value = fold_const_expr(vlog_value(v), ctx);
       if (value != NULL)
          vlog_set_value(v, value);
@@ -884,6 +884,9 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
       .mir = mc,
       .jit = j,
    };
+
+   if (vlog_has_type_params(mod))
+      return;   // Values may depend on the types
 
    vlog_lower_const_funcs(mc, mod);
 
