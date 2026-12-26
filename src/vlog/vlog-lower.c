@@ -78,6 +78,7 @@ typedef struct {
 typedef struct {
    ident_t     name;
    mir_block_t exit_bb;
+   mir_value_t mark;      // Set if there may be processes to terminate
 } block_info_t;
 
 struct _gen_stack {
@@ -87,19 +88,35 @@ struct _gen_stack {
    cover_obj_t   cscope;
 };
 
+typedef struct _vlog_gen vlog_gen_t;
+
 typedef struct {
+   vlog_gen_t      *parent;
+   vlog_node_t      node;
+   gen_stack_t     *stack;     // Blocks around the fork
+   A(block_info_t *) targets;  // Blocks which are left from inside it
+} fork_info_t;
+
+struct _vlog_gen {
    mir_unit_t    *mu;
    mir_context_t *mir;
    ihash_t       *temps;
    mir_block_t    exit;
    bool           constfunc;
    bool           deferred;
-} vlog_gen_t;
+   hset_t        *shared;     // Local variables used in a fork
+   fork_info_t   *fork;       // Set for a process started by a fork
+   unsigned       nforks;
+};
 
 typedef struct {
    vlog_gen_t *g;
    bool        found;
 } captured_arg_t;
+
+typedef A(vlog_node_t) node_list_t;
+
+#define MAX_CAPTURE 50   // Limited by the number of arguments
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
 
@@ -114,7 +131,10 @@ typedef enum {
    const mir_saved_loc_t _old_loc =                                     \
       _mir_push_debug_info((mu), vlog_loc((v)));
 
+static void vlog_lower_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs);
 static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs);
+static void vlog_lower_static_local(vlog_gen_t *g, vlog_node_t d,
+                                    const type_info_t *ti, int nelems);
 static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj);
 static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj);
 static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v);
@@ -145,6 +165,15 @@ static mir_type_t vlog_twostate_type(vlog_gen_t *g, unsigned size,
       return mir_vec2_type(g->mu, size, issigned);
    else
       return mir_vec4_type(g->mu, size, issigned);
+}
+
+static bool vlog_is_event_type(vlog_node_t v)
+{
+   // True if the type of a declaration is the named event type
+
+   vlog_node_t type = vlog_get_type(v);
+   return type != NULL && vlog_kind(type) == V_DATA_TYPE
+      && vlog_subkind(type) == DT_EVENT;
 }
 
 static bool vlog_is_vector_type(vlog_node_t v)
@@ -284,6 +313,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_SHORTINT:
    case DT_LONGINT:
    case DT_BYTE:
+   case DT_EVENT:   // Changes value when triggered
       ti->twostate = true;
       ti->size = vlog_size(v);
       ti->type = vlog_twostate_type(g, ti->size, issigned);
@@ -312,6 +342,68 @@ static unsigned vlog_packed_offset(vlog_node_t type, vlog_node_t member)
    }
 
    should_not_reach_here();
+}
+
+static mir_value_t vlog_new_shared(vlog_gen_t *g, mir_value_t var,
+                                   mir_type_t type, unsigned nelems)
+{
+   mir_value_t count = MIR_NULL_VALUE;
+   if (nelems > 1)
+      count = mir_const(g->mu, mir_offset_type(g->mu), nelems);
+
+   mir_value_t new = mir_build_new(g->mu, type, MIR_NULL_STAMP, count);
+   mir_value_t ptr = mir_build_all(g->mu, new);
+   mir_build_store(g->mu, var, ptr);
+   return ptr;
+}
+
+static bool vlog_is_shared(vlog_gen_t *g, vlog_node_t d)
+{
+   return g->shared != NULL && hset_contains(g->shared, d);
+}
+
+static mir_value_t vlog_add_local(vlog_gen_t *g, vlog_node_t d,
+                                  const type_info_t *ti, unsigned nelems,
+                                  mir_var_flags_t flags)
+{
+   // Returns a pointer to the storage for a local variable.  Variables
+   // which are used by the processes of a fork are allocated on the heap
+   // as these may still run after the block is left and there may be
+   // several copies of an automatic variable at the same time.
+
+   ident_t name = vlog_ident(d);
+
+   if (vlog_is_shared(g, d)) {
+      mir_type_t t_pointer = mir_pointer_type(g->mu, ti->type);
+      mir_value_t var = mir_add_var(g->mu, t_pointer, MIR_NULL_STAMP, name, 0);
+      mir_put_object(g->mu, d, var);
+
+      return vlog_new_shared(g, var, ti->type, nelems);
+   }
+
+   mir_type_t type = ti->type;
+   if (nelems > 1)
+      type = mir_carray_type(g->mu, nelems, ti->type);
+
+   mir_value_t var = mir_add_var(g->mu, type, ti->stamp, name, flags);
+   mir_put_object(g->mu, d, var);
+   return var;
+}
+
+static mir_value_t vlog_get_local(vlog_gen_t *g, vlog_node_t d)
+{
+   // The pointer to a shared variable must be loaded again after the
+   // process has been suspended
+
+   int hops;
+   mir_value_t var = mir_search_object(g->mu, d, &hops);
+   assert(!mir_is_null(var));
+   assert(hops == 0);
+
+   if (mir_points_to(g->mu, var, MIR_TYPE_POINTER))
+      return mir_build_load(g->mu, var);
+   else
+      return var;
 }
 
 static mir_value_t vlog_get_temp(vlog_gen_t *g, mir_type_t type)
@@ -762,6 +854,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          mir_value_t ptr = var;
          if (hops > 0)
             ptr = mir_build_var_upref(g->mu, hops, var.id);
+         else if (mir_points_to(g->mu, ptr, MIR_TYPE_POINTER))
+            ptr = mir_build_load(g->mu, ptr);   // Used in a fork
 
          mir_value_t nets = ptr;
          if (mir_points_to(g->mu, ptr, MIR_TYPE_SIGNAL))
@@ -3275,11 +3369,56 @@ static mir_value_t vlog_lower_number(vlog_gen_t *g, number_t num,
    return vlog_widen_vector(g, full, context);
 }
 
+static mir_value_t vlog_lower_named_event(vlog_gen_t *g, vlog_node_t v,
+                                          mir_value_t *in_range)
+{
+   vlog_node_t prefix = v;
+   if (vlog_kind(v) == V_BIT_SELECT)
+      prefix = vlog_value(v);
+
+   if (vlog_kind(prefix) == V_HIER_REF && vlog_has_ref(prefix)) {
+      // Could not be checked during analysis
+      vlog_node_t decl = vlog_ref(prefix);
+      if (!vlog_is_event_type(decl))
+         fatal_at(vlog_loc(v), "%pQ is not a named event", vlog_ident(prefix));
+   }
+
+   vlog_select_t lvalue = vlog_lower_select(g, v);
+   if (lvalue.size != 1)
+      fatal_at(vlog_loc(v), "an array of named events cannot be used as a "
+               "whole here");
+
+   // The index of an element may be outside the array
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   *in_range = mir_build_cmp(g->mu, MIR_CMP_NEQ, lvalue.count, zero);
+   mir_value_t offset = mir_build_select(g->mu, t_offset, *in_range,
+                                         lvalue.dst_offset, zero);
+
+   return mir_build_array_ref(g->mu, lvalue.obj, offset);
+}
+
 static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
 {
    // Built-in methods of enumerations, see 1800-2023 section 6.19.5
 
-   vlog_node_t value = vlog_value(v), dt = vlog_get_type(value);
+   vlog_node_t value = vlog_value(v);
+   if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED) {
+      // True until the end of the time step, see 1800-2023 section 15.5.3
+      mir_value_t in_range;
+      mir_value_t nets = vlog_lower_named_event(g, value, &in_range);
+      mir_value_t last = mir_build_last_event(g->mu, nets, MIR_NULL_VALUE);
+      mir_value_t zero = mir_const(g->mu, mir_time_type(g->mu), 0);
+      mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, last, zero);
+      mir_value_t test = mir_build_and(g->mu, cmp, in_range);
+
+      mir_type_t type = mir_vec2_type(g->mu, 1, false);
+      return mir_build_select(g->mu, type, test,
+                              mir_const_vec(g->mu, type, 1, 0),
+                              mir_const_vec(g->mu, type, 0, 0));
+   }
+
+   vlog_node_t dt = vlog_get_type(value);
    assert(vlog_kind(dt) == V_ENUM_DECL);
 
    const type_info_t *ti = vlog_type_info(g, dt);
@@ -3746,11 +3885,15 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
                vlog_select_t lvalue = vlog_lower_select(g, v);
                mir_value_t count = mir_const(g->mu, t_offset, lvalue.size);
 
+               if (!mir_is_signal(g->mu, lvalue.obj))
+                  return MIR_NULL_VALUE;   // Local variable of a subprogram
+
                return mir_build_level_trigger(g->mu, lvalue.obj, count);
             }
          case V_PARAM_DECL:
          case V_LOCALPARAM:
          case V_SPECPARAM:
+         case V_TF_PORT_DECL:
             return MIR_NULL_VALUE;
          default:
             CANNOT_HANDLE(v);
@@ -3953,6 +4096,108 @@ static mir_value_t vlog_lower_trigger_var(vlog_gen_t *g, vlog_node_t v)
    return var;
 }
 
+static vlog_node_t vlog_variable_event(vlog_node_t v)
+{
+   // Return the element of an array of named events in an event control
+   // if it is selected with an index which is not constant
+
+   assert(vlog_kind(v) == V_EVENT_CONTROL);
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) != V_EVENT || vlog_subkind(p) != V_EVENT_LEVEL)
+         continue;
+
+      vlog_node_t value = vlog_value(p);
+      if (vlog_kind(value) != V_BIT_SELECT)
+         continue;
+
+      vlog_node_t type = vlog_get_type(value);
+      if (type == NULL || vlog_kind(type) != V_DATA_TYPE
+          || vlog_subkind(type) != DT_EVENT)
+         continue;
+      else if (vlog_longest_static_prefix(value) == value)
+         continue;
+
+      if (nparams > 1)
+         fatal_at(vlog_loc(value), "sorry, an element of an array of named "
+                  "events selected with a variable index cannot be used in "
+                  "a list of events");
+
+      return value;
+   }
+
+   return NULL;
+}
+
+static void vlog_lower_wait_variable_event(vlog_gen_t *g, vlog_node_t v)
+{
+   // Wait for the element that is selected when the wait starts and
+   // select it again each time the index changes
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_bool = mir_bool_type(g->mu);
+   mir_type_t t_trigger = mir_trigger_type(g->mu);
+
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+
+   mir_value_t trigger_var =
+      mir_add_var(g->mu, t_trigger, MIR_NULL_STAMP, ident_uniq("trigger"), 0);
+   mir_value_t range_var =
+      mir_add_var(g->mu, t_bool, MIR_NULL_STAMP, ident_uniq("range"), 0);
+
+   mir_block_t loop_bb = mir_add_block(g->mu);
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t cont_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, loop_bb);
+
+   mir_set_cursor(g->mu, loop_bb, MIR_APPEND);
+
+   mir_value_t in_range;
+   mir_value_t nets = vlog_lower_named_event(g, v, &in_range);
+
+   mir_type_t t_signal = mir_get_type(g->mu, nets);
+   mir_value_t nets_var =
+      mir_add_var(g->mu, t_signal, MIR_NULL_STAMP, ident_uniq("event"), 0);
+
+   mir_value_t trigger = mir_build_level_trigger(g->mu, nets, one);
+
+   for (vlog_node_t it = v; is_select(it); it = vlog_value(it)) {
+      if (vlog_kind(it) != V_BIT_SELECT)
+         continue;
+
+      const int nparams = vlog_params(it);
+      for (int i = 0; i < nparams; i++) {
+         mir_value_t p = vlog_lower_trigger(g, vlog_param(it, i));
+         trigger = vlog_or_triggers(g, 2, trigger, p);
+      }
+   }
+
+   mir_build_store(g->mu, nets_var, nets);
+   mir_build_store(g->mu, range_var, in_range);
+   mir_build_store(g->mu, trigger_var, trigger);
+
+   mir_build_sched_event(g->mu, trigger, MIR_NULL_VALUE);
+   mir_build_wait(g->mu, wait_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+
+   mir_value_t old_trigger = mir_build_load(g->mu, trigger_var);
+   mir_build_clear_event(g->mu, old_trigger, MIR_NULL_VALUE);
+
+   mir_value_t old_nets = mir_build_load(g->mu, nets_var);
+   mir_value_t last = mir_build_last_event(g->mu, old_nets, MIR_NULL_VALUE);
+   mir_value_t zero = mir_const(g->mu, mir_time_type(g->mu), 0);
+   mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, last, zero);
+   mir_value_t old_range = mir_build_load(g->mu, range_var);
+   mir_value_t test = mir_build_and(g->mu, cmp, old_range);
+   mir_build_cond(g->mu, test, cont_bb, loop_bb);
+
+   mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+}
+
 static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    vlog_node_t ctrl = vlog_value(v);
@@ -3975,6 +4220,12 @@ static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       break;
    case V_EVENT_CONTROL:
       {
+         vlog_node_t variable = vlog_variable_event(ctrl);
+         if (variable != NULL) {
+            vlog_lower_wait_variable_event(g, variable);
+            break;
+         }
+
          mir_value_t trigger_var = vlog_lower_trigger_var(g, ctrl);
          if (!mir_is_null(trigger_var)) {
             mir_value_t trigger = mir_build_load(g->mu, trigger_var);
@@ -4578,9 +4829,7 @@ static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
    else if (!vlog_bounds(dim, &left, &right))
       fatal_at(vlog_loc(dim), "array bounds are not constant");
 
-   mir_value_t var =
-      mir_add_var(g->mu, ti->type, ti->stamp, vlog_ident(d), 0);
-   mir_put_object(g->mu, d, var);
+   mir_value_t var = vlog_add_local(g, d, ti, 1, 0);
 
    mir_build_store(g->mu, var, mir_const_vec(g->mu, ti->type, left, 0));
 
@@ -4718,18 +4967,6 @@ static void vlog_lower_jump(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 
    should_not_reach_here();
-}
-
-static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
-{
-   ident_t name = vlog_ident(v);
-
-   for (gen_stack_t *it = gs; it != NULL; it = it->up) {
-      if (it->block != NULL && it->block->name == name) {
-         mir_build_jump(g->mu, it->block->exit_bb);
-         return;
-      }
-   }
 }
 
 static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -4992,9 +5229,7 @@ static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
       mir_build_return(g->mu, result);
    else {
       if (!mir_is_null(result)) {
-         int hops;
-         mir_value_t var = mir_search_object(g->mu, vlog_ref(v), &hops);
-         assert(hops == 0);
+         mir_value_t var = vlog_get_local(g, vlog_ref(v));
          mir_build_store(g->mu, var, result);
       }
 
@@ -5054,6 +5289,412 @@ static void vlog_lower_user_tcall(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static void vlog_find_forks_cb(vlog_node_t v, void *context)
+{
+   node_list_t *list = context;
+   APUSH(*list, v);
+}
+
+static mir_value_t vlog_lower_fork_control(vlog_gen_t *g, fork_op_t op,
+                                           mir_value_t arg0, int arg1)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   if (mir_is_null(arg0))
+      arg0 = mir_const(g->mu, t_offset, 0);
+
+   mir_value_t result =
+      mir_build_fork_control(g->mu, mir_enum(op), arg0,
+                             mir_const(g->mu, t_offset, arg1));
+   mir_build_consume(g->mu, result);
+   return result;
+}
+
+static mir_value_t vlog_lower_fork_mark(vlog_gen_t *g, vlog_node_t v)
+{
+   // Disabling a block also terminates the processes started inside it
+
+   SCOPED_A(vlog_node_t) forks = AINIT;
+   vlog_visit_only(v, vlog_find_forks_cb, &forks, V_FORK);
+
+   bool found = false;
+   for (int i = 0; i < forks.count; i++)
+      found |= vlog_subkind(forks.items[i]) != V_JOIN_ALL;
+
+   if (!found)
+      return MIR_NULL_VALUE;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                 ident_uniq("mark"), 0);
+   mir_value_t mark =
+      vlog_lower_fork_control(g, FORK_MARK, MIR_NULL_VALUE, 0);
+   mir_build_store(g->mu, var, mark);
+   return var;
+}
+
+static void vlog_lower_leave_block(vlog_gen_t *g, const block_info_t *block)
+{
+   if (!mir_is_null(block->mark))
+      vlog_lower_fork_control(g, FORK_DISABLE,
+                              mir_build_load(g->mu, block->mark), 0);
+
+   mir_build_jump(g->mu, block->exit_bb);
+}
+
+static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
+{
+   if (!vlog_has_ident(v)) {
+      // The disable fork statement
+      vlog_lower_fork_control(g, FORK_DISABLE, MIR_NULL_VALUE, 0);
+      return;
+   }
+
+   ident_t name = vlog_ident(v);
+
+   for (gen_stack_t *it = gs; it != NULL; it = it->up) {
+      if (it->block != NULL && it->block->name == name) {
+         vlog_lower_leave_block(g, it->block);
+         return;
+      }
+   }
+
+   // Search the blocks which contain the fork that started this process
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   int levels = 1;
+   for (fork_info_t *f = g->fork; f != NULL; f = f->parent->fork, levels++) {
+      mir_value_t nlevels = mir_const(g->mu, t_offset, levels);
+
+      if (vlog_has_ident(f->node) && vlog_ident(f->node) == name) {
+         vlog_lower_fork_control(g, FORK_LEAVE, nlevels, 0);
+         mir_build_return(g->mu, MIR_NULL_VALUE);
+         return;
+      }
+      else if (vlog_subkind(f->node) != V_JOIN_ALL)
+         break;   // The parent process may be doing something else
+
+      for (gen_stack_t *it = f->stack; it != NULL; it = it->up) {
+         if (it->block != NULL && it->block->name == name) {
+            APUSH(f->targets, it->block);
+            vlog_lower_fork_control(g, FORK_LEAVE, nlevels, f->targets.count);
+            mir_build_return(g->mu, MIR_NULL_VALUE);
+            return;
+         }
+      }
+   }
+
+   fatal_at(vlog_loc(v), "sorry, cannot disable %pQ from here", name);
+}
+
+typedef struct {
+   vlog_gen_t  *g;
+   node_list_t  decls;
+} find_shared_t;
+
+static bool vlog_is_local(vlog_node_t d)
+{
+   switch (vlog_kind(d)) {
+   case V_LOCAL_DECL:
+   case V_VAR_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCALPARAM:
+   case V_FUNC_DECL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void vlog_find_shared_cb(vlog_node_t v, void *context)
+{
+   find_shared_t *fs = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v) && vlog_is_local(vlog_ref(v))) {
+         vlog_node_t d = vlog_ref(v);
+
+         int hops;
+         if (!mir_is_null(mir_search_object(fs->g->mu, d, &hops)))
+            break;   // Belongs to the module or an outer process
+
+         if (vlog_kind(d) == V_FUNC_DECL)
+            fatal_at(vlog_loc(v), "sorry, the result of function %pQ cannot "
+                     "be used inside a fork", vlog_ident(d));
+
+         hset_insert(fs->g->shared, d);
+      }
+      break;
+   case V_SEQ_BLOCK:
+   case V_FORK:
+      {
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_kind(d) == V_LOCAL_DECL && !vlog_has_value(d)
+                && !(vlog_flags(d) & VLOG_F_AUTOMATIC))
+               APUSH(fs->decls, d);
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void vlog_find_shared(vlog_gen_t *g, vlog_node_t v)
+{
+   // Find the variables of this process or subroutine which are used in
+   // the processes started by a fork statement
+
+   SCOPED_A(vlog_node_t) forks = AINIT;
+   vlog_visit_only(v, vlog_find_forks_cb, &forks, V_FORK);
+
+   if (forks.count == 0)
+      return;
+
+   g->shared = hset_new(16);
+
+   find_shared_t fs = { .g = g };
+
+   for (int i = 0; i < forks.count; i++) {
+      const int nstmts = vlog_stmts(forks.items[i]);
+      for (int j = 0; j < nstmts; j++)
+         vlog_visit(vlog_stmt(forks.items[i], j), vlog_find_shared_cb, &fs);
+   }
+
+   if (g->fork == NULL && mir_get_kind(g->mu) == MIR_UNIT_PROCESS) {
+      // There is only one copy of the static variables declared inside
+      // the fork
+      for (int i = 0; i < fs.decls.count; i++) {
+         vlog_node_t d = fs.decls.items[i];
+
+         int hops;
+         if (!mir_is_null(mir_search_object(g->mu, d, &hops)))
+            continue;   // In a nested fork
+
+         hset_insert(g->shared, d);
+
+         const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+         vlog_lower_static_local(g, d, ti, vlog_size(d));
+      }
+   }
+
+   ACLEAR(fs.decls);
+}
+
+static void vlog_find_captures_cb(vlog_node_t v, void *context)
+{
+   find_shared_t *fs = context;
+
+   if (!vlog_has_ref(v) || !vlog_is_local(vlog_ref(v)))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+
+   int hops;
+   if (mir_is_null(mir_search_object(fs->g->mu, d, &hops)) || hops > 0)
+      return;
+
+   for (int i = 0; i < fs->decls.count; i++) {
+      if (fs->decls.items[i] == d)
+         return;
+   }
+
+   APUSH(fs->decls, d);
+}
+
+static void vlog_lower_fork_process(fork_info_t *info, vlog_node_t s)
+{
+   // The statements of a fork run in separate processes which are given
+   // pointers to the local variables of the parent process
+
+   vlog_gen_t *parent = info->parent;
+
+   ident_t inst = mir_get_parent(parent->mu);
+   if (inst == NULL)
+      fatal_at(vlog_loc(info->node), "a fork cannot be used in a constant "
+               "function");
+
+   find_shared_t fs = { .g = parent };
+   vlog_visit_only(s, vlog_find_captures_cb, &fs, V_REF);
+
+   if (fs.decls.count > MAX_CAPTURE)
+      fatal_at(vlog_loc(s), "sorry, more than %d local variables used in a "
+               "process of a fork are not supported", MAX_CAPTURE);
+
+   ident_t name = ident_sprintf("%s#fork%d",
+                                istr(mir_get_name(parent->mu, MIR_NULL_VALUE)),
+                                parent->nforks++);
+
+   mir_unit_t *mu = mir_unit_new(parent->mir, name, vlog_to_object(s),
+                                 MIR_UNIT_PROCESS,
+                                 mir_get_shape(parent->mir, inst));
+
+   vlog_gen_t g = {
+      .mu   = mu,
+      .mir  = parent->mir,
+      .fork = info,
+   };
+
+   mir_block_t start_bb = mir_add_block(mu);
+   assert(start_bb.id == 1);
+
+   mir_value_t *args LOCAL =
+      xmalloc_array(fs.decls.count + 1, sizeof(mir_value_t));
+   args[0] = mir_build_context_upref(parent->mu, 1);
+
+   for (int i = 0; i < fs.decls.count; i++) {
+      vlog_node_t d = fs.decls.items[i];
+      args[i + 1] = vlog_get_local(parent, d);
+
+      const type_info_t *ti = vlog_type_info(&g, vlog_type(d));
+      mir_type_t t_pointer = mir_pointer_type(mu, ti->type);
+
+      mir_value_t param =
+         mir_add_param(mu, t_pointer, MIR_NULL_STAMP, vlog_ident(d));
+      mir_value_t var =
+         mir_add_var(mu, t_pointer, MIR_NULL_STAMP, vlog_ident(d), 0);
+      mir_build_store(mu, var, param);
+      mir_put_object(mu, d, var);
+   }
+
+   vlog_find_shared(&g, s);
+
+   mir_build_return(mu, MIR_NULL_VALUE);
+
+   mir_set_cursor(mu, start_bb, MIR_APPEND);
+
+   gen_stack_t gs = {};
+
+   vlog_lower_stmt(&g, s, &gs);
+
+   if (!mir_block_finished(mu, MIR_NULL_BLOCK)) {
+      vlog_lower_fork_control(&g, FORK_EXIT, MIR_NULL_VALUE, 0);
+      mir_build_return(mu, MIR_NULL_VALUE);
+   }
+
+   mir_optimise(mu, MIR_PASS_O1);
+   mir_put_unit(parent->mir, mu);
+
+   vlog_lower_cleanup(&g);
+
+   mir_type_t t_offset = mir_offset_type(parent->mu);
+   mir_value_t closure = mir_build_closure(parent->mu, name, t_offset, args,
+                                           fs.decls.count + 1);
+   mir_build_fork_process(parent->mu, closure);
+
+   ACLEAR(fs.decls);
+}
+
+static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
+{
+   vlog_lower_locals(g, v);
+
+   const int nstmts = vlog_stmts(v);
+   if (nstmts == 0)
+      return;
+
+   fork_info_t info = {
+      .parent = g,
+      .node   = v,
+      .stack  = gs,
+   };
+
+   for (int i = 0; i < nstmts; i++)
+      vlog_lower_fork_process(&info, vlog_stmt(v, i));
+
+   int wait_for = 0;
+   switch (vlog_subkind(v)) {
+   case V_JOIN_ALL: wait_for = nstmts; break;
+   case V_JOIN_ANY: wait_for = 1; break;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t count = mir_const(g->mu, t_offset, nstmts);
+   vlog_lower_fork_control(g, FORK_JOIN, count, wait_for);
+
+   if (wait_for > 0) {
+      mir_block_t resume_bb = mir_add_block(g->mu);
+      mir_build_wait(g->mu, resume_bb);
+
+      mir_set_cursor(g->mu, resume_bb, MIR_APPEND);
+   }
+
+   if (info.targets.count > 0) {
+      // One of the processes may have disabled an outer block
+      mir_value_t status =
+         vlog_lower_fork_control(g, FORK_STATUS, MIR_NULL_VALUE, 0);
+
+      for (int i = 0; i < info.targets.count; i++) {
+         mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, status,
+                                         mir_const(g->mu, t_offset, i + 1));
+
+         mir_block_t leave_bb = mir_add_block(g->mu);
+         mir_block_t next_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, cmp, leave_bb, next_bb);
+
+         mir_set_cursor(g->mu, leave_bb, MIR_APPEND);
+         vlog_lower_leave_block(g, info.targets.items[i]);
+
+         mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+      }
+   }
+
+   ACLEAR(info.targets);
+}
+
+static void vlog_lower_wait_fork(vlog_gen_t *g, vlog_node_t v)
+{
+   assert(!vlog_has_value(v));   // Others are replaced by vlog_simp
+
+   mir_value_t result =
+      vlog_lower_fork_control(g, FORK_WAIT, MIR_NULL_VALUE, 0);
+   mir_value_t zero = mir_const(g->mu, mir_offset_type(g->mu), 0);
+   mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_NEQ, result, zero);
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t cont_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, cmp, wait_bb, cont_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   mir_build_wait(g->mu, cont_bb);
+
+   mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+}
+
+static void vlog_lower_event_trigger(vlog_gen_t *g, vlog_node_t v)
+{
+   mir_value_t in_range;
+   mir_value_t nets = vlog_lower_named_event(g, vlog_target(v), &in_range);
+
+   mir_value_t after;
+   if (vlog_has_delay(v))
+      after = vlog_lower_time(g, vlog_value(vlog_delay(v)));
+   else {
+      const bool nonblock = vlog_subkind(v) == V_TRIGGER_NONBLOCKING;
+      after = mir_const(g->mu, mir_time_type(g->mu), nonblock ? 0 : -1);
+   }
+
+   int64_t cond;
+   if (mir_get_const(g->mu, in_range, &cond)) {
+      if (cond)
+         mir_build_trigger_event(g->mu, nets, after);
+      return;
+   }
+
+   mir_block_t trigger_bb = mir_add_block(g->mu);
+   mir_block_t merge_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, in_range, trigger_bb, merge_bb);
+
+   mir_set_cursor(g->mu, trigger_bb, MIR_APPEND);
+   mir_build_trigger_event(g->mu, nets, after);
+   mir_build_jump(g->mu, merge_bb);
+
+   mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
+}
+
 static void vlog_lower_seq_block(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    vlog_lower_locals(g, v);
@@ -5064,6 +5705,7 @@ static void vlog_lower_seq_block(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       block_info_t block = {
          .name    = vlog_ident(v),
          .exit_bb = exit_bb,
+         .mark    = vlog_lower_fork_mark(g, v),
       };
 
       gen_stack_t this = vlog_push_block(gs, &block);
@@ -5079,93 +5721,106 @@ static void vlog_lower_seq_block(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       vlog_lower_stmts(g, v, gs);
 }
 
+static void vlog_lower_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
+{
+   mir_set_loc(g->mu, vlog_loc(s));
+
+   switch (vlog_kind(s)) {
+   case V_TIMING:
+      vlog_lower_timing(g, s, gs);
+      break;
+   case V_BASSIGN:
+      vlog_lower_blocking_assignment(g, s);
+      break;
+   case V_NBASSIGN:
+      vlog_lower_non_blocking_assignment(g, s);
+      break;
+   case V_FORCE:
+   case V_ASSIGN:  // Legacy procedural assign
+      vlog_lower_force(g, s);
+      break;
+   case V_RELEASE:
+   case V_DEASSIGN:
+      vlog_lower_release(g, s);
+      break;
+   case V_OP_ASSIGN:
+      vlog_lower_operator_assignment(g, s);
+      break;
+   case V_SEQ_BLOCK:
+      vlog_lower_seq_block(g, s, gs);
+      break;
+   case V_SYS_TCALL:
+      vlog_lower_sys_tfcall(g, s);
+      break;
+   case V_IF:
+      vlog_lower_if(g, s, gs);
+      break;
+   case V_FOREVER:
+      vlog_lower_forever(g, s, gs);
+      break;
+   case V_REPEAT:
+      vlog_lower_repeat(g, s, gs);
+      break;
+   case V_WHILE:
+      vlog_lower_while(g, s, gs);
+      break;
+   case V_DO_WHILE:
+      vlog_lower_do_while(g, s, gs);
+      break;
+   case V_FOR_LOOP:
+      vlog_lower_for_loop(g, s, gs);
+      break;
+   case V_FOREACH:
+      vlog_lower_foreach(g, s, gs);
+      break;
+   case V_BREAK:
+   case V_CONTINUE:
+      vlog_lower_jump(g, s, gs);
+      break;
+   case V_CASE:
+      vlog_lower_case(g, s, gs);
+      break;
+   case V_PREFIX:
+   case V_POSTFIX:
+      vlog_lower_rvalue(g, s);
+      break;
+   case V_RETURN:
+      vlog_lower_return(g, s);
+      break;
+   case V_USER_TCALL:
+      if (vlog_kind(vlog_ref(s)) == V_FUNC_DECL)
+         vlog_lower_func_call(g, s);
+      else
+         vlog_lower_user_tcall(g, s);
+      break;
+   case V_VOID_CALL:
+      vlog_lower_rvalue(g, vlog_value(s));
+      break;
+   case V_DISABLE:
+      vlog_lower_disable(g, s, gs);
+      break;
+   case V_FORK:
+      vlog_lower_fork(g, s, gs);
+      break;
+   case V_WAIT:
+      vlog_lower_wait_fork(g, s);
+      break;
+   case V_EVENT_TRIGGER:
+      vlog_lower_event_trigger(g, s);
+      break;
+   case V_ASSERT:
+      vlog_lower_assert(g, s, gs);
+      break;
+   default:
+      CANNOT_HANDLE(s);
+   }
+}
+
 static void vlog_lower_stmts(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++) {
-      vlog_node_t s = vlog_stmt(v, i);
-      mir_set_loc(g->mu, vlog_loc(s));
-
-      switch (vlog_kind(s)) {
-      case V_TIMING:
-         vlog_lower_timing(g, s, gs);
-         break;
-      case V_BASSIGN:
-         vlog_lower_blocking_assignment(g, s);
-         break;
-      case V_NBASSIGN:
-         vlog_lower_non_blocking_assignment(g, s);
-         break;
-      case V_FORCE:
-      case V_ASSIGN:  // Legacy procedural assign
-         vlog_lower_force(g, s);
-         break;
-      case V_RELEASE:
-      case V_DEASSIGN:
-         vlog_lower_release(g, s);
-         break;
-      case V_OP_ASSIGN:
-         vlog_lower_operator_assignment(g, s);
-         break;
-      case V_SEQ_BLOCK:
-         vlog_lower_seq_block(g, s, gs);
-         break;
-      case V_SYS_TCALL:
-         vlog_lower_sys_tfcall(g, s);
-         break;
-      case V_IF:
-         vlog_lower_if(g, s, gs);
-         break;
-      case V_FOREVER:
-         vlog_lower_forever(g, s, gs);
-         break;
-      case V_REPEAT:
-         vlog_lower_repeat(g, s, gs);
-         break;
-      case V_WHILE:
-         vlog_lower_while(g, s, gs);
-         break;
-      case V_DO_WHILE:
-         vlog_lower_do_while(g, s, gs);
-         break;
-      case V_FOR_LOOP:
-         vlog_lower_for_loop(g, s, gs);
-         break;
-      case V_FOREACH:
-         vlog_lower_foreach(g, s, gs);
-         break;
-      case V_BREAK:
-      case V_CONTINUE:
-         vlog_lower_jump(g, s, gs);
-         return;
-      case V_CASE:
-         vlog_lower_case(g, s, gs);
-         break;
-      case V_PREFIX:
-      case V_POSTFIX:
-         vlog_lower_rvalue(g, s);
-         break;
-      case V_RETURN:
-         vlog_lower_return(g, s);
-         return;
-      case V_USER_TCALL:
-         if (vlog_kind(vlog_ref(s)) == V_FUNC_DECL)
-            vlog_lower_func_call(g, s);
-         else
-            vlog_lower_user_tcall(g, s);
-         break;
-      case V_VOID_CALL:
-         vlog_lower_rvalue(g, vlog_value(s));
-         break;
-      case V_DISABLE:
-         vlog_lower_disable(g, s, gs);
-         return;
-      case V_ASSERT:
-         vlog_lower_assert(g, s, gs);
-         break;
-      default:
-         CANNOT_HANDLE(s);
-      }
+      vlog_lower_stmt(g, vlog_stmt(v, i), gs);
 
       if (mir_block_finished(g->mu, MIR_NULL_BLOCK))
          return;   // Following statements are not reachable
@@ -5193,6 +5848,8 @@ static void vlog_lower_driver(vlog_gen_t *g, vlog_node_t v)
 
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
+   vlog_find_shared(g, v);
+
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
 
@@ -5209,7 +5866,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       // Cache the event control trigger once on reset to avoid
       // regenerating it on each invocation
       vlog_node_t ctrl = vlog_value(s0);
-      if (vlog_kind(ctrl) == V_EVENT_CONTROL)
+      if (vlog_kind(ctrl) == V_EVENT_CONTROL
+          && vlog_variable_event(ctrl) == NULL)
          vlog_lower_trigger_var(g, ctrl);
    }
 
@@ -5227,6 +5885,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 
 static void vlog_lower_initial(vlog_gen_t *g, vlog_node_t v)
 {
+   vlog_find_shared(g, v);
+
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
 
@@ -6150,6 +6810,9 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
 {
    if (g->temps != NULL)
       ihash_free(g->temps);
+
+   if (g->shared != NULL)
+      hset_free(g->shared);
 }
 
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
@@ -6362,8 +7025,21 @@ static void vlog_lower_genvar_decl(vlog_gen_t *g, vlog_node_t v)
    mir_put_object(g->mu, v, var);
 }
 
-static void vlog_lower_static_init(vlog_gen_t *g, mir_value_t var,
-                                   vlog_node_t dt, int nelems)
+static void vlog_lower_default_init(vlog_gen_t *g, mir_value_t ptr,
+                                    vlog_node_t dt, int nelems)
+{
+   mir_value_t init = vlog_lower_type_default(g, dt);
+
+   if (nelems > 1) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_build_set(g->mu, ptr, init, mir_const(g->mu, t_offset, nelems));
+   }
+   else
+      mir_build_store(g->mu, ptr, init);
+}
+
+static void vlog_lower_static_local(vlog_gen_t *g, vlog_node_t d,
+                                    const type_info_t *ti, int nelems)
 {
    // Variables declared in a block of a procedure are static unless
    // declared automatic: initialise them once when the process is reset
@@ -6372,18 +7048,17 @@ static void vlog_lower_static_init(vlog_gen_t *g, mir_value_t var,
    unsigned pos;
    mir_block_t cur = mir_get_cursor(g->mu, &pos);
 
-   mir_set_cursor(g->mu, mir_get_block(g->mu, 0), 0);
+   mir_block_t entry = mir_get_block(g->mu, 0);
+   const bool in_entry = mir_equals(cur, entry);
 
-   mir_value_t init = vlog_lower_type_default(g, dt);
+   if (!in_entry)
+      mir_set_cursor(g->mu, entry, 0);
 
-   if (nelems > 1) {
-      mir_type_t t_offset = mir_offset_type(g->mu);
-      mir_build_set(g->mu, var, init, mir_const(g->mu, t_offset, nelems));
-   }
-   else
-      mir_build_store(g->mu, var, init);
+   mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
+   vlog_lower_default_init(g, ptr, vlog_type(d), nelems);
 
-   mir_set_cursor(g->mu, cur, pos);
+   if (!in_entry)
+      mir_set_cursor(g->mu, cur, pos);
 }
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
@@ -6397,33 +7072,24 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
       case V_LOCAL_DECL:
       case V_VAR_DECL:
          {
+            int hops;
+            if (!mir_is_null(mir_search_object(g->mu, d, &hops)))
+               break;   // Static variable declared inside a fork
+
             const type_info_t *ti = vlog_type_info(g, vlog_type(d));
 
             const int nelems = vlog_size(d);
-            mir_type_t type = ti->type;
-            if (nelems > 1)
-               type = mir_carray_type(g->mu, nelems, ti->type);
-
-            mir_value_t var = mir_add_var(g->mu, type, ti->stamp,
-                                          vlog_ident(d), 0);
-            mir_put_object(g->mu, d, var);
 
             if (vlog_has_value(d)) {
+               mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
                mir_value_t init = vlog_lower_initial_value(g, d, vlog_value(d), ti);
-               vlog_store_object(g, var, nelems, init);
+               vlog_store_object(g, ptr, nelems, init);
             }
             else if (is_process && !(vlog_flags(d) & VLOG_F_AUTOMATIC))
-               vlog_lower_static_init(g, var, vlog_type(d), nelems);
+               vlog_lower_static_local(g, d, ti, nelems);
             else {
-               mir_value_t init = vlog_lower_type_default(g, vlog_type(d));
-
-               if (nelems > 1) {
-                  mir_type_t t_offset = mir_offset_type(g->mu);
-                  mir_value_t count = mir_const(g->mu, t_offset, nelems);
-                  mir_build_set(g->mu, var, init, count);
-               }
-               else
-                  mir_build_store(g->mu, var, init);
+               mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
+               vlog_lower_default_init(g, ptr, vlog_type(d), nelems);
             }
          }
          break;
@@ -6433,9 +7099,7 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
          else {
             const type_info_t *ti = vlog_type_info(g, vlog_type(d));
 
-            mir_value_t var = mir_add_var(g->mu, ti->type, ti->stamp,
-                                          vlog_ident(d), MIR_VAR_CONST);
-            mir_put_object(g->mu, d, var);
+            mir_value_t var = vlog_add_local(g, d, ti, 1, MIR_VAR_CONST);
 
             mir_value_t init = vlog_lower_as_object(g, vlog_value(d), ti);
             mir_build_store(g->mu, var, init);
@@ -6474,6 +7138,8 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       mir_add_param(mu, t_context, MIR_NULL_STAMP, ident_new("context"));
    }
 
+   vlog_find_shared(&g, v);
+
    const int nports = vlog_ports(v);
    mir_value_t *ptrs LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
    mir_value_t *locals LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
@@ -6483,7 +7149,7 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       ident_t name = vlog_ident(port);
 
       ptrs[i] = MIR_NULL_VALUE;
-      locals[i] = mir_add_var(mu, pti->type, pti->stamp, name, 0);
+      locals[i] = vlog_add_local(&g, port, pti, 1, 0);
 
       if (vlog_subkind(port) == V_PORT_INPUT) {
          mir_value_t param = mir_add_param(mu, pti->type, pti->stamp, name);
@@ -6497,8 +7163,6 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
          if (mir_is_null(g.exit))
             g.exit = mir_add_block(mu);   // Copy out before returning
       }
-
-      mir_put_object(mu, port, locals[i]);
    }
 
    mir_value_t result = MIR_NULL_VALUE;
@@ -6521,8 +7185,10 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       mir_set_cursor(mu, g.exit, MIR_APPEND);
 
       for (int i = 0; i < nports; i++) {
-         if (!mir_is_null(ptrs[i]))
-            mir_build_store(mu, ptrs[i], mir_build_load(mu, locals[i]));
+         if (!mir_is_null(ptrs[i])) {
+            mir_value_t local = vlog_get_local(&g, vlog_port(v, i));
+            mir_build_store(mu, ptrs[i], mir_build_load(mu, local));
+         }
       }
    }
 
@@ -6552,6 +7218,8 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
    mir_type_t t_context = mir_context_type(mu, mir_get_parent(mu));
    mir_add_param(mu, t_context, MIR_NULL_STAMP, ident_new("context"));
 
+   vlog_find_shared(&g, v);
+
    const int nports = vlog_ports(v);
    mir_value_t *ptrs LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
    for (int i = 0; i < nports; i++) {
@@ -6559,8 +7227,7 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       const type_info_t *pti = vlog_type_info(&g, vlog_type(port));
       ident_t name = vlog_ident(port);
 
-      mir_value_t local = mir_add_var(mu, pti->type, pti->stamp, name, 0);
-      mir_put_object(mu, port, local);
+      mir_value_t local = vlog_add_local(&g, port, pti, 1, 0);
 
       if (vlog_subkind(port) == V_PORT_INPUT) {
          mir_value_t param = mir_add_param(mu, pti->type, pti->stamp, name);
@@ -6581,7 +7248,14 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       }
    }
 
-   gen_stack_t gs = {};
+   block_info_t block = {
+      .name    = vlog_ident(v),
+      .exit_bb = g.exit,
+      .mark    = vlog_lower_fork_mark(&g, v),
+   };
+
+   gen_stack_t top = {};
+   gen_stack_t gs = vlog_push_block(&top, &block);
 
    vlog_lower_locals(&g, v);
    vlog_lower_stmts(&g, v, &gs);
@@ -6596,10 +7270,7 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       if (vlog_subkind(port) == V_PORT_INPUT)
          continue;
 
-      int hops;
-      mir_value_t local = mir_search_object(mu, port, &hops);
-      assert(!mir_is_null(local));
-      assert(hops == 0);
+      mir_value_t local = vlog_get_local(&g, port);
 
       mir_value_t ptr = mir_build_load(mu, ptrs[i]);
       mir_value_t result = mir_build_load(mu, local);
@@ -7132,7 +7803,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       case V_BIT_SELECT:
       case V_PART_SELECT:
          {
-            if (vlog_is_pulled_net(vlog_ref(port)) && !vlog_is_net(value))
+            if (vlog_is_event_type(port))
+               ;   // Must be triggered in both modules
+            else if (vlog_is_pulled_net(vlog_ref(port)) && !vlog_is_net(value))
                break;   // Pull driver cannot be added to a variable
             else if (vlog_subkind(port) == V_PORT_INPUT
                      && !vlog_is_net(value)
@@ -7151,6 +7824,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                      != mir_get_class(mu, ti->type)
                      || vlog_is_twostate(&g, value) != ti->twostate)
                break;    // Convert between two-state and four-state
+            else if (vlog_is_event_type(port))
+               ;   // As above
             else if (vlog_subkind(port) == V_PORT_OUTPUT
                      && !vlog_is_net(value) && vlog_is_net(port))
                break;    // Variable is assigned from the resolved net
@@ -7187,6 +7862,11 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       default:
          break;
       }
+
+      if (vlog_is_event_type(port))
+         fatal_at(vlog_loc(value), "sorry, this kind of expression cannot be "
+                  "connected to port %pQ which has event type",
+                  vlog_ident(port));
 
       vlog_node_t d = vlog_ref(port);
       switch (vlog_kind(d)) {

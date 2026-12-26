@@ -182,6 +182,9 @@ const char *mir_op_string(mir_op_t op)
       [MIR_OP_PUT_DRIVER] = "put driver",
       [MIR_OP_GET_COUNTERS] = "get counters",
       [MIR_OP_INSTANCE_INIT] = "instance init",
+      [MIR_OP_FORK_PROCESS] = "fork process",
+      [MIR_OP_FORK_CONTROL] = "fork control",
+      [MIR_OP_TRIGGER_EVENT] = "trigger event",
    };
 
    return map[op];
@@ -1397,6 +1400,32 @@ void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx)
          case MIR_OP_EXPONENT_CHECK:
          case MIR_OP_ALIAS_SIGNAL:
          case MIR_OP_TRAP_NEG:
+         case MIR_OP_FORK_PROCESS:
+            {
+               printf("%s ", mir_op_string(n->op));
+               mir_dump_arg(mu, result, 0, cb, ctx);
+            }
+            break;
+
+         case MIR_OP_FORK_CONTROL:
+            {
+               mir_dump_value(mu, result, cb, ctx);
+               printf(" := %s %d ", mir_op_string(n->op), n->args[0].id);
+               mir_dump_arg(mu, result, 1, cb, ctx);
+               printf(", ");
+               mir_dump_arg(mu, result, 2, cb, ctx);
+            }
+            break;
+
+         case MIR_OP_TRIGGER_EVENT:
+            {
+               printf("%s ", mir_op_string(n->op));
+               mir_dump_arg(mu, result, 0, cb, ctx);
+               printf(" after ");
+               mir_dump_arg(mu, result, 1, cb, ctx);
+            }
+            break;
+
          case MIR_OP_PROCESS_INIT:
             {
                printf("%s ", mir_op_string(n->op));

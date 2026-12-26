@@ -305,6 +305,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       }
       // Fall-through
    case V_SEQ_BLOCK:
+   case V_FORK:
       {
          // Ignore local variables
          build_decl_sensitivity(ctrl, v, set, is_comb);
@@ -396,6 +397,8 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       break;
    case V_EMPTY:
    case V_NULL:
+   case V_WAIT:   // Only the wait fork statement
+   case V_EVENT_TRIGGER:
    case V_DISABLE:
    case V_BREAK:
    case V_CONTINUE:
@@ -588,6 +591,9 @@ static vlog_node_t simp_call_args(vlog_node_t v)
 
 static vlog_node_t simp_wait(vlog_node_t v)
 {
+   if (!vlog_has_value(v))
+      return v;   // The wait fork statement
+
    vlog_node_t expr = vlog_value(v);
 
    vlog_node_t not = vlog_new(V_UNARY);

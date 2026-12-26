@@ -213,6 +213,9 @@ static type_t trans_type(trans_gen_t *g, vlog_node_t decl,
    case DT_REAL:
       return std_type(NULL, STD_REAL);
 
+   case DT_EVENT:
+      return verilog_type(scalar_type);
+
    default:
       CANNOT_HANDLE(decl);
    }

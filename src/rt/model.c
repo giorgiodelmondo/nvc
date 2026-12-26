@@ -159,7 +159,13 @@ typedef struct _rt_model {
    rt_trigger_t     **triggertab;
    unsigned           triggertabsz;
    unsigned           ntriggers;
+   uint64_t           fork_serial;
 } rt_model_t;
+
+typedef struct {
+   rt_signal_t *signal;
+   uint32_t     offset;
+} named_event_t;
 
 #define FMT_VALUES_SZ   128
 #define NEXUS_INDEX_MIN 8
@@ -199,6 +205,9 @@ static void async_pseudo_source(rt_model_t *m, void *arg);
 static void async_transfer_signal(rt_model_t *m, void *arg);
 static void async_run_trigger(rt_model_t *m, void *arg);
 static void async_stimulus(rt_model_t *m, void *arg);
+static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj);
+static void free_process(rt_model_t *m, rt_proc_t *proc);
+static void end_forked_process(rt_model_t *m, rt_proc_t *proc);
 
 static int fmt_time_r(char *buf, size_t len, int64_t t, const char *sep)
 {
@@ -582,14 +591,28 @@ static void cleanup_signal(rt_model_t *m, rt_signal_t *s)
    free(s->index);
 }
 
+static void free_process(rt_model_t *m, rt_proc_t *proc)
+{
+   if (proc->fork != NULL) {
+      rt_join_t *join = proc->fork->join;
+      if (join != NULL && --(join->refs) == 0)
+         free(join);
+
+      for (int i = 0; i < proc->fork->children.count; i++)
+         free_process(m, proc->fork->children.items[i]);
+      ACLEAR(proc->fork->children);
+      free(proc->fork);
+   }
+
+   mptr_free(m->mspace, &(proc->privdata));
+   tlab_release(m->jit, proc->tlab);
+   free(proc);
+}
+
 static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
 {
-   for (int i = 0; i < scope->procs.count; i++) {
-      rt_proc_t *p = scope->procs.items[i];
-      mptr_free(m->mspace, &(p->privdata));
-      tlab_release(m->jit, p->tlab);
-      free(p);
-   }
+   for (int i = 0; i < scope->procs.count; i++)
+      free_process(m, scope->procs.items[i]);
    ACLEAR(scope->procs);
 
    for (int i = 0; i < scope->signals.count; i++)
@@ -1068,6 +1091,9 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
 
    thread->active_obj = NULL;
    thread->active_scope = NULL;
+
+   if (unlikely(proc->fork != NULL))
+      end_forked_process(m, proc);
 }
 
 static void reset_scope(rt_model_t *m, rt_scope_t *s)
@@ -2797,7 +2823,10 @@ static void async_run_process(rt_model_t *m, void *arg)
    assert(proc->wakeable.pending);
    proc->wakeable.pending = false;
 
-   run_process(m, proc);
+   if (unlikely(proc->fork != NULL && proc->fork->killed))
+      free_process(m, proc);   // Terminated after it was woken
+   else
+      run_process(m, proc);
 }
 
 static void async_update_property(rt_model_t *m, void *arg)
@@ -2996,6 +3025,100 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
       }
       break;
    }
+}
+
+static rt_fork_t *get_fork(rt_proc_t *proc)
+{
+   if (proc->fork == NULL)
+      proc->fork = xcalloc(sizeof(rt_fork_t));
+
+   return proc->fork;
+}
+
+static void remove_child(rt_proc_t *proc)
+{
+   proc_list_t *list = &(proc->fork->parent->fork->children);
+
+   int pos = 0;
+   for (; list->items[pos] != proc; pos++)
+      assert(pos + 1 < list->count);
+
+   for (; pos + 1 < list->count; pos++)
+      list->items[pos] = list->items[pos + 1];
+
+   list->count--;
+   proc->fork->parent = NULL;
+}
+
+static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
+{
+   // Called each time a process suspends if it takes part in a fork
+
+   rt_fork_t *f = proc->fork;
+   if (f->killed) {
+      free_process(m, proc);   // Terminated by itself
+      return;
+   }
+   else if (!f->done)
+      return;
+
+   TRACE("forked process %s has finished", istr(proc->name));
+
+   rt_proc_t *parent = f->parent;
+   remove_child(proc);
+
+   // The disable fork statement also applies to the descendants of
+   // processes which have finished, see 1800-2023 section 9.6.3
+   for (int i = 0; i < f->children.count; i++) {
+      rt_proc_t *child = f->children.items[i];
+      child->fork->parent = parent;
+      child->fork->adopted = true;
+      APUSH(parent->fork->children, child);
+   }
+   ACLEAR(f->children);
+
+   rt_join_t *join = f->join;
+   if (join->remaining > 0 && --(join->remaining) == 0
+       && join->waiter != NULL) {
+      wakeup_one(m, &(join->waiter->wakeable));
+      join->waiter = NULL;
+   }
+
+   free_process(m, proc);
+
+   if (parent->fork->waiting) {
+      for (int i = 0; i < parent->fork->children.count; i++) {
+         if (!parent->fork->children.items[i]->fork->adopted)
+            return;
+      }
+
+      parent->fork->waiting = false;
+      wakeup_one(m, &(parent->wakeable));
+   }
+}
+
+static void kill_process(rt_model_t *m, rt_proc_t *proc)
+{
+   TRACE("terminate forked process %s", istr(proc->name));
+
+   rt_fork_t *f = proc->fork;
+   while (f->children.count > 0)
+      kill_process(m, f->children.items[f->children.count - 1]);
+
+   remove_child(proc);
+
+   if (proc->wakeable.delayed)
+      heap_delete(m->eventq_heap, heap_delete_proc_cb, proc);
+
+   if (f->armed != NULL)
+      clear_event(m, &(f->armed->pending), &(proc->wakeable));
+
+   f->killed = true;
+
+   // Otherwise freed when removed from the queue or when it returns
+   if (!proc->wakeable.pending
+       && model_thread(m)->active_obj != &(proc->wakeable))
+      free_process(m, proc);
 }
 
 static void wakeup_all(rt_model_t *m, void **pending)
@@ -5015,6 +5138,12 @@ void x_enable_trigger(rt_trigger_t *trigger)
    rt_model_t *m = get_model();
 
    sched_event(m, &(trigger->pending), obj);
+
+   if (obj->kind == W_PROC) {
+      rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
+      if (proc->fork != NULL)
+         proc->fork->armed = trigger;
+   }
 }
 
 void x_disable_trigger(rt_trigger_t *trigger)
@@ -5025,6 +5154,12 @@ void x_disable_trigger(rt_trigger_t *trigger)
    rt_model_t *m = get_model();
 
    clear_event(m, &(trigger->pending), obj);
+
+   if (obj->kind == W_PROC) {
+      rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
+      if (proc->fork != NULL)
+         proc->fork->armed = NULL;
+   }
 }
 
 void x_enter_state(int32_t state, bool strong)
@@ -5511,6 +5646,213 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
    setup_process(p, tb_get(tb));
 
    APUSH(s->procs, p);
+}
+
+void x_fork_process(const ffi_closure_t *closure)
+{
+   rt_model_t *m = get_model();
+   rt_proc_t *parent = get_active_proc();
+   if (parent == NULL)
+      jit_msg(NULL, DIAG_FATAL, "cannot start a process in this context");
+
+   TRACE("fork process %pi", jit_get_name(m->jit, closure->handle));
+
+   rt_proc_t *p = xcalloc_flex(sizeof(rt_proc_t), closure->nargs - 1,
+                               sizeof(jit_scalar_t));
+   p->where         = parent->where;
+   p->name          = parent->name;
+   p->scope         = parent->scope;
+   p->privdata      = mptr_new(m->mspace, "process privdata");
+   p->wakeable.kind = W_PROC;
+
+   ffi_copy_closure(&p->closure, closure);
+
+   rt_fork_t *f = get_fork(p);
+   f->parent = parent;
+   f->serial = m->fork_serial++;
+
+   APUSH(get_fork(parent)->children, p);
+
+   // Capture the variables of the parent process now
+   model_thread_t *thread = model_thread(m);
+   thread->active_obj = &(p->wakeable);
+
+   jit_scalar_t state = { .pointer = NULL }, result;
+   tlab_t tlab = jit_null_tlab(m->jit);
+
+   if (jit_call_closure(m->jit, &p->closure, &result, state, &tlab))
+      *mptr_get(p->privdata) = result.pointer;
+   else
+      m->force_stop = true;
+
+   thread->active_obj = &(parent->wakeable);
+
+   // Runs after the parent is suspended
+   deferq_do(&m->procq, async_run_process, p);
+   set_pending(&p->wakeable);
+   m->next_is_delta = true;
+}
+
+int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
+{
+   rt_model_t *m = get_model();
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL)
+      return 0;
+
+   rt_fork_t *f = get_fork(proc);
+
+   TRACE("fork control op=%d args=%"PRIi64",%"PRIi64, op, arg0, arg1);
+
+   switch (op) {
+   case FORK_JOIN:
+      {
+         // The first argument is the number of processes started and the
+         // second how many of these must finish
+         rt_join_t *join = xcalloc(sizeof(rt_join_t));
+         join->waiter    = arg1 > 0 ? proc : NULL;
+         join->remaining = arg1;
+         join->refs      = arg0;
+
+         assert(arg0 > 0 && arg0 <= f->children.count);
+         for (int i = f->children.count - arg0; i < f->children.count; i++)
+            f->children.items[i]->fork->join = join;
+      }
+      return 0;
+
+   case FORK_EXIT:
+      f->done = true;
+      return 0;
+
+   case FORK_WAIT:
+      for (int i = 0; i < f->children.count; i++) {
+         if (!f->children.items[i]->fork->adopted) {
+            f->waiting = true;
+            return 1;
+         }
+      }
+      return 0;
+
+   case FORK_MARK:
+      return m->fork_serial;
+
+   case FORK_DISABLE:
+      for (int i = f->children.count - 1; i >= 0; i--) {
+         rt_proc_t *child = f->children.items[i];
+         if (child->fork->serial >= arg0)
+            kill_process(m, child);
+      }
+      return 0;
+
+   case FORK_LEAVE:
+      {
+         // The first argument is the number of nested forks to leave and
+         // the second is a value passed to the process which resumes
+         rt_proc_t *child = proc;
+         for (int i = 1; i < arg0; i++)
+            child = child->fork->parent;
+
+         rt_proc_t *parent = child->fork->parent;
+         rt_join_t *join = child->fork->join;
+         join->refs++;
+
+         proc_list_t *list = &(parent->fork->children);
+         for (int i = list->count - 1; i >= 0; i--) {
+            if (list->items[i]->fork->join == join)
+               kill_process(m, list->items[i]);
+         }
+
+         if (join->waiter != NULL) {
+            join->waiter->fork->status = arg1;
+            wakeup_one(m, &(join->waiter->wakeable));
+            join->waiter = NULL;
+         }
+
+         join->remaining = 0;
+
+         if (--(join->refs) == 0)
+            free(join);
+
+         if (parent->fork->waiting) {
+            // Only possible if the parent did not wait for the join
+            for (int i = 0; i < list->count; i++) {
+               if (!list->items[i]->fork->adopted)
+                  return 0;
+            }
+
+            parent->fork->waiting = false;
+            wakeup_one(m, &(parent->wakeable));
+         }
+      }
+      return 0;
+
+   case FORK_STATUS:
+      {
+         const int64_t status = f->status;
+         f->status = 0;
+         return status;
+      }
+
+   default:
+      should_not_reach_here();
+   }
+}
+
+static void trigger_named_event(rt_model_t *m, rt_signal_t *s, uint32_t offset)
+{
+   // The value of a named event changes each time it is triggered so that
+   // it is the same as any other variable for the processes that wait
+
+   RT_LOCK(s->lock);
+
+   rt_nexus_t *n = split_nexus(m, s, offset, 1);
+   assert(n->size == 1);
+
+   uint8_t *eff = nexus_effective(n), *last = nexus_last_value(n);
+   *last = *eff;
+   *eff ^= 1;
+
+   m->trigger_epoch++;
+
+   n->last_event = m->now;
+   n->event_delta = m->iteration;
+
+   if (n->flags & NET_F_CACHE_EVENT)
+      n->signal->shared.flags |= SIG_F_EVENT_FLAG;
+
+   wakeup_all(m, &(n->pending));
+}
+
+static void async_named_event(rt_model_t *m, void *arg)
+{
+   named_event_t *ne = arg;
+   trigger_named_event(m, ne->signal, ne->offset);
+   free(ne);
+}
+
+void x_trigger_event(sig_shared_t *ss, uint32_t offset, int64_t after)
+{
+   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+   rt_model_t *m = get_model();
+
+   TRACE("trigger event %pI+%d after=%"PRIi64, tree_ident(s->where), offset,
+         after);
+
+   if (after < 0) {   // Blocking
+      trigger_named_event(m, s, offset);
+      return;
+   }
+
+   named_event_t *ne = xcalloc(sizeof(named_event_t));
+   ne->signal = s;
+   ne->offset = offset;
+
+   if (after == 0)
+      deferq_do(&m->nonblockq, async_named_event, ne);
+   else {
+      check_delay(after);
+      model_set_timeout_cb(m, m->now + after, async_named_event, ne);
+   }
 }
 
 void *x_function_trigger(jit_handle_t handle, unsigned nargs,

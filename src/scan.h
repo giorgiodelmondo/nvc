@@ -600,5 +600,8 @@ void reset_sdf_parser(void);
 #define tWILDEQ        656
 #define tWILDNEQ       657
 #define tDOLLAR        658
+#define tJOINANY       659
+#define tJOINNONE      660
+#define tNBTRIGGER     661
 
 #endif  // _SCAN_H

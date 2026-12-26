@@ -68,6 +68,16 @@ typedef enum {
 } release_mode_t;
 
 typedef enum {
+   FORK_JOIN,       // Wait until the last processes started have finished
+   FORK_EXIT,       // The active process has reached its end
+   FORK_WAIT,       // True if there are child processes to wait for
+   FORK_MARK,       // Identifies the processes started from now on
+   FORK_DISABLE,    // Terminate the processes started since a mark
+   FORK_LEAVE,      // Terminate the fork which contains the active process
+   FORK_STATUS,     // Why the active process was resumed after a join
+} fork_op_t;
+
+typedef enum {
    SCOPE_ROOT,
    SCOPE_INSTANCE,
    SCOPE_PACKAGE,

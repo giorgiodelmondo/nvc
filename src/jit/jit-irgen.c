@@ -2851,6 +2851,40 @@ static void irgen_op_process_init(jit_irgen_t *g, mir_value_t n)
    macro_exit(g, JIT_EXIT_PROCESS_INIT);
 }
 
+static void irgen_op_fork_process(jit_irgen_t *g, mir_value_t n)
+{
+   jit_value_t closure = irgen_get_arg(g, n, 0);
+
+   j_send(g, 0, closure);
+   macro_exit(g, JIT_EXIT_FORK_PROCESS);
+}
+
+static void irgen_op_fork_control(jit_irgen_t *g, mir_value_t n)
+{
+   jit_value_t op   = jit_value_from_int64(irgen_get_enum(g, n, 0));
+   jit_value_t arg0 = irgen_get_arg(g, n, 1);
+   jit_value_t arg1 = irgen_get_arg(g, n, 2);
+
+   j_send(g, 0, op);
+   j_send(g, 1, arg0);
+   j_send(g, 2, arg1);
+   macro_exit(g, JIT_EXIT_FORK_CONTROL);
+
+   j_recv(g, g->map[n.id], 0);
+}
+
+static void irgen_op_trigger_event(jit_irgen_t *g, mir_value_t n)
+{
+   jit_value_t shared = irgen_get_arg_slot(g, n, 0, 0);
+   jit_value_t offset = irgen_get_arg_slot(g, n, 0, 1);
+   jit_value_t after  = irgen_get_arg(g, n, 1);
+
+   j_send(g, 0, shared);
+   j_send(g, 1, offset);
+   j_send(g, 2, after);
+   macro_exit(g, JIT_EXIT_TRIGGER_EVENT);
+}
+
 static void irgen_op_index_check(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg3 = mir_get_arg(g->mu, n, 3);
@@ -5249,6 +5283,15 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       case MIR_OP_PROCESS_INIT:
          irgen_op_process_init(g, n);
          break;
+      case MIR_OP_FORK_PROCESS:
+         irgen_op_fork_process(g, n);
+         break;
+      case MIR_OP_FORK_CONTROL:
+         irgen_op_fork_control(g, n);
+         break;
+      case MIR_OP_TRIGGER_EVENT:
+         irgen_op_trigger_event(g, n);
+         break;
       case MIR_OP_FILE_OPEN:
          irgen_op_file_open(g, n);
          break;
@@ -5707,6 +5750,9 @@ static void irgen_process_entry(jit_irgen_t *g)
    else {
       irgen_jump_table(g);
       irgen_context_struct(g);
+
+      // May otherwise be a stale pointer to an old object
+      j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
 
       // Stash context pointer
       jit_value_t context = irgen_alloc_temp(g);

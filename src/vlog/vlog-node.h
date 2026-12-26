@@ -69,6 +69,17 @@ typedef enum {
 } vlog_case_kind_t;
 
 typedef enum {
+   V_JOIN_ALL,
+   V_JOIN_ANY,
+   V_JOIN_NONE,
+} vlog_join_kind_t;
+
+typedef enum {
+   V_TRIGGER_BLOCKING,
+   V_TRIGGER_NONBLOCKING,
+} vlog_trigger_kind_t;
+
+typedef enum {
    V_TCHECK_SETUP,
    V_TCHECK_HOLD,
    V_TCHECK_RECOVERY,
@@ -363,6 +374,7 @@ typedef enum {
    V_METHOD_ENUM_PREV,
    V_METHOD_ENUM_NUM,
    V_METHOD_ENUM_NAME,
+   V_METHOD_EVENT_TRIGGERED,
 } vlog_method_t;
 
 typedef enum {

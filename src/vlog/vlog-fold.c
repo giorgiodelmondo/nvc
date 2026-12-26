@@ -229,7 +229,9 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
    case V_METHOD_CALL:
-      {
+      if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED)
+         return FOLD_NON_CONST;
+      else {
          vlog_node_t value = vlog_value(v), type = vlog_get_type(value);
          assert(type != NULL && vlog_kind(type) == V_ENUM_DECL);
 

@@ -67,6 +67,26 @@ typedef struct _rt_trigger {
    jit_scalar_t    args[];
 } rt_trigger_t;
 
+typedef struct {
+   rt_proc_t *waiter;     // Suspended parent process or NULL
+   unsigned   remaining;  // Processes which must finish to resume it
+   unsigned   refs;       // Processes still running
+} rt_join_t;
+
+// Only for processes which are the parent or the child in a fork
+typedef struct {
+   rt_proc_t    *parent;
+   rt_join_t    *join;
+   rt_trigger_t *armed;     // Trigger that would resume the process
+   uint64_t      serial;
+   int64_t       status;
+   bool          waiting;   // Suspended until all children have finished
+   bool          adopted;   // Original parent process has finished
+   bool          done;
+   bool          killed;
+   proc_list_t   children;
+} rt_fork_t;
+
 typedef struct _rt_proc {
    rt_wakeable_t  wakeable;
    tree_t         where;
@@ -74,6 +94,7 @@ typedef struct _rt_proc {
    tlab_t        *tlab;
    rt_scope_t    *scope;
    mptr_t         privdata;
+   rt_fork_t     *fork;
    ffi_closure_t  closure;   // Has a flexible member
 } rt_proc_t;
 

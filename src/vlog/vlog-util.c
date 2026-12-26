@@ -409,6 +409,8 @@ unsigned vlog_width(vlog_node_t v)
       switch (vlog_subkind(v)) {
       case V_METHOD_ENUM_NUM:
          return 32;
+      case V_METHOD_EVENT_TRIGGERED:
+         return 1;
       case V_METHOD_ENUM_NAME:
          return vlog_enum_name_width(vlog_get_type(vlog_value(v)));
       default:
@@ -813,6 +815,7 @@ bool vlog_is_signed(vlog_node_t v)
       case V_METHOD_ENUM_NUM:
          return true;
       case V_METHOD_ENUM_NAME:
+      case V_METHOD_EVENT_TRIGGERED:
          return false;
       default:
          return vlog_is_signed(vlog_get_type(v));

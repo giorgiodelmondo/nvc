@@ -43,6 +43,7 @@ static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
 static ident_t          unit_scope;
 static unsigned         loop_depth;
+static unsigned         fork_depth;
 static uint64_t         time_scale;
 static uint64_t         time_precision;
 
@@ -407,7 +408,7 @@ static bool scan_block_item_declaration(void)
       return true;
 
    return scan(tLOCALPARAM, tPARAMETER, tCONST, tVAR, tSTATIC, tAUTOMATIC,
-               tIMPORT);
+               tIMPORT, tEVENT);
 }
 
 static bool scan_tf_item_declaration(void)
@@ -1580,6 +1581,27 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
       mr = next;
    };
 
+   if (vlog_has_value(mr) && suffix == ident_new("triggered")
+       && vlog_params(mr) == 0) {
+      // Method of a named event in another scope
+      vlog_node_t event = vlog_new(V_HIER_REF);
+      vlog_set_value(event, vlog_value(mr));
+      vlog_set_ident(event, vlog_ident(mr));
+      vlog_set_loc(event, vlog_loc(mr));
+
+      vlog_node_t call = vlog_new(V_METHOD_CALL);
+      vlog_set_ident(call, suffix);
+      vlog_set_value(call, event);
+      vlog_set_subkind(call, V_METHOD_EVENT_TRIGGERED);
+      vlog_set_loc(call, CURRENT_LOC);
+
+      if (optional(tLPAREN))
+         consume(tRPAREN);
+
+      vlog_set_global_flags(event, VLOG_GF_HIER_REF);
+      return call;
+   }
+
    vlog_node_t v = vlog_new(V_HIER_REF);
    vlog_set_value(v, mr);
    vlog_set_ident(v, suffix);
@@ -1603,7 +1625,10 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
       if (vlog_kind(prefix) != V_HIER_REF)
          type = vlog_get_type(prefix);
 
-      if ((type != NULL && vlog_kind(type) == V_ENUM_DECL)
+      const bool is_event = type != NULL && vlog_kind(type) == V_DATA_TYPE
+         && vlog_subkind(type) == DT_EVENT;
+
+      if (is_event || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
           || peek_nth(2) == tLPAREN) {
          vlog_node_t call = vlog_new(V_METHOD_CALL);
          vlog_set_value(call, prefix);
@@ -3288,7 +3313,23 @@ static vlog_node_t p_event_control(void)
 
    vlog_node_t v = vlog_new(V_EVENT_CONTROL);
 
-   switch (one_of(tLPAREN, tTIMES, tPARENSTAR)) {
+   if (peek() == tID) {
+      vlog_node_t e = vlog_new(V_EVENT);
+      vlog_set_subkind(e, V_EVENT_LEVEL);
+
+      if (peek_scope())
+         vlog_set_value(e, p_package_scoped_select());
+      else
+         vlog_set_value(e, p_select(p_identifier()));
+
+      vlog_set_loc(e, CURRENT_LOC);
+      vlog_add_param(v, e);
+
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
+   switch (one_of(tID, tLPAREN, tTIMES, tPARENSTAR)) {
    case tLPAREN:
       if (peek() == tATTREND)
          consume(tATTREND);   // Lexing ambiguity
@@ -3826,20 +3867,46 @@ static vlog_node_t p_par_block(ident_t id)
 
    skip_over_attributes();
 
+   if (vlog_has_ident(v))
+      vlog_symtab_put(symtab, v);
+
    while (scan_block_item_declaration()) {
       p_block_item_declaration(v);
       skip_over_attributes();
    }
 
-   while (not_at_token(tJOIN)) {
+   // Cannot leave an enclosing loop or subroutine
+   const unsigned save_depth = loop_depth;
+   loop_depth = 0;
+   fork_depth++;
+
+   while (not_at_token(tJOIN) && peek() != tJOINANY && peek() != tJOINNONE) {
       vlog_node_t s = p_statement_or_null();
-      if (s != NULL)
-         vlog_add_stmt(v, s);
+      if (s == NULL) {
+         // This process finishes as soon as it starts
+         s = vlog_new(V_SEQ_BLOCK);
+         vlog_set_loc(s, &state.last_loc);
+      }
+
+      vlog_add_stmt(v, s);
    }
+
+   loop_depth = save_depth;
+   fork_depth--;
 
    vlog_symtab_pop(symtab);
 
-   consume(tJOIN);
+   switch (one_of(tJOIN, tJOINANY, tJOINNONE)) {
+   case tJOINANY:
+      vlog_set_subkind(v, V_JOIN_ANY);
+      break;
+   case tJOINNONE:
+      vlog_set_subkind(v, V_JOIN_NONE);
+      break;
+   default:
+      vlog_set_subkind(v, V_JOIN_ALL);
+      break;
+   }
 
    if (optional(tCOLON)) {
       ident_t name = p_identifier();
@@ -4266,6 +4333,14 @@ static vlog_node_t p_wait_statement(void)
 
    vlog_node_t v = vlog_new(V_WAIT);
 
+   if (optional(tFORK)) {
+      // Has no value
+      consume(tSEMI);
+
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
    consume(tLPAREN);
 
    vlog_set_value(v, p_expression());
@@ -4368,10 +4443,24 @@ static vlog_node_t p_event_trigger(void)
 
    BEGIN("event trigger");
 
-   consume(tIFIMPL);
-
    vlog_node_t v = vlog_new(V_EVENT_TRIGGER);
-   vlog_set_ident(v, p_identifier());
+
+   if (one_of(tIFIMPL, tNBTRIGGER) == tNBTRIGGER) {
+      vlog_set_subkind(v, V_TRIGGER_NONBLOCKING);
+
+      if (peek() == tHASH)
+         vlog_set_delay(v, p_delay_or_event_control());
+      else if (scan(tAT, tREPEAT))
+         parse_error(&state.last_loc, "sorry, an event control is not "
+                     "supported in an event trigger statement");
+   }
+   else
+      vlog_set_subkind(v, V_TRIGGER_BLOCKING);
+
+   if (peek_scope())
+      vlog_set_target(v, p_package_scoped_select());
+   else
+      vlog_set_target(v, p_select(p_identifier()));
 
    consume(tSEMI);
 
@@ -4420,6 +4509,15 @@ static vlog_node_t p_disable_statement(void)
 
    consume(tDISABLE);
 
+   if (optional(tFORK)) {
+      // Has no name
+      consume(tSEMI);
+
+      vlog_node_t v = vlog_new(V_DISABLE);
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
    ident_t id = p_identifier();
 
    vlog_node_t decl = vlog_symtab_query(symtab, id);
@@ -4428,6 +4526,7 @@ static vlog_node_t p_disable_statement(void)
    else {
       switch (vlog_kind(decl)) {
       case V_SEQ_BLOCK:
+      case V_FORK:
       case V_TASK_DECL:
          break;
       default:
@@ -4483,6 +4582,9 @@ static vlog_node_t p_jump_statement(void)
          if (subr == NULL)
             parse_error(&state.last_loc, "return statement can only be used "
                         "in a subroutine");
+         else if (fork_depth > 0)
+            parse_error(&state.last_loc, "return statement cannot be used "
+                        "inside a fork");
          else
             vlog_set_ref(v, subr);
 
@@ -4666,6 +4768,7 @@ static vlog_node_t p_statement_item(ident_t id)
    case tCASEZ:
       return p_case_statement();
    case tIFIMPL:
+   case tNBTRIGGER:
       return p_event_trigger();
    case tASSIGN:
    case tDEASSIGN:
@@ -4692,7 +4795,7 @@ static vlog_node_t p_statement_item(ident_t id)
    default:
       one_of(tID, tAT, tHASH, tBEGIN, tFORK, tSYSTASK, tVOID, tIF, tFOREVER,
              tWHILE, tREPEAT, tDO, tFOR, tWAIT, tCASE, tCASEX, tCASEZ, tIFIMPL,
-             tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT, tUNIQUE,
+             tNBTRIGGER, tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT, tUNIQUE,
              tUNIQUE0, tPRIORITY, tBREAK, tCONTINUE, tFOREACH, tPLUSPLUS,
              tMINUSMINUS);
       drop_tokens_until(&state, tSEMI);
@@ -5429,6 +5532,18 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
          const int first = vlog_decls(parent);
 
          vlog_node_t dt = p_data_type_or_implicit();
+
+         if (kind == V_LOCAL_DECL && vlog_kind(dt) == V_DATA_TYPE
+             && vlog_subkind(dt) == DT_EVENT) {
+            // Stored in the module as processes wait for it
+            if (flags & VLOG_F_AUTOMATIC)
+               parse_error(&state.last_loc, "sorry, automatic variables with "
+                           "event type are not supported");
+
+            flags &= ~VLOG_F_AUTOMATIC;
+            is_static = true;
+         }
+
          if (is_static && kind == V_LOCAL_DECL)
             p_list_of_static_decl_assignments(dt, flags);
          else {
@@ -6278,6 +6393,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tAUTOMATIC:
    case tIMPORT:
    case tID:
+   case tEVENT:
       p_data_declaration(parent, V_LOCAL_DECL);
       break;
    case tLOCALPARAM:
@@ -10244,6 +10360,7 @@ void reset_verilog_parser(void)
    lifetime = 0;
    last_attr = NULL;
    loop_depth = 0;
+   fork_depth = 0;
    next_namespace = 1;
    time_scale = 1;
    time_precision = 0;

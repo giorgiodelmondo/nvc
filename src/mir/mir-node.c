@@ -1873,8 +1873,9 @@ mir_value_t mir_build_new(mir_unit_t *mu, mir_type_t type, mir_stamp_t stamp,
    const mir_class_t class = mir_get_class(mu, type);
    MIR_ASSERT(class == MIR_TYPE_INT || class == MIR_TYPE_RECORD
               || class == MIR_TYPE_UARRAY || class == MIR_TYPE_ACCESS
-              || class == MIR_TYPE_REAL || class == MIR_TYPE_CONTEXT,
-              "new type must be int, real, record, access, or uarray");
+              || class == MIR_TYPE_REAL || class == MIR_TYPE_CONTEXT
+              || class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4,
+              "new type must be int, real, vector, record, access, or uarray");
    MIR_ASSERT(mir_is_null(count) || mir_is_offset(mu, count),
               "new count must have offset type");
 #endif
@@ -3283,6 +3284,39 @@ void mir_build_sched_process(mir_unit_t *mu, mir_value_t delay)
    MIR_ASSERT(mir_is_time(mu, delay), "delay argument is not a time");
    MIR_ASSERT(mu->kind == MIR_UNIT_PROCEDURE || mu->kind == MIR_UNIT_PROCESS,
               "sched process only allowed in process or procedure");
+}
+
+void mir_build_fork_process(mir_unit_t *mu, mir_value_t closure)
+{
+   mir_build_1(mu, MIR_OP_FORK_PROCESS, MIR_NULL_TYPE, MIR_NULL_STAMP,
+               closure);
+
+   MIR_ASSERT(mir_is(mu, closure, MIR_TYPE_CLOSURE),
+              "argument to fork process must be a closure");
+}
+
+mir_value_t mir_build_fork_control(mir_unit_t *mu, mir_value_t op,
+                                   mir_value_t arg0, mir_value_t arg1)
+{
+   mir_type_t type = mir_offset_type(mu);
+   mir_value_t result = mir_build_3(mu, MIR_OP_FORK_CONTROL, type,
+                                    MIR_NULL_STAMP, op, arg0, arg1);
+
+   MIR_ASSERT(op.tag == MIR_TAG_ENUM, "fork operation is not an enum");
+   MIR_ASSERT(mir_is_offset(mu, arg0), "argument must have offset type");
+   MIR_ASSERT(mir_is_offset(mu, arg1), "argument must have offset type");
+
+   return result;
+}
+
+void mir_build_trigger_event(mir_unit_t *mu, mir_value_t signal,
+                             mir_value_t after)
+{
+   mir_build_2(mu, MIR_OP_TRIGGER_EVENT, MIR_NULL_TYPE, MIR_NULL_STAMP,
+               signal, after);
+
+   MIR_ASSERT(mir_is_signal(mu, signal), "argument must be a signal");
+   MIR_ASSERT(mir_is_time(mu, after), "delay argument is not a time");
 }
 
 void mir_build_sched_inactive(mir_unit_t *mu)

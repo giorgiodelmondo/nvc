@@ -1,0 +1,10 @@
+st a 2
+st b 3
+st done
+nn 3 6 6
+nn2 7
+nn 5 10 8
+nn2 11
+fn 2 15
+q 9
+after bb 19

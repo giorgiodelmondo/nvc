@@ -220,7 +220,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_CONDS),
 
    // V_EVENT_TRIGGER
-   (I_IDENT),
+   (I_TARGET | I_SUBKIND | I_DELAY),
 
    // V_USER_FCALL
    (I_IDENT | I_REF | I_PARAMS | I_VALUE),
@@ -235,7 +235,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_VALUE),
 
    // V_FORK
-   (I_IDENT | I_DECLS | I_STMTS),
+   (I_IDENT | I_DECLS | I_STMTS | I_SUBKIND),
 
    // V_ATTR_INST
    (0),

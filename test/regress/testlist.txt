@@ -1735,3 +1735,13 @@ uarray1         verilog
 uarray2         verilog
 ustruct1        verilog
 uarray3         shell
+nevent1         verilog,gold
+nevent2         verilog,gold
+nevent3         verilog,gold
+nevent4         verilog,gold
+fork1           verilog,gold
+fork2           verilog,gold
+fork3           verilog,gold
+fork4           verilog,gold
+fork5           verilog
+fork6           shell

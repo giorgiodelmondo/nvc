@@ -933,6 +933,30 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
       }
       break;
 
+   case JIT_EXIT_FORK_PROCESS:
+      x_fork_process(args[0].pointer);
+      break;
+
+   case JIT_EXIT_FORK_CONTROL:
+      {
+         fork_op_t op   = args[0].integer;
+         int64_t   arg0 = args[1].integer;
+         int64_t   arg1 = args[2].integer;
+
+         args[0].integer = x_fork_control(op, arg0, arg1);
+      }
+      break;
+
+   case JIT_EXIT_TRIGGER_EVENT:
+      {
+         sig_shared_t *shared = args[0].pointer;
+         int32_t       offset = args[1].integer;
+         int64_t       after  = args[2].integer;
+
+         x_trigger_event(shared, offset, after);
+      }
+      break;
+
    case JIT_EXIT_CLEAR_EVENT:
       {
          sig_shared_t *shared = args[0].pointer;

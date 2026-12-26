@@ -716,6 +716,8 @@ PROTECT           ?i:protect
 <VLOG>"else"             { return tELSE; }
 <VLOG>"fork"             { return tFORK; }
 <VLOG>"join"             { return tJOIN; }
+<VLOG>"join_any"         { return KEYWORD_2005(tJOINANY); }
+<VLOG>"join_none"        { return KEYWORD_2005(tJOINNONE); }
 <VLOG>"automatic"        { return KEYWORD_2001(tAUTOMATIC); }
 <VLOG>"property"         { return KEYWORD_2005(tPROPERTY); }
 <VLOG>"`timescale"       { return tTIMESCALE; }
@@ -774,6 +776,7 @@ PROTECT           ?i:protect
 <VLOG>"~&"               { return tTILDEAMP; }
 <VLOG>"~|"               { return tTILDEBAR; }
 <VLOG>"->"               { return tIFIMPL; }
+<VLOG>"->>"              { return tNBTRIGGER; }
 <VLOG>"+="               { return tPLUSEQ; }
 <VLOG>"-="               { return tMINUSEQ; }
 <VLOG>"*="               { return tTIMESEQ; }

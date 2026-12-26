@@ -47,6 +47,9 @@ typedef uint32_t type_mask_t;
 
 static void vlog_check_decls(vlog_node_t v);
 static void vlog_check_stmts(vlog_node_t v);
+static void vlog_check_func_fork_cb(vlog_node_t v, void *context);
+static bool vlog_check_named_event(vlog_node_t v);
+static void vlog_check_no_fork(vlog_node_t v, const char *where);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
 static type_mask_t vlog_check_expr_or_array(vlog_node_t v);
@@ -135,6 +138,7 @@ static const char *type_mask_str(type_mask_t tm)
    case TM_STRUCT: return "struct";
    case TM_UNION: return "union";
    case TM_ENUM: return "enum";
+   case TM(DT_EVENT): return "event";
    default: return (tm & TM_INTEGRAL) ? "integral" : "unknown";
    }
 }
@@ -628,6 +632,11 @@ static void vlog_check_port_decl(vlog_node_t v)
       vlog_check_ranges(v);
    }
 
+   if (vlog_kind(v) == V_TF_PORT_DECL
+       && get_type_mask(vlog_type(v)) == TM(DT_EVENT))
+      error_at(vlog_loc(v), "sorry, arguments with event type are not "
+               "supported");
+
    vlog_check_initial_value(v);
 }
 
@@ -642,6 +651,12 @@ static void vlog_check_var_decl(vlog_node_t v)
 {
    vlog_check_type(v);
    vlog_check_ranges(v);
+
+   if (get_type_mask(vlog_type(v)) == TM(DT_EVENT) && vlog_has_value(v)) {
+      error_at(vlog_loc(v), "sorry, assignments to named events are not "
+               "supported");
+      return;
+   }
 
    if (vlog_has_value(v))
       vlog_check_initial_value(v);
@@ -787,6 +802,7 @@ static void vlog_check_func_decl(vlog_node_t v)
    vlog_check_stmts(v);
 
    vlog_check_const_func(v);
+   vlog_visit_only(v, vlog_check_func_fork_cb, v, V_FORK);
 }
 
 static void vlog_check_task_decl(vlog_node_t v)
@@ -1380,6 +1396,7 @@ static void vlog_check_no_timing(vlog_node_t v)
    switch (vlog_kind(v)) {
    case V_TIMING:
    case V_WAIT:
+   case V_FORK:
       error_at(vlog_loc(v), "always_comb and always_latch procedures cannot "
                "contain timing controls");
       break;
@@ -1449,10 +1466,16 @@ static void vlog_check_mod_inst(vlog_node_t v)
       vlog_check(vlog_param(v, i));
 }
 
+static void vlog_check_conn_value(vlog_node_t v)
+{
+   if (!vlog_check_named_event(v))
+      vlog_check_expr_or_array(v);
+}
+
 static void vlog_check_port_conn(vlog_node_t v)
 {
    if (vlog_has_value(v))
-      vlog_check_expr_or_array(vlog_value(v));
+      vlog_check_conn_value(vlog_value(v));
 }
 
 static void vlog_check_param_assign(vlog_node_t v)
@@ -1475,7 +1498,55 @@ static void vlog_check_enum_name(vlog_node_t v)
 
 static void vlog_check_wait(vlog_node_t v)
 {
-   // TODO
+   vlog_check_stmts(v);
+}
+
+static void vlog_check_fork(vlog_node_t v)
+{
+   vlog_check_decls(v);
+   vlog_check_stmts(v);
+}
+
+static void vlog_check_event_trigger(vlog_node_t v)
+{
+   vlog_node_t target = vlog_target(v);
+   if (!vlog_check_named_event(target)) {
+      if (vlog_kind(target) != V_HIER_REF)
+         error_at(vlog_loc(target), "the target of an event trigger must be "
+                  "a named event");
+      else if (vlog_has_ref(target))
+         error_at(vlog_loc(target), "%pQ is not a named event",
+                  vlog_ident(target));
+   }
+
+   if (vlog_has_delay(v))
+      vlog_check(vlog_delay(v));
+}
+
+static void vlog_find_fork_cb(vlog_node_t v, void *context)
+{
+   vlog_node_t *result = context;
+   if (*result == NULL)
+      *result = v;
+}
+
+static void vlog_check_no_fork(vlog_node_t v, const char *where)
+{
+   vlog_node_t fork = NULL;
+   vlog_visit_only(v, vlog_find_fork_cb, &fork, V_FORK);
+
+   if (fork != NULL)
+      error_at(vlog_loc(fork), "%s cannot contain a fork", where);
+}
+
+static void vlog_check_func_fork_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 13.4.4
+
+   if (vlog_subkind(v) != V_JOIN_NONE)
+      error_at(vlog_loc(v), "a fork in a function must end with join_none");
+
+   vlog_clear_flags(context, VLOG_F_CONST);
 }
 
 static type_mask_t vlog_check_mod_ref(vlog_node_t v)
@@ -1514,6 +1585,52 @@ static type_mask_t vlog_check_member_ref(vlog_node_t v)
    return get_type_mask(vlog_ref(v));
 }
 
+static bool vlog_is_named_event(vlog_node_t v)
+{
+   // True if the expression is a named event or an element of an array of
+   // named events
+
+   while (vlog_kind(v) == V_BIT_SELECT)
+      v = vlog_value(v);
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      return vlog_has_ref(v) && get_type_mask(vlog_ref(v)) == TM(DT_EVENT);
+   default:
+      return false;
+   }
+}
+
+static bool vlog_check_named_event(vlog_node_t v)
+{
+   // Named events are only allowed in a few places outside of which
+   // vlog_check_ref reports an error
+
+   if (!vlog_is_named_event(v))
+      return false;
+
+   vlog_node_t prefix = v;
+   int nselects = 0;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      vlog_check_params(v);
+      nselects = vlog_params(v);
+      prefix = vlog_value(v);
+   }
+
+   vlog_node_t decl = vlog_ref(prefix);
+   const int ndims = vlog_kind(decl) == V_VAR_DECL ? vlog_ranges(decl) : 0;
+   if (nselects > ndims)
+      error_at(vlog_loc(v), "named event %pQ cannot be indexed",
+               vlog_ident(prefix));
+   else if (nselects < ndims)
+      error_at(vlog_loc(v), "an array of named events cannot be used as a "
+               "whole here");
+
+   return true;
+}
+
 static type_mask_t vlog_check_ref(vlog_node_t v)
 {
    vlog_node_t decl = vlog_ref(v);
@@ -1528,7 +1645,14 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
       return TM_ERROR;
    }
 
-   return get_type_mask(decl);
+   const type_mask_t mask = get_type_mask(decl);
+   if (mask == TM(DT_EVENT)) {
+      error_at(vlog_loc(v), "named event %pQ cannot be used in this context",
+               vlog_ident(v));
+      return TM_ERROR;
+   }
+
+   return mask;
 }
 
 static type_mask_t vlog_check_index(vlog_node_t v)
@@ -1661,8 +1785,15 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
 
 static type_mask_t vlog_check_event(vlog_node_t v)
 {
-   vlog_check_expr(vlog_value(v));
-   vlog_check_no_inc_dec(vlog_value(v));
+   vlog_node_t value = vlog_value(v);
+   if (vlog_check_named_event(value)) {
+      if (vlog_subkind(v) != V_EVENT_LEVEL)
+         error_at(vlog_loc(value), "a named event does not have edges");
+   }
+   else
+      vlog_check_expr(value);
+
+   vlog_check_no_inc_dec(value);
    return TM(DT_LOGIC);
 }
 
@@ -2116,6 +2247,19 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
 
 static type_mask_t vlog_check_method_call(vlog_node_t v)
 {
+   if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED) {
+      vlog_node_t event = vlog_value(v);
+      if (vlog_params(v) > 0)
+         error_at(vlog_loc(v), "too many arguments for method %pQ",
+                  vlog_ident(v));
+
+      // Hierarchical names are resolved during elaboration
+      if (!vlog_check_named_event(event))
+         vlog_check_expr(event);
+
+      return TM(DT_BIT);
+   }
+
    type_mask_t mask = vlog_check_expr(vlog_value(v));
    if (mask == TM_ERROR)
       return TM_ERROR;
@@ -2350,8 +2494,11 @@ void vlog_check(vlog_node_t v)
    case V_ALWAYS:
       vlog_check_always(v);
       break;
-   case V_INITIAL:
    case V_FINAL:
+      vlog_check_stmts(v);
+      vlog_check_no_fork(v, "a final procedure");
+      break;
+   case V_INITIAL:
    case V_FOREVER:
       vlog_check_stmts(v);
       break;
@@ -2473,6 +2620,12 @@ void vlog_check(vlog_node_t v)
       break;
    case V_WAIT:
       vlog_check_wait(v);
+      break;
+   case V_FORK:
+      vlog_check_fork(v);
+      break;
+   case V_EVENT_TRIGGER:
+      vlog_check_event_trigger(v);
       break;
    case V_SPECIFY:
       vlog_check_specify(v);

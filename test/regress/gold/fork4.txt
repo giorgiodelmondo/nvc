@@ -1,0 +1,14 @@
+wd 1 3
+wd 2 13
+tk 3 17
+a 6 19
+total 54
+25 24 23 22
+s 1
+s 2
+timeout
+tmo 28
+null 38
+w 40
+many 199990054 20040
+wide 204488554

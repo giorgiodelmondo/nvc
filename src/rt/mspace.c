@@ -198,6 +198,10 @@ static void *mspace_try_alloc(mspace_t *m, size_t size)
          // allocate THP on Linux
          *(volatile char *)base = 0;
 
+         // The padding must not contain pointers to old objects which
+         // would then never be collected
+         memset(base + size, '\0', asize - size);
+
          return base;
       }
    }

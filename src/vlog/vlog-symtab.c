@@ -298,7 +298,7 @@ static vlog_method_t get_builtin_method(vlog_symtab_t *st, vlog_kind_t kind,
                                         ident_t name)
 {
    static const struct {
-      const char     name[8];
+      const char     name[10];
       vlog_kind_t    kind;
       vlog_method_t  method;
    } tab[] = {
@@ -308,6 +308,7 @@ static vlog_method_t get_builtin_method(vlog_symtab_t *st, vlog_kind_t kind,
       { "prev",  V_ENUM_DECL, V_METHOD_ENUM_PREV },
       { "num",   V_ENUM_DECL, V_METHOD_ENUM_NUM },
       { "name",  V_ENUM_DECL, V_METHOD_ENUM_NAME },
+      { "triggered", V_DATA_TYPE, V_METHOD_EVENT_TRIGGERED },
    };
 
    if (st->builtins == NULL) {
@@ -354,6 +355,9 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
    }
 
    vlog_method_t m = get_builtin_method(st, kind, vlog_ident(v));
+   if (kind == V_DATA_TYPE && vlog_subkind(type) != DT_EVENT)
+      m = V_METHOD_USER;
+
    vlog_set_subkind(v, m);
 
    if (m == V_METHOD_USER) {

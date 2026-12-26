@@ -756,6 +756,7 @@ static void vlog_dump_data_type(vlog_node_t v, int indent)
    case DT_BYTE: print_syntax("#byte"); atom = true; break;
    case DT_SHORTINT: print_syntax("#shortint"); atom = true; break;
    case DT_LONGINT: print_syntax("#longint"); atom = true; break;
+   case DT_EVENT: print_syntax("#event"); break;
    default: should_not_reach_here();
    }
 
@@ -1090,8 +1091,66 @@ static void vlog_dump_func_decl(vlog_node_t v, int indent)
    print_syntax("#endfunction\n");
 }
 
+static void vlog_dump_fork(vlog_node_t v, int indent)
+{
+   print_syntax("#fork");
+   if (vlog_has_ident(v))
+      print_syntax(" : %s", istr(vlog_ident(v)));
+   print_syntax("\n");
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      tab(indent + 2);
+      vlog_dump(vlog_decl(v, i), indent + 2);
+   }
+
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++) {
+      tab(indent + 2);
+      vlog_dump(vlog_stmt(v, i), indent + 2);
+      print_syntax("\n");
+   }
+
+   tab(indent);
+
+   switch (vlog_subkind(v)) {
+   case V_JOIN_ALL:  print_syntax("#join\n"); break;
+   case V_JOIN_ANY:  print_syntax("#join_any\n"); break;
+   case V_JOIN_NONE: print_syntax("#join_none\n"); break;
+   }
+}
+
+static void vlog_dump_event_trigger(vlog_node_t v, int indent)
+{
+   if (vlog_subkind(v) == V_TRIGGER_NONBLOCKING)
+      print_syntax("->> ");
+   else
+      print_syntax("-> ");
+
+   if (vlog_has_delay(v)) {
+      vlog_dump(vlog_delay(v), 0);
+      print_syntax(" ");
+   }
+
+   vlog_dump(vlog_target(v), 0);
+   print_syntax(";\n");
+}
+
+static void vlog_dump_disable(vlog_node_t v, int indent)
+{
+   if (vlog_has_ident(v))
+      print_syntax("#disable %s;\n", istr(vlog_ident(v)));
+   else
+      print_syntax("#disable #fork;\n");
+}
+
 static void vlog_dump_wait(vlog_node_t v, int indent)
 {
+   if (!vlog_has_value(v)) {
+      print_syntax("#wait #fork;");
+      return;
+   }
+
    print_syntax("#wait (");
    vlog_dump(vlog_value(v), 0);
    print_syntax(") ");
@@ -1453,8 +1512,21 @@ void vlog_dump(vlog_node_t v, int indent)
    case V_WAIT:
       vlog_dump_wait(v, indent);
       break;
+   case V_FORK:
+      vlog_dump_fork(v, indent);
+      break;
+   case V_EVENT_TRIGGER:
+      vlog_dump_event_trigger(v, indent);
+      break;
+   case V_DISABLE:
+      vlog_dump_disable(v, indent);
+      break;
    case V_USER_FCALL:
       vlog_dump_user_fcall(v);
+      break;
+   case V_USER_TCALL:
+      vlog_dump_user_fcall(v);
+      print_syntax(";");
       break;
    case V_OP_ASSIGN:
       vlog_dump_op_assign(v);
