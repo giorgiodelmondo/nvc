@@ -217,6 +217,7 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       }
    case V_UNARY:
    case V_MIN_TYP_MAX:
+   case V_MEMBER_REF:
       {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;

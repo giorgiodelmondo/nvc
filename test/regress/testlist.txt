@@ -1710,3 +1710,5 @@ vinport1        verilog
 vpack1          verilog
 vfinish9        verilog
 tclexit1        shell,tcl
+constpat1       verilog
+constmem1       verilog

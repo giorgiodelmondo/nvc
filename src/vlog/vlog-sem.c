@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "diag.h"
+#include "hash.h"
 #include "ident.h"
 #include "mask.h"
 #include "vlog/vlog-node.h"
@@ -587,11 +588,32 @@ static void vlog_const_calls_cb(vlog_node_t v, void *ctx)
    }
 }
 
-static void vlog_const_func_cb(vlog_node_t v, void *ctx)
+typedef struct {
+   vlog_node_t  subr;
+   hset_t      *keys;
+} const_func_t;
+
+static void vlog_pattern_keys_cb(vlog_node_t v, void *context)
 {
+   const_func_t *ctx = context;
+
+   if (vlog_kind(vlog_left(v)) == V_REF) {
+      if (ctx->keys == NULL)
+         ctx->keys = hset_new(16);
+
+      hset_insert(ctx->keys, vlog_left(v));
+   }
+}
+
+static void vlog_const_func_cb(vlog_node_t v, void *context)
+{
+   const_func_t *ctx = context;
+
    switch (vlog_kind(v)) {
    case V_REF:
-      {
+      if (ctx->keys != NULL && hset_contains(ctx->keys, v))
+         break;   // Name of a member in an assignment pattern
+      else {
          vlog_node_t decl = vlog_ref(v);
          switch (vlog_kind(decl)) {
          case V_PARAM_DECL:
@@ -604,14 +626,14 @@ static void vlog_const_func_cb(vlog_node_t v, void *ctx)
          case V_TYPE_DECL:
             break;
          default:
-            vlog_clear_flags(ctx, VLOG_F_CONST);
+            vlog_clear_flags(ctx->subr, VLOG_F_CONST);
             break;
          }
       }
       break;
    case V_USER_TCALL:
       if (!vlog_has_value(v) && vlog_kind(vlog_ref(v)) == V_TASK_DECL
-          && vlog_kind(ctx) == V_FUNC_DECL) {
+          && vlog_kind(ctx->subr) == V_FUNC_DECL) {
          error_at(vlog_loc(v), "task %pQ cannot be called from a function",
                   vlog_ident(v));
          break;
@@ -619,14 +641,24 @@ static void vlog_const_func_cb(vlog_node_t v, void *ctx)
       // Fall-through
    case V_USER_FCALL:
       if (vlog_has_value(v) || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST))
-         vlog_clear_flags(ctx, VLOG_F_CONST);
+         vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    case V_HIER_REF:
-      vlog_clear_flags(ctx, VLOG_F_CONST);
+      vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    default:
       break;
    }
+}
+
+static void vlog_check_const_func(vlog_node_t v)
+{
+   const_func_t ctx = { .subr = v };
+   vlog_visit_only(v, vlog_pattern_keys_cb, &ctx, V_PATTERN_ITEM);
+   vlog_visit(v, vlog_const_func_cb, &ctx);
+
+   if (ctx.keys != NULL)
+      hset_free(ctx.keys);
 }
 
 static void vlog_check_func_decl(vlog_node_t v)
@@ -640,7 +672,7 @@ static void vlog_check_func_decl(vlog_node_t v)
    vlog_check_decls(v);
    vlog_check_stmts(v);
 
-   vlog_visit(v, vlog_const_func_cb, v);
+   vlog_check_const_func(v);
 }
 
 static void vlog_check_task_decl(vlog_node_t v)
@@ -654,7 +686,7 @@ static void vlog_check_task_decl(vlog_node_t v)
 
    if (vlog_flags(v) & VLOG_F_PACKAGE) {
       vlog_set_flags(v, VLOG_F_CONST);
-      vlog_visit(v, vlog_const_func_cb, v);
+      vlog_check_const_func(v);
    }
 }
 
