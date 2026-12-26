@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "diag.h"
+#include "hash.h"
 #include "ident.h"
 #include "jit/jit-exits.h"
 #include "jit/jit.h"
@@ -327,6 +328,24 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
       args[0].pointer = ptr;
 }
 
+typedef struct {
+   rt_scope_t *scope;     // Instance containing the object
+   void       *context;
+   void       *pointer;
+} hier_ref_t;
+
+void free_hier_refs(rt_scope_t *s)
+{
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(s->hier_refs, &it, &key, &value); )
+      free(value);
+
+   hash_free(s->hier_refs);
+   s->hier_refs = NULL;
+}
+
 static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
                           jit_scalar_t *args)
 {
@@ -334,6 +353,16 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
 
    rt_model_t *m = get_model();
    rt_scope_t *s = get_active_scope(m);
+
+   // The search is only done the first time as processes often read and
+   // write signals in an interface
+   if (s->hier_refs != NULL) {
+      hier_ref_t *hr = hash_get(s->hier_refs, v);
+      if (hr != NULL && *mptr_get(hr->scope->privdata) == hr->context) {
+         args[0].pointer = hr->pointer;
+         return;
+      }
+   }
 
    // Search upwards for the scope containing the first component
    vlog_node_t prefix = vlog_value(v);
@@ -375,6 +404,19 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
    jit_handle_t handle = jit_compile(j, tree_ident2(h));
 
    args[0].pointer = jit_get_frame_var(j, handle, ctx, vlog_ident(v));
+
+   if (s->hier_refs == NULL)
+      s->hier_refs = hash_new(16);
+
+   hier_ref_t *hr = hash_get(s->hier_refs, v);
+   if (hr == NULL) {
+      hr = xcalloc(sizeof(hier_ref_t));
+      hash_put(s->hier_refs, v, hr);
+   }
+
+   hr->scope   = rts;
+   hr->context = ctx;
+   hr->pointer = args[0].pointer;
 }
 
 void x_bind_external(object_t *where, jit_handle_t scope, jit_scalar_t *args)

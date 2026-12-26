@@ -1753,3 +1753,9 @@ vstr1           verilog
 vstr2           verilog,gold
 vstr3           shell
 vstr4           shell,tcl
+intf1           verilog,gold
+intf2           verilog,gold
+intf3           verilog,gold
+intf4           verilog,gold
+intf5           verilog,gold
+intf6           shell

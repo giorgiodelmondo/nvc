@@ -63,7 +63,11 @@ vlog_node_t vlog_get_type(vlog_node_t v);
 vlog_node_t vlog_get_dim(vlog_node_t v, int n);
 tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where);
 bool vlog_scope_has_mod_ref(vlog_node_t v, tree_t where);
+tree_t vlog_find_block(tree_t where, ident_t id);
 ident_t vlog_mod_ref_name(vlog_node_t v);
+bool vlog_is_interface(vlog_node_t v);
+vlog_node_t vlog_block_body(tree_t where);
+vlog_node_t vlog_find_interface_port(tree_t where, ident_t id, int *nth);
 
 #define CANNOT_HANDLE(v) do {                                           \
       fatal_at(vlog_loc(v), "cannot handle %pK in %s" ,                 \

@@ -199,6 +199,32 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
             return FOLD_NON_CONST;
          }
       }
+   case V_HIER_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            // The value is known when the interface is elaborated
+            ctx->later++;
+            return FOLD_LATER;
+         default:
+            ctx->nonconst = d;
+            return FOLD_NON_CONST;
+         }
+      }
+      else {
+         // May be a parameter if the prefix is an interface port
+         vlog_node_t prefix = vlog_value(v);
+         if (!vlog_has_value(prefix) && vlog_has_ref(prefix)
+             && vlog_kind(vlog_ref(prefix)) == V_INTERFACE_PORT) {
+            ctx->later++;
+            return FOLD_LATER;
+         }
+
+         ctx->nonconst = NULL;
+         return FOLD_NON_CONST;
+      }
    case V_BIT_SELECT:
       {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);

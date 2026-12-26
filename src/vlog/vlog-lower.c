@@ -4187,28 +4187,8 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
       {
          if (!vlog_has_ref(v))
             fatal_at(vlog_loc(v), "unbound hierarchical reference");
-         else if (vlog_is_array(v))
-            return vlog_widen_vector(g, vlog_lower_rvalue_select(g, v),
-                                     context);
 
-         vlog_node_t decl = vlog_ref(v);
-         const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
-
-         mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
-         ident_t scope = mir_get_parent(g->mu);
-
-         mir_value_t ptr = mir_build_bind_external(g->mu, locus, scope,
-                                                   ti->signal, ti->stamp,
-                                                   NULL, 0);
-
-         mir_value_t nets = mir_build_load(g->mu, ptr);
-         mir_value_t data = mir_build_resolved(g->mu, nets);
-
-         if (ti->size == 1)
-            data = mir_build_load(g->mu, data);
-
-         mir_value_t packed = mir_build_pack(g->mu, ti->type, data);
-         return vlog_widen_vector(g, packed, context);
+         return vlog_widen_vector(g, vlog_lower_rvalue_select(g, v), context);
       }
    case V_NUMBER:
    case V_STRING:
@@ -8467,6 +8447,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          break;
       case V_TYPE_DECL:
       case V_IMPORT_DECL:
+      case V_INTERFACE_PORT:
+      case V_MODPORT:
       case V_ENUM_DECL:
       case V_STRUCT_DECL:
       case V_UNION_DECL:
@@ -8698,7 +8680,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       ident_t id = tree_ident(t);
       for (; pos < vlog_ndecls; pos++) {
          vlog_node_t v = vlog_decl(body, pos);
-         if (vlog_kind(v) == V_PORT_DECL || vlog_kind(v) == V_IMPORT_DECL)
+         const vlog_kind_t kind = vlog_kind(v);
+         if (kind == V_PORT_DECL || kind == V_IMPORT_DECL
+             || kind == V_INTERFACE_PORT || kind == V_MODPORT)
             continue;
          else if (vlog_ident(v) == id) {
             hash_put(map, v, t);

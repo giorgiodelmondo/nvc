@@ -103,6 +103,8 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
    case V_FUNC_DECL:
    case V_TASK_DECL:
    case V_CLASS_DECL:
+   case V_INTERFACE_PORT:
+   case V_MODPORT:
       return true;
    default:
       return false;
@@ -149,6 +151,7 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
    case V_MODULE:
       vlog_set_ident2(v, vlog_ident2(mod));
       vlog_set_ival(v, vlog_ival(mod));
+      vlog_set_flags(v, vlog_flags(mod));
       break;
    case V_PRIMITIVE:
    case V_PROGRAM:
@@ -170,8 +173,13 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
    case V_PRIMITIVE:
       {
          const int nports = vlog_ports(copy);
-         for (int i = 0; i < nports; i++)
-            vlog_add_port(v, vlog_port(copy, i));
+         for (int i = 0; i < nports; i++) {
+            // Interface ports are bound to an instance during elaboration
+            // and have no value of their own
+            vlog_node_t p = vlog_port(copy, i);
+            if (vlog_kind(vlog_ref(p)) != V_INTERFACE_PORT)
+               vlog_add_port(v, p);
+         }
       }
       break;
    default:

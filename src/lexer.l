@@ -902,6 +902,11 @@ PROTECT           ?i:protect
 <VLOG>"endprogram"       { return KEYWORD_2005(tENDPROGRAM); }
 <VLOG>"endclass"         { return KEYWORD_2005(tENDCLASS); }
 <VLOG>"virtual"          { return KEYWORD_2005(tVIRTUAL); }
+<VLOG>"interface"        { return KEYWORD_2005(tINTERFACE); }
+<VLOG>"endinterface"     { return KEYWORD_2005(tENDINTERFACE); }
+<VLOG>"modport"          { return KEYWORD_2005(tMODPORT); }
+<VLOG>"clocking"         { return KEYWORD_2005(tCLOCKING); }
+<VLOG>"endclocking"      { return KEYWORD_2005(tENDCLOCKING); }
 <VLOG>"final"            { return KEYWORD_2005(tFINAL); }
 <VLOG>"defparam"         { return tDEFPARAM; }
 <VLOG>"unique"           { return KEYWORD_2005(tUNIQUE); }

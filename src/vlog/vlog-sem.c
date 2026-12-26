@@ -54,6 +54,8 @@ static void vlog_check_no_fork(vlog_node_t v, const char *where);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
 static type_mask_t vlog_check_string_method(vlog_node_t v);
+static type_mask_t vlog_check_mod_ref(vlog_node_t v);
+static type_mask_t vlog_check_ref(vlog_node_t v);
 static type_mask_t vlog_check_expr_or_array(vlog_node_t v);
 static void vlog_check_inside_operand(vlog_node_t v, bool is_string);
 static void vlog_check_inside_items(vlog_node_t v, bool is_string);
@@ -1179,7 +1181,7 @@ static void vlog_check_foreach(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
-static bool vlog_order_named_args(vlog_node_t v, vlog_node_t sub)
+bool vlog_order_named_args(vlog_node_t v, vlog_node_t sub)
 {
    // Replace arguments associated by name with the equivalent positional
    // arguments, see 1800-2023 section 13.5.4
@@ -1334,12 +1336,26 @@ static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
    return true;
 }
 
+static void vlog_check_hier_args(vlog_node_t v)
+{
+   // The order of the arguments is not known until elaboration
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) != V_PORT_CONN)
+         vlog_check_expr_or_array(p);
+      else if (vlog_has_value(p))
+         vlog_check_expr_or_array(vlog_value(p));
+   }
+}
+
 static void vlog_check_user_tcall(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       // Hierarchical task name is resolved during elaboration
       vlog_check_expr(vlog_value(v));
-      vlog_check_params(v);
+      vlog_check_hier_args(v);
       return;
    }
 
@@ -1580,10 +1596,76 @@ static void vlog_check_conn_value(vlog_node_t v)
       vlog_check_expr_or_array(v);
 }
 
+static void vlog_check_modport_target(vlog_node_t v)
+{
+   vlog_node_t prefix = v;
+   for (;;) {
+      switch (vlog_kind(prefix)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+      case V_MEMBER_REF:
+         prefix = vlog_value(prefix);
+         continue;
+      case V_REF:
+         switch (vlog_kind(vlog_ref(prefix))) {
+         case V_NET_DECL:
+         case V_VAR_DECL:
+         case V_PORT_DECL:
+            return;
+         default:
+            break;
+         }
+         break;
+      case V_CONCAT:
+         return;
+      default:
+         break;
+      }
+
+      error_at(vlog_loc(v), "an output of a modport must be a net or "
+               "variable");
+      return;
+   }
+}
+
 static void vlog_check_port_conn(vlog_node_t v)
 {
-   if (vlog_has_value(v))
-      vlog_check_conn_value(vlog_value(v));
+   if (!vlog_has_value(v))
+      return;
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) == V_MOD_REF)
+      vlog_check_mod_ref(value);   // Connected to an interface port
+   else
+      vlog_check_conn_value(value);
+}
+
+static void vlog_check_modport(vlog_node_t v)
+{
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_REF) {
+         // Imported task or function
+         if (!vlog_has_ref(p))
+            continue;   // Was earlier error
+
+         const vlog_kind_t kind = vlog_kind(vlog_ref(p));
+         if (kind != V_FUNC_DECL && kind != V_TASK_DECL)
+            error_at(vlog_loc(p), "%pQ is not a task or function",
+                     vlog_ident(p));
+      }
+      else if (vlog_has_value(p)) {
+         vlog_node_t value = vlog_value(p);
+         if (vlog_kind(value) == V_REF && !vlog_has_ref(value))
+            continue;   // Was earlier error
+
+         vlog_check_conn_value(value);
+
+         if (vlog_subkind(p) != V_PORT_INPUT)
+            vlog_check_modport_target(value);
+      }
+   }
 }
 
 static void vlog_check_param_assign(vlog_node_t v)
@@ -1660,7 +1742,7 @@ static void vlog_check_func_fork_cb(vlog_node_t v, void *context)
 static type_mask_t vlog_check_mod_ref(vlog_node_t v)
 {
    if (vlog_has_value(v))
-      vlog_check_expr(vlog_value(v));
+      vlog_check_mod_ref(vlog_value(v));
 
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++)
@@ -1668,7 +1750,8 @@ static type_mask_t vlog_check_mod_ref(vlog_node_t v)
 
    if (vlog_has_ref(v)) {
       vlog_node_t inst = vlog_ref(v);
-      if (vlog_kind(inst) != V_MOD_INST) {
+      if (vlog_kind(inst) != V_MOD_INST
+          && vlog_kind(inst) != V_INTERFACE_PORT) {
          error_at(vlog_loc(v), "prefix of hierarchical identifier is not an "
                   "instance");
          return TM_ERROR;
@@ -1680,7 +1763,12 @@ static type_mask_t vlog_check_mod_ref(vlog_node_t v)
 
 static type_mask_t vlog_check_hier_ref(vlog_node_t v)
 {
-   return vlog_check_expr(vlog_value(v));
+   const type_mask_t mask = vlog_check_mod_ref(vlog_value(v));
+
+   if (vlog_has_ref(v))   // Declaration in an interface
+      return vlog_check_ref(v);
+
+   return mask;
 }
 
 static type_mask_t vlog_check_member_ref(vlog_node_t v)
@@ -1830,7 +1918,7 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       // Hierarchical function name is resolved during elaboration
-      vlog_check_params(v);
+      vlog_check_hier_args(v);
       return vlog_check_expr(vlog_value(v));
    }
 
@@ -2607,7 +2695,10 @@ static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
    case V_REF:
       return vlog_check_ref(v);
    case V_MOD_REF:
-      return vlog_check_mod_ref(v);
+      if (vlog_check_mod_ref(v) != TM_ERROR)
+         error_at(vlog_loc(v), "%pQ is an instance and cannot be used in an "
+                  "expression", vlog_ident(v));
+      return TM_ERROR;
    case V_HIER_REF:
       return vlog_check_hier_ref(v);
    case V_MEMBER_REF:
@@ -2925,6 +3016,12 @@ void vlog_check(vlog_node_t v)
       break;
    case V_SPECIFY:
       vlog_check_specify(v);
+      break;
+   case V_MODPORT:
+      vlog_check_modport(v);
+      break;
+   case V_INTERFACE_PORT:
+      vlog_check_ranges(v);
       break;
    case V_IMPORT_DECL:
    case V_EXPORT_DECL:

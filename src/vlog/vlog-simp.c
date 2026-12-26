@@ -105,6 +105,8 @@ static vlog_node_t simp_port_decl(vlog_node_t v, vlog_node_t mod)
 {
    if (vlog_has_ref(v))
       return v;
+   else if (!vlog_has_type(v))
+      return v;   // Item of a modport
 
    vlog_node_t dt = vlog_type(v), decl;
    if (is_implicit_data_type(dt)) {
@@ -582,7 +584,7 @@ static vlog_node_t simp_bit_select(vlog_node_t v)
       return v;
 
    vlog_node_t value = vlog_value(v);
-   if (vlog_kind(value) == V_HIER_REF)
+   if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
       return v;
 
    const int nparams = vlog_params(v);

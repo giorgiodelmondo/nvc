@@ -603,5 +603,10 @@ void reset_sdf_parser(void);
 #define tJOINANY       659
 #define tJOINNONE      660
 #define tNBTRIGGER     661
+#define tINTERFACE     662
+#define tENDINTERFACE  663
+#define tMODPORT       664
+#define tCLOCKING      665
+#define tENDCLOCKING   666
 
 #endif  // _SCAN_H

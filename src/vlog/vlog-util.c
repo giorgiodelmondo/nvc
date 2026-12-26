@@ -1930,12 +1930,12 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       }
       // Fall-through
    case V_REF:
+   case V_HIER_REF:
    case V_USER_FCALL:
       if (vlog_has_ref(v))
          return vlog_get_type(vlog_ref(v));
       else
          return NULL;
-   case V_HIER_REF:
    case V_MOD_INST:
    case V_PART_SELECT:
    case V_CONCAT:
@@ -2269,7 +2269,74 @@ ident_t vlog_mod_ref_name(vlog_node_t v)
    return ident_sprintf("%s[%"PRIi64"]", istr(id), index);
 }
 
-static tree_t vlog_find_block(tree_t where, ident_t id)
+bool vlog_is_interface(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_MODULE:
+   case V_INST_BODY:
+      return !!(vlog_flags(v) & VLOG_F_INTERFACE);
+   default:
+      return false;
+   }
+}
+
+vlog_node_t vlog_block_body(tree_t where)
+{
+   // The contents of a block for a Verilog instance or NULL
+
+   if (tree_kind(where) != T_BLOCK || tree_decls(where) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(where, 0);
+   if (tree_kind(hier) != T_HIER || !tree_has_ref(hier))
+      return NULL;
+
+   tree_t wrap = tree_ref(hier);
+   return tree_kind(wrap) == T_VERILOG ? tree_vlog(wrap) : NULL;
+}
+
+vlog_node_t vlog_find_interface_port(tree_t where, ident_t id, int *nth)
+{
+   // Find the interface port with this name such as "b" or "b[1]" and the
+   // position of the element in an array of interfaces
+
+   vlog_node_t body = vlog_block_body(where);
+   if (body == NULL || vlog_kind(body) != V_INST_BODY)
+      return NULL;
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_kind(d) != V_INTERFACE_PORT)
+         continue;
+      else if (vlog_ranges(d) == 0) {
+         if (vlog_ident(d) == id) {
+            *nth = 0;
+            return d;
+         }
+         continue;
+      }
+      else if (!ident_starts_with(id, vlog_ident(d)))
+         continue;
+
+      int64_t left, right;
+      if (!vlog_bounds(vlog_range(d, 0), &left, &right))
+         continue;
+
+      const int nparams = vlog_params(d);
+      for (int j = 0; j < nparams; j++) {
+         const int64_t index = left < right ? left + j : left - j;
+         if (ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(d)), index) == id) {
+            *nth = j;
+            return d;
+         }
+      }
+   }
+
+   return NULL;
+}
+
+tree_t vlog_find_block(tree_t where, ident_t id)
 {
    const int nstmts = tree_stmts(where);
    for (int i = 0; i < nstmts; i++) {
@@ -2277,6 +2344,12 @@ static tree_t vlog_find_block(tree_t where, ident_t id)
       if (tree_kind(s) == T_BLOCK && tree_ident(s) == id)
          return s;
    }
+
+   // An interface port is another name for the instance it is connected to
+   int nth;
+   vlog_node_t port = vlog_find_interface_port(where, id, &nth);
+   if (port != NULL && nth < vlog_params(port))
+      return vlog_walk_mod_refs(vlog_param(port, nth), tree_container(where));
 
    return NULL;
 }

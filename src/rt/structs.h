@@ -264,6 +264,7 @@ typedef struct _rt_scope {
    mptr_t           privdata;
    rt_scope_t      *parent;
    scope_list_t     children;
+   hash_t          *hier_refs;   // See bind_hier_ref
 } rt_scope_t;
 
 typedef struct _rt_watch {

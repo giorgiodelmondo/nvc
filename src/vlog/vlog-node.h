@@ -211,6 +211,8 @@ typedef enum {
    V_VALUE_RANGE,
    V_EXPORT_DECL,
    V_STREAM,
+   V_INTERFACE_PORT,
+   V_MODPORT,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -419,6 +421,7 @@ typedef enum {
    VLOG_F_AUTOMATIC = (1 << 4),
    VLOG_F_PACKAGE = (1 << 5),
    VLOG_F_TYPE_PARAM = (1 << 6),
+   VLOG_F_INTERFACE = (1 << 7),
 } vlog_flags_t;
 
 typedef enum {

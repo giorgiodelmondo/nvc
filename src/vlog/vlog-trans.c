@@ -317,6 +317,8 @@ void vlog_trans(vlog_node_t mod, tree_t out)
       case V_IMPORT_DECL:
       case V_ENUM_DECL:
       case V_UNION_DECL:
+      case V_INTERFACE_PORT:
+      case V_MODPORT:
          break;
       default:
          CANNOT_HANDLE(d);

@@ -78,7 +78,8 @@ static void vlog_dump_paren(vlog_node_t v, int indent)
 static void vlog_dump_module(vlog_node_t v, int indent)
 {
    vlog_dump_address(v);
-   print_syntax("#module %s", istr(vlog_ident2(v)));
+   const char *kind = vlog_is_interface(v) ? "interface" : "module";
+   print_syntax("#%s %s", kind, istr(vlog_ident2(v)));
 
    const int nports = vlog_ports(v);
    if (nports > 0) {
@@ -104,7 +105,7 @@ static void vlog_dump_module(vlog_node_t v, int indent)
       vlog_dump(vlog_stmt(v, i), indent + 2);
    }
 
-   print_syntax("#endmodule // %s\n\n", istr(vlog_ident2(v)));
+   print_syntax("#end%s // %s\n\n", kind, istr(vlog_ident2(v)));
 }
 
 static void vlog_dump_primitive(vlog_node_t v, int indent)
@@ -1323,6 +1324,63 @@ static void vlog_dump_tcheck_event(vlog_node_t v)
    }
 }
 
+static void vlog_dump_interface_port(vlog_node_t v)
+{
+   if (vlog_has_ident2(v))
+      print_syntax("%s", istr(vlog_ident2(v)));
+   else
+      print_syntax("#interface");
+
+   if (vlog_has_value(v))
+      print_syntax(".%s", istr(vlog_ident(vlog_value(v))));
+
+   print_syntax(" %s", istr(vlog_ident(v)));
+
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++)
+      vlog_dump(vlog_range(v, i), 0);
+
+   print_syntax(";");
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      print_syntax(i > 0 ? ", " : "  // -> ");
+      vlog_dump(vlog_param(v, i), 0);
+   }
+
+   print_syntax("\n");
+}
+
+static void vlog_dump_modport(vlog_node_t v)
+{
+   print_syntax("#modport %s (", istr(vlog_ident(v)));
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      if (i > 0)
+         print_syntax(", ");
+
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_REF) {
+         print_syntax("#import %s", istr(vlog_ident(p)));
+         continue;
+      }
+
+      switch (vlog_subkind(p)) {
+      case V_PORT_INPUT:  print_syntax("#input "); break;
+      case V_PORT_OUTPUT: print_syntax("#output "); break;
+      case V_PORT_INOUT:  print_syntax("#inout "); break;
+      }
+
+      print_syntax(".%s(", istr(vlog_ident(p)));
+      if (vlog_has_value(p))
+         vlog_dump(vlog_value(p), 0);
+      print_syntax(")");
+   }
+
+   print_syntax(");\n");
+}
+
 void vlog_dump(vlog_node_t v, int indent)
 {
    switch (vlog_kind(v)) {
@@ -1576,6 +1634,12 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_PORT_MAP:
       vlog_dump_port_map(v);
+      break;
+   case V_INTERFACE_PORT:
+      vlog_dump_interface_port(v);
+      break;
+   case V_MODPORT:
+      vlog_dump_modport(v);
       break;
    case V_TYPE_DECL:
       vlog_dump_type_decl(v, indent);

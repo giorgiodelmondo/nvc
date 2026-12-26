@@ -665,7 +665,8 @@ static void export_imported(vlog_symtab_t *st, vlog_node_t v)
 
 static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack)
 {
-   assert(vlog_kind(pack) == V_PACKAGE);
+   // Also used for the names in an interface
+   assert(vlog_kind(pack) == V_PACKAGE || vlog_is_interface(pack));
 
    vlog_scope_t *s = hash_get(st->scopes, pack);
    if (s != NULL)
@@ -698,6 +699,8 @@ static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack)
       case V_FUNC_DECL:
       case V_TASK_DECL:
       case V_CLASS_DECL:
+      case V_INTERFACE_PORT:
+      case V_MODPORT:
          export_symbol(st, d);
          break;
       default:

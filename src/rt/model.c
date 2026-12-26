@@ -636,6 +636,9 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
       cleanup_scope(m, scope->children.items[i]);
    ACLEAR(scope->children);
 
+   if (scope->hier_refs != NULL)
+      free_hier_refs(scope);
+
    mptr_free(m->mspace, &(scope->privdata));
    free(scope);
 }

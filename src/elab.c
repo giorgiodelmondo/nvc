@@ -105,6 +105,7 @@ typedef struct _elab_ctx {
    const defparam_list_t *defparams;
    hash_t           *sdfmap;
    vlog_drivers_t   *drivers;
+   bool              interfaces;  // Names in interfaces can be resolved early
 } elab_ctx_t;
 
 typedef struct {
@@ -2428,6 +2429,7 @@ static bool elab_can_drive_from_port(vlog_node_t v)
 
    switch (vlog_kind(v)) {
    case V_REF:
+   case V_HIER_REF:
       if (!vlog_has_ref(v))
          return false;
       else {
@@ -2549,12 +2551,401 @@ static vlog_node_t elab_slice_port(vlog_node_t value, vlog_node_t port,
    return cast;
 }
 
-static void elab_verilog_ports(vlog_node_t inst, int nth, elab_instance_t *ei,
-                               const elab_ctx_t *ctx)
+typedef A(tree_t) block_list_t;
+
+typedef struct {
+   const elab_ctx_t *ctx;      // Scope for names resolved early or NULL
+   rt_scope_t       *scope;
+} elab_rewrite_t;
+
+static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg);
+static void elab_check_modport_target(vlog_node_t v, const elab_rewrite_t *rw);
+
+static void elab_early_names(vlog_node_t v, const elab_ctx_t *ctx)
+{
+   // Bind the names in interfaces which are already elaborated so the types
+   // and parameter values are known when this part of the module is lowered
+
+   elab_rewrite_t rw = { .ctx = ctx };
+   vlog_rewrite(v, NULL, elab_rewrite_hier_ref_cb, &rw);
+}
+
+static bool elab_has_interface_ports(vlog_node_t mod)
+{
+   if (vlog_kind(mod) != V_MODULE)
+      return false;
+
+   const int nports = vlog_ports(mod);
+   for (int i = 0; i < nports; i++) {
+      if (vlog_kind(vlog_ref(vlog_port(mod, i))) == V_INTERFACE_PORT)
+         return true;
+   }
+
+   return false;
+}
+
+static ident_t elab_mod_ref_name(vlog_node_t v)
+{
+   int64_t index;
+   if (vlog_params(v) == 0)
+      return vlog_ident(v);
+   else if (vlog_get_const(vlog_param(v, 0), &index))
+      return ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(v)), index);
+   else
+      return NULL;
+}
+
+static void elab_named_blocks(tree_t where, ident_t id, block_list_t *out)
+{
+   // Find the block called ID or all the elements of an array of instances
+   // with this name from left to right
+
+   const int nstmts = tree_stmts(where);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(where, i);
+      if (tree_kind(s) != T_BLOCK)
+         continue;
+
+      ident_t name = tree_ident(s);
+      if (name == id || (ident_starts_with(name, id)
+                         && ident_until(name, '[') == id))
+         APUSH(*out, s);
+   }
+
+   if (out->count > 0)
+      return;
+
+   vlog_node_t body = vlog_block_body(where), port = NULL;
+   if (body == NULL)
+      return;
+
+   int nth = -1;
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls && port == NULL; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_kind(d) == V_INTERFACE_PORT && vlog_ident(d) == id)
+         port = d;   // The whole array
+   }
+
+   if (port == NULL
+       && (port = vlog_find_interface_port(where, id, &nth)) == NULL)
+      return;
+
+   const int nparams = vlog_params(port);
+   for (int i = 0; i < nparams; i++) {
+      if (nth == -1 || nth == i) {
+         tree_t b = vlog_walk_mod_refs(vlog_param(port, i),
+                                       tree_container(where));
+         if (b != NULL)
+            APUSH(*out, b);
+      }
+   }
+}
+
+static void elab_find_blocks(vlog_node_t ref, const elab_ctx_t *ctx,
+                             block_list_t *out)
+{
+   // Find the instances for a hierarchical name in the scope of CTX without
+   // reporting any error
+
+   ident_t id = elab_mod_ref_name(ref);
+   if (id == NULL)
+      return;
+
+   if (vlog_has_value(ref)) {
+      block_list_t prefix = AINIT;
+      elab_find_blocks(vlog_value(ref), ctx, &prefix);
+
+      if (prefix.count == 1)
+         elab_named_blocks(prefix.items[0], id, out);
+
+      ACLEAR(prefix);
+      return;
+   }
+
+   for (const elab_ctx_t *it = ctx; it != NULL && out->count == 0;
+        it = it->parent) {
+      if (it->out != NULL)
+         elab_named_blocks(it->out, id, out);
+   }
+}
+
+static vlog_node_t elab_find_modport(vlog_node_t iface, ident_t id)
+{
+   const int ndecls = vlog_decls(iface);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(iface, i);
+      if (vlog_kind(d) == V_MODPORT && vlog_ident(d) == id)
+         return d;
+   }
+
+   return NULL;
+}
+
+static vlog_node_t elab_block_path(tree_t b, const elab_ctx_t *ctx)
+{
+   // Hierarchical name of a block starting from the top-level instance
+
+   vlog_node_t result = NULL, last = NULL;
+   for (rt_scope_t *s = find_scope(ctx->model, b); s != NULL; s = s->parent) {
+      if (s->where == NULL || tree_kind(s->where) != T_BLOCK)
+         continue;
+
+      vlog_node_t mr = vlog_new(V_MOD_REF);
+      vlog_set_ident(mr, tree_ident(s->where));
+      vlog_set_loc(mr, tree_loc(s->where));
+
+      if (last == NULL)
+         result = mr;
+      else
+         vlog_set_value(last, mr);
+
+      last = mr;
+   }
+
+   return result;
+}
+
+static bool elab_connect_interface(vlog_node_t port, vlog_node_t value,
+                                   vlog_node_t inst, int nth,
+                                   const loc_t *loc, const elab_ctx_t *ctx)
+{
+   // Bind the interface port PORT of a module body to the instances named by
+   // the connection, see 1800-2023 section 25.5
+
+   ident_t name = vlog_ident(port), modport = NULL;
+   vlog_node_t base = value;
+   bool ok = false;
+
+   block_list_t blocks = AINIT;
+
+   switch (vlog_kind(value)) {
+   case V_MOD_REF:
+      elab_find_blocks(value, ctx->parent, &blocks);
+      break;
+   case V_HIER_REF:
+      {
+         // Either the name of a modport or an instance in another scope
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_loc(mr, vlog_loc(value));
+         vlog_set_ident(mr, vlog_ident(value));
+         vlog_set_value(mr, vlog_value(value));
+
+         elab_find_blocks(mr, ctx->parent, &blocks);
+
+         if (blocks.count == 0) {
+            base = vlog_value(value);
+            modport = vlog_ident(value);
+            elab_find_blocks(base, ctx->parent, &blocks);
+         }
+      }
+      break;
+   case V_BIT_SELECT:
+      if (vlog_kind(vlog_value(value)) == V_HIER_REF
+          && vlog_params(value) == 1) {
+         // Element of an array of interfaces in another scope
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_loc(mr, vlog_loc(value));
+         vlog_set_ident(mr, vlog_ident(vlog_value(value)));
+         vlog_set_value(mr, vlog_value(vlog_value(value)));
+         vlog_add_param(mr, vlog_param(value, 0));
+
+         elab_find_blocks(mr, ctx->parent, &blocks);
+      }
+      break;
+   default:
+      break;
+   }
+
+   for (int i = 0; i < blocks.count; i++) {
+      vlog_node_t body = vlog_block_body(blocks.items[i]);
+      if (body == NULL || !vlog_is_interface(body)) {
+         blocks.count = 0;
+         break;
+      }
+   }
+
+   if (blocks.count == 0) {
+      diag_t *d = diag_new(DIAG_ERROR, loc);
+      diag_printf(d, "port %pQ must be connected to an instance of "
+                  "an interface", name);
+      diag_hint(d, vlog_loc(port), "%pQ declared here", name);
+      diag_emit(d);
+      goto out;
+   }
+
+   unsigned need = 1, first = 0;
+   if (vlog_ranges(port) > 0) {
+      int64_t left, right;
+      if (!vlog_bounds(vlog_range(port, 0), &left, &right)) {
+         error_at(vlog_loc(port), "range of interface port %pQ is not a "
+                  "constant", name);
+         goto out;
+      }
+
+      need = llabs(left - right) + 1;
+   }
+
+   if (blocks.count != need && vlog_ranges(inst) > 0) {
+      // Each instance in the array is connected to a part of the interfaces
+      const unsigned count = vlog_size(vlog_range(inst, 0));
+      if (blocks.count == count * need) {
+         first = (count - 1 - nth) * need;
+         blocks.count = need;
+      }
+   }
+
+   if (blocks.count != need) {
+      diag_t *d = diag_new(DIAG_ERROR, loc);
+      diag_printf(d, "port %pQ needs %d interface instance%s but the "
+                  "connection has %d", name, need, need != 1 ? "s" : "",
+                  blocks.count);
+      diag_hint(d, vlog_loc(port), "%pQ declared here", name);
+      diag_emit(d);
+      goto out;
+   }
+
+   vlog_node_t body = vlog_block_body(blocks.items[first]);
+
+   if (vlog_has_ident2(port) && vlog_ident2(port) != vlog_ident2(body)) {
+      diag_t *d = diag_new(DIAG_ERROR, loc);
+      diag_printf(d, "port %pQ is of interface %pQ but the connection is an "
+                  "instance of %pQ", name, vlog_ident2(port),
+                  vlog_ident2(body));
+      diag_hint(d, vlog_loc(port), "%pQ declared here", name);
+      diag_emit(d);
+      goto out;
+   }
+
+   if (modport == NULL && !vlog_has_value(base)) {
+      // An interface port with a modport connected to another port
+      ident_t id = elab_mod_ref_name(base);
+      for (const elab_ctx_t *it = ctx->parent; it != NULL; it = it->parent) {
+         vlog_node_t up = it->out ? vlog_block_body(it->out) : NULL;
+         if (up == NULL)
+            break;
+
+         const int ndecls = vlog_decls(up);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(up, i);
+            if (vlog_kind(d) != V_INTERFACE_PORT || !vlog_has_value(d))
+               continue;
+            else if (vlog_ident(d) == ident_until(id, '['))
+               modport = vlog_ident(vlog_value(d));
+         }
+
+         if (!it->generate)
+            break;
+      }
+   }
+
+   if (vlog_has_value(port)) {
+      vlog_node_t ref = vlog_value(port);
+      if (modport != NULL && modport != vlog_ident(ref)) {
+         diag_t *d = diag_new(DIAG_ERROR, loc);
+         diag_printf(d, "port %pQ has modport %pQ but the connection has "
+                     "modport %pQ", name, vlog_ident(ref), modport);
+         diag_hint(d, vlog_loc(port), "%pQ declared here", name);
+         diag_emit(d);
+         goto out;
+      }
+
+      if (elab_find_modport(body, vlog_ident(ref)) == NULL) {
+         error_at(vlog_loc(ref), "interface %pQ has no modport %pQ",
+                  vlog_ident2(body), vlog_ident(ref));
+         goto out;
+      }
+   }
+   else if (modport != NULL) {
+      if (elab_find_modport(body, modport) == NULL) {
+         error_at(loc, "interface %pQ has no modport %pQ",
+                  vlog_ident2(body), modport);
+         goto out;
+      }
+
+      vlog_node_t ref = vlog_new(V_MOD_REF);
+      vlog_set_loc(ref, loc);
+      vlog_set_ident(ref, modport);
+
+      vlog_set_value(port, ref);
+   }
+
+   for (int i = 0; i < need; i++) {
+      vlog_node_t path = elab_block_path(blocks.items[first + i], ctx);
+      assert(path != NULL);
+      vlog_add_param(port, path);
+   }
+
+   ok = true;
+
+ out:
+   ACLEAR(blocks);
+   return ok;
+}
+
+static void elab_interface_ports(vlog_node_t mod, vlog_node_t body,
+                                 vlog_node_t inst, int nth,
+                                 const elab_ctx_t *ctx)
+{
+   ident_t star_name = ident_new("*");
+   const int nports = vlog_ports(mod);
+   const int nparams = inst != NULL ? vlog_params(inst) : 0;
+   const int ndecls = vlog_decls(body);
+
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t orig = vlog_ref(vlog_port(mod, i)), port = NULL;
+      if (vlog_kind(orig) != V_INTERFACE_PORT)
+         continue;
+
+      ident_t name = vlog_ident(orig);
+
+      for (int j = 0; j < ndecls && port == NULL; j++) {
+         vlog_node_t d = vlog_decl(body, j);
+         if (vlog_kind(d) == V_INTERFACE_PORT && vlog_ident(d) == name)
+            port = d;
+      }
+      assert(port != NULL);
+
+      vlog_node_t conn = NULL, star = NULL;
+      for (int j = 0; j < nparams; j++) {
+         vlog_node_t c = vlog_param(inst, j);
+         if (!vlog_has_ident(c)) {
+            if (j == i)
+               conn = c;
+         }
+         else if (vlog_ident(c) == star_name)
+            star = c;
+         else if (vlog_ident(c) == name)
+            conn = c;
+      }
+
+      if (conn != NULL && vlog_has_value(conn))
+         elab_connect_interface(port, vlog_value(conn), inst, nth,
+                                vlog_loc(conn), ctx);
+      else if (conn == NULL && star != NULL) {
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_loc(mr, vlog_loc(star));
+         vlog_set_ident(mr, name);
+
+         elab_connect_interface(port, mr, inst, nth, vlog_loc(star), ctx);
+      }
+      else {
+         // Unlike other ports these cannot be left open
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst ?: port));
+         diag_printf(d, "interface port %pQ of module %pQ is not connected",
+                     name, vlog_ident2(mod));
+         diag_hint(d, vlog_loc(port), "%pQ declared here", name);
+         diag_emit(d);
+      }
+   }
+}
+
+static void elab_verilog_ports(vlog_node_t mod, vlog_node_t inst, int nth,
+                               elab_instance_t *ei, const elab_ctx_t *ctx)
 {
    assert(vlog_kind(inst) == V_MOD_INST);
 
-   const int nports = vlog_ports(ei->body);
+   const int nports = vlog_ports(mod);
    const int nparams = vlog_params(inst);
 
    if (nparams > nports) {
@@ -2577,8 +2968,12 @@ static void elab_verilog_ports(vlog_node_t inst, int nth, elab_instance_t *ei,
       }
    }
 
-   for (int i = 0; i < nports; i++) {
-      vlog_node_t port = vlog_ref(vlog_port(ei->body, i)), conn = NULL;
+   for (int i = 0, pos = 0; i < nports; i++) {
+      vlog_node_t port = vlog_ref(vlog_port(mod, i)), conn = NULL;
+      const bool is_iface = vlog_kind(port) == V_INTERFACE_PORT;
+      if (!is_iface)
+         port = vlog_ref(vlog_port(ei->body, pos++));
+
       ident_t port_name = vlog_ident(port);
 
       if (i < nparams && vlog_param(inst, i) != star) {
@@ -2601,6 +2996,9 @@ static void elab_verilog_ports(vlog_node_t inst, int nth, elab_instance_t *ei,
             }
          }
       }
+
+      if (is_iface)
+         continue;   // See elab_interface_ports
 
       vlog_node_t value = NULL;
       if (conn != NULL) {
@@ -2652,6 +3050,11 @@ static void elab_verilog_ports(vlog_node_t inst, int nth, elab_instance_t *ei,
       vlog_set_ref(map, port);
       vlog_set_value(map, value);
       vlog_set_loc(map, loc);
+
+      if (kind != V_PORT_INPUT) {
+         const elab_rewrite_t rw = { .ctx = ctx->parent };
+         elab_check_modport_target(value, &rw);
+      }
 
       if (kind == V_PORT_OUTPUT && ctx->parent->drivers != NULL)
          vlog_drivers_add_port(ctx->parent->drivers, map);
@@ -2804,6 +3207,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    elab_ctx_t new_ctx = {
       .dotted  = ndotted,
       .library = lib_require(ident_until(vlog_ident(mod), '.')),
+      .interfaces = elab_has_interface_ports(mod),
    };
    elab_inherit_context(&new_ctx, ctx);
 
@@ -2839,9 +3243,13 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                               ident_rfrom(vlog_ident(mod), '.'), cells,
                               ARRAY_LEN(cells));
 
+   // The body is specific to the interface instances it is connected to
+   const bool has_ifaces = elab_has_interface_ports(mod);
+   const bool shared = defparams.count == 0 && ncells == 0 && !has_ifaces;
+
    bool fresh = false;
    elab_instance_t *ei = NULL;
-   if (defparams.count == 0 && ncells == 0)
+   if (shared)
       ei = ghash_get(mc->instances, list);
 
    if (!elab_can_clone_instance(ei, &new_ctx)) {
@@ -2856,12 +3264,28 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       if (defparams.count > 0)
          elab_apply_defparams(mod, ei->body, &defparams);
 
-      vlog_fold(ei->body, ctx->mir, ctx->jit);
-
       ei->wrap = tree_new(T_VERILOG);
       tree_set_loc(ei->wrap, vlog_loc(mod));
       tree_set_ident(ei->wrap, vlog_ident(mod));
       tree_set_vlog(ei->wrap, ei->body);
+
+      if (has_ifaces) {
+         vlog_fold(ei->body, ctx->mir, ctx->jit);   // Ranges of the ports
+
+         new_ctx.cloned = id;
+         elab_push_scope(ei->wrap, &new_ctx);
+
+         elab_interface_ports(mod, ei->body, inst, nth, &new_ctx);
+
+         if (elab_new_errors(&new_ctx) > 0) {
+            ACLEAR(defparams);
+            return;
+         }
+
+         elab_early_names(ei->body, &new_ctx);
+      }
+
+      vlog_fold(ei->body, ctx->mir, ctx->jit);
 
       ei->block = tree_new(T_BLOCK);
       tree_set_loc(ei->block, vlog_loc(list));
@@ -2878,7 +3302,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
       vlog_lower_instance(ctx->mir, ei->body, NULL, ei->block);
 
-      if (defparams.count == 0 && ncells == 0)
+      if (shared)
          ghash_put(mc->instances, list, ei);   // Shared with other instances
 
       mc0->unique++;
@@ -2886,7 +3310,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    new_ctx.cloned = vlog_ident(ei->body);
 
-   elab_push_scope(ei->wrap, &new_ctx);
+   if (!has_ifaces)
+      elab_push_scope(ei->wrap, &new_ctx);
 
    if (comp != NULL) {
       tree_t bind = elab_mixed_binding(comp, ei);
@@ -2894,7 +3319,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          elab_ports(ei->block, bind, &new_ctx);
    }
    else
-      elab_verilog_ports(inst, nth, ei, &new_ctx);
+      elab_verilog_ports(mod, inst, nth, ei, &new_ctx);
 
    if (elab_new_errors(&new_ctx) == 0) {
       elab_decls(ei->block, &new_ctx);
@@ -2929,13 +3354,11 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    ACLEAR(defparams);
 }
 
-static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
+static object_t *elab_find_verilog_module(ident_t modname,
+                                          const elab_ctx_t *ctx)
 {
-   ident_t modname = vlog_ident(v);
-   ident_t libname = lib_name(ctx->library);
-
    LOCAL_TEXT_BUF tb = tb_new();
-   tb_istr(tb, libname);
+   tb_istr(tb, lib_name(ctx->library));
    tb_append(tb, '.');
    tb_istr(tb, modname);
    tb_upcase(tb);
@@ -2952,22 +3375,31 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
       obj = params.result;
    }
 
+   return obj;
+}
+
+static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
+{
+   ident_t modname = vlog_ident(v);
+
+   object_t *obj = elab_find_verilog_module(modname, ctx);
    if (obj == NULL) {
       error_at(vlog_loc(v), "module %pQ not found in library %pI",
-               modname, libname);
+               modname, lib_name(ctx->library));
       return;
    }
 
    vlog_node_t mod = vlog_from_object(obj);
    if (mod == NULL) {
-      error_at(&obj->loc, "unit %pI is not a Verilog module", qual);
+      error_at(&obj->loc, "unit %pI is not a Verilog module",
+               tree_ident(tree_from_object(obj)));
       return;
    }
    else if (vlog_ident2(mod) != modname) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "name of Verilog module %pQ in library unit %pI "
                   "does not match name %pQ in module instance %pQ",
-                  vlog_ident2(mod), qual, modname,
+                  vlog_ident2(mod), vlog_ident(mod), modname,
                   vlog_ident(vlog_stmt(v, 0)));
       diag_hint(d, NULL, "this tool does not preserve case sensitivity "
                 "in module names");
@@ -3021,8 +3453,12 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
       .dotted = ndotted,
       .generate = true,
       .drivers = ctx->drivers,
+      .interfaces = ctx->interfaces,
    };
    elab_inherit_context(&new_ctx, ctx);
+
+   if (ctx->interfaces)
+      elab_early_names(v, ctx);
 
    defparam_list_t defparams = AINIT;
    elab_match_defparams(id, ctx, &defparams);
@@ -3311,13 +3747,54 @@ static void elab_verilog_sub_blocks(vlog_node_t v, const elab_ctx_t *ctx)
       ctx = &sub_ctx;
    }
 
+   // Interfaces are elaborated first as the ports of the other instances
+   // can be connected to them
+   LOCAL_BIT_MASK done;
+   mask_init(&done, nstmts);
+
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      if (vlog_kind(s) != V_INST_LIST)
+         continue;
+
+      object_t *obj = elab_find_verilog_module(vlog_ident(s), ctx);
+      vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+      if (mod != NULL && vlog_is_interface(mod)) {
+         elab_verilog_instance_list(s, ctx);
+         mask_set(&done, i);
+      }
+   }
+
+   if (mask_popcount(&done) > 0) {
+      if (ctx != &sub_ctx) {
+         sub_ctx = *ctx;
+         ctx = &sub_ctx;
+      }
+
+      sub_ctx.interfaces = true;
+
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(v, i);
+         switch (vlog_kind(s)) {
+         case V_INST_LIST:
+         case V_IF_GENERATE:
+         case V_FOR_GENERATE:
+            elab_early_names(s, ctx);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(v, i);
 
       const vlog_kind_t kind = vlog_kind(s);
       switch (kind) {
       case V_INST_LIST:
-         elab_verilog_instance_list(s, ctx);
+         if (!mask_test(&done, i))
+            elab_verilog_instance_list(s, ctx);
          break;
       case V_GEN_BLOCK:
          elab_verilog_block(s, ctx);
@@ -4321,6 +4798,9 @@ static void elab_bind_hier_call(vlog_node_t v)
       return;
    }
 
+   if (!vlog_order_named_args(v, decl))
+      return;
+
    const int nparams = vlog_params(v);
    const int nports = vlog_ports(decl);
 
@@ -4354,32 +4834,240 @@ static void elab_bind_hier_call(vlog_node_t v)
    vlog_set_ref(v, decl);
 }
 
+static vlog_node_t elab_find_decl(tree_t b, ident_t id)
+{
+   const int ndecls = tree_decls(b);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t wrap = tree_decl(b, i);
+      if (tree_kind(wrap) != T_VERILOG)
+         continue;
+
+      vlog_node_t vd = tree_vlog(wrap);
+      if (vlog_kind(vd) != V_PORT_MAP && vlog_ident(vd) == id)
+         return vd;
+   }
+
+   return NULL;
+}
+
+static vlog_node_t elab_find_member(vlog_node_t v)
+{
+   vlog_node_t type = vlog_get_type(vlog_value(v));
+   if (type == NULL)
+      return NULL;
+
+   switch (vlog_kind(type)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(type);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(type, i);
+            if (vlog_ident(d) == vlog_ident(v))
+               return d;
+         }
+      }
+      return NULL;
+   default:
+      return NULL;
+   }
+}
+
+static vlog_node_t elab_modport_name_cb(vlog_node_t v, void *arg)
+{
+   // Names in the expression of a modport are relative to the interface
+
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return v;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      d = vlog_ref(d);
+
+   switch (vlog_kind(d)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      {
+         vlog_node_t h = vlog_new(V_HIER_REF);
+         vlog_set_loc(h, vlog_loc(v));
+         vlog_set_ident(h, vlog_ident(v));
+         vlog_set_value(h, arg);
+         vlog_set_ref(h, d);
+         return h;
+      }
+   default:
+      return v;
+   }
+}
+
+static vlog_node_t elab_modport_entry(vlog_node_t port, tree_t b, ident_t id,
+                                      vlog_node_t *modport)
+{
+   // The item with this name in the modport of an interface port
+
+   *modport = NULL;
+
+   if (port == NULL || !vlog_has_value(port))
+      return NULL;
+
+   vlog_node_t body = vlog_block_body(b);
+   if (body != NULL)
+      *modport = elab_find_modport(body, vlog_ident(vlog_value(port)));
+
+   if (*modport == NULL)
+      return NULL;
+
+   const int nparams = vlog_params(*modport);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(*modport, i);
+      if (vlog_ident(p) == id)
+         return p;
+   }
+
+   return NULL;
+}
+
+static vlog_node_t elab_split_hier_ref(vlog_node_t v)
+{
+   // The last part of the path was not found so it may be a variable with
+   // a structure type: change the name A.B.C where B is not an instance to
+   // a selection of the member C from the object A.B
+
+   vlog_node_t prefix = vlog_value(v);
+   if (!vlog_has_value(prefix))
+      return NULL;
+
+   vlog_node_t h = vlog_new(V_HIER_REF);
+   vlog_set_loc(h, vlog_loc(prefix));
+   vlog_set_ident(h, vlog_ident(prefix));
+   vlog_set_value(h, vlog_value(prefix));
+
+   vlog_node_t value = h;
+   if (vlog_params(prefix) > 0) {
+      value = vlog_new(V_BIT_SELECT);
+      vlog_set_loc(value, vlog_loc(prefix));
+      vlog_set_value(value, h);
+      vlog_add_param(value, vlog_param(prefix, 0));
+   }
+
+   vlog_node_t m = vlog_new(V_MEMBER_REF);
+   vlog_set_loc(m, vlog_loc(v));
+   vlog_set_ident(m, vlog_ident(v));
+   vlog_set_value(m, value);
+   return m;
+}
+
+static tree_t elab_first_scope(vlog_node_t prefix, const elab_rewrite_t *rw)
+{
+   // Search upwards from the scope containing the reference for the
+   // first component of the name
+
+   while (vlog_has_value(prefix))
+      prefix = vlog_value(prefix);
+
+   if (rw->ctx != NULL) {
+      if (elab_mod_ref_name(prefix) == NULL)
+         return NULL;
+
+      for (const elab_ctx_t *it = rw->ctx; it != NULL; it = it->parent) {
+         if (it->out != NULL && tree_kind(it->out) == T_BLOCK
+             && vlog_scope_has_mod_ref(prefix, it->out))
+            return it->out;
+      }
+
+      return NULL;
+   }
+
+   for (rt_scope_t *s = rw->scope; s != NULL; s = s->parent) {
+      if (s->where != NULL && tree_kind(s->where) == T_BLOCK
+          && vlog_scope_has_mod_ref(prefix, s->where))
+         return s->where;
+   }
+
+   return rw->scope->where;
+}
+
+static bool elab_is_block_path(vlog_node_t prefix, tree_t where)
+{
+   // True if every part of the path is the name of a block
+
+   ident_t id = elab_mod_ref_name(prefix);
+   if (id == NULL)
+      return false;
+
+   if (vlog_has_value(prefix)) {
+      vlog_node_t up = vlog_value(prefix);
+      if (!elab_is_block_path(up, where))
+         return false;
+
+      where = vlog_walk_mod_refs(up, where);
+   }
+   else if (vlog_find_block(where, id) == NULL)
+      where = tree_container(where);   // Name of a top-level instance
+
+   return vlog_find_block(where, id) != NULL;
+}
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 {
+   const elab_rewrite_t *rw = arg;
+   const bool early = rw->ctx != NULL;
+
    switch (vlog_kind(v)) {
    case V_USER_FCALL:
    case V_USER_TCALL:
-      if (vlog_has_value(v) && !vlog_has_ref(v))
+      if (!early && vlog_has_value(v) && !vlog_has_ref(v))
          elab_bind_hier_call(v);
       return v;
-   default:
+   case V_MEMBER_REF:
+      {
+         // The structure may be declared in the interface
+         vlog_node_t base = vlog_value(v);
+         while (vlog_kind(base) == V_MEMBER_REF
+                || vlog_kind(base) == V_BIT_SELECT)
+            base = vlog_value(base);
+
+         vlog_node_t d;
+         if (vlog_kind(base) == V_HIER_REF && vlog_has_ref(base)
+             && (d = elab_find_member(v)) != NULL)
+            vlog_set_ref(v, d);
+      }
+      return v;
+   case V_HIER_REF:
       break;
+   default:
+      return v;
    }
 
-   if (vlog_kind(v) != V_HIER_REF)
+   vlog_node_t prefix = vlog_value(v);
+   tree_t where = elab_first_scope(prefix, rw);
+   if (where == NULL)
       return v;
 
-   // Search upwards from the scope containing the reference for the
-   // first component of the name
-   rt_scope_t *scope = arg;
-   vlog_node_t prefix = vlog_value(v);
-   tree_t where = scope->where;
-   for (rt_scope_t *s = scope; s != NULL; s = s->parent) {
-      if (s->where != NULL && tree_kind(s->where) == T_BLOCK
-          && vlog_scope_has_mod_ref(prefix, s->where)) {
-         where = s->where;
-         break;
+   if (!elab_is_block_path(prefix, where)) {
+      vlog_node_t m = elab_split_hier_ref(v);
+      if (m != NULL) {
+         vlog_node_t base = vlog_value(m);
+         const bool is_elem = vlog_kind(base) == V_BIT_SELECT;
+         vlog_node_t h =
+            elab_rewrite_hier_ref_cb(is_elem ? vlog_value(base) : base, arg);
+
+         if (vlog_kind(h) != V_HIER_REF || vlog_has_ref(h)) {
+            if (is_elem)
+               vlog_set_value(base, h);
+            else
+               vlog_set_value(m, h);
+
+            vlog_node_t d = elab_find_member(m);
+            if (d != NULL) {
+               vlog_set_ref(m, d);
+               return m;
+            }
+         }
       }
+
+      if (early || error_count() > 0)
+         return v;
    }
 
    tree_t b = vlog_walk_mod_refs(prefix, where);
@@ -4388,20 +5076,47 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 
    ident_t id = vlog_ident(v);
 
-   const int ndecls = tree_decls(b);
-   for (int i = 0; i < ndecls; i++) {
-      tree_t wrap = tree_decl(b, i);
-      if (tree_kind(wrap) != T_VERILOG)
-         continue;
+   vlog_node_t port = NULL, modport;
+   if (!vlog_has_value(prefix)) {
+      int nth;
+      port = vlog_find_interface_port(where, vlog_mod_ref_name(prefix), &nth);
+   }
 
-      vlog_node_t vd = tree_vlog(wrap);
-      if (vlog_ident(vd) != id)
-         continue;
+   vlog_node_t entry = elab_modport_entry(port, b, id, &modport);
+   if (entry != NULL && vlog_kind(entry) == V_PORT_DECL
+       && vlog_has_value(entry)) {
+      vlog_node_t value = vlog_value(entry);
+      if (early && (vlog_kind(value) != V_REF || vlog_ident(value) != id))
+         return v;   // The checks below need the original name
+      else if (vlog_kind(value) != V_REF || vlog_ident(value) != id) {
+         // Expression with a different name
+         vlog_node_t copy = vlog_copy(value, NULL, NULL);
+         return vlog_rewrite(copy, NULL, elab_modport_name_cb, prefix);
+      }
+   }
 
-      switch (vlog_kind(vd)) {
+   vlog_node_t vd = elab_find_decl(b, id);
+   if (vd != NULL) {
+      const vlog_kind_t kind = vlog_kind(vd);
+
+      if (modport != NULL && entry == NULL && kind != V_LOCALPARAM) {
+         if (early)
+            return v;
+
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(d, "%pQ cannot be used here as it is not in modport %pQ "
+                     "of interface %pQ", id, vlog_ident(modport),
+                     vlog_ident2(vlog_block_body(b)));
+         diag_hint(d, vlog_loc(modport), "modport declared here");
+         diag_emit(d);
+         return v;
+      }
+
+      switch (kind) {
       case V_FUNC_DECL:   // Name of hierarchical task or function call
       case V_TASK_DECL:
-         vlog_set_ref(v, vd);
+         if (!early)
+            vlog_set_ref(v, vd);
          return v;
       case V_NET_DECL:
       case V_VAR_DECL:
@@ -4416,18 +5131,35 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
             vlog_set_ref(ref, vd);
             return ref;
          }
-      case V_PORT_MAP:
-         continue;
       default:
-         {
+         if (!early) {
             diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
             diag_printf(d, "target of hierarchical reference must be a net "
                         "or variable");
             diag_hint(d, vlog_loc(vd), "%pQ refers to this object", id);
             diag_emit(d);
          }
+         return v;
       }
    }
+
+   if (early)
+      return v;
+
+   // The name of a modport or of another instance is allowed in the
+   // connection of an interface port, see elab_connect_interface
+   vlog_node_t body = vlog_block_body(b);
+   if (body != NULL && elab_find_modport(body, id) != NULL)
+      return v;
+
+   block_list_t blocks = AINIT;
+   elab_named_blocks(b, id, &blocks);
+
+   const bool is_block = blocks.count > 0;
+   ACLEAR(blocks);
+
+   if (is_block)
+      return v;
 
    tree_t h = tree_decl(b, 0);
    assert(tree_kind(h) == T_HIER);
@@ -4441,8 +5173,81 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    return v;
 }
 
+static void elab_check_modport_target(vlog_node_t v, const elab_rewrite_t *rw)
+{
+   // An input of a modport cannot be the target of an assignment
+
+   switch (vlog_kind(v)) {
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      elab_check_modport_target(vlog_value(v), rw);
+      return;
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            elab_check_modport_target(vlog_param(v, i), rw);
+      }
+      return;
+   case V_HIER_REF:
+      break;
+   default:
+      return;
+   }
+
+   vlog_node_t prefix = vlog_value(v);
+   if (vlog_has_value(prefix)) {
+      // The name may be split at the member of a structure
+      while (vlog_has_value(vlog_value(prefix)))
+         prefix = vlog_value(prefix);
+
+      v = prefix;
+      prefix = vlog_value(prefix);
+   }
+
+   ident_t name = elab_mod_ref_name(prefix);
+   tree_t where = elab_first_scope(prefix, rw), b;
+   if (name == NULL || where == NULL
+       || (b = vlog_find_block(where, name)) == NULL)
+      return;
+
+   int nth;
+   vlog_node_t modport, entry =
+      elab_modport_entry(vlog_find_interface_port(where, name, &nth), b,
+                         vlog_ident(v), &modport);
+
+   if (entry != NULL && vlog_kind(entry) == V_PORT_DECL
+       && vlog_subkind(entry) == V_PORT_INPUT) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "%pQ cannot be assigned as it is an input of modport "
+                  "%pQ", vlog_ident(v), vlog_ident(modport));
+      diag_hint(d, vlog_loc(entry), "input of the modport");
+      diag_hint(d, vlog_loc(v), "assigned here");
+      diag_emit(d);
+   }
+}
+
+static void elab_modport_target_cb(vlog_node_t v, void *arg)
+{
+   switch (vlog_kind(v)) {
+   case V_ASSIGN:
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+   case V_PREFIX:
+   case V_POSTFIX:
+      elab_check_modport_target(vlog_target(v), arg);
+      break;
+   default:
+      break;
+   }
+}
+
 static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
 {
+   elab_rewrite_t rw = { .scope = href->scope };
+
    // Generate blocks were copied for elaboration and are resolved
    // separately
    const int nstmts = vlog_stmts(href->body);
@@ -4455,15 +5260,18 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
       case V_DEFPARAM:
          break;
       default:
-         vlog_rewrite(s, NULL, elab_rewrite_hier_ref_cb, href->scope);
+         vlog_visit(s, elab_modport_target_cb, &rw);
+         vlog_rewrite(s, NULL, elab_rewrite_hier_ref_cb, &rw);
          break;
       }
    }
 
    const int ndecls = vlog_decls(href->body);
-   for (int i = 0; i < ndecls; i++)
-      vlog_rewrite(vlog_decl(href->body, i), NULL, elab_rewrite_hier_ref_cb,
-                   href->scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(href->body, i);
+      vlog_visit(d, elab_modport_target_cb, &rw);
+      vlog_rewrite(d, NULL, elab_rewrite_hier_ref_cb, &rw);
+   }
 
    vlog_fold(href->body, ctx->mir, ctx->jit);
 }
