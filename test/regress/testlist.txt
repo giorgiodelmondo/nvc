@@ -1708,5 +1708,5 @@ vfinal2         verilog,gold
 voutvar1        verilog
 vinport1        verilog
 vpack1          verilog
-vfinish1        verilog
+vfinish9        verilog
 tclexit1        shell,tcl
