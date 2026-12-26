@@ -1247,8 +1247,40 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
 
+static hset_t *fst_ambiguous_names(tree_t block)
+{
+   // Instances in Verilog may have names that only differ in case
+   const int nstmts = tree_stmts(block);
+   if (nstmts < 2)
+      return NULL;
+
+   hash_t *map = hash_new(nstmts * 2);
+   hset_t *result = NULL;
+
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      if (tree_kind(s) != T_BLOCK)
+         continue;
+
+      ident_t name = tree_ident(s), lower = ident_downcase(name);
+      ident_t exist = hash_get(map, lower);
+      if (exist == NULL)
+         hash_put(map, lower, name);
+      else if (exist != name) {
+         if (result == NULL)
+            result = hset_new(16);
+
+         hset_insert(result, exist);
+         hset_insert(result, name);
+      }
+   }
+
+   hash_free(map);
+   return result;
+}
+
 static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, rt_scope_t *scope,
-                            text_buf_t *tb)
+                            hset_t *ambiguous, text_buf_t *tb)
 {
    enum fstScopeType st;
    switch (tree_kind(unit)) {
@@ -1271,7 +1303,9 @@ static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, rt_scope_t *scope,
 
    tb_rewind(tb);
    tb_istr(tb, tree_ident(scope->where));
-   tb_downcase(tb);
+   if (ambiguous == NULL
+       || !hset_contains(ambiguous, tree_ident(scope->where)))
+      tb_downcase(tb);
 
    // TODO: store the component name in T_HIER somehow?
    WV(wd, SetScope, st, tb_get(tb), "");
@@ -1299,7 +1333,8 @@ static void fst_leave_scope(wave_dumper_t *wd)
    }
 }
 
-static void fst_walk_design(wave_dumper_t *wd, tree_t block)
+static void fst_walk_design(wave_dumper_t *wd, tree_t block,
+                            hset_t *ambiguous)
 {
    tree_t h = tree_decl(block, 0);
    assert(tree_kind(h) == T_HIER);
@@ -1309,7 +1344,7 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
       fatal_trace("missing scope for %s", istr(tree_ident(block)));
 
    LOCAL_TEXT_BUF tb = tb_new();
-   fst_enter_scope(wd, tree_ref(h), scope, tb);
+   fst_enter_scope(wd, tree_ref(h), scope, ambiguous, tb);
 
    if (tree_subkind(h) == T_COMPONENT && tree_stmts(block) > 0) {
       // Skip over implicit block statement created for component
@@ -1350,12 +1385,14 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
       }
    }
 
+   hset_t *names = fst_ambiguous_names(block);
+
    const int nstmts = tree_stmts(block);
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(block, i);
       switch (tree_kind(s)) {
       case T_BLOCK:
-         fst_walk_design(wd, s);
+         fst_walk_design(wd, s, names);
          break;
       case T_PROCESS:
       case T_VERILOG:
@@ -1367,6 +1404,9 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
                      tree_kind_str(tree_kind(s)));
       }
    }
+
+   if (names != NULL)
+      hset_free(names);
 
    fst_leave_scope(wd);
 }
@@ -1387,7 +1427,7 @@ static void fst_walk_packages(wave_dumper_t *wd)
       if (s->kind != SCOPE_PACKAGE)
          continue;
 
-      fst_enter_scope(wd, s->where, s, tb);
+      fst_enter_scope(wd, s->where, s, NULL, tb);
 
       const int ndecls = tree_decls(s->where);
       for (int j = 0; j < ndecls; j++) {
@@ -1408,7 +1448,7 @@ static void wave_dumper_begin(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
 
    const int nroots = tree_stmts(wd->top);
    for (int i = 0; i < nroots; i++)
-      fst_walk_design(wd, tree_stmt(wd->top, i));
+      fst_walk_design(wd, tree_stmt(wd->top, i), NULL);
 
    fst_walk_packages(wd);
 

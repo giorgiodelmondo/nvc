@@ -53,4 +53,9 @@ expect {noforce /a} {error: signal /a is not forced}
 exit
 EOF
 
-nvc -a $TESTDIR/regress/tclpath2.v -e tclpath2 --do tclpath2.tcl
+nvc -a $TESTDIR/regress/tclpath2.v -e tclpath2 \
+    --do --format=live --wave=out.lvw tclpath2.tcl
+
+# The scopes of the waveform have the same names
+sed -n 's/^S [0-9]* //p' out.lvw | tr -d '\r' >scopes.txt
+printf 'tclpath2\nu\nU\nother\n' | diff -u - scopes.txt
