@@ -7796,31 +7796,24 @@ static bool vlog_is_wired_net(vlog_node_t v)
    }
 }
 
-static mir_value_t vlog_net_resolution(vlog_gen_t *g, vlog_net_kind_t kind,
-                                       mir_value_t pkg)
+static mir_value_t vlog_wired_resolution(vlog_gen_t *g, vlog_node_t net)
 {
-   const char *name;
-   switch (kind) {
-   case V_NET_WAND:
-   case V_NET_TRIAND:
-      name = "NVC.VERILOG.T_WAND$resolution";
-      break;
-   case V_NET_WOR:
-   case V_NET_TRIOR:
-      name = "NVC.VERILOG.T_WOR$resolution";
-      break;
-   default:
-      name = "NVC.VERILOG.T_WIRE$resolution";
-      break;
-   }
+   assert(vlog_is_wired_net(net));
+
+   const vlog_net_kind_t kind = vlog_subkind(net);
+   const char *name = kind == V_NET_WAND || kind == V_NET_TRIAND
+      ? "NVC.VERILOG.T_WAND$resolution" : "NVC.VERILOG.T_WOR$resolution";
 
    mir_type_t t_net_value = mir_int_type(g->mu, 0, 255);
    mir_type_t t_resolution = mir_resolution_type(g->mu, t_net_value);
+   mir_value_t pkg =
+      mir_build_package_init(g->mu, well_known(W_NVC_VERILOG), MIR_NULL_VALUE);
+
    return mir_build_link_var(g->mu, pkg, ident_new(name), t_resolution);
 }
 
 static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
-                                mir_value_t pkg)
+                                mir_value_t resfn)
 {
    mir_type_t t_net_value = mir_int_type(g->mu, 0, 255);
    mir_type_t t_net_signal = mir_signal_type(g->mu, t_net_value);
@@ -7841,7 +7834,9 @@ static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
                                               value, flags, locus,
                                               MIR_NULL_VALUE);
 
-   mir_value_t resfn = vlog_net_resolution(g, vlog_subkind(v), pkg);
+   if (vlog_is_wired_net(v))
+      resfn = vlog_wired_resolution(g, v);
+
    mir_build_resolve_signal(g->mu, signal, resfn);
 
    mir_value_t var = mir_add_var(g->mu, t_net_signal, MIR_NULL_STAMP,
@@ -8431,6 +8426,12 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    ident_t pkg_name = well_known(W_NVC_VERILOG);
    mir_value_t pkg = mir_build_package_init(mu, pkg_name, MIR_NULL_VALUE);
 
+   mir_type_t t_net_value = mir_int_type(mu, 0, 255);
+   mir_type_t t_resolution = mir_resolution_type(mu, t_net_value);
+
+   ident_t var_name = ident_new("NVC.VERILOG.T_WIRE$resolution");
+   mir_value_t resfn = mir_build_link_var(mu, pkg, var_name, t_resolution);
+
    vlog_gen_t g = {
       .mu  = mu,
       .mir = mc,
@@ -8452,7 +8453,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          break;   // Translated above
       case V_NET_DECL:
          if (mir_is_null(mir_search_object(mu, d, &hops)))
-            vlog_lower_net_decl(&g, d, hash_get(map, d), pkg);
+            vlog_lower_net_decl(&g, d, hash_get(map, d), resfn);
          else
             assert(hops == 0); // Port
          break;
@@ -8663,7 +8664,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    ident_t pkg_name = well_known(W_NVC_VERILOG);
    mir_value_t pkg = mir_build_package_init(mu, pkg_name, MIR_NULL_VALUE);
 
+   mir_type_t t_net_value = mir_int_type(mu, 0, 255);
+   mir_type_t t_resolution = mir_resolution_type(mu, t_net_value);
    mir_type_t t_offset = mir_offset_type(mu);
+
+   ident_t var_name = ident_new("NVC.VERILOG.T_WIRE$resolution");
+   mir_value_t resfn = mir_build_link_var(mu, pkg, var_name, t_resolution);
 
    for (int i = 1; i < vhdl_ndecls; i++) {
       tree_t t = tree_decl(b, i);
@@ -8733,8 +8739,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                 && !vlog_is_wired_net(value)) {
                // The wired net dominates when it is connected to a wire,
                // see 1800-2023 section 23.3.3.7
-               const vlog_net_kind_t kind = vlog_subkind(vlog_ref(port));
-               mir_value_t resfn = vlog_net_resolution(&g, kind, pkg);
+               mir_value_t resfn = vlog_wired_resolution(&g, vlog_ref(port));
                mir_build_resolve_signal(mu, lvalue.obj, resfn);
             }
 
@@ -8763,7 +8768,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       vlog_node_t d = vlog_ref(port);
       switch (vlog_kind(d)) {
       case V_NET_DECL:
-         vlog_lower_net_decl(&g, d, hash_get(map, d), pkg);
+         vlog_lower_net_decl(&g, d, hash_get(map, d), resfn);
          break;
       case V_VAR_DECL:
          vlog_lower_var_decl(&g, d, hash_get(map, d));
@@ -8806,7 +8811,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       if (mir_is_null(var)) {
          switch (vlog_kind(d)) {
          case V_NET_DECL:
-            vlog_lower_net_decl(&g, d, hash_get(map, d), pkg);
+            vlog_lower_net_decl(&g, d, hash_get(map, d), resfn);
             break;
          case V_VAR_DECL:
             vlog_lower_var_decl(&g, d, hash_get(map, d));
