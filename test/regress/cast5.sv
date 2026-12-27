@@ -45,10 +45,10 @@ module cast5;
     w = logic'(4'b1010); `CHECK(19, w, 16'h0)
     w = bit'(1'bx); `CHECK(20, w, 16'h0)
     w = integer'(1'bx); `CHECK(21, w, 16'b0000_0000_0000_000x)
-    // Operand is self-determined
+    // Operand has the width of the result
     a8 = 8'hff;
-    w = int'(a8 + 8'h01); `CHECK(22, w, 16'h0)
-    w = 16'(a8 + 8'h01); `CHECK(23, w, 16'h0)
+    w = int'(a8 + 8'h01); `CHECK(22, w, 16'h100)
+    w = 16'(a8 + 8'h01); `CHECK(23, w, 16'h100)
     w = 16'(a8) + 8'h01; `CHECK(24, w, 16'h100)
     r = real'(a8); `CHECK(25, r == 255.0, 1'b1)
     r = real'(8'shff); `CHECK(26, r == -1.0, 1'b1)
