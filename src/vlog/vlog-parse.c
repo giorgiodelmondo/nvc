@@ -1978,6 +1978,32 @@ static vlog_node_t p_instance_reference(ident_t id)
    return mr;
 }
 
+static vlog_node_t dynamic_array_method(vlog_node_t call)
+{
+   // See 1800-2023 section 7.5
+
+   vlog_node_t array = vlog_value(call);
+   ident_t name = vlog_ident(call);
+
+   if (vlog_params(call) == 0 && name == ident_new("size")) {
+      vlog_node_t v = vlog_new(V_SYS_FCALL);
+      vlog_set_ident(v, ident_new("$size"));
+      vlog_set_subkind(v, V_SYSTF_SIZE);
+      vlog_add_param(v, array);
+      vlog_set_loc(v, vlog_loc(call));
+      return v;
+   }
+   else if (vlog_params(call) == 0 && name == ident_new("delete"))
+      vlog_set_subkind(call, V_METHOD_ARRAY_DELETE);
+   else {
+      parse_error(vlog_loc(call), "sorry, method %pQ of a dynamic array is "
+                  "not supported", name);
+      vlog_set_subkind(call, V_METHOD_USER);
+   }
+
+   return call;
+}
+
 static vlog_node_t p_member_select(vlog_node_t prefix)
 {
    // { . member_identifier }
@@ -1994,13 +2020,19 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
          && vlog_subkind(type) == DT_EVENT;
 
       if (is_event || vlog_is_string(prefix) || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
-          || peek_nth(2) == tLPAREN) {
+          || peek_nth(2) == tLPAREN || vlog_is_dynamic(prefix)) {
          vlog_node_t call = vlog_new(V_METHOD_CALL);
          vlog_set_value(call, prefix);
 
          p_method_call_body(call);
 
          vlog_set_loc(call, CURRENT_LOC);
+
+         if (vlog_is_dynamic(prefix)) {
+            prefix = dynamic_array_method(call);
+            continue;
+         }
+
          vlog_symtab_lookup(symtab, call);
 
          prefix = call;
@@ -2355,7 +2387,14 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    case W_DLR_INCREMENT: subk = V_SYSTF_INCREMENT; break;
    case W_DLR_DIMENSIONS: subk = V_SYSTF_DIMENSIONS; break;
    case W_DLR_UNPACKED_DIMENSIONS: subk = V_SYSTF_UNPACKED_DIMENSIONS; break;
-   default:             subk = V_SYSTF_NONE; break;
+   default:
+      if (icmp(id, "$typename"))
+         subk = V_SYSTF_TYPENAME;
+      else if (icmp(id, "$cast"))
+         subk = V_SYSTF_CAST;
+      else
+         subk = V_SYSTF_NONE;
+      break;
    }
 
    vlog_node_t v = vlog_new(kind);
@@ -4697,6 +4736,9 @@ static vlog_node_t p_seq_block(ident_t id)
 
    vlog_symtab_pop(symtab);
 
+   if (vlog_has_ident(v))
+      vlog_symtab_put_block(symtab, v, v);
+
    consume(tEND);
 
    if (optional(tCOLON)) {
@@ -4765,6 +4807,9 @@ static vlog_node_t p_par_block(ident_t id)
    fork_depth--;
 
    vlog_symtab_pop(symtab);
+
+   if (vlog_has_ident(v))
+      vlog_symtab_put_block(symtab, v, v);
 
    switch (one_of(tJOIN, tJOINANY, tJOINNONE)) {
    case tJOINANY:
@@ -5589,6 +5634,21 @@ static vlog_node_t p_method_call_statement(vlog_node_t call)
       // The method returns the new value of the variable
       vlog_set_target(v, vlog_value(call));
       vlog_set_value(v, call);
+      return v;
+   }
+
+   if (vlog_subkind(call) == V_METHOD_ARRAY_DELETE) {
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, vlog_loc(call));
+
+      vlog_node_t empty = vlog_new(V_DYNAMIC_NEW);
+      vlog_set_type(empty, vlog_get_type(vlog_value(call)));
+      vlog_set_left(empty, zero);
+      vlog_set_loc(empty, vlog_loc(call));
+
+      vlog_set_target(v, vlog_value(call));
+      vlog_set_value(v, empty);
       return v;
    }
 
@@ -7584,6 +7644,19 @@ static void p_generate_item(vlog_node_t parent)
    p_module_or_generate_item(parent);
 }
 
+static void put_generate_blocks(vlog_node_t v)
+{
+   // The branches of a conditional construct may have the same name, see
+   // 1800-2023 section 27.5
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (vlog_stmts(c) > 0)
+         vlog_symtab_put_block(symtab, vlog_stmt(c, 0), v);
+   }
+}
+
 static vlog_node_t p_generate_block(void)
 {
    // generate_item
@@ -7695,6 +7768,8 @@ static vlog_node_t p_if_generate_construct(void)
       }
    }
 
+   put_generate_blocks(v);
+
    vlog_set_loc(v, CURRENT_LOC);
    return v;
 }
@@ -7770,6 +7845,8 @@ static vlog_node_t p_case_generate_construct(void)
    }
 
    consume(tENDCASE);
+
+   put_generate_blocks(v);
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -7913,6 +7990,7 @@ static void p_loop_generate_construct(vlog_node_t parent)
    vlog_add_stmt(v, b);
 
    vlog_symtab_pop(symtab);
+   vlog_symtab_put_block(symtab, b, v);
 
    vlog_set_loc(v, CURRENT_LOC);
    vlog_add_stmt(parent, v);
@@ -10017,7 +10095,7 @@ static void p_non_port_module_item(vlog_node_t mod)
 
    BEGIN("non-port module item");
 
-   if (in_program && peek() == tCLASS) {
+   if (peek() == tCLASS) {
       p_module_or_generate_item_declaration(mod);
       return;
    }

@@ -358,6 +358,10 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_SYS_TCALL:
       if (vlog_is_type_query(vlog_subkind(v)))
          break;   // Argument is not evaluated
+      else if (vlog_subkind(v) == V_SYSTF_CAST && is_comb) {
+         build_index_sensitivity(ctrl, vlog_param(v, 0), set, is_comb);
+         build_sensitivity(ctrl, vlog_param(v, 1), set, is_comb);
+      }
       else {
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
@@ -814,6 +818,49 @@ static vlog_node_t capture_call(vlog_node_t fork, vlog_node_t v)
    return copy;
 }
 
+static vlog_node_t simp_cast_call(vlog_node_t v)
+{
+   // The task has an error where the function returns zero, see 1800-2023
+   // section 6.24.2
+
+   if (vlog_subkind(v) != V_SYSTF_CAST)
+      return v;
+
+   vlog_node_t call = vlog_new(V_SYS_FCALL);
+   vlog_set_loc(call, vlog_loc(v));
+   vlog_set_ident(call, vlog_ident(v));
+   vlog_set_subkind(call, V_SYSTF_CAST);
+   vlog_add_param(call, vlog_param(v, 0));
+   vlog_add_param(call, vlog_param(v, 1));
+
+   static const char text[] =
+      "$cast failed as the value is not a member of the enumeration";
+
+   vlog_node_t msg = vlog_new(V_STRING);
+   vlog_set_loc(msg, vlog_loc(v));
+   vlog_set_number(msg, number_from_string(text, sizeof(text) - 1));
+
+   vlog_node_t fail = vlog_new(V_SYS_TCALL);
+   vlog_set_loc(fail, vlog_loc(v));
+   vlog_set_ident(fail, ident_new("$error"));
+   vlog_set_ival(fail, vlog_ival(v));
+   vlog_add_param(fail, msg);
+
+   vlog_node_t c0 = vlog_new(V_COND);
+   vlog_set_loc(c0, vlog_loc(v));
+   vlog_set_value(c0, call);
+
+   vlog_node_t c1 = vlog_new(V_COND);
+   vlog_set_loc(c1, vlog_loc(v));
+   vlog_add_stmt(c1, fail);
+
+   vlog_node_t new = vlog_new(V_IF);
+   vlog_set_loc(new, vlog_loc(v));
+   vlog_add_cond(new, c0);
+   vlog_add_cond(new, c1);
+   return new;
+}
+
 static vlog_node_t simp_assert(vlog_node_t v)
 {
    // The report of a deferred assertion is a process which the kernel
@@ -891,6 +938,8 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
       return simp_wait(v);
    case V_ASSERT:
       return simp_assert(v);
+   case V_SYS_TCALL:
+      return simp_cast_call(v);
    case V_BIT_SELECT:
       return simp_bit_select(v);
    case V_BASSIGN:

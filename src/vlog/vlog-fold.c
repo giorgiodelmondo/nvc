@@ -201,6 +201,7 @@ static fold_state_t get_query_state(vlog_node_t v, fold_ctx_t *ctx)
       break;
    case V_SYSTF_DIMENSIONS:
    case V_SYSTF_UNPACKED_DIMENSIONS:
+   case V_SYSTF_TYPENAME:
       ctx->anysize = true;
       // Fall-through
    default:
@@ -367,6 +368,7 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          // See 1800-2023 section 11.2.1 for list of constant system functions
          switch (vlog_subkind(v)) {
          case V_SYSTF_TYPE_MATCH:
+         case V_SYSTF_TYPENAME:
             {
                fold_state_t state = get_query_state(v, ctx);
                return state == FOLD_CONST ? FOLD_POSSIBLE : state;
@@ -1190,6 +1192,92 @@ static vlog_node_t fold_cast(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static vlog_node_t object_type(vlog_node_t v)
+{
+   // The type of an object or an element of an array as it is written in
+   // the declaration
+
+   int nselects = 0;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      nselects = vlog_params(v);
+      v = vlog_value(v);
+   }
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+      if (vlog_has_ref(v))
+         break;
+      // Fall-through
+   default:
+      return NULL;
+   }
+
+   vlog_node_t decl = vlog_ref(v);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+      break;
+   default:
+      return NULL;
+   }
+
+   if (!vlog_has_type(decl))
+      return NULL;
+
+   const int nranges = vlog_ranges(decl);
+   if (nselects > nranges || vlog_unpacked_dims(decl) != nranges)
+      return NULL;
+
+   vlog_node_t type = vlog_type(decl);
+   while (vlog_has_unpacked_dims(type))
+      type = vlog_type(type);   // Dimensions were added to the object
+
+   if (nselects == nranges)
+      return type;
+
+   vlog_node_t d = vlog_new(V_TYPE_DECL);
+   vlog_set_loc(d, vlog_loc(v));
+   vlog_set_ident(d, ident_new("type"));
+   vlog_set_type(d, type);
+
+   for (int i = nselects; i < nranges; i++)
+      vlog_add_range(d, vlog_range(decl, i));
+
+   return d;
+}
+
+static vlog_node_t fold_typename(vlog_node_t v, fold_ctx_t *ctx)
+{
+   vlog_node_t type = vlog_param(v, 0);
+   if (!is_data_type(type)) {
+      // The size of an expression is not evaluated yet
+      vlog_node_t obj = object_type(type);
+      if (obj == NULL && vlog_width(type) == 1 && !vlog_is_real(type)
+          && !vlog_is_string(type) && vlog_kind(type) == V_BIT_SELECT) {
+         // One bit of a vector
+         vlog_node_t bit = vlog_type_of(type);
+         obj = vlog_new(V_DATA_TYPE);
+         vlog_set_loc(obj, vlog_loc(type));
+         vlog_set_subkind(obj, vlog_subkind(bit));
+      }
+
+      type = vlog_rewrite(obj ?: vlog_type_of(type), NULL, vlog_fold_post_cb,
+                          ctx);
+   }
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   vlog_type_name(type, tb);
+
+   vlog_node_t s = vlog_new(V_STRING);
+   vlog_set_loc(s, vlog_loc(v));
+   vlog_set_number(s, number_from_string(tb_get(tb), tb_len(tb)));
+   return s;
+}
+
 static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (!vlog_is_type_query(vlog_subkind(v)))
@@ -1198,6 +1286,8 @@ static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
    int64_t result;
    if (get_query_state(v, ctx) != FOLD_CONST)
       return v;
+   else if (vlog_subkind(v) == V_SYSTF_TYPENAME)
+      return fold_typename(v, ctx);
 
    if (!vlog_type_query(v, &result))
       return v;

@@ -24,6 +24,7 @@
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
+#include "vpi/vpi-model.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -1548,11 +1549,6 @@ static void vlog_check_return(vlog_node_t v)
    }
 }
 
-static void vlog_check_sys_tcall(vlog_node_t v)
-{
-   vlog_check_params(v);
-}
-
 static void vlog_check_timing(vlog_node_t v)
 {
    vlog_check(vlog_value(v));
@@ -1616,6 +1612,39 @@ static void vlog_check_delay_control(vlog_node_t v)
    vlog_check_params(v);
 }
 
+static void vlog_check_classes(vlog_node_t v)
+{
+   // Only simple classes which are declared in the module can be used
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_CLASS_DECL) {
+         const int nitems = vlog_decls(d);
+         for (int j = 0; j < nitems; j++) {
+            vlog_node_t item = vlog_decl(d, j);
+            if (vlog_kind(item) == V_CONSTRUCTOR)
+               error_at(vlog_loc(item), "sorry, constructors of classes are "
+                        "not supported");
+         }
+      }
+      else if (vlog_kind(d) == V_VAR_DECL) {
+         vlog_node_t type = vlog_get_type(d);
+         if (type == NULL || vlog_kind(type) != V_CLASS_DECL)
+            continue;
+
+         bool found = false;
+         for (int j = 0; j < ndecls && !found; j++)
+            found = vlog_decl(v, j) == type;
+
+         if (!found)
+            error_at(vlog_loc(d), "sorry, class %pQ is not supported here as "
+                     "it is declared outside of the module or program",
+                     vlog_ident(type));
+      }
+   }
+}
+
 static void vlog_check_module(vlog_node_t v)
 {
    const int nports = vlog_ports(v);
@@ -1628,6 +1657,7 @@ static void vlog_check_module(vlog_node_t v)
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
+   vlog_check_classes(v);
 }
 
 static void vlog_check_gate_inst(vlog_node_t v)
@@ -2512,6 +2542,7 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
    case V_SYSTF_BITS:
    case V_SYSTF_DIMENSIONS:
    case V_SYSTF_UNPACKED_DIMENSIONS:
+   case V_SYSTF_TYPENAME:
       max = 1;
       break;
    default:
@@ -2534,7 +2565,9 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
    if (mask == TM_ERROR)
       return TM_ERROR;
 
-   if (vlog_subkind(v) == V_SYSTF_BITS && !is_data_type(p)
+   if (vlog_subkind(v) == V_SYSTF_TYPENAME)
+      return TM(DT_LOGIC) | TM_STRING | TM_CONST;
+   else if (vlog_subkind(v) == V_SYSTF_BITS && !is_data_type(p)
        && vlog_is_string(p))
       return TM_INTEGRAL;   // Depends on the value
    else if (vlog_is_dynamic(p) && max > 1)
@@ -2553,10 +2586,51 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
    return TM_INTEGRAL | TM_CONST;
 }
 
+static type_mask_t vlog_check_cast_call(vlog_node_t v)
+{
+   // See 1800-2023 section 6.24.2
+
+   if (vlog_params(v) != 2) {
+      error_at(vlog_loc(v), "$cast takes two arguments");
+      return TM_ERROR;
+   }
+
+   vlog_node_t target = vlog_param(v, 0), value = vlog_param(v, 1);
+
+   type_mask_t tmask = vlog_check_expr(target);
+   vlog_check_variable_lvalue(target, target);
+
+   type_mask_t vmask = vlog_check_expr(value);
+
+   if (tmask == TM_ERROR || vmask == TM_ERROR)
+      return TM_ERROR;
+
+   vlog_node_t type = vlog_value_type(target);
+   if (type != NULL && vlog_kind(type) == V_CLASS_DECL) {
+      error_at(vlog_loc(v), "sorry, $cast is not supported for classes");
+      return TM_ERROR;
+   }
+
+   return TM(DT_INT);
+}
+
+static void vlog_check_known_systf(vlog_node_t v)
+{
+   ident_t name = vlog_ident(v);
+   if (vlog_subkind(v) == V_SYSTF_NONE && !vpi_is_systf(name)
+       && !icmp(name, "$exit"))
+      warn_at(vlog_loc(v), "system task or function %pQ is not supported "
+              "unless it is provided by a VPI plugin", name);
+}
+
 static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 {
    if (vlog_is_type_query(vlog_subkind(v)))
       return vlog_check_type_query(v);
+   else if (vlog_subkind(v) == V_SYSTF_CAST)
+      return vlog_check_cast_call(v);
+
+   vlog_check_known_systf(v);
 
    type_mask_t mask = vlog_check_params(v);
 
@@ -2609,6 +2683,16 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
       return TM_REAL | (TM_CONST & mask);
    default:
       return TM_INTEGRAL;
+   }
+}
+
+static void vlog_check_sys_tcall(vlog_node_t v)
+{
+   if (vlog_subkind(v) == V_SYSTF_CAST)
+      vlog_check_cast_call(v);
+   else {
+      vlog_check_known_systf(v);
+      vlog_check_params(v);
    }
 }
 

@@ -2464,6 +2464,68 @@ static PLI_INT32 bitstoreal_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static PLI_INT32 shortrealtobits_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+   assert(call != NULL);
+
+   vpiHandle argv = vpi_iterate(vpiArgument, call);
+   vpiHandle arg = vpi_scan(argv);
+   assert(arg != NULL);
+
+   s_vpi_value value = { .format = vpiRealVal };
+   vpi_get_value(arg, &value);
+
+   vpi_release_handle(arg);
+   vpi_release_handle(argv);
+
+   const float real = value.value.real;
+   uint32_t bits;
+   memcpy(&bits, &real, sizeof(bits));
+
+   s_vpi_vecval vec = { .aval = bits };
+   s_vpi_value result = { .format = vpiVectorVal, .value = { .vector = &vec } };
+   vpi_put_value(call, &result, NULL, 0);
+
+   vpi_release_handle(call);
+   return 0;
+}
+
+static PLI_INT32 bits32_size(PLI_BYTE8 *userdata)
+{
+   return 32;
+}
+
+static PLI_INT32 bitstoshortreal_tf(PLI_BYTE8 *userdata)
+{
+   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+   assert(call != NULL);
+
+   vpiHandle argv = vpi_iterate(vpiArgument, call);
+   vpiHandle arg = vpi_scan(argv);
+   assert(arg != NULL);
+
+   s_vpi_value value = { .format = vpiHexStrVal };
+   vpi_get_value(arg, &value);
+
+   // Low 32 bits of the argument, an undefined value gives zero
+   const char *str = value.value.str;
+   const size_t len = strlen(str);
+   const uint32_t bits = strtoull(str + (len > 8 ? len - 8 : 0), NULL, 16);
+
+   vpi_release_handle(arg);
+   vpi_release_handle(argv);
+
+   float real;
+   memcpy(&real, &bits, sizeof(bits));
+
+   s_vpi_value result = { .format = vpiRealVal, .value = { .real = real } };
+   vpi_put_value(call, &result, NULL, 0);
+
+   vpi_release_handle(call);
+   return 0;
+}
+
 static PLI_INT32 real_unary_tf(double (*fn)(double))
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -3150,6 +3212,19 @@ static s_vpi_systf_data builtins[] = {
       .tfname      = "$bitstoreal",
       .sysfunctype = vpiRealFunc,
       .calltf      = bitstoreal_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$shortrealtobits",
+      .sysfunctype = vpiSizedFunc,
+      .calltf      = shortrealtobits_tf,
+      .sizetf      = bits32_size
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$bitstoshortreal",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = bitstoshortreal_tf
    },
    {
       .type        = vpiSysFunc,

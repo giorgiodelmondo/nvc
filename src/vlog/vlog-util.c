@@ -27,6 +27,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 
 bool vlog_is_net(vlog_node_t v)
 {
@@ -576,6 +577,7 @@ bool vlog_is_type_query(vlog_systf_t subk)
    case V_SYSTF_DIMENSIONS:
    case V_SYSTF_UNPACKED_DIMENSIONS:
    case V_SYSTF_TYPE_MATCH:
+   case V_SYSTF_TYPENAME:
       return true;
    default:
       return false;
@@ -713,6 +715,8 @@ bool vlog_type_query(vlog_node_t v, int64_t *result)
       *result = vlog_type_match(vlog_param(v, 0), vlog_param(v, 1));
       return true;
    }
+   else if (vlog_subkind(v) == V_SYSTF_TYPENAME)
+      return false;   // The result is a string
 
    // Result of a system function which depends only on the type of its
    // argument.  Returns false if it is not known: this includes the bounds
@@ -1071,7 +1075,8 @@ bool vlog_is_string(vlog_node_t v)
    case V_CAST:
       return vlog_subkind(v) == V_CAST_TYPE && vlog_is_string(vlog_type(v));
    case V_SYS_FCALL:
-      return icmp(vlog_ident(v), "$sformatf");
+      return icmp(vlog_ident(v), "$sformatf")
+         || vlog_subkind(v) == V_SYSTF_TYPENAME;
    case V_METHOD_CALL:
       switch (vlog_subkind(v)) {
       case V_METHOD_ENUM_NAME:
@@ -2769,4 +2774,178 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
    }
 
    return true;
+}
+
+static void format_type_range(vlog_node_t r, text_buf_t *tb)
+{
+   int64_t left, right;
+   if (vlog_subkind(r) == V_DIM_UNSIZED)
+      tb_cat(tb, "[]");
+   else if (vlog_bounds(r, &left, &right))
+      tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
+   else
+      tb_cat(tb, "[?]");
+}
+
+static void format_enum_name(vlog_node_t d, vlog_node_t type, text_buf_t *tb)
+{
+   tb_istr(tb, vlog_ident(d));
+
+   int64_t value;
+   if (vlog_has_value(d) && vlog_get_const(vlog_value(d), &value))
+      tb_printf(tb, "=%u'%sd%"PRIi64, vlog_size(type),
+                vlog_is_signed(type) ? "s" : "", value);
+}
+
+static void format_packed_type(vlog_node_t v, text_buf_t *tb)
+{
+   switch (vlog_kind(v)) {
+   case V_TYPE_DECL:
+      format_packed_type(vlog_type(v), tb);
+      break;
+   case V_ENUM_DECL:
+      {
+         tb_cat(tb, "enum{");
+
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            if (i > 0)
+               tb_append(tb, ',');
+            format_enum_name(vlog_decl(v, i), vlog_type(v), tb);
+         }
+
+         tb_append(tb, '}');
+      }
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         tb_cat(tb, vlog_kind(v) == V_UNION_DECL ? "union" : "struct");
+         if (vlog_flags(v) & VLOG_F_PACKED)
+            tb_cat(tb, " packed");
+         tb_append(tb, '{');
+
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            vlog_type_name(vlog_type(d), tb);
+            tb_append(tb, ' ');
+            tb_istr(tb, vlog_ident(d));
+
+            const int nranges = vlog_ranges(d);
+            for (int j = 0; j < nranges; j++)
+               format_type_range(vlog_range(d, j), tb);
+
+            tb_append(tb, ';');
+         }
+
+         tb_append(tb, '}');
+      }
+      break;
+   case V_CLASS_DECL:
+      tb_printf(tb, "class %s", istr(vlog_ident(v)));
+      break;
+   case V_DATA_TYPE:
+      {
+         static const struct {
+            const char *name;
+            bool        atom;
+            bool        issigned;
+         } names[] = {
+            [DT_LOGIC]     = { "logic", false, false },
+            [DT_IMPLICIT]  = { "logic", false, false },
+            [DT_BIT]       = { "bit", false, false },
+            [DT_BYTE]      = { "byte", true, true },
+            [DT_SHORTINT]  = { "shortint", true, true },
+            [DT_INT]       = { "int", true, true },
+            [DT_LONGINT]   = { "longint", true, true },
+            [DT_INTEGER]   = { "integer", true, true },
+            [DT_TIME]      = { "time", true, false },
+            [DT_REAL]      = { "real", false, false },
+            [DT_REALTIME]  = { "real", false, false },
+            [DT_SHORTREAL] = { "shortreal", false, false },
+            [DT_STRING]    = { "string", false, false },
+            [DT_EVENT]     = { "event", false, false },
+         };
+
+         const data_type_t dt = vlog_subkind(v);
+         const int nranges = vlog_ranges(v);
+
+         if (vlog_has_type(v)) {
+            // Packed array of another type: the ranges are before those of
+            // the elements
+            vlog_node_t elem = vlog_type(v);
+            while (vlog_kind(elem) == V_TYPE_DECL)
+               elem = vlog_type(elem);
+
+            LOCAL_TEXT_BUF name = tb_new();
+            format_packed_type(elem, name);
+
+            const char *str = tb_get(name), *end = NULL;
+            if (vlog_kind(elem) == V_DATA_TYPE)
+               end = strchr(str, '[');
+            if (end == NULL)
+               end = str + strlen(str);
+
+            tb_catn(tb, str, end - str);
+            for (int i = 0; i < nranges; i++)
+               format_type_range(vlog_range(v, i), tb);
+            tb_cat(tb, end);
+            break;
+         }
+
+         assert(dt < ARRAY_LEN(names) && names[dt].name != NULL);
+
+         tb_cat(tb, names[dt].name);
+
+         const bool issigned = !!(vlog_flags(v) & VLOG_F_SIGNED);
+         if (!vlog_is_real(v) && issigned != names[dt].issigned
+             && dt != DT_STRING && dt != DT_EVENT)
+            tb_cat(tb, issigned ? " signed" : " unsigned");
+
+         for (int i = 0; i < nranges && !names[dt].atom; i++)
+            format_type_range(vlog_range(v, i), tb);
+      }
+      break;
+   default:
+      should_not_reach_here();
+   }
+}
+
+void vlog_type_name(vlog_node_t type, text_buf_t *tb)
+{
+   // Result of the $typename function, see 1800-2023 section 20.6.1
+
+   ident_t name = NULL;
+   vlog_node_t elem = type;
+   while (vlog_kind(elem) == V_TYPE_DECL) {
+      vlog_node_t next = vlog_type(elem);
+      if (vlog_kind(next) != V_TYPE_DECL && vlog_ranges(elem) == 0)
+         name = vlog_ident(elem);
+      elem = next;
+   }
+
+   format_packed_type(elem, tb);
+
+   switch (vlog_kind(elem)) {
+   case V_ENUM_DECL:
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      if (name != NULL)
+         tb_istr(tb, name);
+      break;
+   default:
+      break;
+   }
+
+   bool first = true;
+   for (vlog_node_t it = type; vlog_kind(it) == V_TYPE_DECL;
+        it = vlog_type(it)) {
+      const int nranges = vlog_ranges(it);
+      for (int i = 0; i < nranges; i++, first = false) {
+         if (first)
+            tb_append(tb, '$');
+         format_type_range(vlog_range(it, i), tb);
+      }
+   }
 }

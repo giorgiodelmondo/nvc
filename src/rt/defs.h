@@ -97,6 +97,7 @@ typedef enum {
    VSTRING_PARSE_REAL,
    VSTRING_FORMAT_INT,
    VSTRING_FORMAT_REAL,
+   VSTRING_SHORTREAL,     // Round a real number to single precision
 } vstring_op_t;
 
 typedef enum {

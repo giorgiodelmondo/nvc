@@ -379,6 +379,8 @@ typedef enum {
    V_SYSTF_DIMENSIONS,
    V_SYSTF_UNPACKED_DIMENSIONS,
    V_SYSTF_TYPE_MATCH,   // Comparison of types
+   V_SYSTF_TYPENAME,
+   V_SYSTF_CAST,
 } vlog_systf_t;
 
 typedef enum {
@@ -415,6 +417,7 @@ typedef enum {
    V_METHOD_STRING_OCTTOA,
    V_METHOD_STRING_BINTOA,
    V_METHOD_STRING_REALTOA,
+   V_METHOD_ARRAY_DELETE,
 } vlog_method_t;
 
 typedef enum {

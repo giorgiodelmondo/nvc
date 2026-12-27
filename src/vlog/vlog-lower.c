@@ -160,6 +160,18 @@ static mir_value_t vlog_compare_strings(vlog_gen_t *g, vlog_binary_t subk,
 static mir_value_t vlog_cast_unsigned(vlog_gen_t *g, mir_value_t value);
 static void vlog_lower_cleanup(vlog_gen_t *g);
 
+static mir_type_t vlog_shortreal_type(vlog_gen_t *g)
+{
+   return mir_real_type(g->mu, -FLT_MAX, FLT_MAX);
+}
+
+static bool vlog_is_shortreal(vlog_gen_t *g, mir_type_t type)
+{
+   return !mir_is_null(type)
+      && mir_get_class(g->mu, type) == MIR_TYPE_REAL
+      && mir_equals(type, vlog_shortreal_type(g));
+}
+
 static mir_type_t vlog_twostate_type(vlog_gen_t *g, unsigned size,
                                      bool issigned)
 {
@@ -289,6 +301,14 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_REAL:
       ti->size   = 1;
       ti->type   = ti->unpacked = mir_real_type(g->mu, -DBL_MAX, DBL_MAX);
+      ti->signal = mir_signal_type(g->mu, ti->type);
+      ti->elemsz = sizeof(double);
+      return ti;
+   case DT_SHORTREAL:
+      // Stored in double precision but every value is rounded, see
+      // vlog_lower_cast
+      ti->size   = 1;
+      ti->type   = ti->unpacked = vlog_shortreal_type(g);
       ti->signal = mir_signal_type(g->mu, ti->type);
       ti->elemsz = sizeof(double);
       return ti;
@@ -808,6 +828,16 @@ static mir_value_t vlog_lower_cast(vlog_gen_t *g, mir_type_t type,
    const mir_type_t value_type = mir_get_type(g->mu, value);
    const mir_class_t from = mir_get_class(g->mu, value_type);
    const mir_class_t to = mir_get_class(g->mu, type);
+
+   if (vlog_is_shortreal(g, type)) {
+      if (mir_equals(value_type, type))
+         return value;
+
+      mir_type_t t_real = mir_real_type(g->mu, -DBL_MAX, DBL_MAX);
+      return vlog_string_op(g, VSTRING_SHORTREAL, type, 1,
+                            vlog_lower_cast(g, t_real, value));
+   }
+
    const bool from_vec = from == MIR_TYPE_VEC4 || from == MIR_TYPE_VEC2;
    const bool to_vec = to == MIR_TYPE_VEC4 || to == MIR_TYPE_VEC2;
 
@@ -2947,6 +2977,66 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
    return result;
 }
 
+static mir_value_t vlog_lower_cast_call(vlog_gen_t *g, vlog_node_t v)
+{
+   // Assign the value if it is valid for the type of the target, see
+   // 1800-2023 section 6.24.2
+
+   vlog_node_t target = vlog_param(v, 0);
+   mir_type_t t_int = mir_vec2_type(g->mu, 32, true);
+
+   mir_value_t value = vlog_lower_rvalue(g, vlog_param(v, 1));
+
+   vlog_node_t type = vlog_value_type(target);
+   if (type == NULL || vlog_kind(type) != V_ENUM_DECL) {
+      vlog_assign_variable(g, target, value, NULL);
+      return mir_const_vec(g->mu, t_int, 1, 0);
+   }
+
+   // The full value is compared with the members
+   const type_info_t *ti = vlog_type_info(g, type);
+   mir_type_t t_cmp = mir_get_type(g->mu, value);
+   if (mir_get_class(g->mu, t_cmp) == MIR_TYPE_REAL
+       || mir_is_string(g->mu, t_cmp)) {
+      t_cmp = ti->type;
+      value = vlog_lower_cast(g, t_cmp, value);
+   }
+
+   const unsigned size = MAX(mir_get_size(g->mu, t_cmp), ti->size);
+   const bool issigned = mir_get_signed(g->mu, t_cmp)
+      && mir_get_signed(g->mu, ti->type);
+   t_cmp = mir_vec4_type(g->mu, size, issigned);
+
+   mir_value_t wide = vlog_lower_cast(g, t_cmp, value);
+
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   mir_value_t valid = mir_const(g->mu, mir_bool_type(g->mu), 0);
+
+   const int ndecls = vlog_decls(type);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(type, i);
+      mir_value_t key = vlog_lower_as_type(g, vlog_value(d), ti->type);
+      mir_value_t eq = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, wide,
+                                        vlog_lower_cast(g, t_cmp, key));
+      valid = mir_build_or(g->mu, valid, vlog_lower_test(g, eq));
+   }
+
+   mir_block_t then_bb = mir_add_block(g->mu);
+   mir_block_t skip_bb = mir_add_block(g->mu);
+
+   mir_build_cond(g->mu, valid, then_bb, skip_bb);
+
+   mir_set_cursor(g->mu, then_bb, MIR_APPEND);
+   vlog_assign_variable(g, target, vlog_lower_cast(g, ti->type, value), NULL);
+   mir_build_jump(g->mu, skip_bb);
+
+   mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+
+   return mir_build_select(g->mu, t_int, valid,
+                           mir_const_vec(g->mu, t_int, 1, 0),
+                           mir_const_vec(g->mu, t_int, 0, 0));
+}
+
 static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_systf_t subk = vlog_subkind(v);
@@ -3012,6 +3102,11 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
 
          return vlog_lower_x(g, t_integer);   // No such dimension
       }
+   case V_SYSTF_TYPENAME:
+      fatal_at(vlog_loc(v), "sorry, $typename is not supported for this "
+               "expression");
+   case V_SYSTF_CAST:
+      return vlog_lower_cast_call(g, v);
    case V_SYSTF_ONEHOT:
    case V_SYSTF_ONEHOT0:
       {
@@ -4429,8 +4524,8 @@ static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
-static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
-                                           mir_type_t context)
+static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
+                                   mir_type_t context)
 {
    // The value of a constant does not have a location as otherwise a
    // debugger would stop at each case item for example
@@ -4674,6 +4769,19 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
    default:
       CANNOT_HANDLE(v);
    }
+}
+
+static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
+                                           mir_type_t context)
+{
+   mir_value_t value = vlog_lower_expr(g, v, context);
+
+   // Expressions with short real operands have double precision
+   if (vlog_is_shortreal(g, mir_get_type(g->mu, value)))
+      return mir_build_cast(g->mu, mir_real_type(g->mu, -DBL_MAX, DBL_MAX),
+                            value);
+
+   return value;
 }
 
 static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v)

@@ -1790,3 +1790,7 @@ typeop2         verilog,gold
 defer1          verilog,gold
 defer2          verilog,fail,gold
 dynarr1         verilog,gold
+typename1       verilog,gold
+dyncast1        verilog,fail,gold
+shortreal1      verilog,gold
+dynarr2         verilog,gold

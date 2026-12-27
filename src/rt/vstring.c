@@ -373,6 +373,12 @@ int64_t x_string_op(vstring_op_t op, const jit_scalar_t *args)
    case VSTRING_FORMAT_REAL:
       tb_printf(get_builder(), "%g", args[0].real);
       return finish_builder();
+
+   case VSTRING_SHORTREAL:
+      {
+         const jit_scalar_t result = { .real = (float)args[0].real };
+         return result.integer;
+      }
    }
 
    should_not_reach_here();

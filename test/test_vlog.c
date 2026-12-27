@@ -2925,6 +2925,94 @@ START_TEST(test_defer2)
 }
 END_TEST
 
+START_TEST(test_blkname1)
+{
+   input_from_file(TESTDIR "/vlog/blkname1.sv");
+
+   const error_t expect[] = {
+      {  5, "duplicate declaration of 'a'" },
+      {  7, "duplicate declaration of 'g'" },
+      { 13, "duplicate declaration of 'h'" },
+      { 17, "duplicate declaration of 'p'" },
+      { 18, "duplicate declaration of 'w'" },
+      { 22, "duplicate declaration of 'q'" },
+      { 24, "duplicate declaration of 'z1'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_class4)
+{
+   input_from_file(TESTDIR "/vlog/class4.sv");
+
+   const error_t expect[] = {
+      { 11, "sorry, constructors of classes are not supported" },
+      { 16, "sorry, class 'outer_c' is not supported here as it is declared "
+        "outside of the module or program" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_NAMESPACE);
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_systf1)
+{
+   input_from_file(TESTDIR "/vlog/systf1.sv");
+
+   const error_t expect[] = {
+      {  7, "system task or function '$nosuch' is not supported unless it is "
+        "provided by a VPI plugin" },
+      {  8, "system task or function '$nosuch2' is not supported unless it is "
+        "provided by a VPI plugin" },
+      { 11, "$cast takes two arguments" },
+      { 12, "cannot assign to constant 'k'" },
+      { 13, "target cannot be assigned in a procedural block" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_dynarr2)
+{
+   input_from_file(TESTDIR "/vlog/dynarr2.sv");
+
+   const error_t expect[] = {
+      {  6, "sorry, method 'reverse' of a dynamic array is not supported" },
+      {  7, "sorry, method 'sum' of a dynamic array is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3037,6 +3125,10 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_defer1);
    tcase_add_test(tc, test_defer2);
    tcase_add_test(tc, test_dynarr1);
+   tcase_add_test(tc, test_blkname1);
+   tcase_add_test(tc, test_class4);
+   tcase_add_test(tc, test_systf1);
+   tcase_add_test(tc, test_dynarr2);
    suite_add_tcase(s, tc);
 
    return s;

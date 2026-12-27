@@ -5536,6 +5536,10 @@ static void elab_modport_target_cb(vlog_node_t v, void *arg)
    case V_POSTFIX:
       elab_check_modport_target(vlog_target(v), arg);
       break;
+   case V_SYS_FCALL:
+      if (vlog_subkind(v) == V_SYSTF_CAST)
+         elab_check_modport_target(vlog_param(v, 0), arg);
+      break;
    default:
       break;
    }

@@ -2457,6 +2457,11 @@ static c_callback *find_systf(ident_t name)
    return NULL;
 }
 
+bool vpi_is_systf(ident_t name)
+{
+   return find_systf(name) != NULL;
+}
+
 PLI_INT32 vpi_func_type(ident_t name)
 {
    c_callback *cb = find_systf(name);

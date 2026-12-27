@@ -35,6 +35,13 @@ typedef struct _vlog_scope vlog_scope_t;
 typedef A(vlog_node_t) node_list_t;
 typedef A(vlog_scope_t *) scope_list_t;
 
+typedef struct {
+   vlog_node_t node;
+   vlog_node_t group;    // Construct which contains the block
+} vlog_block_t;
+
+typedef A(vlog_block_t) block_list_t;
+
 typedef struct _vlog_symtab {
    vlog_scope_t    *top;
    hash_t          *scopes;
@@ -57,6 +64,7 @@ typedef struct _vlog_scope {
    vlog_symbol_t *symbols;
    node_list_t    deferred;
    scope_list_t   imports;
+   block_list_t   blocks;
    bool           suppress;
 } vlog_scope_t;
 
@@ -223,6 +231,7 @@ void vlog_symtab_pop(vlog_symtab_t *st)
    vlog_symtab_resolve(st);
 
    ACLEAR(st->top->imports);
+   ACLEAR(st->top->blocks);
 
    st->top = st->top->parent;
 }
@@ -459,6 +468,56 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
       vlog_set_ref(v, sym->node);
 }
 
+static bool is_subroutine(vlog_node_t v)
+{
+   const vlog_kind_t kind = vlog_kind(v);
+   return kind == V_FUNC_DECL || kind == V_TASK_DECL;
+}
+
+static void report_duplicate(vlog_symtab_t *st, vlog_node_t v,
+                             vlog_node_t prev)
+{
+   ident_t name = vlog_ident(v);
+
+   diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+   diag_printf(d, "duplicate declaration of %pQ", name);
+   diag_hint(d, vlog_loc(prev), "%pQ was previously declared here", name);
+   diag_hint(d, vlog_loc(v), "duplicate declaration");
+   diag_suppress(d, name == well_known(W_ERROR) || st->top->suppress);
+   diag_emit(d);
+}
+
+void vlog_symtab_put_block(vlog_symtab_t *st, vlog_node_t b, vlog_node_t group)
+{
+   // The name of a block is in the same name space as the variables and
+   // nets of the scope, see 1800-2023 section 3.13
+
+   ident_t name = vlog_ident(b);
+   if (ident_starts_with(name, ident_new("genblk")))
+      return;   // Not in the source
+
+   vlog_scope_t *s = st->top;
+   const vlog_symbol_t *sym = scope_find(s, name);
+   if (sym != NULL && sym->node != NULL && sym->node != POISON_NODE
+       && sym->node != s->container && !is_subroutine(sym->node)) {
+      report_duplicate(st, b, sym->node);
+      return;
+   }
+
+   for (int i = 0; i < s->blocks.count; i++) {
+      const vlog_block_t *it = &(s->blocks.items[i]);
+      if (vlog_ident(it->node) != name)
+         continue;
+      else if (it->group != group)
+         report_duplicate(st, b, it->node);
+
+      return;
+   }
+
+   const vlog_block_t new = { .node = b, .group = group };
+   APUSH(s->blocks, new);
+}
+
 void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
 {
    ident_t name = vlog_ident(v);
@@ -504,16 +563,18 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
          break;
       }
 
-      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
-      diag_printf(d, "duplicate declaration of %pQ", name);
-      diag_hint(d, vlog_loc(sym->node), "%pQ was previously declared here",
-                name);
-      diag_hint(d, vlog_loc(v), "duplicate declaration");
-      diag_suppress(d, name == well_known(W_ERROR) || st->top->suppress);
-      diag_emit(d);
+      report_duplicate(st, v, sym->node);
    }
 
    sym->node = v;
+
+   for (int i = 0; i < st->top->blocks.count; i++) {
+      vlog_node_t b = st->top->blocks.items[i].node;
+      if (vlog_ident(b) == name && !is_subroutine(v)) {
+         report_duplicate(st, v, b);
+         break;
+      }
+   }
 }
 
 void vlog_symtab_poison(vlog_symtab_t *st, ident_t name)
