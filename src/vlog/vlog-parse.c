@@ -3334,6 +3334,7 @@ static void p_event_expression(vlog_node_t ctrl)
             vlog_set_subkind(v, V_EVENT_LEVEL);
 
          vlog_set_value(v, p_expression());
+
          vlog_set_loc(v, CURRENT_LOC);
 
          vlog_add_param(ctrl, v);
@@ -6788,6 +6789,9 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
    case tVIRTUAL:
       vlog_add_decl(parent, p_class_declaration());
       break;
+   case tSEMI:
+      consume(tSEMI);   // Null item
+      break;
    default:
       one_of(tWIRE, tUWIRE, tSUPPLY0, tSUPPLY1, tTRI, tTRI0, tTRI1, tTRIAND,
              tTRIOR, tTRIREG, tWAND, tWOR, tINTERCONNECT, tREG, tSTRUCT, tUNION,
@@ -9180,6 +9184,9 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tRTRANIF1:
       p_gate_instantiation(mod);
       break;
+   case tSEMI:
+      consume(tSEMI);   // Null item
+      break;
    case tDEFPARAM:
       p_parameter_override(mod);
       break;
@@ -9349,6 +9356,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tASSUME:
    case tCOVER:
    case tSYSTASK:
+   case tSEMI:
       p_module_or_generate_item(mod);
       break;
    case tSPECIFY:
@@ -10696,6 +10704,9 @@ static void p_non_port_program_item(vlog_node_t parent)
    case tCOVER:
       vlog_add_stmt(parent, p_concurrent_assertion_item());
       break;
+   case tSEMI:
+      consume(tSEMI);   // Null item
+      break;
    default:
       p_module_or_generate_item_declaration(parent);
       break;
@@ -10741,7 +10752,7 @@ static vlog_node_t p_program_declaration(void)
 static bool scan_package_item(void)
 {
    return scan(tCLASS, tTYPEDEF, tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION,
-               tTASK);
+               tTASK, tSEMI);
 }
 
 static vlog_node_t p_description(void)
@@ -10984,6 +10995,9 @@ static vlog_node_t p_source_text(void)
    BEGIN("source text");
 
    for (;;) {
+      while (optional(tSEMI))
+         ;   // Null package item
+
       if (peek() == tEOF) {
          discard_global_arena();
          return end_of_file();
