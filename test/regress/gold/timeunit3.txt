@@ -1,3 +1,0 @@
-** Error: invalid order of magnitude in time units declaration
-** Error: the time precision cannot be larger than the time unit
-** Error: the time units must be declared before any other item

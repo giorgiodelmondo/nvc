@@ -519,8 +519,9 @@ START_TEST(test_timescale1)
 
    const error_t expect[] = {
       {  2, "invalid order of magnitude in `timescale directive" },
-      {  3, "unexpected real while parsing timescale compiler directive, "
-         "expecting one of unsigned number or time literal" },
+      {  3, "unexpected identifier while parsing timescale compiler "
+         "directive, expecting one of unsigned number or time literal" },
+      {  3, "invalid order of magnitude in `timescale directive" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -1134,9 +1135,19 @@ START_TEST(test_nets1)
    input_from_file(TESTDIR "/vlog/nets1.v");
 
    const error_t expect[] = {
+      {  3, "sorry, the delay of net 'n1' is ignored as it is not assigned "
+         "in its declaration" },
+      {  4, "sorry, the delay of net 'n2' is ignored as it is not assigned "
+         "in its declaration" },
       { 10, "charge strength only allowed with the trireg keyword" },
+      { 12, "sorry, the delay of net 'n8' is ignored as it is not assigned "
+         "in its declaration" },
       { 13, "vectored and scalared keywords are only allowed with at least "
         "a packed dimension" },
+      { 13, "sorry, the delay of net 'n9' is ignored as it is not assigned "
+         "in its declaration" },
+      { 17, "sorry, the delay of net 'n11' is ignored as it is not assigned "
+         "in its declaration" },
       { 27, "unexpected highz1 while parsing strength1, expecting one of "
         "supply1, strong1, pull1 or weak1" },
       { -1, NULL }
@@ -2736,6 +2747,50 @@ START_TEST(test_ports3)
 }
 END_TEST
 
+START_TEST(test_func6)
+{
+   input_from_file(TESTDIR "/vlog/func6.sv");
+
+   const error_t expect[] = {
+      {  4, "functions cannot contain timing controls" },
+      {  5, "functions cannot contain timing controls" },
+      {  7, "functions cannot contain timing controls" },
+      {  8, "functions cannot contain timing controls" },
+      {  3, "always_comb and always_latch procedures cannot contain timing "
+         "controls" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_timeunit1)
+{
+   input_from_file(TESTDIR "/vlog/timeunit1.sv");
+
+   const error_t expect[] = {
+      {  1, "invalid order of magnitude in time units declaration" },
+      {  2, "the time precision cannot be larger than the time unit" },
+      {  3, "the time units must be declared before any other item" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   for (int i = 0; i < 5; i++)
+      do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2840,6 +2895,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_package2);
    tcase_add_test(tc, test_package3);
    tcase_add_test(tc, test_ports3);
+   tcase_add_test(tc, test_func6);
+   tcase_add_test(tc, test_timeunit1);
    suite_add_tcase(s, tc);
 
    return s;
