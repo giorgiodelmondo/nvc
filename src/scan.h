@@ -609,5 +609,7 @@ void reset_sdf_parser(void);
 #define tCLOCKING      665
 #define tENDCLOCKING   666
 #define tIFF           667
+#define tTIMEUNIT      668
+#define tTIMEPREC      669
 
 #endif  // _SCAN_H

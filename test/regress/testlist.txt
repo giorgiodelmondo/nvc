@@ -1771,3 +1771,11 @@ forcenb1        verilog,gold
 threads1        shell
 iff1            verilog,gold
 nullitem1       verilog,gold
+intra1          verilog,gold
+intra2          verilog,gold
+intra3          verilog,gold
+intra4          verilog,gold
+intra5          verilog,fail,gold
+timeunit1       verilog,gold
+timeunit2       verilog,gold
+timeunit3       verilog,fail,gold

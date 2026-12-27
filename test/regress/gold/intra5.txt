@@ -1,0 +1,2 @@
+** Error: always_comb and always_latch procedures cannot contain timing controls
+** Error: functions cannot contain timing controls

@@ -30,6 +30,7 @@
 
 #include <ctype.h>
 #include <string.h>
+#include <math.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <inttypes.h>
@@ -48,6 +49,7 @@ static unsigned         loop_depth;
 static unsigned         fork_depth;
 static uint64_t         time_scale;
 static uint64_t         time_precision;
+static bool             have_timescale;
 
 static const struct {
    const char *name;
@@ -236,6 +238,30 @@ static void set_timescale(uint64_t unit_value, uint64_t unit_scale,
 
    time_scale = unit_value * unit_scale;
    time_precision = prec_value * prec_scale;
+
+   if (valid && time_precision > time_scale)
+      error_at(CURRENT_LOC, "the time precision cannot be larger than the "
+               "time unit");
+}
+
+static uint64_t get_time_precision(void)
+{
+   return MAX(1, MIN(time_precision, time_scale));
+}
+
+static uint64_t round_time(uint64_t value)
+{
+   // Round a time in femtoseconds to the current precision
+   const uint64_t prec = get_time_precision();
+   const uint64_t rem = value % prec;
+   return rem >= prec - rem ? value + (prec - rem) : value - rem;
+}
+
+static double scale_real_time(double value)
+{
+   // Convert a time in the current units to femtoseconds
+   const double prec = get_time_precision();
+   return round(value * time_scale / prec) * prec;
 }
 
 static void skip_over_attributes(void)
@@ -586,9 +612,13 @@ static void p_time_literal(uint64_t *value, uint64_t *scale)
    *value = 0;
    *scale = 1;
 
+   int ndigits = 0;
+   bool fraction = false;
    for (const char *p = state.last_lval.str; *p; p++) {
       if (*p == '_' || isspace_iso88591(*p))
          continue;
+      else if (*p == '.')
+         fraction = true;
       else if (!isdigit_iso88591(*p)) {
          bool name_valid = false;
          for (int j = 0; j < ARRAY_LEN(time_units); j++) {
@@ -607,10 +637,108 @@ static void p_time_literal(uint64_t *value, uint64_t *scale)
       else {
          *value *= 10;
          *value += (*p - '0');
+         ndigits += fraction;
       }
    }
 
+   for (; ndigits > 0; ndigits--) {
+      if (*value % 10 == 0)
+         *value /= 10;
+      else if (*scale >= 10)
+         *scale /= 10;
+      else
+         *value = (*value + 5) / 10;
+   }
+
    free(state.last_lval.str);
+}
+
+static uint64_t p_time_value(void)
+{
+   // Returns the time in femtoseconds rounded to the current precision
+
+   uint64_t value, scale;
+   p_time_literal(&value, &scale);
+
+   if (__builtin_mul_overflow(value, scale, &value))
+      error_at(&state.last_loc, "time value cannot be represented");
+
+   return round_time(value);
+}
+
+static void p_timeunits_declaration(vlog_node_t parent)
+{
+   // timeunit time_literal [ / time_literal ] ;
+   //   | timeprecision time_literal ;
+   //   | timeunit time_literal ; timeprecision time_literal ;
+   //   | timeprecision time_literal ; timeunit time_literal ;
+
+   BEGIN("time units declaration");
+
+   const uint64_t old_scale = time_scale, old_precision = time_precision;
+
+   const bool is_unit = one_of(tTIMEUNIT, tTIMEPREC) == tTIMEUNIT;
+
+   uint64_t value, scale;
+   p_time_literal(&value, &scale);
+
+   bool valid = value == 1 || value == 10 || value == 100;
+
+   if (is_unit) {
+      time_scale = value * scale;
+
+      if (optional(tOVER)) {
+         p_time_literal(&value, &scale);
+         valid &= value == 1 || value == 10 || value == 100;
+
+         time_precision = value * scale;
+
+         if (valid && time_precision > time_scale)
+            error_at(CURRENT_LOC, "the time precision cannot be larger than "
+                     "the time unit");
+      }
+   }
+   else
+      time_precision = value * scale;
+
+   if (!valid) {
+      diag_t *d = diag_new(DIAG_ERROR, CURRENT_LOC);
+      diag_printf(d, "invalid order of magnitude in time units declaration");
+      diag_hint(d, NULL, "the valid values are 1, 10, and 100");
+      diag_emit(d);
+
+      time_scale = old_scale;
+      time_precision = old_precision;
+   }
+
+   consume(tSEMI);
+
+   if (parent == NULL)
+      return;   // In the compilation unit
+
+   if (vlog_kind(parent) == V_MODULE)
+      vlog_set_ival(parent, MIN(time_precision, time_scale));
+
+   if (time_scale == old_scale && time_precision == old_precision)
+      return;   // Can be repeated anywhere
+
+   // Ports and parameters are declared in the header
+   bool first = vlog_kind(parent) == V_PACKAGE || vlog_stmts(parent) == 0;
+   const int ndecls = vlog_decls(parent);
+   for (int i = 0; first && i < ndecls; i++) {
+      switch (vlog_kind(vlog_decl(parent, i))) {
+      case V_PORT_DECL:
+      case V_PARAM_DECL:
+      case V_IMPORT_DECL:
+         break;
+      default:
+         first = false;
+      }
+   }
+
+   if (!first)
+      error_at(CURRENT_LOC, "the time units must be declared before any "
+               "other item");
 }
 
 static vlog_node_t p_unsigned_number(void)
@@ -2937,6 +3065,16 @@ static vlog_node_t p_primary(void)
    case tREAL:
       head = p_primary_literal();
       break;
+   case tTIMELIT:
+      {
+         // In units of the current time scale
+         const double value = p_time_value();
+
+         head = vlog_new(V_REAL);
+         vlog_set_dval(head, value / time_scale);
+         vlog_set_loc(head, CURRENT_LOC);
+      }
+      break;
    case tSYSTASK:
       head = scale_time_function(p_subroutine_call(V_SYS_FCALL));
       break;
@@ -3086,6 +3224,7 @@ static vlog_node_t p_nonbinary_expression(void)
    case tNUMBER:
    case tUNSNUM:
    case tREAL:
+   case tTIMELIT:
    case tSYSTASK:
    case tLPAREN:
    case tLBRACE:
@@ -3612,27 +3751,58 @@ static vlog_node_t p_event_control(void)
    return v;
 }
 
-static vlog_node_t scale_delay(vlog_node_t v)
+static bool may_be_real(vlog_node_t v)
 {
-   // Delays are counted in femtoseconds but an expression is written in
-   // units of the current `timescale
+   switch (vlog_kind(v)) {
+   case V_REAL:
+   case V_SYS_FCALL:
+      return true;
+   case V_REF:
+   case V_HIER_REF:
+      if (!vlog_has_ref(v))
+         return true;
+      // Fall-through
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+   case V_USER_FCALL:
+   case V_CAST:
+      {
+         vlog_node_t type = vlog_get_type(v);
+         if (type == NULL)
+            return false;
+         else if (vlog_kind(type) == V_TYPE_DECL)
+            return true;   // Depends on a type parameter
+         else if (vlog_kind(type) != V_DATA_TYPE)
+            return false;
 
-   if (time_scale == 1)
-      return v;
-
-   if (vlog_kind(v) == V_NUMBER && number_is_defined(vlog_number(v))) {
-      int64_t value;
-      if (__builtin_mul_overflow(number_integer(vlog_number(v)), time_scale,
-                                 &value))
-         error_at(vlog_loc(v), "time value cannot be represented");
-
-      vlog_node_t n = vlog_new(V_NUMBER);
-      vlog_set_number(n, number_from_int(value));
-      vlog_set_loc(n, vlog_loc(v));
-      return n;
+         switch (vlog_subkind(type)) {
+         case DT_REAL:
+         case DT_SHORTREAL:
+         case DT_REALTIME:
+            return true;
+         case DT_IMPLICIT:
+            // Type of a parameter is the type of its value
+            return vlog_kind(v) == V_REF && vlog_ranges(type) == 0
+               && (vlog_kind(vlog_ref(v)) == V_PARAM_DECL
+                   || vlog_kind(vlog_ref(v)) == V_LOCALPARAM);
+         default:
+            return false;
+         }
+      }
+   case V_BINARY:
+      return may_be_real(vlog_left(v)) || may_be_real(vlog_right(v));
+   case V_UNARY:
+      return may_be_real(vlog_value(v));
+   case V_COND_EXPR:
+      return may_be_real(vlog_left(v)) || may_be_real(vlog_right(v));
+   default:
+      return false;
    }
+}
 
-   const jit_scalar_t scale = { .integer = time_scale };
+static vlog_node_t scale_time(vlog_node_t v, uint64_t factor)
+{
+   const jit_scalar_t scale = { .integer = factor };
    const jit_scalar_t zero = { .integer = 0 };
 
    vlog_node_t k = vlog_new(V_NUMBER);
@@ -3647,6 +3817,46 @@ static vlog_node_t scale_delay(vlog_node_t v)
    return mul;
 }
 
+static vlog_node_t scale_delay(vlog_node_t v)
+{
+   // Delays are counted in femtoseconds but an expression is written in
+   // units of the current `timescale
+
+   if (time_scale == 1)
+      return v;
+
+   if (vlog_kind(v) == V_REAL) {
+      vlog_node_t n = vlog_new(V_REAL);
+      vlog_set_dval(n, scale_real_time(vlog_dval(v)));
+      vlog_set_loc(n, vlog_loc(v));
+      return n;
+   }
+
+   if (vlog_kind(v) == V_NUMBER && number_is_defined(vlog_number(v))) {
+      int64_t value;
+      if (__builtin_mul_overflow(number_integer(vlog_number(v)), time_scale,
+                                 &value))
+         error_at(vlog_loc(v), "time value cannot be represented");
+
+      vlog_node_t n = vlog_new(V_NUMBER);
+      vlog_set_number(n, number_from_int(value));
+      vlog_set_loc(n, vlog_loc(v));
+      return n;
+   }
+
+   const uint64_t prec = get_time_precision();
+   if (!may_be_real(v) || time_scale % prec != 0)
+      return scale_time(v, time_scale);
+
+   // Conversion to an integer rounds the delay to the time precision
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_type(cast, make_integer_atom_type(DT_LONGINT));
+   vlog_set_value(cast, scale_time(v, time_scale / prec));
+   vlog_set_loc(cast, vlog_loc(v));
+
+   return scale_time(cast, prec);
+}
+
 static vlog_node_t p_delay_value(void)
 {
    // unsigned_number | real_number | ps_identifier | time_literal | 1step
@@ -3657,7 +3867,7 @@ static vlog_node_t p_delay_value(void)
    case tREAL:
       {
          vlog_node_t v = p_real_number();
-         vlog_set_dval(v, vlog_dval(v) * time_scale);
+         vlog_set_dval(v, scale_real_time(vlog_dval(v)));
          return v;
       }
    case tID:
@@ -3671,11 +3881,7 @@ static vlog_node_t p_delay_value(void)
       }
    case tTIMELIT:
       {
-         uint64_t value, scale;
-         p_time_literal(&value, &scale);
-
-         if (__builtin_mul_overflow(value, scale, &value))
-            error_at(&state.last_loc, "time value cannot be represented");
+         const uint64_t value = p_time_value();
 
          vlog_node_t v = vlog_new(V_NUMBER);
          vlog_set_number(v, number_from_int(value));
@@ -3780,13 +3986,238 @@ static void p_delay2(void)
    }
 }
 
+static vlog_node_t wait_statement(vlog_node_t ctrl)
+{
+   if (vlog_kind(ctrl) == V_REPEAT)
+      return ctrl;
+
+   vlog_node_t v = vlog_new(V_TIMING);
+   vlog_set_value(v, ctrl);
+   vlog_set_loc(v, vlog_loc(ctrl));
+   return v;
+}
+
 static vlog_node_t p_delay_or_event_control(void)
 {
    // delay_control | event_control | repeat ( expression ) event_control
 
    BEGIN("delay or event control");
 
-   return p_delay_control();
+   switch (peek()) {
+   case tAT:
+      return p_event_control();
+   case tREPEAT:
+      {
+         vlog_node_t v = vlog_new(V_REPEAT);
+
+         consume(tREPEAT);
+         consume(tLPAREN);
+         vlog_set_value(v, p_expression());
+         consume(tRPAREN);
+
+         vlog_add_stmt(v, wait_statement(p_event_control()));
+
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+   default:
+      return p_delay_control();
+   }
+}
+
+static bool is_constant_value(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+   case V_REAL:
+   case V_STRING:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t save_value(vlog_node_t block, vlog_node_t type,
+                              vlog_node_t value)
+{
+   // Declare a variable for a value that is used later in the block and
+   // return a reference to it
+
+   vlog_node_t d = vlog_new(V_LOCAL_DECL);
+   vlog_set_ident(d, ident_new("value"));
+   vlog_set_type(d, type);
+   vlog_set_flags(d, VLOG_F_AUTOMATIC);
+   vlog_set_value(d, value);
+   vlog_set_loc(d, vlog_loc(value));
+
+   vlog_add_decl(block, d);
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_ident(ref, vlog_ident(d));
+   vlog_set_ref(ref, d);
+   vlog_set_loc(ref, vlog_loc(value));
+   return ref;
+}
+
+static vlog_node_t save_index(vlog_node_t block, vlog_node_t index)
+{
+   if (is_constant_value(index))
+      return index;
+   else if (vlog_kind(index) == V_REF && vlog_has_ref(index)) {
+      switch (vlog_kind(vlog_ref(index))) {
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+      case V_GENVAR_DECL:
+         return index;
+      default:
+         break;
+      }
+   }
+
+   vlog_node_t type = make_integer_atom_type(DT_INTEGER);
+   vlog_set_flags(type, VLOG_F_SIGNED);
+
+   return save_value(block, type, index);
+}
+
+static void save_indexes(vlog_node_t block, vlog_node_t v)
+{
+   // The indexes in the target of a non-blocking assignment are evaluated
+   // when the statement is executed
+
+   switch (vlog_kind(v)) {
+   case V_BIT_SELECT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_set_param(v, i, save_index(block, vlog_param(v, i)));
+
+         save_indexes(block, vlog_value(v));
+      }
+      break;
+   case V_PART_SELECT:
+      if (vlog_subkind(v) != V_RANGE_CONST)
+         vlog_set_left(v, save_index(block, vlog_left(v)));
+
+      save_indexes(block, vlog_value(v));
+      break;
+   case V_MEMBER_REF:
+      save_indexes(block, vlog_value(v));
+      break;
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            save_indexes(block, vlog_param(v, i));
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static vlog_node_t save_right_side(vlog_node_t block, vlog_node_t lhs,
+                                   vlog_node_t value)
+{
+   // Save the value of the right hand side of an assignment that is made
+   // later in a variable with the type of the target
+
+   if (is_constant_value(value))
+      return value;
+
+   vlog_node_t prefix = lhs;
+   int nselects = 0;
+   if (vlog_kind(lhs) == V_BIT_SELECT) {
+      prefix = vlog_value(lhs);
+      nselects = vlog_params(lhs);
+   }
+
+   switch (vlog_kind(prefix)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      if (vlog_has_ref(prefix)) {
+         vlog_node_t d = vlog_ref(prefix);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_LOCAL_DECL:
+         case V_TF_PORT_DECL:
+         case V_PORT_DECL:
+            {
+               const int nranges = vlog_ranges(d);
+               if (nselects > nranges)
+                  break;
+
+               vlog_node_t ref = save_value(block, vlog_type(d), value);
+               for (int i = nselects; i < nranges; i++)
+                  vlog_add_range(vlog_ref(ref), vlog_range(d, i));
+
+               return ref;
+            }
+         default:
+            break;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+
+   // Select of a vector or concatenation
+   vlog_node_t bits = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(bits, well_known(W_DLR_BITS));
+   vlog_set_subkind(bits, V_SYSTF_BITS);
+   vlog_add_param(bits, lhs);
+   vlog_set_loc(bits, vlog_loc(lhs));
+
+   vlog_node_t one = vlog_new(V_NUMBER);
+   vlog_set_number(one, number_from_int(1));
+   vlog_set_loc(one, vlog_loc(lhs));
+
+   vlog_node_t left = vlog_new(V_BINARY);
+   vlog_set_subkind(left, V_BINARY_MINUS);
+   vlog_set_left(left, bits);
+   vlog_set_right(left, one);
+   vlog_set_loc(left, vlog_loc(lhs));
+
+   vlog_node_t right = vlog_new(V_NUMBER);
+   vlog_set_number(right, number_from_int(0));
+   vlog_set_loc(right, vlog_loc(lhs));
+
+   vlog_node_t dim = vlog_new(V_DIMENSION);
+   vlog_set_subkind(dim, V_DIM_PACKED);
+   vlog_set_left(dim, left);
+   vlog_set_right(dim, right);
+   vlog_set_loc(dim, vlog_loc(lhs));
+
+   vlog_node_t type = logic_type();
+   vlog_add_range(type, dim);
+   vlog_set_loc(type, vlog_loc(lhs));
+
+   return save_value(block, type, value);
+}
+
+static void fork_after_event(vlog_node_t block, vlog_node_t ctrl,
+                             vlog_node_t action)
+{
+   // Execute a non-blocking statement in a new process that waits for an
+   // event control
+
+   if (vlog_kind(ctrl) == V_REPEAT)
+      vlog_set_value(ctrl, save_index(block, vlog_value(ctrl)));
+
+   vlog_node_t body = vlog_new(V_SEQ_BLOCK);
+   vlog_add_stmt(body, wait_statement(ctrl));
+   vlog_add_stmt(body, action);
+   vlog_set_loc(body, vlog_loc(action));
+
+   vlog_node_t f = vlog_new(V_FORK);
+   vlog_set_subkind(f, V_JOIN_NONE);
+   vlog_add_stmt(f, body);
+   vlog_set_loc(f, vlog_loc(action));
+
+   vlog_add_stmt(block, f);
 }
 
 static vlog_node_t p_variable_lvalue(void)
@@ -3977,7 +4408,7 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
 
    consume(tEQ);
 
-   vlog_node_t v = vlog_new(V_BASSIGN);
+   vlog_node_t v = vlog_new(V_BASSIGN), ctrl = NULL;
    vlog_set_target(v, lhs);
 
    switch (peek()) {
@@ -3992,7 +4423,8 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
       break;
    case tHASH:
    case tAT:
-      vlog_set_delay(v, p_delay_or_event_control());
+   case tREPEAT:
+      ctrl = p_delay_or_event_control();
       // Fall-through
    default:
       vlog_set_value(v, p_pattern_or_expression(lhs));
@@ -4000,7 +4432,23 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
    }
 
    vlog_set_loc(v, CURRENT_LOC);
-   return v;
+
+   if (ctrl == NULL)
+      return v;
+   else if (vlog_kind(ctrl) == V_DELAY_CONTROL
+            && is_constant_value(vlog_value(v))) {
+      vlog_set_delay(v, ctrl);
+      return v;
+   }
+
+   // The right hand side is evaluated before the delay or event control,
+   // see 1800-2023 section 9.4.5
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(b, CURRENT_LOC);
+   vlog_set_value(v, save_right_side(b, lhs, vlog_value(v)));
+   vlog_add_stmt(b, wait_statement(ctrl));
+   vlog_add_stmt(b, v);
+   return b;
 }
 
 static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
@@ -4014,13 +4462,27 @@ static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
    vlog_node_t v = vlog_new(V_NBASSIGN);
    vlog_set_target(v, lhs);
 
-   if (scan(tHASH, tAT))
-      vlog_set_delay(v, p_delay_or_event_control());
+   vlog_node_t ctrl = NULL;
+   if (scan(tHASH, tAT, tREPEAT))
+      ctrl = p_delay_or_event_control();
 
    vlog_set_value(v, p_pattern_or_expression(lhs));
 
    vlog_set_loc(v, CURRENT_LOC);
-   return v;
+
+   if (ctrl == NULL)
+      return v;
+   else if (vlog_kind(ctrl) == V_DELAY_CONTROL) {
+      vlog_set_delay(v, ctrl);
+      return v;
+   }
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(b, CURRENT_LOC);
+   vlog_set_value(v, save_right_side(b, lhs, vlog_value(v)));
+   save_indexes(b, lhs);
+   fork_after_event(b, ctrl, v);
+   return b;
 }
 
 static vlog_node_t p_procedural_timing_control(void)
@@ -4718,7 +5180,7 @@ static vlog_node_t p_event_trigger(void)
 
    BEGIN("event trigger");
 
-   vlog_node_t v = vlog_new(V_EVENT_TRIGGER);
+   vlog_node_t v = vlog_new(V_EVENT_TRIGGER), ctrl = NULL;
 
    if (one_of(tIFIMPL, tNBTRIGGER) == tNBTRIGGER) {
       vlog_set_subkind(v, V_TRIGGER_NONBLOCKING);
@@ -4726,8 +5188,7 @@ static vlog_node_t p_event_trigger(void)
       if (peek() == tHASH)
          vlog_set_delay(v, p_delay_or_event_control());
       else if (scan(tAT, tREPEAT))
-         parse_error(&state.last_loc, "sorry, an event control is not "
-                     "supported in an event trigger statement");
+         ctrl = p_delay_or_event_control();
    }
    else
       vlog_set_subkind(v, V_TRIGGER_BLOCKING);
@@ -4740,7 +5201,15 @@ static vlog_node_t p_event_trigger(void)
    consume(tSEMI);
 
    vlog_set_loc(v, CURRENT_LOC);
-   return v;
+
+   if (ctrl == NULL)
+      return v;
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(b, CURRENT_LOC);
+   save_indexes(b, vlog_target(v));
+   fork_after_event(b, ctrl, v);
+   return b;
 }
 
 static vlog_node_t p_procedural_continuous_assignment(void)
@@ -5285,7 +5754,8 @@ static vlog_net_kind_t p_net_type(void)
 }
 
 static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
-                                         vlog_node_t datatype)
+                                         vlog_node_t datatype,
+                                         vlog_node_t *value)
 {
    // net_identifier { unpacked_dimension } [ = expression ]
 
@@ -5301,8 +5771,13 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
 
    add_type_dimensions(v, datatype);
 
-   if (optional(tEQ))
-      vlog_set_value(v, p_pattern_or_expression(v));
+   if (optional(tEQ)) {
+      vlog_node_t e = p_pattern_or_expression(v);
+      if (value != NULL)
+         *value = e;
+      else
+         vlog_set_value(v, e);
+   }
 
    vlog_set_loc(v, CURRENT_LOC);
    vlog_symtab_put(symtab, v);
@@ -5311,15 +5786,47 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
 
 static void p_list_of_net_decl_assignments(vlog_node_t mod,
                                            vlog_net_kind_t kind,
-                                           vlog_node_t datatype)
+                                           vlog_node_t datatype,
+                                           vlog_node_t delay,
+                                           vlog_node_t strength)
 {
    // net_decl_assignment { , net_decl_assignment }
 
    BEGIN("list of net declaration assignments");
 
    do {
-      vlog_node_t v = p_net_decl_assignment(kind, datatype);
+      // A value with a delay or strength is assigned separately
+      const bool separate = delay != NULL || strength != NULL;
+      vlog_node_t value = NULL;
+
+      vlog_node_t v = p_net_decl_assignment(kind, datatype,
+                                            separate ? &value : NULL);
       vlog_add_decl(mod, v);
+
+      if (!separate)
+         continue;
+      else if (value == NULL) {
+         if (delay != NULL)
+            warn_at(vlog_loc(v), "sorry, the delay of net %pQ is ignored as "
+                    "it is not assigned in its declaration", vlog_ident(v));
+         continue;
+      }
+
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_ident(ref, vlog_ident(v));
+      vlog_set_ref(ref, v);
+      vlog_set_loc(ref, vlog_loc(v));
+
+      vlog_node_t a = vlog_new(V_ASSIGN);
+      vlog_set_ident(a, default_label("assign"));
+      vlog_set_target(a, ref);
+      vlog_set_value(a, value);
+      vlog_set_delay(a, delay);
+      vlog_set_loc(a, vlog_loc(v));
+      if (strength != NULL)
+         vlog_add_param(a, strength);
+
+      vlog_add_stmt(mod, a);
    } while (optional(tCOMMA));
 }
 
@@ -5452,16 +5959,19 @@ static void p_net_declaration(vlog_node_t mod)
          // TODO check that the identifier is actually
          // a user declared nettype
 
+         vlog_node_t delay = NULL;
          if (peek() == tHASH)
-            p_delay_control();
+            delay = p_delay_control();
 
-         p_list_of_net_decl_assignments(mod, kind, dt);
+         p_list_of_net_decl_assignments(mod, kind, dt, delay, NULL);
       }
       break;
 
    default:
       {
          kind = p_net_type();
+
+         vlog_node_t strength = NULL, delay = NULL;
 
          if (peek() == tLPAREN) {
             switch (peek_nth(2)) {
@@ -5475,7 +5985,7 @@ static void p_net_declaration(vlog_node_t mod)
             case tPULL1:
             case tWEAK0:
             case tWEAK1:
-               p_drive_strength();
+               strength = p_drive_strength();
                break;
             case tSMALL:
             case tMEDIUM:
@@ -5513,9 +6023,9 @@ static void p_net_declaration(vlog_node_t mod)
          }
 
          if (peek() == tHASH)
-            p_delay3();
+            delay = p_delay3();
 
-         p_list_of_net_decl_assignments(mod, kind, dt);
+         p_list_of_net_decl_assignments(mod, kind, dt, delay, strength);
       }
    }
 
@@ -9368,6 +9878,10 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tGENERATE:
       p_generate_region(mod);
       break;
+   case tTIMEUNIT:
+   case tTIMEPREC:
+      p_timeunits_declaration(mod);
+      break;
    default:
       one_of(tALWAYS, tALWAYSCOMB, tALWAYSFF, tALWAYSLATCH, tWIRE, tUWIRE,
              tSUPPLY0, tSUPPLY1, tTRI, tTRI0, tTRI1, tTRIAND, tTRIOR, tTRIREG,
@@ -9897,6 +10411,8 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    EXTEND(start == tINTERFACE ? "interface declaration"
           : "module declaration");
 
+   const uint64_t save_scale = time_scale, save_prec = time_precision;
+
    vlog_node_t mod = vlog_new(V_MODULE);
    vlog_set_ival(mod, time_precision);
 
@@ -9962,6 +10478,9 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
          break;
       }
    }
+
+   time_scale = save_scale;
+   time_precision = save_prec;
 
    consume(end);
 
@@ -10601,6 +11120,8 @@ static void p_package_item(vlog_node_t parent)
 
    if (peek() == tEXPORT)
       p_package_export_declaration(parent);
+   else if (scan(tTIMEUNIT, tTIMEPREC))
+      p_timeunits_declaration(parent);
    else
       p_package_or_generate_item_declaration(parent);
 }
@@ -10634,10 +11155,15 @@ static vlog_node_t p_package_declaration(void)
 
    vlog_symtab_push(symtab, v);
 
+   const uint64_t save_scale = time_scale, save_prec = time_precision;
+
    while (not_at_token(tENDPACKAGE)) {
       optional_attributes();
       p_package_item(v);
    }
+
+   time_scale = save_scale;
+   time_precision = save_prec;
 
    vlog_symtab_pop(symtab);
 
@@ -10710,6 +11236,10 @@ static void p_non_port_program_item(vlog_node_t parent)
    case tSEMI:
       consume(tSEMI);   // Null item
       break;
+   case tTIMEUNIT:
+   case tTIMEPREC:
+      p_timeunits_declaration(parent);
+      break;
    default:
       p_module_or_generate_item_declaration(parent);
       break;
@@ -10734,8 +11264,13 @@ static vlog_node_t p_program_declaration(void)
 
    vlog_symtab_push(symtab, v);
 
+   const uint64_t save_scale = time_scale, save_prec = time_precision;
+
    while (not_at_token(tENDPROGRAM))
       p_non_port_program_item(v);
+
+   time_scale = save_scale;
+   time_precision = save_prec;
 
    vlog_symtab_pop(symtab);
 
@@ -10858,6 +11393,7 @@ static void p_timescale_compiler_directive(void)
    }
 
    set_timescale(unit_value, unit_scale, prec_value, prec_scale);
+   have_timescale = true;
 }
 
 static void p_defaultnettype_compiler_directive(void)
@@ -10998,8 +11534,20 @@ static vlog_node_t p_source_text(void)
    BEGIN("source text");
 
    for (;;) {
-      while (optional(tSEMI))
-         ;   // Null package item
+      if (optional(tSEMI))
+         continue;   // Null package item
+      else if (scan(tTIMEUNIT, tTIMEPREC)) {
+         // Only used without a `timescale directive, see 1800-2023
+         // section 3.14.2.3
+         const uint64_t save_scale = time_scale, save_prec = time_precision;
+         p_timeunits_declaration(NULL);
+
+         if (have_timescale) {
+            time_scale = save_scale;
+            time_precision = save_prec;
+         }
+         continue;
+      }
 
       if (peek() == tEOF) {
          discard_global_arena();
@@ -11053,6 +11601,7 @@ void reset_verilog_parser(void)
    next_namespace = 1;
    time_scale = 1;
    time_precision = 0;
+   have_timescale = false;
 
    if (symtab != NULL) {
       vlog_symtab_free(symtab);

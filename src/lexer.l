@@ -153,7 +153,7 @@ UDP_EDGE        [rRfFpPnN*]
 SCALAR_ZERO     ('b0|'B0|1'b0|1'B0)
 SCALAR_ONE      ('b1|'B1|1'b1|1'B1)
 PAREN_STAR      "("{SPACE}*"*"{SPACE}*")"
-TIME_LITERAL    {INTEGER}(s|ms|us|ns|ps|fs)
+TIME_LITERAL    {INTEGER}(\.{INTEGER})?(s|ms|us|ns|ps|fs)
 
 %x COMMENT C_COMMENT PSL VLOG UDP SDF SDF_EXPR CSTRING PROTECT
 %x STRING PSTRING BITSTRING PBITSTRING
@@ -917,6 +917,8 @@ PROTECT           ?i:protect
 <VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
 <VLOG>"inside"           { return KEYWORD_2005(tINSIDE); }
 <VLOG>"iff"              { return KEYWORD_2005(tIFF); }
+<VLOG>"timeunit"         { return KEYWORD_2005(tTIMEUNIT); }
+<VLOG>"timeprecision"    { return KEYWORD_2005(tTIMEPREC); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }
 
 <VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }
