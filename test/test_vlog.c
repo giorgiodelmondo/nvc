@@ -2851,7 +2851,10 @@ START_TEST(test_dynarr1)
    };
    expect_errors(expect);
 
-   do_parse_check(V_MODULE);
+   vlog_node_t m = do_parse_check(V_MODULE);
+
+   vlog_simp(m);
+   vlog_fold(m, get_mir(), get_jit());
 
    fail_unless(vlog_parse() == NULL);
 
