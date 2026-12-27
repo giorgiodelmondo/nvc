@@ -3079,6 +3079,27 @@ START_TEST(test_queue2)
 }
 END_TEST
 
+START_TEST(test_index1)
+{
+   input_from_file(TESTDIR "/vlog/index1.sv");
+
+   const error_t expect[] = {
+      {  7, "'u' cannot be indexed as it has a single bit" },
+      {  9, "'a' cannot be indexed as it has a single bit" },
+      { 10, "'b' cannot be indexed as it has a single bit" },
+      { 11, "'c' cannot be indexed as it has a single bit" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3197,6 +3218,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_dynarr2);
    tcase_add_test(tc, test_queue1);
    tcase_add_test(tc, test_queue2);
+   tcase_add_test(tc, test_index1);
    suite_add_tcase(s, tc);
 
    return s;

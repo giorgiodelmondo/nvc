@@ -2117,8 +2117,54 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
    return mask;
 }
 
+static bool vlog_check_scalar_index(vlog_node_t v)
+{
+   vlog_node_t value = vlog_value(v);
+   const vlog_kind_t kind = vlog_kind(value);
+   if ((kind != V_REF && kind != V_MEMBER_REF) || !vlog_has_ref(value))
+      return true;
+
+   vlog_node_t decl = vlog_ref(value);
+   switch (vlog_kind(decl)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+      break;
+   default:
+      return true;
+   }
+
+   if (vlog_ranges(decl) > 0)
+      return true;
+
+   vlog_node_t dt = vlog_get_type(vlog_type(decl));
+   if (vlog_kind(dt) != V_DATA_TYPE || vlog_ranges(dt) > 0
+       || vlog_has_type(dt) || is_dependent_type(dt))
+      return true;
+
+   switch (vlog_subkind(dt)) {
+   case DT_LOGIC:
+   case DT_BIT:
+   case DT_IMPLICIT:
+      {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(d, "%pQ cannot be indexed as it has a single bit",
+                     vlog_ident(value));
+         diag_hint(d, vlog_loc(decl), "%pQ declared here", vlog_ident(value));
+         diag_emit(d);
+         return false;
+      }
+   default:
+      return true;
+   }
+}
+
 static type_mask_t vlog_check_index(vlog_node_t v)
 {
+   if (!vlog_check_scalar_index(v))
+      return TM_ERROR;
+
    type_mask_t tmask = vlog_check_expr_or_array(vlog_value(v));
    if (tmask == TM_ERROR)
       return TM_ERROR;

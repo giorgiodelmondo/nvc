@@ -50,6 +50,7 @@
 #include <inttypes.h>
 
 #define MAX_DEPTH 127    // Limited by vcode type indexes
+#define MAX_VLOG_DEPTH 500   // Limited by the size of the stack
 
 typedef A(tree_t) tree_list_t;
 
@@ -3455,6 +3456,17 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst, int nth,
                                 const elab_ctx_t *ctx)
 {
+   if (ctx->depth >= MAX_VLOG_DEPTH) {
+      // Other instances could need a very long time to reach the same
+      // depth
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst ?: mod));
+      diag_printf(d, "maximum instantiation depth of %d reached",
+                  MAX_VLOG_DEPTH);
+      diag_hint(d, NULL, "this is likely caused by unbounded recursion");
+      diag_emit(d);
+      fatal_exit(EXIT_FAILURE);
+   }
+
    vlog_node_t orig = mod;
    if (vlog_has_type_params(mod)) {
       const elab_special_t *es = elab_type_params(mod, list, ctx);

@@ -1801,3 +1801,4 @@ defelem1        verilog
 ppargs1         verilog
 mathfn1         verilog
 edge4           verilog
+recurse9        verilog,fail,gold
