@@ -1766,3 +1766,5 @@ vport4          verilog,gold
 constpat2       verilog,gold
 cast6           verilog,gold
 wired1          verilog,gold
+nbdelay1        verilog,gold
+forcenb1        verilog,gold

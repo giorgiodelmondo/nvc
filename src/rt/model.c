@@ -1376,6 +1376,8 @@ static rt_source_t *add_source(rt_model_t *m, rt_nexus_t *n, source_kind_t kind)
       break;
 
    case SOURCE_DEPOSIT:
+      src->disconnected = 1;   // Has no value until the update happens
+      // Fall-through
    case SOURCE_FORCING:
       src->u.pseudo.nexus = n;
       src->u.pseudo.waveforms.when  = TIME_HIGH;
@@ -1631,7 +1633,10 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
             split_value(nexus, &w_new->value, &w_old->value, offset);
 
             assert(w_old->when >= m->now);
-            deltaq_insert_pseudo_source(m, w_new->when - m->now, new);
+            if (new->tag == SOURCE_DEPOSIT && w_new->when == m->now)
+               deferq_do(&m->nonblockq, async_pseudo_source, new);
+            else
+               deltaq_insert_pseudo_source(m, w_new->when - m->now, new);
          }
       }
       break;
@@ -3532,8 +3537,10 @@ static void model_cycle(rt_model_t *m)
             break;
          case EVENT_PSEUDO:
             {
+               // A non-blocking assignment with a delay updates the
+               // variable after the processes that run at this time
                rt_source_t *source = untag_pointer(e, rt_source_t);
-               deferq_do(&m->driverq, async_pseudo_source, source);
+               deferq_do(&m->nonblockq, async_pseudo_source, source);
             }
             break;
          case EVENT_STIMULUS:
@@ -5843,6 +5850,12 @@ int32_t x_trigger_count(rt_trigger_t *trigger)
    return trigger->count & INT32_MAX;
 }
 
+static void async_delayed_event(rt_model_t *m, void *arg)
+{
+   // Triggered after the processes that run at this time
+   deferq_do(&m->nonblockq, async_named_event, arg);
+}
+
 void x_trigger_event(sig_shared_t *ss, uint32_t offset, int64_t after)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
@@ -5864,7 +5877,7 @@ void x_trigger_event(sig_shared_t *ss, uint32_t offset, int64_t after)
       deferq_do(&m->nonblockq, async_named_event, ne);
    else {
       check_delay(after);
-      model_set_timeout_cb(m, m->now + after, async_named_event, ne);
+      model_set_timeout_cb(m, m->now + after, async_delayed_event, ne);
    }
 }
 
