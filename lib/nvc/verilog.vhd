@@ -41,7 +41,15 @@ package verilog is
 
     function resolve_wire (inputs : t_net_array) return t_net_value;
 
+    function resolve_wand (inputs : t_net_array) return t_net_value;
+
+    function resolve_wor (inputs : t_net_array) return t_net_value;
+
     subtype t_wire is resolve_wire t_net_value;
+
+    -- Only used for the resolution function of wand, wor, triand and trior nets
+    subtype t_wand is resolve_wand t_net_value;
+    subtype t_wor is resolve_wor t_net_value;
 
     type t_wire_array is array (natural range <>) of t_wire;
 

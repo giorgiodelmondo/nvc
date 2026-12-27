@@ -104,6 +104,71 @@ package body verilog is
         return result;
     end function;
 
+    -- As resolve_wire but where drivers of equal strength have different
+    -- values the result is DOMINANT if one of them has this value, see
+    -- IEEE 1800-2023 sections 6.6.3 and 28.12.4
+    function resolve_wired (inputs   : t_net_array;
+                            dominant : t_logic) return t_net_value is
+        variable result    : t_net_value;
+        variable data      : t_logic := 'Z';
+        variable strength  : t_strength := HiZ;
+        variable elem      : t_logic;
+        variable elem_st0  : t_strength;
+        variable elem_st1  : t_strength;
+        variable elem_st   : t_strength;
+        constant count     : natural := inputs'length;
+        alias a_inputs     : t_net_array(1 to count) is inputs;
+    begin
+        if count = 1 then
+            return a_inputs(1);
+        end if;
+
+        for i in 1 to count loop
+            decode_net(a_inputs(i), elem, elem_st0, elem_st1);
+            case elem is
+                when '0' => elem_st := elem_st0;
+                when '1' => elem_st := elem_st1;
+                when 'X' =>
+                    if elem_st0 > elem_st1 then
+                        elem_st := elem_st0;
+                    else
+                        elem_st := elem_st1;
+                    end if;
+                when others => elem_st := HiZ;
+            end case;
+
+            if elem_st > strength then
+                data := elem;
+                strength := elem_st;
+            elsif elem_st = strength and elem /= data and elem /= 'Z' then
+                if elem = dominant or data = dominant then
+                    data := dominant;
+                else
+                    data := 'X';
+                end if;
+            end if;
+        end loop;
+
+        case data is
+            when '0' => encode_net(result, data, strength, HiZ);
+            when '1' => encode_net(result, data, HiZ, strength);
+            when 'X' => encode_net(result, data, strength, strength);
+            when 'Z' => encode_net(result, data, HiZ, HiZ);
+        end case;
+
+        return result;
+    end function;
+
+    function resolve_wand (inputs : t_net_array) return t_net_value is
+    begin
+        return resolve_wired(inputs, '0');
+    end function;
+
+    function resolve_wor (inputs : t_net_array) return t_net_value is
+    begin
+        return resolve_wired(inputs, '1');
+    end function;
+
     function to_logic (value : t_net_value) return t_logic is
         variable result : t_logic;
         variable strength0, strength1 : t_strength;
