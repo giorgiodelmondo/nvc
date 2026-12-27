@@ -1796,3 +1796,4 @@ shortreal1      verilog,gold
 dynarr2         verilog,gold
 mailbox1        verilog,gold
 semaphore1      verilog,fail,gold
+gencall1        verilog

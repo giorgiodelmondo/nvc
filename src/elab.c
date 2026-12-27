@@ -3744,7 +3744,7 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    APUSH(*ctx->hrefs, href);
 
    if (elab_new_errors(&new_ctx) == 0)
-      elab_verilog_sub_blocks(v, &new_ctx);
+      elab_verilog_sub_blocks(body, &new_ctx);
 
    if (ctx->drivers != NULL)
       vlog_drivers_remove(ctx->drivers, body);

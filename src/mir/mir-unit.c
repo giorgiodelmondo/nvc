@@ -143,6 +143,17 @@ ident_t mir_get_parent(mir_unit_t *mu)
       return NULL;
 }
 
+int mir_find_parent(mir_unit_t *mu, ident_t name)
+{
+   int hops = 1;
+   for (mir_shape_t *s = mu->parent; s != NULL; s = s->parent, hops++) {
+      if (s->name == name)
+         return hops;
+   }
+
+   return -1;
+}
+
 mir_context_t *mir_get_context(mir_unit_t *mu)
 {
    return mu->context;

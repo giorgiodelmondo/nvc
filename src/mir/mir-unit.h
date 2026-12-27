@@ -64,6 +64,7 @@ void mir_unit_free(mir_unit_t *mu);
 mir_unit_kind_t mir_get_kind(mir_unit_t *mu);
 object_t *mir_get_object(mir_unit_t *mu);
 ident_t mir_get_parent(mir_unit_t *mu);
+int mir_find_parent(mir_unit_t *mu, ident_t name);
 ident_t mir_get_shape_parent(mir_shape_t *shape);
 mir_context_t *mir_get_context(mir_unit_t *mu);
 int mir_find_slot(mir_shape_t *shape, ident_t name);
