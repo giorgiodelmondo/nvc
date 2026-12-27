@@ -624,6 +624,20 @@ static void gvn_phi(mir_unit_t *mu, mir_value_t node, mir_block_t block,
    opt->gvn->nodevn[node.id] = vn;
 }
 
+static void gvn_pack(mir_unit_t *mu, mir_value_t node, mir_block_t block,
+                     mir_optim_t *opt)
+{
+   mir_value_t src = mir_get_arg(mu, node, 0);
+   if (mir_is(mu, src, MIR_TYPE_POINTER)
+       && mir_get_mem(mu, src) != MIR_MEM_CONST) {
+      // The memory may have changed since it was last read
+      opt->gvn->nodevn[node.id] = gvn_new_value(node, opt->gvn);
+      return;
+   }
+
+   gvn_generic(mu, node, block, opt);
+}
+
 static void gvn_unpack(mir_unit_t *mu, mir_value_t node, mir_block_t block,
                        mir_optim_t *opt)
 {
@@ -767,7 +781,6 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
       case MIR_OP_UARRAY_LEN:
       case MIR_OP_RANGE_LENGTH:
       case MIR_OP_CAST:
-      case MIR_OP_PACK:
       case MIR_OP_VAR_UPREF:
       case MIR_OP_CONST:
       case MIR_OP_CONST_REAL:
@@ -814,6 +827,9 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
          break;
       case MIR_OP_PHI:
          gvn_phi(mu, node, block, opt);
+         break;
+      case MIR_OP_PACK:
+         gvn_pack(mu, node, block, opt);
          break;
       case MIR_OP_UNPACK:
          gvn_unpack(mu, node, block, opt);
