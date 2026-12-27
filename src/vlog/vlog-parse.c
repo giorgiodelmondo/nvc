@@ -46,6 +46,9 @@ static vlog_node_t      last_attr;
 static hash_t          *instances;
 static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
+static unsigned         next_bind;
+static loc_t            file_loc;
+static A(vlog_node_t)   namespaces;
 static ident_t          unit_scope;
 static unsigned         loop_depth;
 static unsigned         fork_depth;
@@ -9860,6 +9863,22 @@ static void p_name_of_instance(vlog_node_t inst)
    }
 }
 
+static void put_instance(vlog_node_t inst, ident_t module)
+{
+   if (instances == NULL)
+      instances = hash_new(16);
+
+   hash_put(instances, inst, module);
+}
+
+static void free_instances(void)
+{
+   if (instances != NULL) {
+      hash_free(instances);
+      instances = NULL;
+   }
+}
+
 static vlog_node_t p_hierarchical_instance(void)
 {
    // name_of_instance ( [ list_of_port_connections ] )
@@ -10011,10 +10030,7 @@ static void p_module_or_udp_instantiation(vlog_node_t mod)
          vlog_node_t inst = p_hierarchical_instance();
          vlog_add_stmt(v, inst);
 
-         if (instances == NULL)
-            instances = hash_new(16);
-
-         hash_put(instances, inst, vlog_ident(v));
+         put_instance(inst, vlog_ident(v));
       }
    } while (optional(tCOMMA));
 
@@ -10064,6 +10080,199 @@ static void p_parameter_override(vlog_node_t parent)
    p_list_of_defparam_assignments(parent);
 
    consume(tSEMI);
+}
+
+static ident_t bind_unit_name(void)
+{
+   // The library unit for a group of bind directives in this file
+
+   char hash[SHA_HEX_LEN];
+   get_hex_hash(loc_file_str(&file_loc) ?: "", hash);
+
+   ident_t name = ident_sprintf("%s$BIND$%d", hash, next_bind);
+   return ident_prefix(lib_name(lib_work()), name, '.');
+}
+
+static vlog_node_t p_bind_target_instance(void)
+{
+   // hierarchical_identifier constant_bit_select
+
+   BEGIN("bind target instance");
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   do {
+      if (tb_len(tb) > 0)
+         tb_append(tb, '.');
+
+      if (tb_len(tb) == 0 && peek() == tSYSTASK) {
+         consume(tSYSTASK);
+         if (!icmp(state.last_lval.ident, "$root"))
+            parse_error(&state.last_loc, "%pQ is not a scope",
+                        state.last_lval.ident);
+      }
+      else
+         tb_istr(tb, p_identifier());
+
+      if (optional(tLSQUARE)) {
+         // Name of a loop generate block or an instance in an array
+         const bool negate = optional(tMINUS);
+         tb_printf(tb, "[%s%"PRIu64"]", negate ? "-" : "",
+                   (uint64_t)p_unsigned_integer());
+         consume(tRSQUARE);
+      }
+   } while (optional(tDOT));
+
+   vlog_node_t v = vlog_new(V_MOD_REF);
+   vlog_set_ident(v, ident_new(tb_get(tb)));
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static void p_bind_target(vlog_node_t v)
+{
+   // bind_target_scope [ : bind_target_instance_list ] | bind_target_instance
+
+   BEGIN("bind target");
+
+   vlog_set_value(v, p_bind_target_instance());
+
+   if (optional(tCOLON)) {
+      do {
+         vlog_add_param(v, p_bind_target_instance());
+      } while (optional(tCOMMA));
+   }
+}
+
+static vlog_node_t p_bind_directive(void)
+{
+   // bind bind_target_scope [ : bind_target_instance_list ]
+   //      bind_instantiation ;
+   //   | bind bind_target_instance bind_instantiation ;
+
+   BEGIN("bind directive");
+
+   consume(tBIND);
+
+   vlog_node_t v = vlog_new(V_BIND);
+   vlog_set_loc(v, &state.last_loc);
+   vlog_set_subkind(v, implicit_kind);
+
+   // The names in the instantiation belong to the scope of the target which
+   // is only known during elaboration, see 1800-2023 section 23.11.  Keep
+   // the text and analyse it when this is done, see vlog_apply_bind.
+   assert(state.tokenq_head == state.tokenq_tail);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   record_input(tb);
+
+   p_bind_target(v);
+
+   vlog_set_ident2(v, p_identifier());
+
+   const bool end = peek() == tSEMI;
+
+   if (!scan(tHASH, tID))
+      expect(tHASH, tID);
+
+   if (!end)
+      drop_tokens_until(&state, tSEMI);
+
+   record_input(NULL);
+
+   const size_t len = tb_len(tb);
+   if (len == 0 || tb_get(tb)[len - 1] != ';')
+      parse_error(vlog_loc(v), "missing semicolon after bind directive");
+   else if (len >= UINT16_MAX) {
+      parse_error(vlog_loc(v), "sorry, this bind directive is too long");
+      tb_rewind(tb);
+   }
+
+   tb_append(tb, ' ');   // Cannot be empty
+
+   vlog_set_ident(v, ident_new_n(tb_get(tb), tb_len(tb)));
+
+   for (int i = 0; i < namespaces.count; i++) {
+      vlog_node_t d = vlog_new(V_IMPORT_DECL);
+      vlog_set_loc(d, vlog_loc(v));
+      vlog_set_ref(d, namespaces.items[i]);
+
+      vlog_add_decl(v, d);
+   }
+
+   return v;
+}
+
+void vlog_apply_bind(vlog_node_t mod, vlog_node_t bind)
+{
+   // Add the instances from a bind directive to a copy of the target module
+
+   const loc_t *loc = vlog_loc(bind);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, vlog_ident(bind));
+
+   input_from_buffer(tb_get(tb), tb_len(tb), loc->file_ref, SOURCE_VERILOG);
+   input_position(loc->first_line, loc->first_column + loc->column_delta + 1);
+   push_keywords(VLOG_1800_2023);
+   scan_as_verilog();
+
+   for (int i = 0; i < ARRAY_LEN(atom_types); i++)
+      atom_types[i] = NULL;
+
+   symtab = vlog_symtab_new();
+   vlog_symtab_push(symtab, NULL);
+   vlog_symtab_poison(symtab, error_marker());
+
+   const int nspaces = vlog_decls(bind);
+   for (int i = 0; i < nspaces; i++)
+      vlog_symtab_open(symtab, vlog_ref(vlog_decl(bind, i)));
+
+   vlog_symtab_push(symtab, mod);
+   vlog_symtab_open(symtab, mod);
+
+   const int nstmts = vlog_stmts(mod), ndecls = vlog_decls(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_INST_LIST)
+         continue;
+
+      const int ninsts = vlog_stmts(s);
+      for (int j = 0; j < ninsts; j++) {
+         vlog_node_t inst = vlog_stmt(s, j);
+         vlog_symtab_put(symtab, inst);
+         put_instance(inst, vlog_ident(s));
+      }
+   }
+
+   implicit_kind = vlog_subkind(bind);
+
+   vlog_node_t target = vlog_new(V_BIND);
+   p_bind_target(target);
+   p_module_or_udp_instantiation(mod);
+
+   vlog_symtab_pop(symtab);
+   vlog_symtab_pop(symtab);
+   vlog_symtab_free(symtab);
+   symtab = NULL;
+
+   free_instances();
+   pop_keywords();
+
+   for (int i = 0; i < ARRAY_LEN(atom_types); i++)
+      atom_types[i] = NULL;
+
+   const int new_ndecls = vlog_decls(mod);
+   for (int i = ndecls; i < new_ndecls; i++) {
+      // Most likely an error in the name
+      vlog_node_t d = vlog_decl(mod, i);
+      diag_t *w = diag_new(DIAG_WARN, vlog_loc(d));
+      diag_printf(w, "%pQ is not declared in module %pQ and creates an "
+                  "implicit net", vlog_ident(d), vlog_ident2(mod));
+      diag_hint(w, vlog_loc(d), "used here");
+      diag_hint(w, vlog_loc(mod), "%pQ declared here", vlog_ident2(mod));
+      diag_emit(w);
+   }
 }
 
 static void p_module_or_generate_item(vlog_node_t mod)
@@ -10166,6 +10375,16 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tDEFPARAM:
       p_parameter_override(mod);
       break;
+   case tBIND:
+      {
+         vlog_node_t v = p_bind_directive();
+         if (vlog_kind(mod) == V_MODULE)
+            vlog_add_stmt(mod, v);
+         else
+            parse_error(vlog_loc(v), "sorry, a bind directive in a generate "
+                        "block is not supported");
+      }
+      break;
    case tID:
       if (peek_nth(2) == tCOLON || scan_queue_declaration()) {
          p_module_common_item(mod);
@@ -10194,7 +10413,7 @@ static void p_module_or_generate_item(vlog_node_t mod)
              tLONGINT, tBYTE, tSTRINGK, tIMPORT, tFINAL, tASSERT, tASSUME,
              tCOVER, tSYSTASK, tPULLDOWN, tPULLUP, tID, tAND, tNAND, tOR, tNOR,
              tXOR, tXNOR, tNOT, tBUF, tBUFIF0, tBUFIF1, tNOTIF0, tNOTIF1,
-             tDEFPARAM, tID);
+             tDEFPARAM, tBIND, tID);
       drop_tokens_until(&state, tSEMI);
    }
 }
@@ -10333,6 +10552,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tSTRINGK:
    case tTYPE:
    case tIMPORT:
+   case tBIND:
    case tDEFPARAM:
    case tFINAL:
    case tASSERT:
@@ -10361,7 +10581,7 @@ static void p_non_port_module_item(vlog_node_t mod)
              tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME,
              tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tCASE,
              tFOR, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE,
-             tSTRINGK, tIMPORT, tDEFPARAM, tFINAL, tASSERT, tASSUME, tCOVER,
+             tSTRINGK, tIMPORT, tDEFPARAM, tBIND, tFINAL, tASSERT, tASSUME, tCOVER,
              tSYSTASK, tSPECIFY, tGENERATE);
       drop_tokens_until(&state, tSEMI);
    }
@@ -10970,10 +11190,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
 
    vlog_symtab_pop(symtab);
 
-   if (instances != NULL) {
-      hash_free(instances);
-      instances = NULL;
-   }
+   free_instances();
 
    return mod;
 }
@@ -11731,11 +11948,27 @@ static vlog_node_t p_description(void)
          vlog_symtab_resolve(symtab);
 
          vlog_set_loc(v, CURRENT_LOC);
+
+         APUSH(namespaces, v);
+         return v;
+      }
+   case tBIND:
+      {
+         vlog_node_t v = vlog_new(V_NAMESPACE);
+         vlog_set_ident(v, bind_unit_name());
+
+         do {
+            vlog_add_decl(v, p_bind_directive());
+         } while (peek() == tBIND);
+
+         vlog_set_loc(v, CURRENT_LOC);
+
+         next_bind++;
          return v;
       }
    default:
       expect(tPRIMITIVE, tMODULE, tINTERFACE, tPACKAGE, tPROGRAM, tCLASS, tTYPEDEF,
-             tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION, tTASK);
+             tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION, tTASK, tBIND);
       return NULL;
    }
 }
@@ -11905,8 +12138,42 @@ static void p_directive_list(void)
    }
 }
 
+typedef struct {
+   ident_t name;
+   bool    found;
+} find_unit_name_t;
+
+static void find_unit_name_cb(lib_t lib, ident_t ident, int kind, void *ctx)
+{
+   find_unit_name_t *params = ctx;
+   if (ident == params->name)
+      params->found = true;
+}
+
+static bool have_old_binds(void)
+{
+   // True if there were more bind directives in the file when it was
+   // analysed before.  These must be removed from the library.
+
+   find_unit_name_t params = { .name = bind_unit_name() };
+   lib_walk_index(lib_work(), find_unit_name_cb, &params);
+   return params.found;
+}
+
+static vlog_node_t empty_bind_unit(void)
+{
+   vlog_node_t v = vlog_new(V_NAMESPACE);
+   vlog_set_ident(v, bind_unit_name());
+   vlog_set_loc(v, &file_loc);
+
+   next_bind++;
+   return v;
+}
+
 static vlog_node_t end_of_file(void)
 {
+   ACLEAR(namespaces);
+
    vlog_symtab_pop(symtab);
    vlog_symtab_free(symtab);
    symtab = NULL;
@@ -11936,6 +12203,9 @@ static vlog_node_t p_source_text(void)
       }
 
       if (peek() == tEOF) {
+         if (have_old_binds())
+            return empty_bind_unit();
+
          discard_global_arena();
          return end_of_file();
       }
@@ -11960,11 +12230,13 @@ vlog_node_t vlog_parse(void)
       symtab = vlog_symtab_new();
       vlog_symtab_push(symtab, NULL);   // Compilation unit scope
       vlog_symtab_poison(symtab, error_marker());
+
+      file_loc = input_file_loc();
    }
 
    p_directive_list();
 
-   if (peek() == tEOF)
+   if (peek() == tEOF && !have_old_binds())
       return end_of_file();
 
    make_new_arena();
@@ -11985,6 +12257,9 @@ void reset_verilog_parser(void)
    loop_depth = 0;
    fork_depth = 0;
    next_namespace = 1;
+   next_bind = 1;
+   ACLEAR(namespaces);
+   record_input(NULL);
    time_scale = 1;
    time_precision = 0;
    have_timescale = false;

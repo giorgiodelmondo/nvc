@@ -75,6 +75,33 @@ typedef struct {
 
 typedef A(defparam_entry_t) defparam_list_t;
 
+typedef struct {
+   vlog_node_t  node;
+   vlog_node_t  unit;      // Library unit which contains the directive
+   ident_t      module;    // Name of the target or NULL for an instance
+   unsigned     npaths;
+   vlog_node_t *paths;     // Names of target instances
+   bool        *found;     // Set for each instance that was found
+   bool         active;    // The directive is part of the design
+   unsigned     uses;
+} elab_bind_t;
+
+typedef A(elab_bind_t *) bind_list_t;
+
+typedef struct {
+   bind_list_t  list;
+   hash_t      *visited;
+} elab_binds_t;
+
+typedef struct _bound_module bound_module_t;
+
+typedef struct _bound_module {
+   bound_module_t *next;
+   vlog_node_t     module;   // Copy with the instances or NULL if invalid
+   unsigned        count;
+   elab_bind_t   **binds;
+} bound_module_t;
+
 typedef struct _elab_ctx elab_ctx_t;
 typedef struct _generic_list generic_list_t;
 
@@ -107,6 +134,8 @@ typedef struct _elab_ctx {
    hash_t           *sdfmap;
    vlog_drivers_t   *drivers;
    bool              interfaces;  // Names in interfaces can be resolved early
+   elab_binds_t     *binds;
+   vlog_node_t       module;      // Library unit of a Verilog instance
 } elab_ctx_t;
 
 typedef struct {
@@ -145,6 +174,7 @@ typedef struct {
    object_t *object;
    ghash_t  *instances;
    ghash_t  *specials;
+   bound_module_t *bound;
    unsigned  count;
    unsigned  unique;
 } mod_cache_t;
@@ -2278,6 +2308,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->pool     = parent->pool;
    ctx->cscope   = parent->cscope;
    ctx->hrefs    = parent->hrefs;
+   ctx->binds    = parent->binds;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -3452,6 +3483,307 @@ static void elab_local_names(vlog_node_t body, const elab_ctx_t *ctx)
    }
 }
 
+static void elab_add_bind(vlog_node_t v, vlog_node_t unit,
+                          const elab_ctx_t *ctx)
+{
+   vlog_node_t target = vlog_value(v);
+   ident_t name = vlog_ident(target);
+
+   for (int i = 0; i < ctx->binds->list.count; i++) {
+      // The library has two copies if the file was analysed with different
+      // names
+      elab_bind_t *eb = ctx->binds->list.items[i];
+      if (eb->unit != unit && vlog_ident(eb->node) == vlog_ident(v)
+          && vlog_kind(unit) == V_NAMESPACE
+          && vlog_kind(eb->unit) == V_NAMESPACE)
+         return;
+   }
+
+   elab_bind_t *eb = pool_calloc(ctx->pool, sizeof(elab_bind_t));
+   eb->node   = v;
+   eb->unit   = unit;
+   eb->active = vlog_kind(unit) == V_NAMESPACE;
+
+   // The name of a module hides that of an instance, see 1800-2023 section
+   // 23.11
+   if (strpbrk(istr(name), ".[") == NULL) {
+      object_t *obj = elab_find_verilog_module(name, ctx);
+      vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+      if (mod != NULL && vlog_kind(mod) == V_MODULE && vlog_ident2(mod) == name)
+         eb->module = name;
+   }
+
+   const int nparams = vlog_params(v);
+   if (eb->module == NULL && (nparams > 0 || eb->active)
+       && strpbrk(istr(name), ".[") == NULL) {
+      error_at(vlog_loc(target), "module %pQ not found in library %pI",
+               name, lib_name(ctx->library));
+      return;
+   }
+
+   eb->npaths = eb->module != NULL ? nparams : 1;
+   eb->paths  = pool_calloc(ctx->pool, (eb->npaths + 1) * sizeof(vlog_node_t));
+   eb->found  = pool_calloc(ctx->pool, (eb->npaths + 1) * sizeof(bool));
+
+   if (eb->module == NULL)
+      eb->paths[0] = target;
+   else {
+      for (int i = 0; i < nparams; i++)
+         eb->paths[i] = vlog_param(v, i);
+   }
+
+   APUSH(ctx->binds->list, eb);
+}
+
+static void elab_find_binds(vlog_node_t mod, const elab_ctx_t *ctx);
+
+static void elab_find_module_binds(ident_t name, const elab_ctx_t *ctx)
+{
+   object_t *obj = elab_find_verilog_module(name, ctx);
+   vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+   if (mod != NULL && vlog_kind(mod) == V_MODULE)
+      elab_find_binds(mod, ctx);
+}
+
+static void elab_find_stmt_binds(vlog_node_t v, vlog_node_t mod,
+                                 const elab_ctx_t *ctx)
+{
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      switch (vlog_kind(s)) {
+      case V_BIND:
+         elab_add_bind(s, mod, ctx);
+         elab_find_module_binds(vlog_ident2(s), ctx);
+         break;
+      case V_INST_LIST:
+         elab_find_module_binds(vlog_ident(s), ctx);
+         break;
+      case V_GEN_BLOCK:
+      case V_FOR_GENERATE:
+         elab_find_stmt_binds(s, mod, ctx);
+         break;
+      case V_IF_GENERATE:
+         {
+            const int nconds = vlog_conds(s);
+            for (int j = 0; j < nconds; j++)
+               elab_find_stmt_binds(vlog_cond(s, j), mod, ctx);
+         }
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void elab_find_binds(vlog_node_t mod, const elab_ctx_t *ctx)
+{
+   // A bind directive in a module can have its target in a part of the
+   // design which is elaborated earlier so find these first
+
+   if (hash_get(ctx->binds->visited, mod) != NULL)
+      return;
+
+   hash_put(ctx->binds->visited, mod, mod);
+
+   elab_find_stmt_binds(mod, mod, ctx);
+}
+
+static void elab_find_binds_cb(lib_t lib, ident_t name, int kind, void *arg)
+{
+   const elab_ctx_t *ctx = arg;
+
+   if (strstr(istr(name), "$BIND$") == NULL)
+      return;
+
+   vlog_node_t unit = vlog_from_object(lib_get_generic(lib, name, NULL));
+   if (unit == NULL || vlog_kind(unit) != V_NAMESPACE)
+      return;
+
+   const int ndecls = vlog_decls(unit);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(unit, i);
+      if (vlog_kind(d) == V_BIND) {
+         elab_add_bind(d, unit, ctx);
+         elab_find_module_binds(vlog_ident2(d), ctx);
+      }
+   }
+}
+
+static bool elab_find_library_binds(lib_t lib, void *arg)
+{
+   lib_walk_index(lib, elab_find_binds_cb, arg);
+   return true;
+}
+
+static bool elab_match_bind_path(const elab_bind_t *eb, vlog_node_t path,
+                                 const elab_ctx_t *ctx)
+{
+   // The name of a target instance starts with a top-level module or with
+   // something in the module that contains the directive
+
+   const char *full = istr(ctx->dotted);
+   const char *name = istr(vlog_ident(path));
+
+   const char *hier = strchr(full, '.');
+   if (hier == NULL)
+      return false;
+   else if (strcmp(hier + 1, name) == 0)
+      return true;
+   else if (vlog_kind(eb->unit) == V_NAMESPACE)
+      return false;
+
+   const size_t flen = strlen(full), nlen = strlen(name);
+   if (nlen + 1 >= flen || full[flen - nlen - 1] != '.'
+       || strcmp(full + flen - nlen, name) != 0)
+      return false;
+
+   for (const elab_ctx_t *it = ctx->parent; it != NULL; it = it->parent) {
+      if (ident_len(it->dotted) == flen - nlen - 1 && it->module != NULL)
+         return it->module == eb->unit;
+   }
+
+   return false;
+}
+
+static bool elab_match_bind(elab_bind_t *eb, vlog_node_t mod,
+                            const elab_ctx_t *ctx)
+{
+   if (eb->module != NULL && eb->npaths == 0)
+      return vlog_ident2(mod) == eb->module;
+
+   for (int i = 0; i < eb->npaths; i++) {
+      if (!elab_match_bind_path(eb, eb->paths[i], ctx))
+         continue;
+
+      eb->found[i] = true;
+
+      if (eb->module == NULL || vlog_ident2(mod) == eb->module)
+         return true;
+
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(eb->paths[i]));
+      diag_printf(d, "%pQ is an instance of module %pQ and not %pQ",
+                  vlog_ident(eb->paths[i]), vlog_ident2(mod), eb->module);
+      diag_emit(d);
+   }
+
+   return false;
+}
+
+static vlog_node_t elab_bound_module(vlog_node_t mod, const elab_ctx_t *ctx)
+{
+   // Return a copy of the module with the instances from the bind directives
+   // for this instance or the original if there are none.  Returns NULL if
+   // there was an error.
+
+   if (vlog_kind(mod) != V_MODULE)
+      return mod;
+
+   elab_find_binds(mod, ctx);
+
+   bind_list_t match = AINIT;
+   for (int i = 0; i < ctx->binds->list.count; i++) {
+      elab_bind_t *eb = ctx->binds->list.items[i];
+      if (eb->unit == mod)
+         eb->active = true;
+
+      if (elab_match_bind(eb, mod, ctx)) {
+         eb->uses++;
+         APUSH(match, eb);
+      }
+   }
+
+   if (match.count == 0)
+      return mod;
+
+   const size_t size = match.count * sizeof(elab_bind_t *);
+
+   mod_cache_t *mc = elab_cached_module(vlog_to_object(mod), ctx);
+   bound_module_t *bm;
+   for (bm = mc->bound; bm != NULL; bm = bm->next) {
+      if (bm->count == match.count && memcmp(bm->binds, match.items, size) == 0)
+         break;
+   }
+
+   if (bm == NULL) {
+      bm = pool_calloc(ctx->pool, sizeof(bound_module_t));
+      bm->count = match.count;
+      bm->binds = pool_calloc(ctx->pool, size);
+      bm->next  = mc->bound;
+      memcpy(bm->binds, match.items, size);
+
+      mc->bound = bm;
+
+      const int base_errors = error_count();
+      const int nstmts = vlog_stmts(mod);
+
+      vlog_node_t copy = vlog_copy(mod, NULL, NULL);
+
+      for (int i = 0; i < match.count; i++)
+         vlog_apply_bind(copy, match.items[i]->node);
+
+      if (!vlog_has_type_params(copy)) {
+         // Otherwise checked when the types are known
+         const int new_nstmts = vlog_stmts(copy);
+         for (int i = nstmts; i < new_nstmts; i++) {
+            if (error_count() == base_errors)
+               vlog_check(vlog_stmt(copy, i));
+
+            if (error_count() == base_errors)
+               vlog_simp(vlog_stmt(copy, i));
+         }
+      }
+
+      if (error_count() == base_errors)
+         bm->module = copy;
+   }
+
+   ACLEAR(match);
+   return bm->module;
+}
+
+static bool elab_is_root_path(vlog_node_t path, const elab_ctx_t *ctx)
+{
+   const char *name = istr(vlog_ident(path));
+   const size_t len = strcspn(name, ".[");
+
+   for (int i = 0; i < ctx->nroots; i++) {
+      vlog_node_t root = vlog_from_object(ctx->roots[i]);
+      if (root == NULL)
+         continue;
+
+      ident_t id = vlog_ident2(root);
+      if (ident_len(id) == len && strncmp(istr(id), name, len) == 0)
+         return true;
+   }
+
+   return false;
+}
+
+static void elab_check_binds(const elab_ctx_t *ctx)
+{
+   for (int i = 0; i < ctx->binds->list.count; i++) {
+      const elab_bind_t *eb = ctx->binds->list.items[i];
+      if (!eb->active) {
+         if (eb->uses > 0)
+            error_at(vlog_loc(eb->node), "sorry, a bind directive in a module "
+                     "which is only instantiated in an unused generate block "
+                     "is not supported");
+         continue;
+      }
+
+      for (int j = 0; j < eb->npaths; j++) {
+         vlog_node_t p = eb->paths[j];
+         if (eb->found[j])
+            continue;
+         else if (vlog_kind(eb->unit) != V_NAMESPACE
+                  || elab_is_root_path(p, ctx))
+            error_at(vlog_loc(p), "target instance %pQ of bind directive "
+                     "not found", vlog_ident(p));
+      }
+   }
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst, int nth,
                                 const elab_ctx_t *ctx)
@@ -3467,7 +3799,24 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       fatal_exit(EXIT_FAILURE);
    }
 
+   ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
+
+   elab_ctx_t new_ctx = {
+      .dotted  = ndotted,
+      .library = lib_require(ident_until(vlog_ident(mod), '.')),
+      .interfaces = elab_has_interface_ports(mod),
+      .module = mod,
+   };
+   elab_inherit_context(&new_ctx, ctx);
+
    vlog_node_t orig = mod;
+
+   if ((mod = elab_bound_module(mod, &new_ctx)) == NULL)
+      return;
+
+   const bool has_hrefs =
+      mod != orig || (vlog_global_flags(orig) & VLOG_GF_HIER_REF);
+
    if (vlog_has_type_params(mod)) {
       const elab_special_t *es = elab_type_params(mod, list, ctx);
       if (es == NULL)
@@ -3476,15 +3825,6 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       mod = es->module;
       list = es->list;
    }
-
-   ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
-
-   elab_ctx_t new_ctx = {
-      .dotted  = ndotted,
-      .library = lib_require(ident_until(vlog_ident(mod), '.')),
-      .interfaces = elab_has_interface_ports(mod),
-   };
-   elab_inherit_context(&new_ctx, ctx);
 
    // The block has the location of the instance as for VHDL
    const loc_t *loc = inst != NULL ? vlog_loc(inst) : NULL;
@@ -3562,7 +3902,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
       vlog_fold(ei->body, ctx->mir, ctx->jit);
 
-      if (vlog_global_flags(orig) & VLOG_GF_HIER_REF)
+      if (has_hrefs)
          elab_local_names(ei->body, &new_ctx);
 
       ei->block = tree_new(T_BLOCK);
@@ -3612,8 +3952,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    if (elab_new_errors(&new_ctx) == 0)
       elab_lower(b, &new_ctx);
 
-   if (fresh && new_ctx.scope != NULL
-       && (vlog_global_flags(orig) & VLOG_GF_HIER_REF)) {
+   if (fresh && new_ctx.scope != NULL && has_hrefs) {
       const elab_href_t href = { ei->body, new_ctx.scope };
       APUSH(*ctx->hrefs, href);
    }
@@ -3928,6 +4267,7 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_IF_GENERATE:
       case V_FOR_GENERATE:
       case V_DEFPARAM:
+      case V_BIND:
          break;
       case V_SYS_TCALL:
          elab_verilog_message(s, ctx);
@@ -5584,6 +5924,7 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
       case V_IF_GENERATE:
       case V_FOR_GENERATE:
       case V_DEFPARAM:
+      case V_BIND:
          break;
       default:
          vlog_visit(s, elab_modport_target_cb, &rw);
@@ -5699,10 +6040,13 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    href_list_t hrefs = AINIT;
 
+   elab_binds_t binds = { .visited = hash_new(16) };
+
    elab_ctx_t ctx = {
       .out       = e,
       .roots     = top,
       .nroots    = ntop,
+      .binds     = &binds,
       .cover     = cover,
       .library   = work,
       .jit       = jit,
@@ -5718,7 +6062,16 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .pool      = pool_new(),
    };
 
-   call_with_model(m, elab_root_cb, &ctx);
+   lib_for_all(elab_find_library_binds, &ctx);
+
+   if (error_count() == 0)
+      call_with_model(m, elab_root_cb, &ctx);
+
+   if (error_count() == 0)
+      elab_check_binds(&ctx);
+
+   ACLEAR(binds.list);
+   hash_free(binds.visited);
 
    for (const sdf_file_t *s = sdf; s != NULL; s = s->next) {
       for (int i = 0; i < s->cells.count; i++) {

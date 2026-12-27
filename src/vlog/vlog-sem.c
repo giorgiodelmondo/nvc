@@ -3503,6 +3503,7 @@ void vlog_check(vlog_node_t v)
    case V_BREAK:
    case V_CONTINUE:
    case V_ASSUME:
+   case V_BIND:
       break;
    case V_ASSERT:
       vlog_check_assert(v);

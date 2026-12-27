@@ -74,6 +74,7 @@ static macro_stack_t     macro_stack;
 static vlog_version_t    default_keywords = VLOG_1800_2023;
 static keywords_stack_t  keywords_stack;
 static string_list_t     include_dirs;
+static text_buf_t       *record_buf;
 
 extern int yylex(void);
 
@@ -116,6 +117,24 @@ void input_from_buffer(const char *buf, size_t len, file_ref_t file_ref,
       reset_sdf_parser();
       break;
    }
+}
+
+void input_position(int lineno, int colno)
+{
+   // The buffer is a part of the file which starts at this position
+   input_buf.lineno = lineno;
+   input_buf.colno  = colno;
+}
+
+loc_t input_file_loc(void)
+{
+   return get_loc(1, 0, 1, 0, input_buf.file_ref);
+}
+
+void record_input(text_buf_t *tb)
+{
+   // Copy the text of every following token, or stop if TB is NULL
+   record_buf = tb;
 }
 
 void input_from_file(const char *file)
@@ -377,6 +396,9 @@ void begin_token(char *tok, int length)
    // Newline must match as a single token for the logic below to work
    assert(strchr(tok, '\n') == NULL || length == 1);
 
+   if (record_buf != NULL)
+      tb_catn(record_buf, tok, length);
+
    if (macro_stack.count == 0 || input_buf.file_ref != FILE_INVALID) {
       const int first_col = input_buf.colno;
       if (*tok == '\n') {
@@ -482,7 +504,7 @@ const char *token_str(token_t tok)
          "unique", "unique0", "priority", "break", "continue", "foreach",
          "inside", "==?", "!=?", "$", "join_any", "join_none", "->>",
          "interface", "endinterface", "modport", "clocking", "endclocking",
-         "iff", "timeunit", "timeprecision",
+         "iff", "timeunit", "timeprecision", "bind",
       };
 
       if (tok >= 200 && tok - 200 < ARRAY_LEN(token_strs))

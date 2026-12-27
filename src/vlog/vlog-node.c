@@ -383,6 +383,9 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_MODPORT
    (I_IDENT | I_PARAMS),
+
+   // V_BIND
+   (I_IDENT | I_IDENT2 | I_SUBKIND | I_VALUE | I_PARAMS | I_DECLS),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -415,7 +418,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_COVER",         "V_PATTERN_EXPR", "V_PATTERN_ITEM",  "V_CAST",
    "V_TCHECK",        "V_TCHECK_EVENT", "V_BREAK",         "V_CONTINUE",
    "V_FOREACH",       "V_INSIDE",       "V_VALUE_RANGE",   "V_EXPORT_DECL",
-   "V_STREAM",        "V_INTERFACE_PORT", "V_MODPORT",
+   "V_STREAM",        "V_INTERFACE_PORT", "V_MODPORT",       "V_BIND",
 };
 
 static const change_allowed_t change_allowed[] = {

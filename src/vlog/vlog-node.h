@@ -217,6 +217,7 @@ typedef enum {
    V_STREAM,
    V_INTERFACE_PORT,
    V_MODPORT,
+   V_BIND,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;

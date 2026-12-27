@@ -918,6 +918,7 @@ PROTECT           ?i:protect
 <VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
 <VLOG>"inside"           { return KEYWORD_2005(tINSIDE); }
 <VLOG>"iff"              { return KEYWORD_2005(tIFF); }
+<VLOG>"bind"             { return KEYWORD_2005(tBIND); }
 <VLOG>"timeunit"         { return KEYWORD_2005(tTIMEUNIT); }
 <VLOG>"timeprecision"    { return KEYWORD_2005(tTIMEPREC); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }

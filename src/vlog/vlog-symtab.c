@@ -976,3 +976,37 @@ void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)
       diag_emit(diag);
    }
 }
+
+void vlog_symtab_open(vlog_symtab_t *st, vlog_node_t v)
+{
+   // Add the names from the contents of a module or compilation unit which
+   // was analysed earlier to the current scope
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      switch (vlog_kind(d)) {
+      case V_IMPORT_DECL:
+         vlog_symtab_import(st, d);
+         break;
+      case V_EXPORT_DECL:
+      case V_BIND:
+         break;
+      case V_PORT_DECL:
+         fresh_symbol_for(st, vlog_ident(d))->node = d;
+         break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+      case V_CLASS_DECL:
+      case V_INTERFACE_PORT:
+      case V_MODPORT:
+         export_symbol(st, d);
+         break;
+      default:
+         export_symbol(st, d);
+         if (vlog_has_type(d))
+            export_enum_names(st, vlog_type(d));
+         break;
+      }
+   }
+}

@@ -62,6 +62,9 @@ typedef enum {
 void input_from_file(const char *file);
 void input_from_buffer(const char *buf, size_t len, file_ref_t file_ref,
                        hdl_kind_t hdl);
+void input_position(int lineno, int colno);
+loc_t input_file_loc(void);
+void record_input(text_buf_t *tb);
 void push_buffer(const char *buf, size_t len, file_ref_t file_ref);
 void push_file(const char *file, const loc_t *srcloc);
 void pop_buffer(void);
@@ -611,5 +614,6 @@ void reset_sdf_parser(void);
 #define tIFF           667
 #define tTIMEUNIT      668
 #define tTIMEPREC      669
+#define tBIND          670
 
 #endif  // _SCAN_H

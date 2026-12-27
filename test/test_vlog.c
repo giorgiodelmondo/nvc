@@ -3120,6 +3120,43 @@ START_TEST(test_index1)
 }
 END_TEST
 
+START_TEST(test_bind1)
+{
+   input_from_file(TESTDIR "/vlog/bind1.sv");
+
+   const error_t expect[] = {
+      {  9, "sorry, a bind directive in a generate block is not supported" },
+      { 11, "unexpected ; while parsing bind directive, expecting one of" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);   // sub
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+
+   vlog_node_t b0 = vlog_stmt(m, 0);
+   ck_assert_int_eq(vlog_kind(b0), V_BIND);
+   ck_assert_str_eq(istr(vlog_ident(vlog_value(b0))), "sub");
+   ck_assert_str_eq(istr(vlog_ident2(b0)), "sub");
+   ck_assert_str_eq(istr(vlog_ident(b0)), " sub sub u1 (.a(x.y[1])); ");
+
+   vlog_node_t b1 = vlog_stmt(m, 1);
+   ck_assert_str_eq(istr(vlog_ident(vlog_value(b1))), "bind1.u[2].v");
+   ck_assert_int_eq(vlog_params(b1), 0);
+
+   vlog_node_t b2 = vlog_stmt(m, 2);
+   ck_assert_int_eq(vlog_params(b2), 2);
+   ck_assert_str_eq(istr(vlog_ident(vlog_param(b2, 0))), "bind1.b");
+
+   vlog_node_t n = do_parse_only(V_NAMESPACE);
+   ck_assert_int_eq(vlog_decls(n), 2);
+   ck_assert_str_eq(istr(vlog_ident(vlog_value(vlog_decl(n, 1)))), "bind1.u6");
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3240,6 +3277,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_queue2);
    tcase_add_test(tc, test_index1);
    tcase_add_test(tc, test_trireg2);
+   tcase_add_test(tc, test_bind1);
    suite_add_tcase(s, tc);
 
    return s;
