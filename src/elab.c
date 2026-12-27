@@ -5330,6 +5330,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       return v;
 
    if (!elab_is_block_path(prefix, where)) {
+      const int base_errors = error_count();
+
       vlog_node_t m = elab_split_hier_ref(v);
       if (m != NULL) {
          vlog_node_t base = vlog_value(m);
@@ -5351,7 +5353,7 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          }
       }
 
-      if (early || error_count() > 0)
+      if (early || error_count() > base_errors)
          return v;
    }
 
