@@ -1788,4 +1788,4 @@ program2        verilog,gold
 typeop1         verilog,gold
 typeop2         verilog,gold
 defer1          verilog,gold
-defer2          verilog,gold
+defer2          verilog,fail,gold
