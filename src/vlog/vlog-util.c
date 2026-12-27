@@ -1798,10 +1798,16 @@ static bool is_static_index(vlog_node_t v)
    case V_REF:
       if (!vlog_has_ref(v))
          return false;
-      else if (vlog_kind(vlog_ref(v)) == V_ENUM_NAME)
-         return true;
-      else
+
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_ENUM_NAME:
+      case V_GENVAR_DECL:
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         return true;   // The value may not be known yet
+      default:
          return vlog_is_const(v);
+      }
    case V_BINARY:
       return is_static_index(vlog_left(v)) && is_static_index(vlog_right(v));
    case V_UNARY:

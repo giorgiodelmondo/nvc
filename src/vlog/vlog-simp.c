@@ -210,6 +210,73 @@ static void build_decl_sensitivity(vlog_node_t ctrl, vlog_node_t v,
    }
 }
 
+static vlog_node_t select_base(vlog_node_t v)
+{
+   // The declaration of the object if all the parts are names or selects
+
+   for (;; v = vlog_value(v)) {
+      switch (vlog_kind(v)) {
+      case V_REF:
+         return vlog_has_ref(v) ? vlog_ref(v) : NULL;
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+      case V_MEMBER_REF:
+         break;
+      default:
+         return NULL;
+      }
+   }
+}
+
+static bool same_select(vlog_node_t a, vlog_node_t b)
+{
+   const vlog_kind_t kind = vlog_kind(a);
+   if (a == b)
+      return true;
+   else if (kind != vlog_kind(b))
+      return false;
+
+   switch (kind) {
+   case V_BIT_SELECT:
+      {
+         const int nparams = vlog_params(a);
+         if (nparams != vlog_params(b))
+            return false;
+
+         for (int i = 0; i < nparams; i++) {
+            if (!vlog_equal_node(vlog_param(a, i), vlog_param(b, i)))
+               return false;
+         }
+
+         return same_select(vlog_value(a), vlog_value(b));
+      }
+   case V_PART_SELECT:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && vlog_equal_node(vlog_left(a), vlog_left(b))
+         && vlog_equal_node(vlog_right(a), vlog_right(b))
+         && same_select(vlog_value(a), vlog_value(b));
+   case V_MEMBER_REF:
+      return vlog_has_ref(a) && vlog_has_ref(b)
+         && vlog_ref(a) == vlog_ref(b)
+         && same_select(vlog_value(a), vlog_value(b));
+   case V_REF:
+      return vlog_has_ref(a) && vlog_has_ref(b) && vlog_ref(a) == vlog_ref(b);
+   default:
+      return false;
+   }
+}
+
+static bool has_event(vlog_node_t ctrl, vlog_node_t v)
+{
+   const int nparams = vlog_params(ctrl);
+   for (int i = 0; i < nparams; i++) {
+      if (same_select(vlog_value(vlog_param(ctrl, i)), v))
+         return true;
+   }
+
+   return false;
+}
+
 static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
                               bool is_comb)
 {
@@ -247,6 +314,16 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       {
          vlog_node_t lsp = vlog_longest_static_prefix(v);
          if (lsp == v) {
+            if (kind != V_REF && kind != V_HIER_REF) {
+               // Local variables are ignored and the whole object may
+               // already be in the list
+               vlog_node_t base = select_base(v);
+               if (base != NULL && hset_contains(set, base))
+                  break;
+               else if (has_event(ctrl, v))
+                  break;
+            }
+
             vlog_node_t e = vlog_new(V_EVENT);
             vlog_set_subkind(e, V_EVENT_LEVEL);
             vlog_set_value(e, v);

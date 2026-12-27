@@ -5393,6 +5393,33 @@ static bool vlog_is_computed_event(vlog_node_t v)
    }
 }
 
+static bool vlog_lower_event_nets(vlog_gen_t *g, const vlog_select_t *select,
+                                  mir_value_t *nets)
+{
+   // An index outside the range selects nothing, as in a design where the
+   // first instance of a generate loop does not use element -1
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   int64_t count;
+   if (mir_get_const(g->mu, select->count, &count)) {
+      if (count == 0)
+         return false;
+
+      *nets = mir_build_array_ref(g->mu, select->obj, select->dst_offset);
+   }
+   else {
+      mir_value_t valid =
+         mir_build_cmp(g->mu, MIR_CMP_NEQ, select->count, zero);
+      mir_value_t offset =
+         mir_build_select(g->mu, t_offset, valid, select->dst_offset, zero);
+      *nets = mir_build_array_ref(g->mu, select->obj, offset);
+   }
+
+   return true;
+}
+
 static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -5441,10 +5468,9 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
             if (!mir_is_signal(g->mu, lvalue.obj))
                return MIR_NULL_VALUE;   // Local variable of a subprogram
 
-            mir_value_t nets =
-               mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
-
-            trigger = mir_build_level_trigger(g->mu, nets, lvalue.count);
+            mir_value_t nets;
+            if (vlog_lower_event_nets(g, &lvalue, &nets))
+               trigger = mir_build_level_trigger(g->mu, nets, lvalue.count);
          }
          else if (prefix != NULL)
             trigger = vlog_lower_trigger(g, prefix);
@@ -7947,10 +7973,9 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          if (prefix == v) {
             vlog_select_t lvalue = vlog_lower_select(g, v);
 
-            mir_value_t nets =
-               mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
-
-            mir_build_sched_event(g->mu, nets, lvalue.count);
+            mir_value_t nets;
+            if (vlog_lower_event_nets(g, &lvalue, &nets))
+               mir_build_sched_event(g->mu, nets, lvalue.count);
          }
          else if (prefix != NULL)
             vlog_lower_sensitivity(g, prefix);
