@@ -52,7 +52,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_STMTS | I_FLAGS),
 
    // V_SEQ_BLOCK
-   (I_IDENT | I_DECLS | I_STMTS),
+   (I_IDENT | I_DECLS | I_STMTS | I_IVAL),
 
    // V_SYS_TCALL
    (I_IDENT | I_PARAMS | I_SUBKIND | I_IVAL),
@@ -235,7 +235,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_VALUE),
 
    // V_FORK
-   (I_IDENT | I_DECLS | I_STMTS | I_SUBKIND),
+   (I_IDENT | I_DECLS | I_STMTS | I_SUBKIND | I_IVAL),
 
    // V_ATTR_INST
    (0),
@@ -262,7 +262,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_TARGET | I_VALUE),
 
    // V_DISABLE
-   (I_IDENT),
+   (I_IDENT | I_IVAL),
 
    // V_HIER_REF
    (I_IDENT | I_VALUE | I_REF),

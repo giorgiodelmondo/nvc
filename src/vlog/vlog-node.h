@@ -450,6 +450,7 @@ typedef enum {
    VLOG_F_TYPE_PARAM = (1 << 6),
    VLOG_F_INTERFACE = (1 << 7),
    VLOG_F_PROGRAM = (1 << 8),
+   VLOG_F_GENERATE = (1 << 9),
 } vlog_flags_t;
 
 typedef enum {

@@ -5302,8 +5302,17 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    switch (vlog_kind(v)) {
    case V_USER_FCALL:
    case V_USER_TCALL:
-      if (!early && vlog_has_value(v) && !vlog_has_ref(v))
+      if (!early && vlog_has_value(v) && !vlog_has_ref(v)) {
          elab_bind_hier_call(v);
+         vlog_bind_patterns(v);
+      }
+      return v;
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_ASSIGN:
+   case V_FORCE:
+      if (!early)
+         vlog_bind_patterns(v);
       return v;
    case V_MEMBER_REF:
       {

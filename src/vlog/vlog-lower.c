@@ -6656,7 +6656,8 @@ static void vlog_lower_jump(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       return;
    }
 
-   should_not_reach_here();
+   fatal_at(vlog_loc(v), "sorry, cannot leave a block which is disabled by "
+            "another process with this statement");
 }
 
 static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -6922,6 +6923,10 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
 static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
 {
+   if (g->fork != NULL)
+      fatal_at(vlog_loc(v), "sorry, cannot leave a block which is disabled "
+               "by another process with this statement");
+
    mir_value_t result = MIR_NULL_VALUE;
    if (vlog_has_value(v)) {
       const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(v)));
@@ -7107,6 +7112,27 @@ static void vlog_lower_leave_block(vlog_gen_t *g, const block_info_t *block)
    mir_build_jump(g->mu, block->exit_bb);
 }
 
+static void vlog_lower_terminate(vlog_gen_t *g, fork_op_t op, mir_value_t arg)
+{
+   // The active process may be one of those that are terminated
+
+   mir_value_t killed = vlog_lower_fork_control(g, op, arg, 0);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t test = mir_build_cmp(g->mu, MIR_CMP_NEQ, killed,
+                                    mir_const(g->mu, t_offset, 0));
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+
+   mir_build_cond(g->mu, test, wait_bb, next_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   mir_build_wait(g->mu, next_bb);   // The process is never resumed
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+}
+
 static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    if (!vlog_has_ident(v)) {
@@ -7116,6 +7142,17 @@ static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 
    ident_t name = vlog_ident(v);
+
+   if (vlog_ival(v) != 0) {
+      // The statement is not inside the block
+      if (mir_get_kind(g->mu) == MIR_UNIT_FUNCTION)
+         fatal_at(vlog_loc(v), "sorry, cannot disable %pQ from here", name);
+
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      vlog_lower_terminate(g, FORK_STOP,
+                           mir_const(g->mu, t_offset, vlog_ival(v)));
+      return;
+   }
 
    for (gen_stack_t *it = gs; it != NULL; it = it->up) {
       if (it->block != NULL && it->block->name == name) {
@@ -7378,6 +7415,12 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    for (int i = 0; i < nstmts; i++)
       vlog_lower_fork_process(&info, vlog_stmt(v, i));
 
+   if (vlog_ival(v) != 0) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      vlog_lower_fork_control(g, FORK_BLOCK,
+                              mir_const(g->mu, t_offset, vlog_ival(v)), 0);
+   }
+
    int wait_for = 0;
    switch (vlog_subkind(v)) {
    case V_JOIN_ALL: wait_for = nstmts; break;
@@ -7431,22 +7474,7 @@ static void vlog_lower_exit(vlog_gen_t *g, vlog_node_t v)
    if (mir_get_kind(g->mu) == MIR_UNIT_FUNCTION)
       fatal_at(vlog_loc(v), "sorry, $exit cannot be used in a function");
 
-   mir_value_t killed =
-      vlog_lower_fork_control(g, FORK_KILL, MIR_NULL_VALUE, 0);
-
-   mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t test = mir_build_cmp(g->mu, MIR_CMP_NEQ, killed,
-                                    mir_const(g->mu, t_offset, 0));
-
-   mir_block_t wait_bb = mir_add_block(g->mu);
-   mir_block_t next_bb = mir_add_block(g->mu);
-
-   mir_build_cond(g->mu, test, wait_bb, next_bb);
-
-   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
-   mir_build_wait(g->mu, next_bb);   // The process is never resumed
-
-   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+   vlog_lower_terminate(g, FORK_KILL, MIR_NULL_VALUE);
 }
 
 static void vlog_lower_wait_fork(vlog_gen_t *g, vlog_node_t v)

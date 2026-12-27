@@ -30,6 +30,13 @@
 
 static void resolve_pattern(vlog_node_t v, vlog_node_t dt);
 
+static bool is_incomplete_pattern(vlog_node_t v)
+{
+   // The type is that of a type parameter or not known yet
+   return vlog_kind(v) == V_PATTERN_EXPR
+      && (!vlog_has_type(v) || vlog_kind(vlog_type(v)) == V_TYPE_DECL);
+}
+
 static vlog_node_t copy_pattern(vlog_node_t v)
 {
    // Copy an assignment pattern without a type as the original may be used
@@ -44,15 +51,25 @@ static vlog_node_t copy_pattern(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i), right = vlog_right(item);
-      if (vlog_kind(right) == V_PATTERN_EXPR && !vlog_has_type(right))
+      if (is_incomplete_pattern(right))
          right = copy_pattern(right);
 
       vlog_node_t new = vlog_new(V_PATTERN_ITEM);
       vlog_set_loc(new, vlog_loc(item));
       vlog_set_right(new, right);
 
-      if (vlog_has_left(item))
-         vlog_set_left(new, vlog_left(item));
+      if (vlog_has_left(item)) {
+         vlog_node_t key = vlog_left(item);
+         if (vlog_kind(key) == V_REF && !vlog_has_ref(key)) {
+            // Will refer to a member of the structure
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_loc(ref, vlog_loc(key));
+            vlog_set_ident(ref, vlog_ident(key));
+            key = ref;
+         }
+
+         vlog_set_left(new, key);
+      }
 
       vlog_add_param(copy, new);
    }
@@ -219,6 +236,9 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
 
    switch (vlog_kind(v)) {
    case V_REF:
+      if (!vlog_has_ref(v))
+         return false;   // Key of a pattern with an unknown type
+
       switch (vlog_kind(vlog_ref(v))) {
       case V_PARAM_DECL:
       case V_GENVAR_DECL:
@@ -246,7 +266,7 @@ static vlog_node_t fixup_refs_cb(vlog_node_t v, void *ctx)
 {
    hash_t *map = ctx;
 
-   if (vlog_kind(v) == V_REF) {
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
       vlog_node_t new = hash_get(map, vlog_ref(v));
       if (new != NULL)
          vlog_set_ref(v, new);
@@ -290,6 +310,7 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
       break;
    case V_GEN_BLOCK:
       vlog_set_ident2(v, vlog_ident(mod));
+      vlog_set_flags(v, VLOG_F_GENERATE);
       break;
    default:
       should_not_reach_here();
@@ -371,7 +392,7 @@ static bool copy_generate_pred(vlog_node_t v, void *ctx)
 
    switch (vlog_kind(v)) {
    case V_REF:
-      return vlog_kind(vlog_ref(v)) == V_GENVAR_DECL;
+      return vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_GENVAR_DECL;
    case V_MOD_REF:
       // Hierarchical names inside the block are bound to a different
       // object in each copy
@@ -520,6 +541,67 @@ static void resolve_operand(vlog_node_t v, vlog_node_t target)
    else if (vlog_kind(v) == V_PATTERN_EXPR && vlog_has_type(v)
             && vlog_kind(vlog_type(v)) == V_TYPE_DECL)
       resolve_pattern(v, vlog_value_type(target));
+}
+
+static vlog_node_t bind_pattern(vlog_node_t v, vlog_node_t target)
+{
+   // The nodes may belong to a library so a copy is changed
+
+   if (is_incomplete_pattern(v)) {
+      vlog_node_t copy = copy_pattern(v);
+      resolve_pattern(copy, vlog_value_type(target));
+      return copy;
+   }
+   else if (vlog_kind(v) == V_COND_EXPR) {
+      vlog_node_t left = bind_pattern(vlog_left(v), target);
+      vlog_node_t right = bind_pattern(vlog_right(v), target);
+      if (left == vlog_left(v) && right == vlog_right(v))
+         return v;
+
+      vlog_node_t copy = vlog_new(V_COND_EXPR);
+      vlog_set_loc(copy, vlog_loc(v));
+      vlog_set_value(copy, vlog_value(v));
+      vlog_set_left(copy, left);
+      vlog_set_right(copy, right);
+      return copy;
+   }
+   else
+      return v;
+}
+
+void vlog_bind_patterns(vlog_node_t v)
+{
+   // The target of an assignment or the subroutine in a call has been bound
+   // to an object in another scope with the type of a parameter there
+
+   switch (vlog_kind(v)) {
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_ASSIGN:
+   case V_FORCE:
+      {
+         vlog_node_t value = vlog_value(v);
+         vlog_node_t new = bind_pattern(value, vlog_target(v));
+         if (new != value)
+            vlog_set_value(v, new);
+      }
+      break;
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         const int nparams = MIN(vlog_params(v), vlog_ports(d));
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(v, i);
+            vlog_node_t new = bind_pattern(p, vlog_port(d, i));
+            if (new != p)
+               vlog_set_param(v, i, new);
+         }
+      }
+      break;
+   default:
+      break;
+   }
 }
 
 static void resolve_patterns_cb(vlog_node_t v, void *ctx)

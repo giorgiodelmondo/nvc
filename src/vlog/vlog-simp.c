@@ -1021,6 +1021,25 @@ static vlog_node_t simp_force(vlog_node_t v, simp_ctx_t *ctx)
    return stmts[0];
 }
 
+static vlog_node_t simp_block(vlog_node_t v)
+{
+   // A block which is disabled from outside runs in a process of its own
+   // that can be terminated, see 1800-2023 section 9.6.2
+
+   const int64_t number = vlog_ival(v);
+   if (number == 0 || !vlog_has_ident(v))
+      return v;
+
+   vlog_set_ival(v, 0);
+
+   vlog_node_t f = vlog_new(V_FORK);
+   vlog_set_loc(f, vlog_loc(v));
+   vlog_set_subkind(f, V_JOIN_ALL);
+   vlog_set_ival(f, number);
+   vlog_add_stmt(f, v);
+   return f;
+}
+
 static vlog_node_t simp_scope(vlog_node_t v, simp_ctx_t *ctx)
 {
    const unsigned first = APOP(ctx->scopes);
@@ -1067,6 +1086,9 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
    case V_MODULE:
    case V_PROGRAM:
       return simp_scope(v, ctx);
+   case V_SEQ_BLOCK:
+   case V_FORK:
+      return simp_block(v);
    case V_TIMING:
       return simp_timing(v);
    case V_ALWAYS:

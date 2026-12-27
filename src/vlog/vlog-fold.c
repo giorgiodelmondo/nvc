@@ -78,6 +78,8 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t right = get_fold_state(vlog_right(v), ctx);
          return MAX(left, right);
       }
+      else if (vlog_subkind(v) == V_DIM_SIZE)
+         return get_fold_state(vlog_right(v), ctx);
       else if (vlog_subkind(v) == V_DIM_UNSIZED && ctx->anysize)
          return FOLD_CONST;   // The size is not part of the type
       else {
@@ -122,11 +124,17 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
       {
          // An implicit type is replaced when the value is folded
          vlog_node_t dt = vlog_type(v);
-         if (!is_implicit_data_type(dt) || vlog_ranges(dt) > 0)
-            return get_size_state(dt, ctx);
+         if (is_implicit_data_type(dt) && vlog_ranges(dt) == 0) {
+            ctx->later++;
+            return FOLD_LATER;
+         }
 
-         ctx->later++;
-         return FOLD_LATER;
+         fold_state_t state = get_size_state(dt, ctx);
+         const int nranges = vlog_ranges(v);
+         for (int i = 0; i < nranges; i++)
+            state = MAX(state, get_size_state(vlog_range(v, i), ctx));
+
+         return state;
       }
    case V_GENVAR_DECL:
    case V_ENUM_DECL:
@@ -1055,6 +1063,12 @@ static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
 static vlog_node_t fold_param_decl(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_has_value(v)) {
+      const int nranges = vlog_ranges(v);
+      for (int i = 0; i < nranges; i++) {
+         if (get_size_state(vlog_range(v, i), ctx) != FOLD_CONST)
+            return v;   // Depends on another parameter
+      }
+
       vlog_node_t value = vlog_value(v);
       if (get_fold_state(value, ctx) == FOLD_NON_CONST)
          fold_report_non_const(value, ctx);

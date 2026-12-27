@@ -6242,6 +6242,60 @@ void x_fork_process(const ffi_closure_t *closure)
    set_pending(&p->wakeable);
 }
 
+static void leave_fork(rt_model_t *m, rt_proc_t *child, int64_t status)
+{
+   // Terminate all processes started by the same fork as this one
+
+   rt_proc_t *parent = child->fork->parent;
+   rt_join_t *join = child->fork->join;
+   join->refs++;
+
+   proc_list_t *list = &(parent->fork->children);
+   for (int i = list->count - 1; i >= 0; i--) {
+      if (list->items[i]->fork->join == join)
+         kill_process(m, list->items[i]);
+   }
+
+   if (join->waiter != NULL) {
+      join->waiter->fork->status = status;
+      wakeup_one(m, &(join->waiter->wakeable));
+      join->waiter = NULL;
+   }
+
+   join->remaining = 0;
+
+   if (--(join->refs) == 0)
+      free(join);
+
+   if (parent->fork->waiting) {
+      // Only possible if the parent did not wait for the join
+      for (int i = 0; i < list->count; i++) {
+         if (!list->items[i]->fork->adopted)
+            return;
+      }
+
+      parent->fork->waiting = false;
+      wakeup_one(m, &(parent->wakeable));
+   }
+}
+
+static rt_proc_t *find_block(const proc_list_t *list, int64_t number)
+{
+   for (int i = 0; i < list->count; i++) {
+      rt_proc_t *p = list->items[i];
+      if (p->fork == NULL)
+         continue;
+      else if (p->fork->block == number)
+         return p;
+
+      rt_proc_t *child = find_block(&(p->fork->children), number);
+      if (child != NULL)
+         return child;
+   }
+
+   return NULL;
+}
+
 int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
 {
    rt_model_t *m = get_model();
@@ -6302,37 +6356,7 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
          for (int i = 1; i < arg0; i++)
             child = child->fork->parent;
 
-         rt_proc_t *parent = child->fork->parent;
-         rt_join_t *join = child->fork->join;
-         join->refs++;
-
-         proc_list_t *list = &(parent->fork->children);
-         for (int i = list->count - 1; i >= 0; i--) {
-            if (list->items[i]->fork->join == join)
-               kill_process(m, list->items[i]);
-         }
-
-         if (join->waiter != NULL) {
-            join->waiter->fork->status = arg1;
-            wakeup_one(m, &(join->waiter->wakeable));
-            join->waiter = NULL;
-         }
-
-         join->remaining = 0;
-
-         if (--(join->refs) == 0)
-            free(join);
-
-         if (parent->fork->waiting) {
-            // Only possible if the parent did not wait for the join
-            for (int i = 0; i < list->count; i++) {
-               if (!list->items[i]->fork->adopted)
-                  return 0;
-            }
-
-            parent->fork->waiting = false;
-            wakeup_one(m, &(parent->wakeable));
-         }
+         leave_fork(m, child, arg1);
       }
       return 0;
 
@@ -6367,6 +6391,26 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
 
       end_program(m, program_scope(proc->scope));
       return 1;
+
+   case FORK_BLOCK:
+      f->children.items[f->children.count - 1]->fork->block = arg0;
+      return 0;
+
+   case FORK_STOP:
+      // True if the active process was terminated too
+      for (rt_scope_t *s = proc->scope; s != NULL; s = s->parent) {
+         rt_proc_t *p;
+         while ((p = find_block(&(s->procs), arg0)) != NULL)
+            leave_fork(m, p, 0);
+
+         if (s->kind != SCOPE_INSTANCE)
+            break;
+
+         vlog_node_t body = vlog_block_body(s->where);
+         if (body == NULL || !(vlog_flags(body) & VLOG_F_GENERATE))
+            break;   // Blocks have different numbers only inside a module
+      }
+      return f->killed;
 
    default:
       should_not_reach_here();

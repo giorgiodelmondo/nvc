@@ -49,6 +49,7 @@ typedef struct _vlog_symtab {
    vlog_net_kind_t  implicit;
    ghash_t         *builtins;
    vlog_node_t      ambiguous;
+   unsigned         ndisable;
 } vlog_symtab_t;
 
 typedef struct {
@@ -65,6 +66,7 @@ typedef struct _vlog_scope {
    node_list_t    deferred;
    scope_list_t   imports;
    block_list_t   blocks;
+   node_list_t    nested;    // Named blocks inside blocks without a name
    bool           suppress;
 } vlog_scope_t;
 
@@ -185,6 +187,78 @@ void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v)
    st->top = s;
 }
 
+static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
+{
+   // Find the block named by a disable statement in this scope.  A block
+   // which does not contain the statement is given a number to identify the
+   // processes that execute it.
+
+   ident_t name = vlog_ident(v);
+   vlog_node_t block = NULL;
+   for (int i = 0; i < s->blocks.count && block == NULL; i++) {
+      if (vlog_ident(s->blocks.items[i].node) == name)
+         block = s->blocks.items[i].node;
+   }
+
+   for (int i = 0; i < s->nested.count && block == NULL; i++) {
+      if (vlog_ident(s->nested.items[i]) == name)
+         block = s->nested.items[i];
+   }
+
+   const vlog_symbol_t *sym = NULL;
+   if (block == NULL && (sym = scope_find(s, name)) == NULL)
+      return false;
+   else if (sym != NULL && sym->node == POISON_NODE)
+      return true;
+
+   vlog_node_t d = block ?: sym->node;
+   switch (vlog_kind(d)) {
+   case V_SEQ_BLOCK:
+   case V_FORK:
+      if (block != NULL) {
+         for (vlog_scope_t *it = s; it != NULL; it = it->parent) {
+            if (it->container != NULL
+                && vlog_kind(it->container) == V_FUNC_DECL)
+               return true;   // Cannot wait for a process
+         }
+
+         if (vlog_ival(block) == 0)
+            vlog_set_ival(block, ++(st->ndisable));
+
+         vlog_set_ival(v, vlog_ival(block));
+      }
+      break;
+   case V_TASK_DECL:
+      break;
+   default:
+      {
+         diag_t *dd = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(dd, "cannot disable %pQ", name);
+         diag_hint(dd, vlog_loc(d), "%pQ declared here", name);
+         diag_emit(dd);
+      }
+      break;
+   }
+
+   return true;
+}
+
+static bool is_subroutine_or_block(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+   case V_SEQ_BLOCK:
+   case V_FORK:
+   case V_GEN_BLOCK:
+   case V_FOR_LOOP:
+   case V_FOREACH:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void vlog_symtab_resolve(vlog_symtab_t *st)
 {
    // Bind names which were used before their declaration
@@ -192,6 +266,19 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
    unsigned wptr = 0;
    for (int i = 0; i < st->top->deferred.count; i++) {
       vlog_node_t v = st->top->deferred.items[i];
+      if (vlog_kind(v) == V_DISABLE) {
+         if (bind_disable(st, st->top, v))
+            continue;
+         else if (st->top->container != NULL
+                  && !is_subroutine_or_block(st->top->container)) {
+            error_at(vlog_loc(v), "no visible label %pQ", vlog_ident(v));
+            continue;
+         }
+
+         st->top->deferred.items[wptr++] = v;
+         continue;
+      }
+
       vlog_node_t d = vlog_symtab_query(st, vlog_ident(v));
       if (d != NULL)
          vlog_set_ref(v, d);
@@ -230,10 +317,36 @@ void vlog_symtab_pop(vlog_symtab_t *st)
 
    vlog_symtab_resolve(st);
 
-   ACLEAR(st->top->imports);
-   ACLEAR(st->top->blocks);
+   vlog_scope_t *s = st->top;
+   if (s->parent != NULL && s->container != NULL) {
+      bool transparent = false;
+      switch (vlog_kind(s->container)) {
+      case V_SEQ_BLOCK:
+      case V_FORK:
+         transparent = !vlog_has_ident(s->container);
+         break;
+      case V_FOR_LOOP:
+      case V_FOREACH:
+         transparent = true;
+         break;
+      default:
+         break;
+      }
 
-   st->top = st->top->parent;
+      if (transparent) {
+         for (int i = 0; i < s->blocks.count; i++)
+            APUSH(s->parent->nested, s->blocks.items[i].node);
+
+         for (int i = 0; i < s->nested.count; i++)
+            APUSH(s->parent->nested, s->nested.items[i]);
+      }
+   }
+
+   ACLEAR(s->imports);
+   ACLEAR(s->blocks);
+   ACLEAR(s->nested);
+
+   st->top = s->parent;
 }
 
 void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind)
@@ -443,7 +556,7 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
 
 void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
 {
-   if (vlog_has_ref(v))
+   if (vlog_kind(v) != V_DISABLE && vlog_has_ref(v))
       return;
 
    assert(!loc_invalid_p(vlog_loc(v)));
@@ -454,6 +567,14 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
       return;
    case V_METHOD_CALL:
       lookup_method_call(st, v);
+      return;
+   case V_DISABLE:
+      for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+         if (bind_disable(st, s, v))
+            return;
+      }
+
+      APUSH(st->top->deferred, v);   // The block may follow
       return;
    default:
       break;

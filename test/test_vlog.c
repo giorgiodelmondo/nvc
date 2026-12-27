@@ -3079,6 +3079,26 @@ START_TEST(test_queue2)
 }
 END_TEST
 
+START_TEST(test_trireg2)
+{
+   const error_t expect[] = {
+      {  2, "sorry, arrays of trireg nets are not supported" },
+      {  5, "cannot disable 'w'" },
+      {  8, "no visible label 'nobody'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/trireg2.sv");
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_index1)
 {
    input_from_file(TESTDIR "/vlog/index1.sv");
@@ -3219,6 +3239,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_queue1);
    tcase_add_test(tc, test_queue2);
    tcase_add_test(tc, test_index1);
+   tcase_add_test(tc, test_trireg2);
    suite_add_tcase(s, tc);
 
    return s;

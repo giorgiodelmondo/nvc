@@ -1879,6 +1879,54 @@ static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net,
    p_net_port_type(net, dt);
 }
 
+static void add_charge(vlog_node_t mod, vlog_node_t net,
+                       vlog_strength_t strength)
+{
+   // A trireg net keeps its last value when it is not driven: the net
+   // drives itself with the strength of the charge, see 1800-2023 section
+   // 6.6.4
+
+   if (vlog_ranges(net) > 0) {
+      error_at(vlog_loc(net), "sorry, arrays of trireg nets are not "
+               "supported");
+      return;
+   }
+
+   const loc_t *loc = vlog_loc(net);
+
+   vlog_node_t refs[2];
+   for (int i = 0; i < 2; i++) {
+      refs[i] = vlog_new(V_REF);
+      vlog_set_loc(refs[i], loc);
+      vlog_set_ident(refs[i], vlog_ident(net));
+      vlog_set_ref(refs[i], net);
+   }
+
+   // Changes z to x which is the value of a net that was never driven
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_loc(zero, loc);
+   vlog_set_number(zero, number_from_int(0));
+
+   vlog_node_t value = vlog_new(V_BINARY);
+   vlog_set_loc(value, loc);
+   vlog_set_subkind(value, V_BINARY_OR);
+   vlog_set_left(value, refs[1]);
+   vlog_set_right(value, zero);
+
+   vlog_node_t s = vlog_new(V_STRENGTH);
+   vlog_set_loc(s, loc);
+   vlog_set_subkind(s, MAKE_STRENGTH(strength, strength));
+
+   vlog_node_t a = vlog_new(V_ASSIGN);
+   vlog_set_loc(a, loc);
+   vlog_set_ident(a, ident_prefix(vlog_ident(net), ident_new("charge"), '#'));
+   vlog_add_param(a, s);
+   vlog_set_target(a, refs[0]);
+   vlog_set_value(a, value);
+
+   vlog_add_stmt(mod, a);
+}
+
 static void add_port_net(vlog_node_t mod, vlog_node_t port,
                          vlog_net_kind_t kind)
 {
@@ -1899,6 +1947,9 @@ static void add_port_net(vlog_node_t mod, vlog_node_t port,
 
    vlog_set_ref(port, v);
    vlog_add_decl(mod, v);
+
+   if (kind == V_NET_TRIREG)
+      add_charge(mod, v, V_STRENGTH_MEDIUM);
 }
 
 static void p_part_select_range(vlog_node_t ps)
@@ -2280,6 +2331,16 @@ static vlog_node_t call_target(vlog_node_t call)
       d = vlog_ref(call);
    else if (!vlog_has_value(call))
       d = vlog_symtab_query(symtab, vlog_ident(call));
+   else {
+      // Subroutine in an interface
+      vlog_node_t href = vlog_value(call), iface = NULL;
+      vlog_node_t mr = vlog_has_value(href) ? vlog_value(href) : NULL;
+      if (mr != NULL && !vlog_has_value(mr) && vlog_has_ref(mr))
+         iface = interface_of(vlog_ref(mr));
+
+      if (iface != NULL)
+         d = interface_member(iface, vlog_ident(call));
+   }
 
    if (d == NULL)
       return NULL;
@@ -2588,10 +2649,13 @@ static token_t peek_after_hier_name(void)
 static bool scan_hier_index_call(bool is_stmt)
 {
    // True for the name of a task or function in one element of an array of
-   // instances as in "b[1].send(x)"
+   // instances or generate blocks as in "b[1].send(x)"
    if (peek() != tID || peek_nth(2) != tLSQUARE)
       return false;
-   else if (!is_instance(peek_reference()))
+
+   // The name is not known if it is that of a generate block
+   vlog_node_t d = peek_reference();
+   if (d != NULL && !is_instance(d))
       return false;
 
    const token_t next = peek_after_hier_name();
@@ -5562,34 +5626,13 @@ static vlog_node_t p_disable_statement(void)
       return v;
    }
 
-   ident_t id = p_identifier();
-
-   vlog_node_t decl = vlog_symtab_query(symtab, id);
-   if (decl == NULL)
-      error_at(&state.last_loc, "no visible label %pQ", id);
-   else {
-      switch (vlog_kind(decl)) {
-      case V_SEQ_BLOCK:
-      case V_FORK:
-      case V_TASK_DECL:
-         break;
-      default:
-         {
-            diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
-            diag_printf(d, "cannot disable %pQ", id);
-            diag_hint(d, vlog_loc(decl), "%pQ declared here", id);
-            diag_emit(d);
-         }
-         break;
-      }
-   }
-
    vlog_node_t v = vlog_new(V_DISABLE);
-   vlog_set_ident(v, id);
+   vlog_set_ident(v, p_identifier());
+   vlog_set_loc(v, &state.last_loc);
+
+   vlog_symtab_lookup(symtab, v);
 
    consume(tSEMI);
-
-   vlog_set_loc(v, CURRENT_LOC);
    return v;
 }
 
@@ -6132,7 +6175,8 @@ static void p_list_of_net_decl_assignments(vlog_node_t mod,
                                            vlog_net_kind_t kind,
                                            vlog_node_t datatype,
                                            vlog_node_t delay,
-                                           vlog_node_t strength)
+                                           vlog_node_t strength,
+                                           vlog_strength_t charge)
 {
    // net_decl_assignment { , net_decl_assignment }
 
@@ -6146,6 +6190,9 @@ static void p_list_of_net_decl_assignments(vlog_node_t mod,
       vlog_node_t v = p_net_decl_assignment(kind, datatype,
                                             separate ? &value : NULL);
       vlog_add_decl(mod, v);
+
+      if (kind == V_NET_TRIREG)
+         add_charge(mod, v, charge);
 
       if (!separate)
          continue;
@@ -6252,9 +6299,9 @@ static vlog_strength_t p_charge_strength(void)
    vlog_strength_t s;
    switch (one_of(tSMALL, tMEDIUM, tLARGE)) {
    default:
-   case tSMALL:  s = V_STRENGTH_SMALL;
-   case tMEDIUM: s = V_STRENGTH_MEDIUM;
-   case tLARGE:  s = V_STRENGTH_LARGE;
+   case tSMALL:  s = V_STRENGTH_SMALL;  break;
+   case tMEDIUM: s = V_STRENGTH_MEDIUM; break;
+   case tLARGE:  s = V_STRENGTH_LARGE;  break;
    }
 
    consume(tRPAREN);
@@ -6307,7 +6354,8 @@ static void p_net_declaration(vlog_node_t mod)
          if (peek() == tHASH)
             delay = p_delay_control();
 
-         p_list_of_net_decl_assignments(mod, kind, dt, delay, NULL);
+         p_list_of_net_decl_assignments(mod, kind, dt, delay, NULL,
+                                        V_STRENGTH_MEDIUM);
       }
       break;
 
@@ -6316,6 +6364,7 @@ static void p_net_declaration(vlog_node_t mod)
          kind = p_net_type();
 
          vlog_node_t strength = NULL, delay = NULL;
+         vlog_strength_t charge = V_STRENGTH_MEDIUM;
 
          if (peek() == tLPAREN) {
             switch (peek_nth(2)) {
@@ -6337,7 +6386,7 @@ static void p_net_declaration(vlog_node_t mod)
                if (kind != V_NET_TRIREG)
                   parse_error(&state.last_loc, "charge strength only allowed "
                               "with the trireg keyword");
-               p_charge_strength();
+               charge = p_charge_strength();
                break;
             default:
                one_of(tHIGHZ0, tHIGHZ1, tSUPPLY0, tSUPPLY1, tSTRONG0, tSTRONG1,
@@ -6369,7 +6418,8 @@ static void p_net_declaration(vlog_node_t mod)
          if (peek() == tHASH)
             delay = p_delay3();
 
-         p_list_of_net_decl_assignments(mod, kind, dt, delay, strength);
+         p_list_of_net_decl_assignments(mod, kind, dt, delay, strength,
+                                        charge);
       }
    }
 

@@ -1806,3 +1806,8 @@ recurse9        shell,gold
 wave15          wave,verilog
 vwavemem3       wave,verilog,dump-arrays
 wave16          shell
+disable3        verilog
+trireg1         verilog
+ifpat1          verilog
+arrpar4         verilog
+gencall2        verilog

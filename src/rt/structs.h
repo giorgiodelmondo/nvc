@@ -115,6 +115,7 @@ typedef struct {
    rt_trigger_t *armed;     // Trigger that would resume the process
    uint64_t      serial;
    int64_t       status;
+   int64_t       block;     // Number of the block if it can be disabled
    bool          waiting;   // Suspended until all children have finished
    bool          adopted;   // Original parent process has finished
    bool          done;
