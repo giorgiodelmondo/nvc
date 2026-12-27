@@ -3383,6 +3383,54 @@ static mir_value_t vlog_lower_string_part(vlog_gen_t *g, vlog_node_t v,
    return mir_build_cast(g->mu, type, vlog_lower_string(g, v));
 }
 
+static bool vlog_is_whole_default(vlog_node_t dt, int skip, vlog_node_t def)
+{
+   // The default value is not applied to each member or element if it has
+   // the type of the whole structure or array
+
+   switch (vlog_kind(def)) {
+   case V_PATTERN_EXPR:
+      break;
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_BIT_SELECT:
+   case V_USER_FCALL:
+   case V_CAST:
+      break;
+   default:
+      return false;
+   }
+
+   vlog_node_t type = vlog_get_type(def);
+   if (type == NULL)
+      return false;
+
+   type = vlog_get_type(type);
+
+   if (vlog_kind(dt) != V_DATA_TYPE)
+      return type == dt;
+   else if (vlog_kind(type) != V_DATA_TYPE)
+      return false;
+
+   vlog_node_t elem = vlog_has_type(dt) ? vlog_get_type(vlog_type(dt)) : NULL;
+   vlog_node_t type_elem =
+      vlog_has_type(type) ? vlog_get_type(vlog_type(type)) : NULL;
+   if (elem != type_elem)
+      return false;
+
+   const int nranges = vlog_ranges(type);
+   if (nranges != vlog_ranges(dt) - skip || nranges + (elem != NULL) < 2)
+      return false;
+
+   for (int i = 0; i < nranges; i++) {
+      if (vlog_size(vlog_range(type, i)) != vlog_size(vlog_range(dt, skip + i)))
+         return false;
+   }
+
+   return true;
+}
+
 static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
                                            int skip, mir_type_t type,
                                            vlog_node_t def)
@@ -3395,6 +3443,8 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
    if (mir_get_size(g->mu, type) == 32 && vlog_kind(dt) == V_DATA_TYPE
        && vlog_subkind(dt) == DT_STRING)
       return vlog_lower_string_part(g, def, type);
+   else if (vlog_is_whole_default(dt, skip, def))
+      return vlog_lower_as_type(g, def, type);
 
    if (vlog_kind(dt) == V_DATA_TYPE && vlog_unpacked_dims(dt) > skip) {
       const int nunpacked = vlog_unpacked_dims(dt);

@@ -1495,7 +1495,7 @@ vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth)
       if (vlog_ranges(dt) == 1 && vlog_has_type(dt))
          return vlog_type(dt);   // Array of structures
       else if (vlog_ranges(dt) > 1
-               && is_unpacked_dim(vlog_range(dt, 0))) {
+               && (is_unpacked_dim(vlog_range(dt, 0)) || vlog_has_type(dt))) {
          vlog_node_t sub = vlog_new(V_DATA_TYPE);
          vlog_set_loc(sub, vlog_loc(dt));
          vlog_set_subkind(sub, vlog_subkind(dt));
