@@ -414,7 +414,11 @@ void fatal_trace(const char *fmt, ...)
 
    show_bug_report();
 
-   fatal_exit(EXIT_FAILURE);
+   // This is an internal error: other threads may wait for a lock that
+   // is held by this one so do not wait for them
+   fflush(stdout);
+   fflush(stderr);
+   _exit(EXIT_FAILURE);
 }
 
 void fatal_errno(const char *fmt, ...)

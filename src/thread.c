@@ -56,7 +56,7 @@
 #define MIN_TAKE        8
 #define PARKING_BAYS    64
 #define SUSPEND_TIMEOUT 1
-#define THREAD_NAME_LEN 16
+#define THREAD_NAME_LEN 32
 
 #if !defined __MINGW32__ && !defined __APPLE__
 #define POSIX_SUSPEND 1
@@ -220,6 +220,7 @@ struct _nvc_thread {
    unsigned        id;
    thread_kind_t   kind;
    unsigned        spins;
+   int             nasync;      // Asynchronous tasks running now
    threadq_t       queue;
    thread_name_t   name;
    thread_fn_t     fn;
@@ -596,17 +597,32 @@ static DWORD win32_thread_wrapper(LPVOID param)
 }
 #endif
 
+static void thread_start_failed(nvc_thread_t *thread)
+{
+   // Leave a state where the exit handler can join the other threads
+   atomic_store(&(threads[thread->id]), NULL);
+   atomic_add(&running_threads, -1);
+   nvc_unlock(&stop_lock);
+}
+
 static void thread_start(nvc_thread_t *thread)
 {
    assert_lock_held(&stop_lock);
 
 #ifdef __MINGW32__
    if ((thread->handle = CreateThread(NULL, 0, win32_thread_wrapper,
-                                      thread, 0, NULL)) == NULL)
+                                      thread, 0, NULL)) == NULL) {
+      thread_start_failed(thread);
       fatal_win32("CreateThread");
+   }
 #else
-   PTHREAD_CHECK(pthread_create, &(thread->handle), NULL,
-                 thread_wrapper, thread);
+   const int rc = pthread_create(&(thread->handle), NULL,
+                                 thread_wrapper, thread);
+   if (rc != 0) {
+      thread_start_failed(thread);
+      errno = rc;
+      fatal_errno("pthread_create");
+   }
 #endif
 
 #ifdef __APPLE__
@@ -915,6 +931,9 @@ static size_t globalq_take(globalq_t *gq, threadq_t *tq)
 
 static void execute_task(task_t *task)
 {
+   if (task->workq == NULL)
+      my_thread->nasync++;
+
    (*task->fn)(task->context, task->arg);
 
    if (task->workq != NULL) {
@@ -926,8 +945,10 @@ static void execute_task(task_t *task)
       const entryq_ptr_t next = { .count = count + 1, .epoch = epoch };
       store_release(&eq->comp.bits, next.bits);
    }
-   else
+   else {
+      my_thread->nasync--;
       atomic_add(&async_pending, -1);
+   }
 }
 
 static bool globalq_poll(globalq_t *gq, threadq_t *tq)
@@ -1240,8 +1261,12 @@ void async_do(task_fn_t fn, void *context, void *arg)
    if (max_workers == 1)
       (*fn)(context, arg);   // Single CPU
    else {
-      const int npending = atomic_add(&async_pending, 1);
+      // The task must not be counted until it can be queued as a fatal
+      // error while creating the threads waits for all pending tasks
+      const int npending = atomic_load(&async_pending) + 1;
       create_workers(npending + 1 /* Do not count main thread */);
+
+      atomic_add(&async_pending, 1);
 
       task_t tasks[1] = {
          { fn, context, arg, NULL }
@@ -1253,8 +1278,14 @@ void async_do(task_fn_t fn, void *context, void *arg)
 
 void async_barrier(void)
 {
-   while (atomic_load(&async_pending) > 0) {
-      if (!globalq_poll(&globalq, &(my_thread->queue)))
+   // Do not wait for a task that called this function because of an error
+   const int nasync = my_thread != NULL ? my_thread->nasync : 0;
+
+   while (atomic_load(&async_pending) > nasync) {
+      task_t task;
+      if (nasync > 0 && pop_bot(&(my_thread->queue), &task))
+         execute_task(&task);
+      else if (!globalq_poll(&globalq, &(my_thread->queue)))
          progressive_backoff();
    }
 }

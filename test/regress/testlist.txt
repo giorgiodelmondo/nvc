@@ -1768,3 +1768,4 @@ cast6           verilog,gold
 wired1          verilog,gold
 nbdelay1        verilog,gold
 forcenb1        verilog,gold
+threads1        shell
