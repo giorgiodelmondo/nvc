@@ -1703,6 +1703,37 @@ static void static_init_cb(vlog_node_t v, void *context)
               vlog_ident(v));
 }
 
+static void vlog_check_assert(vlog_node_t v)
+{
+   const vlog_assert_kind_t kind = vlog_subkind(v);
+   if (kind == V_ASSERT_CONCURRENT)
+      return;   // Not checked yet
+
+   vlog_check_expr(vlog_value(v));
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      vlog_check_stmts(c);
+
+      if (kind == V_ASSERT_IMMEDIATE || vlog_stmts(c) == 0)
+         continue;
+
+      // See 1800-2023 section 16.4
+      vlog_node_t s = vlog_stmt(c, 0);
+      switch (vlog_kind(s)) {
+      case V_SYS_TCALL:
+      case V_USER_TCALL:
+      case V_VOID_CALL:
+      case V_USER_FCALL:
+         break;
+      default:
+         error_at(vlog_loc(s), "the action of a deferred assertion must be a "
+                  "call of a subroutine");
+      }
+   }
+}
+
 static void vlog_check_always(vlog_node_t v)
 {
    vlog_check_stmts(v);
@@ -2476,6 +2507,8 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
 {
    int max = 2;
    switch (vlog_subkind(v)) {
+   case V_SYSTF_TYPE_MATCH:
+      return TM_INTEGRAL | TM_CONST;
    case V_SYSTF_BITS:
    case V_SYSTF_DIMENSIONS:
    case V_SYSTF_UNPACKED_DIMENSIONS:
@@ -3209,8 +3242,10 @@ void vlog_check(vlog_node_t v)
    case V_DISABLE:
    case V_BREAK:
    case V_CONTINUE:
-   case V_ASSERT:
    case V_ASSUME:
+      break;
+   case V_ASSERT:
+      vlog_check_assert(v);
       break;
    case V_DEFPARAM:
       vlog_check_defparam(v);

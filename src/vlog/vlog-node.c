@@ -49,7 +49,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_SUBKIND | I_VALUE | I_PARAMS),
 
    // V_INITIAL
-   (I_IDENT | I_STMTS),
+   (I_IDENT | I_STMTS | I_FLAGS),
 
    // V_SEQ_BLOCK
    (I_IDENT | I_DECLS | I_STMTS),
@@ -334,7 +334,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_PARAMS | I_VALUE | I_REF),
 
    // V_ASSERT
-   (I_IDENT | I_VALUE | I_CONDS),
+   (I_IDENT | I_VALUE | I_CONDS | I_SUBKIND),
 
    // V_ASSUME
    (I_IDENT | I_VALUE | I_CONDS),

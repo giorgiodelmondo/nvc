@@ -575,6 +575,7 @@ bool vlog_is_type_query(vlog_systf_t subk)
    case V_SYSTF_INCREMENT:
    case V_SYSTF_DIMENSIONS:
    case V_SYSTF_UNPACKED_DIMENSIONS:
+   case V_SYSTF_TYPE_MATCH:
       return true;
    default:
       return false;
@@ -705,6 +706,11 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
 
 bool vlog_type_query(vlog_node_t v, int64_t *result)
 {
+   if (vlog_subkind(v) == V_SYSTF_TYPE_MATCH) {
+      *result = vlog_type_match(vlog_param(v, 0), vlog_param(v, 1));
+      return true;
+   }
+
    // Result of a system function which depends only on the type of its
    // argument.  Returns false if it is not known: this includes the bounds
    // of a dimension which does not exist.
@@ -2449,4 +2455,279 @@ tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
       error_at(vlog_loc(v), "cannot find %pQ in hierarchical identifier", id);
 
    return b;
+}
+
+vlog_node_t vlog_split_array_type(vlog_node_t type, int ndims, vlog_node_t to)
+{
+   // Add the unpacked dimensions of an array type to a declaration and
+   // return the type of the elements
+
+   for (int i = 0; i < ndims; i++) {
+      vlog_add_range(to, vlog_range(type, i));
+   }
+
+   vlog_node_t elem = type;
+   for (int i = 0; i < ndims; i++) {
+      vlog_node_t sub = vlog_element_type(elem, 0);
+      if (sub == NULL) {
+         sub = vlog_new(V_DATA_TYPE);
+         vlog_set_loc(sub, vlog_loc(elem));
+         vlog_set_subkind(sub, vlog_subkind(elem));
+         vlog_set_flags(sub, vlog_flags(elem));
+      }
+
+      elem = sub;
+   }
+
+   return elem;
+}
+
+static bool is_twostate_expr(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      return number_is_defined(vlog_number(v));
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v))
+         return false;
+
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+         break;
+      default:
+         return false;
+      }
+      return vlog_has_type(vlog_ref(v))
+         && is_twostate_type(vlog_type(vlog_ref(v)));
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      return is_twostate_expr(vlog_value(v));
+   case V_CAST:
+      return vlog_subkind(v) == V_CAST_TYPE
+         ? is_twostate_type(vlog_type(v)) : is_twostate_expr(vlog_value(v));
+   case V_UNARY:
+   case V_MIN_TYP_MAX:
+      return is_twostate_expr(vlog_value(v));
+   case V_BINARY:
+   case V_COND_EXPR:
+      return is_twostate_expr(vlog_left(v)) && is_twostate_expr(vlog_right(v));
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (!is_twostate_expr(vlog_param(v, i)))
+               return false;
+         }
+
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t declared_type(vlog_node_t v)
+{
+   // The type in the declaration of the object if the expression is the
+   // name of one
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v))
+         return NULL;
+
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_VAR_DECL:
+      case V_NET_DECL:
+      case V_PORT_DECL:
+      case V_TF_PORT_DECL:
+      case V_LOCAL_DECL:
+      case V_FUNC_DECL:
+         return vlog_has_type(vlog_ref(v)) ? vlog_value_type(v) : NULL;
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         {
+            // The type may be that of the value
+            vlog_node_t dt = vlog_type(vlog_ref(v));
+            if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_IMPLICIT
+                && vlog_ranges(dt) == 0)
+               return NULL;
+
+            return vlog_value_type(v);
+         }
+      case V_ENUM_NAME:
+         return vlog_type(vlog_ref(v));
+      default:
+         return NULL;
+      }
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      {
+         vlog_node_t prefix = declared_type(vlog_value(v));
+         if (prefix == NULL)
+            return NULL;
+
+         // A bit of a predefined type or of a type which is not known yet
+         vlog_node_t type = vlog_value_type(v);
+         return type == prefix ? NULL : type;
+      }
+   case V_CAST:
+      return vlog_subkind(v) == V_CAST_TYPE ? vlog_value_type(v) : NULL;
+   case V_PATTERN_EXPR:
+      return vlog_value_type(v);
+   case V_COND_EXPR:
+      {
+         vlog_node_t left = declared_type(vlog_left(v));
+         vlog_node_t right = declared_type(vlog_right(v));
+         if (left == NULL || right == NULL)
+            return NULL;
+         else if (vlog_is_array(v) || vlog_kind(left) == V_STRUCT_DECL)
+            return left;
+         else
+            return NULL;
+      }
+   default:
+      return NULL;
+   }
+}
+
+vlog_node_t vlog_type_of(vlog_node_t v)
+{
+   // The self-determined type of an expression, see 1800-2023 section 6.23
+
+   vlog_node_t type = declared_type(v);
+   if (type != NULL) {
+      const int ndims = vlog_unpacked_dims(type);
+      if (ndims > 0) {
+         vlog_node_t d = vlog_new(V_TYPE_DECL);
+         vlog_set_loc(d, vlog_loc(v));
+         vlog_set_ident(d, ident_new("type"));
+         vlog_set_type(d, vlog_split_array_type(type, ndims, d));
+         return d;
+      }
+      else if (vlog_kind(type) != V_DATA_TYPE
+               || vlog_subkind(type) != DT_IMPLICIT)
+         return type;
+
+      vlog_node_t dt = vlog_new(V_DATA_TYPE);
+      vlog_set_loc(dt, vlog_loc(v));
+      vlog_set_subkind(dt, DT_LOGIC);
+      vlog_set_flags(dt, vlog_flags(type));
+
+      const int nranges = vlog_ranges(type);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(dt, vlog_range(type, i));
+
+      return dt;
+   }
+
+   vlog_node_t dt = vlog_new(V_DATA_TYPE);
+   vlog_set_loc(dt, vlog_loc(v));
+
+   if (vlog_is_string(v)) {
+      vlog_set_subkind(dt, DT_STRING);
+      return dt;
+   }
+   else if (vlog_is_real(v)) {
+      vlog_set_subkind(dt, DT_REAL);
+      return dt;
+   }
+
+   vlog_set_subkind(dt, is_twostate_expr(v) ? DT_BIT : DT_LOGIC);
+   if (vlog_is_signed(v))
+      vlog_set_flags(dt, VLOG_F_SIGNED);
+
+   // The size may depend on parameters
+   vlog_node_t bits = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(bits, well_known(W_DLR_BITS));
+   vlog_set_subkind(bits, V_SYSTF_BITS);
+   vlog_add_param(bits, v);
+   vlog_set_loc(bits, vlog_loc(v));
+
+   vlog_node_t one = vlog_new(V_NUMBER);
+   vlog_set_number(one, number_from_int(1));
+   vlog_set_loc(one, vlog_loc(v));
+
+   vlog_node_t left = vlog_new(V_BINARY);
+   vlog_set_subkind(left, V_BINARY_MINUS);
+   vlog_set_left(left, bits);
+   vlog_set_right(left, one);
+   vlog_set_loc(left, vlog_loc(v));
+
+   vlog_node_t right = vlog_new(V_NUMBER);
+   vlog_set_number(right, number_from_int(0));
+   vlog_set_loc(right, vlog_loc(v));
+
+   vlog_node_t dim = vlog_new(V_DIMENSION);
+   vlog_set_subkind(dim, V_DIM_PACKED);
+   vlog_set_left(dim, left);
+   vlog_set_right(dim, right);
+   vlog_set_loc(dim, vlog_loc(v));
+
+   vlog_add_range(dt, dim);
+   return dt;
+}
+
+bool vlog_type_match(vlog_node_t a, vlog_node_t b)
+{
+   // See 1800-2023 section 6.22.1
+
+   a = vlog_value_type(a);
+   b = vlog_value_type(b);
+
+   if (a == b)
+      return true;
+   else if (a == NULL || b == NULL || vlog_kind(a) != vlog_kind(b)
+            || vlog_kind(a) != V_DATA_TYPE)
+      return false;
+   else if (vlog_is_real(a) || vlog_is_real(b)) {
+      const bool ashort = vlog_subkind(a) == DT_SHORTREAL;
+      const bool bshort = vlog_subkind(b) == DT_SHORTREAL;
+      if (!vlog_is_real(a) || !vlog_is_real(b) || ashort != bshort)
+         return false;
+   }
+   else if (vlog_subkind(a) == DT_STRING || vlog_subkind(b) == DT_STRING
+            || vlog_subkind(a) == DT_EVENT || vlog_subkind(b) == DT_EVENT) {
+      if (vlog_subkind(a) != vlog_subkind(b))
+         return false;
+   }
+   else if (is_twostate_type(a) != is_twostate_type(b)
+            || vlog_is_signed(a) != vlog_is_signed(b))
+      return false;
+
+   if (vlog_has_type(a) != vlog_has_type(b))
+      return false;
+   else if (vlog_has_type(a) && !vlog_type_match(vlog_type(a), vlog_type(b)))
+      return false;
+
+   // The predefined integer types match a vector with the same bits
+   const int nranges = vlog_ranges(a);
+   if (nranges != vlog_ranges(b)
+       || vlog_unpacked_dims(a) != vlog_unpacked_dims(b))
+      return false;
+
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t ar = vlog_range(a, i), br = vlog_range(b, i);
+      if (vlog_subkind(ar) != vlog_subkind(br))
+         return false;
+
+      int64_t aleft, aright, bleft, bright;
+      if (!vlog_get_const(vlog_left(ar), &aleft)
+          || !vlog_get_const(vlog_right(ar), &aright)
+          || !vlog_get_const(vlog_left(br), &bleft)
+          || !vlog_get_const(vlog_right(br), &bright)
+          || aleft != bleft || aright != bright)
+         return false;
+   }
+
+   return true;
 }

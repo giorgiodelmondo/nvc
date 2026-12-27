@@ -50,6 +50,7 @@ typedef struct {
    unsigned        delayed : 1;
    unsigned        zombie : 1;
    unsigned        reschedule : 1;
+   unsigned        reactive : 1;    // Belongs to a program
    rt_trigger_t   *trigger;
 } rt_wakeable_t;
 
@@ -74,6 +75,14 @@ typedef struct {
    unsigned   refs;       // Processes still running
 } rt_join_t;
 
+// Stages of the report of a deferred assertion, see 1800-2023 section 16.4
+typedef enum {
+   REPORT_NONE,
+   REPORT_OBSERVED,    // Declared with assert #0
+   REPORT_FINAL,       // Declared with assert final
+   REPORT_QUEUED,      // Waiting for the end of the active regions
+} report_stage_t;
+
 // Only for processes which are the parent or the child in a fork
 typedef struct {
    rt_proc_t    *parent;
@@ -85,6 +94,9 @@ typedef struct {
    bool          adopted;   // Original parent process has finished
    bool          done;
    bool          killed;
+   bool          orphan;    // Process with the assertion has finished
+   bool          keep;      // Next resumption does not cancel reports
+   report_stage_t report : 8;
    proc_list_t   children;
 } rt_fork_t;
 
@@ -265,6 +277,7 @@ typedef struct _rt_scope {
    rt_scope_t      *parent;
    scope_list_t     children;
    hash_t          *hier_refs;   // See bind_hier_ref
+   unsigned         n_initial;   // Running initial procedures of a program
 } rt_scope_t;
 
 typedef struct _rt_watch {

@@ -39,6 +39,7 @@
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 #include "vlog/vlog-number.h"
 
 #include <assert.h>
@@ -139,6 +140,11 @@ typedef struct _rt_model {
    deferq_t           inactiveq;
    deferq_t           next_inactiveq;
    deferq_t           nonblockq;
+   deferq_t           observedq;
+   deferq_t           reactiveq;
+   deferq_t           next_reactiveq;
+   deferq_t           reinactiveq;
+   unsigned           n_programs;
    deferq_t           reschedq;
    deferq_t           zeroq;
    heap_t            *driving_heap;
@@ -208,6 +214,8 @@ static void async_stimulus(rt_model_t *m, void *arg);
 static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj);
 static void free_process(rt_model_t *m, rt_proc_t *proc);
 static void end_forked_process(rt_model_t *m, rt_proc_t *proc);
+static rt_fork_t *get_fork(rt_proc_t *proc);
+static void flush_reports(rt_model_t *m, rt_proc_t *proc);
 
 static int fmt_time_r(char *buf, size_t len, int64_t t, const char *sep)
 {
@@ -679,6 +687,10 @@ void model_free(rt_model_t *m)
    free(m->inactiveq.tasks);
    free(m->next_inactiveq.tasks);
    free(m->nonblockq.tasks);
+   free(m->observedq.tasks);
+   free(m->reactiveq.tasks);
+   free(m->next_reactiveq.tasks);
+   free(m->reinactiveq.tasks);
    free(m->reschedq.tasks);
    free(m->zeroq.tasks);
    free(m->driverq.tasks);
@@ -981,7 +993,12 @@ static void reset_process(rt_model_t *m, rt_proc_t *proc)
       return;   // Run by model_finish
 
    // Schedule the process to run immediately
-   deferq_t *dq = proc->wakeable.reschedule ? &m->reschedq : &m->procq;
+   deferq_t *dq = &m->procq;
+   if (proc->wakeable.reschedule)
+      dq = &m->reschedq;
+   else if (proc->wakeable.reactive)
+      dq = &m->reactiveq;
+
    deferq_do(dq, async_run_process, proc);
    set_pending(&proc->wakeable);
 }
@@ -1052,6 +1069,9 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
          istr(proc->name));
 
    rt_wakeable_t *obj = &(proc->wakeable);
+
+   if (unlikely(proc->fork != NULL))
+      flush_reports(m, proc);
 
    if (obj->trigger != NULL) {
       if (unlikely(jit_debug_hooks > 0))
@@ -1823,7 +1843,34 @@ static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
    m->n_signals++;
 }
 
-static void setup_process(rt_proc_t *p, const char *path)
+static rt_scope_t *program_scope(rt_scope_t *s)
+{
+   // Find the instance of the program outside of any generate block
+
+   for (rt_scope_t *it = s; it != NULL && it->kind == SCOPE_INSTANCE;
+        it = it->parent) {
+      vlog_node_t body = vlog_block_body(it->where);
+      if (body != NULL && vlog_flags(body) & VLOG_F_PROGRAM)
+         return it;
+   }
+
+   return s;
+}
+
+static void setup_program(rt_model_t *m, rt_proc_t *p)
+{
+   // The procedures of a program run after those of the design and the
+   // simulation ends with the last of them, see 1800-2023 section 24.3
+
+   p->wakeable.reactive = true;
+   (void)get_fork(p);   // Used to terminate the process
+
+   rt_scope_t *s = program_scope(p->scope);
+   if (s->n_initial++ == 0)
+      m->n_programs++;
+}
+
+static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
 {
    switch (tree_kind(p->where)) {
    case T_VERILOG:
@@ -1842,8 +1889,11 @@ static void setup_process(rt_proc_t *p, const char *path)
             p->wakeable.reschedule = true;
             p->name = ident_sprintf("%s:_udp", path);
             break;
-         case V_ALWAYS:
          case V_INITIAL:
+            if (vlog_flags(v) & VLOG_F_PROGRAM)
+               setup_program(m, p);
+            // Fall-through
+         case V_ALWAYS:
          case V_FINAL:
             p->name = ident_sprintf("%s:%s", path, istr(tree_ident(p->where)));
             break;
@@ -2825,6 +2875,35 @@ static void async_timeout_callback(rt_model_t *m, void *arg)
    free(cb);
 }
 
+static void async_final_report(rt_model_t *m, void *arg)
+{
+   rt_proc_t *proc = arg;
+   proc->fork->report = REPORT_NONE;
+   async_run_process(m, proc);
+}
+
+static void defer_report(rt_model_t *m, rt_proc_t *proc)
+{
+   switch (proc->fork->report) {
+   case REPORT_OBSERVED:
+      proc->fork->report = REPORT_QUEUED;
+      deferq_do(&m->observedq, async_run_process, proc);
+      break;
+   case REPORT_FINAL:
+      deferq_do(&m->postponedq, async_final_report, proc);
+      break;
+   case REPORT_QUEUED:
+      // Cannot be cancelled any more
+      proc->fork->report = REPORT_NONE;
+      deferq_do(&m->reactiveq, async_run_process, proc);
+      break;
+   default:
+      should_not_reach_here();
+   }
+
+   set_pending(&proc->wakeable);
+}
+
 static void async_run_process(rt_model_t *m, void *arg)
 {
    rt_proc_t *proc = arg;
@@ -2832,10 +2911,20 @@ static void async_run_process(rt_model_t *m, void *arg)
    assert(proc->wakeable.pending);
    proc->wakeable.pending = false;
 
-   if (unlikely(proc->fork != NULL && proc->fork->killed))
-      free_process(m, proc);   // Terminated after it was woken
-   else
-      run_process(m, proc);
+   if (unlikely(proc->fork != NULL)) {
+      if (proc->fork->killed) {
+         free_process(m, proc);   // Terminated after it was woken
+         return;
+      }
+      else if (proc->wakeable.zombie)
+         return;   // The program has finished
+      else if (proc->fork->report != REPORT_NONE) {
+         defer_report(m, proc);
+         return;
+      }
+   }
+
+   run_process(m, proc);
 }
 
 static void async_update_property(rt_model_t *m, void *arg)
@@ -2960,6 +3049,8 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
       deferq_do(&m->postponedq, fn, arg);
    else if (obj->reschedule)
       deferq_do(&m->reschedq, fn, arg);
+   else if (obj->reactive)
+      deferq_do(&m->reactiveq, fn, arg);
    else {
       deferq_do(&m->procq, fn, arg);
       m->next_is_delta |= m->blocking_update;
@@ -3084,6 +3175,7 @@ static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
       rt_proc_t *child = f->children.items[i];
       child->fork->parent = parent;
       child->fork->adopted = true;
+      child->fork->orphan = true;
       APUSH(parent->fork->children, child);
    }
    ACLEAR(f->children);
@@ -3091,6 +3183,7 @@ static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
    rt_join_t *join = f->join;
    if (join->remaining > 0 && --(join->remaining) == 0
        && join->waiter != NULL) {
+      join->waiter->fork->keep = true;   // Not an event control
       wakeup_one(m, &(join->waiter->wakeable));
       join->waiter = NULL;
    }
@@ -3130,6 +3223,70 @@ static void kill_process(rt_model_t *m, rt_proc_t *proc)
    if (!proc->wakeable.pending
        && model_thread(m)->active_obj != &(proc->wakeable))
       free_process(m, proc);
+}
+
+static void flush_reports(rt_model_t *m, rt_proc_t *proc)
+{
+   // The assertions are evaluated again after the process resumes so the
+   // reports which have not matured are cancelled
+
+   rt_fork_t *f = proc->fork;
+   if (f->keep) {
+      f->keep = false;
+      return;
+   }
+
+   for (int i = f->children.count - 1; i >= 0; i--) {
+      rt_proc_t *child = f->children.items[i];
+      if (child->fork->report != REPORT_NONE && !child->fork->orphan)
+         kill_process(m, child);
+   }
+}
+
+static void kill_program(rt_model_t *m, rt_scope_t *s)
+{
+   for (int i = 0; i < s->procs.count; i++) {
+      rt_proc_t *p = s->procs.items[i];
+      if (!p->wakeable.reactive || p->wakeable.zombie)
+         continue;
+
+      while (p->fork->children.count > 0)
+         kill_process(m, p->fork->children.items[p->fork->children.count - 1]);
+
+      if (p->wakeable.delayed) {
+         heap_delete(m->eventq_heap, heap_delete_proc_cb, p);
+         p->wakeable.delayed = false;
+      }
+
+      if (p->fork->armed != NULL)
+         clear_event(m, &(p->fork->armed->pending), &(p->wakeable));
+
+      p->wakeable.zombie = true;
+   }
+
+   for (int i = 0; i < s->children.count; i++) {
+      rt_scope_t *c = s->children.items[i];
+      if (c->kind == SCOPE_INSTANCE && program_scope(c) == program_scope(s))
+         kill_program(m, c);
+   }
+}
+
+static void end_program(rt_model_t *m, rt_scope_t *s)
+{
+   if (s->n_initial == 0)
+      return;   // Not in a program
+
+   TRACE("program %s has finished", istr(s->name));
+
+   s->n_initial = 0;
+   kill_program(m, s);
+
+   if (--(m->n_programs) == 0) {
+      // Same as a call of the $finish task
+      jit_msg(NULL, DIAG_NOTE, "simulation finished as all programs have "
+              "reached their end");
+      m->force_stop = true;
+   }
 }
 
 static void wakeup_all(rt_model_t *m, void **pending)
@@ -3483,6 +3640,40 @@ static void sync_event_cache(rt_model_t *m)
    }
 }
 
+static void run_reactive(rt_model_t *m)
+{
+   // Run the reports of the assertions and the procedures of programs
+
+   TRACE("begin observed region");
+
+   deferq_run(m, &m->observedq);
+
+   TRACE("begin reactive region");
+
+   int count = 0;
+   do {
+      if (m->reactiveq.count == 0)
+         deferq_swap(&m->reactiveq, &m->reinactiveq);
+
+      if (m->reactiveq.count > 0) {
+         deferq_swap(&m->next_reactiveq, &m->reactiveq);
+         deferq_run(m, &m->next_reactiveq);
+      }
+      else
+         deferq_run(m, &m->nonblockq);
+
+      if (m->stop_delta > 0 && ++count == m->stop_delta) {
+         reached_iteration_limit(m);
+         break;
+      }
+   } while ((m->reactiveq.count > 0 || m->reinactiveq.count > 0
+             || m->nonblockq.count > 0) && !m->force_stop);
+
+   if (heap_size(m->driving_heap) > 0 || heap_size(m->effective_heap) > 0
+       || m->procq.count > 0 || m->observedq.count > 0)
+      m->next_is_delta = true;
+}
+
 static void model_cycle(rt_model_t *m)
 {
    // Simulation cycle is described in LRM 93 section 12.6.4
@@ -3629,6 +3820,12 @@ static void model_cycle(rt_model_t *m)
       if (heap_size(m->driving_heap) > 0 || heap_size(m->effective_heap) > 0)
          m->next_is_delta = true;
    }
+
+   if (m->next_is_delta)
+      goto next_delta;
+
+   if (m->observedq.count > 0 || m->reactiveq.count > 0)
+      run_reactive(m);
 
  next_delta:
    if (!m->next_is_delta)
@@ -4178,6 +4375,7 @@ static void stimulus_activity_cb(rt_model_t *m, void *arg)
    // stimulus changed: find out if anything in the design reacted
 
    bool active = m->next_is_delta || m->procq.count > 0
+      || m->reactiveq.count > 0
       || heap_size(m->eventq_heap) != m->n_stimuli;
 
    for (int i = 0; !active && i < m->postponedq.count; i++)
@@ -4909,8 +5107,16 @@ void x_sched_inactive(void)
    TRACE("schedule process %s in inactive region", istr(proc->name));
 
    set_pending(&proc->wakeable);
-   deferq_do(&m->inactiveq, async_run_process, proc);
-   m->next_is_delta = true;
+
+   if (proc->fork != NULL)
+      proc->fork->keep = true;
+
+   if (proc->wakeable.reactive)
+      deferq_do(&m->reinactiveq, async_run_process, proc);
+   else {
+      deferq_do(&m->inactiveq, async_run_process, proc);
+      m->next_is_delta = true;
+   }
 }
 
 void x_sched_waveform_s(sig_shared_t *ss, uint32_t offset, uint64_t scalar,
@@ -5658,7 +5864,7 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
    p->wakeable.postponed = false;
    p->wakeable.delayed   = false;
 
-   setup_process(p, tb_get(tb));
+   setup_process(m, p, tb_get(tb));
 
    APUSH(s->procs, p);
 }
@@ -5679,6 +5885,7 @@ void x_fork_process(const ffi_closure_t *closure)
    p->scope         = parent->scope;
    p->privdata      = mptr_new(m->mspace, "process privdata");
    p->wakeable.kind = W_PROC;
+   p->wakeable.reactive = parent->wakeable.reactive;
 
    ffi_copy_closure(&p->closure, closure);
 
@@ -5703,9 +5910,14 @@ void x_fork_process(const ffi_closure_t *closure)
    thread->active_obj = &(parent->wakeable);
 
    // Runs after the parent is suspended
-   deferq_do(&m->procq, async_run_process, p);
+   if (p->wakeable.reactive)
+      deferq_do(&m->reactiveq, async_run_process, p);
+   else {
+      deferq_do(&m->procq, async_run_process, p);
+      m->next_is_delta = true;
+   }
+
    set_pending(&p->wakeable);
-   m->next_is_delta = true;
 }
 
 int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
@@ -5754,7 +5966,8 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
    case FORK_DISABLE:
       for (int i = f->children.count - 1; i >= 0; i--) {
          rt_proc_t *child = f->children.items[i];
-         if (child->fork->serial >= arg0)
+         if (child->fork->serial >= arg0
+             && child->fork->report == REPORT_NONE)
             kill_process(m, child);
       }
       return 0;
@@ -5807,6 +6020,31 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
          f->status = 0;
          return status;
       }
+
+   case FORK_REPORT:
+      {
+         rt_proc_t *child = f->children.items[f->children.count - 1];
+         child->fork->report = arg1 ? REPORT_FINAL : REPORT_OBSERVED;
+         child->fork->adopted = true;   // Ignored by wait fork
+      }
+      return 0;
+
+   case FORK_END:
+      {
+         rt_scope_t *s = program_scope(proc->scope);
+         if (s->n_initial == 1)
+            end_program(m, s);
+         else if (s->n_initial > 1)
+            s->n_initial--;
+      }
+      return 0;
+
+   case FORK_KILL:
+      if (!proc->wakeable.reactive)
+         return 0;   // Has no effect outside of a program
+
+      end_program(m, program_scope(proc->scope));
+      return 1;
 
    default:
       should_not_reach_here();

@@ -1,0 +1,6 @@
+block 0
+count 3 3
+module goes on
+block 1
+leave
+simulation finished as all programs have reached their end

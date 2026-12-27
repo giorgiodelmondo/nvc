@@ -75,6 +75,9 @@ typedef enum {
    FORK_DISABLE,    // Terminate the processes started since a mark
    FORK_LEAVE,      // Terminate the fork which contains the active process
    FORK_STATUS,     // Why the active process was resumed after a join
+   FORK_REPORT,     // The last process is the report of an assertion
+   FORK_END,        // An initial procedure of a program has reached its end
+   FORK_KILL,       // Terminate the program which contains the process
 } fork_op_t;
 
 typedef enum {

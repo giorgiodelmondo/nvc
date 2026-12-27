@@ -726,6 +726,152 @@ static vlog_node_t simp_wait(vlog_node_t v)
    return block;
 }
 
+static vlog_node_t capture_argument(vlog_node_t fork, vlog_node_t arg)
+{
+   // The arguments have the value they had when the assertion was
+   // evaluated, see 1800-2023 section 16.4
+
+   switch (vlog_kind(arg)) {
+   case V_NUMBER:
+   case V_STRING:
+   case V_REAL:
+   case V_EMPTY:
+      return arg;
+   default:
+      break;
+   }
+
+   if (is_data_type(arg))
+      return arg;
+
+   vlog_node_t d = vlog_new(V_LOCAL_DECL);
+   vlog_set_loc(d, vlog_loc(arg));
+   vlog_set_ident(d, ident_uniq("arg"));
+   vlog_set_flags(d, VLOG_F_AUTOMATIC);
+
+   vlog_node_t type = vlog_type_of(arg);
+   if (vlog_kind(type) == V_TYPE_DECL && vlog_ranges(type) > 0) {
+      const int nranges = vlog_ranges(type);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(d, vlog_range(type, i));
+
+      type = vlog_type(type);
+   }
+
+   vlog_set_type(d, type);
+   vlog_set_value(d, arg);
+   vlog_add_decl(fork, d);
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_loc(ref, vlog_loc(arg));
+   vlog_set_ident(ref, vlog_ident(d));
+   vlog_set_ref(ref, d);
+   return ref;
+}
+
+static vlog_node_t capture_call(vlog_node_t fork, vlog_node_t v)
+{
+   const vlog_kind_t kind = vlog_kind(v);
+   vlog_node_t copy = vlog_new(kind), sub = NULL;
+   vlog_set_loc(copy, vlog_loc(v));
+
+   switch (kind) {
+   case V_VOID_CALL:
+      vlog_set_value(copy, capture_call(fork, vlog_value(v)));
+      return copy;
+   case V_SYS_TCALL:
+      vlog_set_ival(copy, vlog_ival(v));
+      // Fall-through
+   case V_SYS_FCALL:
+      vlog_set_subkind(copy, vlog_subkind(v));
+      break;
+   case V_USER_TCALL:
+      if (vlog_has_value(v))
+         return v;   // Call of a task in another instance
+      // Fall-through
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v))
+         return v;
+
+      sub = vlog_ref(v);
+      vlog_set_ref(copy, sub);
+      break;
+   default:
+      return v;
+   }
+
+   vlog_set_ident(copy, vlog_ident(v));
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (sub == NULL || vlog_subkind(vlog_port(sub, i)) == V_PORT_INPUT)
+         p = capture_argument(fork, p);
+
+      vlog_add_param(copy, p);
+   }
+
+   return copy;
+}
+
+static vlog_node_t simp_assert(vlog_node_t v)
+{
+   // The report of a deferred assertion is a process which the kernel
+   // terminates if the assertion is evaluated again in the same time step
+
+   vlog_join_kind_t join;
+   switch (vlog_subkind(v)) {
+   case V_ASSERT_OBSERVED: join = V_JOIN_OBSERVED; break;
+   case V_ASSERT_FINAL: join = V_JOIN_FINAL; break;
+   default: return v;
+   }
+
+   vlog_node_t new = vlog_new(V_ASSERT);
+   vlog_set_loc(new, vlog_loc(v));
+   vlog_set_subkind(new, V_ASSERT_IMMEDIATE);
+   vlog_set_value(new, vlog_value(v));
+   if (vlog_has_ident(v))
+      vlog_set_ident(new, vlog_ident(v));
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < 2; i++) {
+      vlog_node_t c = vlog_new(V_COND);
+      vlog_set_loc(c, vlog_loc(v));
+      vlog_add_cond(new, c);
+
+      vlog_node_t fork = vlog_new(V_FORK);
+      vlog_set_loc(fork, vlog_loc(v));
+      vlog_set_subkind(fork, join);
+
+      if (i < nconds) {
+         vlog_node_t old = vlog_cond(v, i);
+         if (vlog_stmts(old) == 0)
+            continue;
+
+         vlog_add_stmt(fork, capture_call(fork, vlog_stmt(old, 0)));
+      }
+      else if (i == 1) {
+         // Has the default message
+         vlog_node_t zero = vlog_new(V_NUMBER);
+         vlog_set_loc(zero, vlog_loc(v));
+         vlog_set_number(zero, number_from_int(0));
+
+         vlog_node_t fail = vlog_new(V_ASSERT);
+         vlog_set_loc(fail, vlog_loc(v));
+         vlog_set_subkind(fail, V_ASSERT_IMMEDIATE);
+         vlog_set_value(fail, zero);
+
+         vlog_add_stmt(fork, fail);
+      }
+      else
+         continue;
+
+      vlog_add_stmt(c, fork);
+   }
+
+   return new;
+}
+
 static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
 {
    switch (vlog_kind(v)) {
@@ -743,6 +889,8 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
       return simp_concat(v);
    case V_WAIT:
       return simp_wait(v);
+   case V_ASSERT:
+      return simp_assert(v);
    case V_BIT_SELECT:
       return simp_bit_select(v);
    case V_BASSIGN:

@@ -2931,6 +2931,7 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
    case V_SYSTF_INCREMENT:
    case V_SYSTF_DIMENSIONS:
    case V_SYSTF_UNPACKED_DIMENSIONS:
+   case V_SYSTF_TYPE_MATCH:
       {
          // The argument is never evaluated
          mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
@@ -6804,7 +6805,13 @@ static void vlog_lower_fork_process(fork_info_t *info, vlog_node_t s)
    vlog_gen_t *parent = info->parent;
 
    ident_t inst = mir_get_parent(parent->mu);
-   if (inst == NULL)
+   if (inst == NULL && vlog_subkind(info->node) >= V_JOIN_OBSERVED) {
+      // The report of an assertion in a function of a package cannot be
+      // deferred
+      vlog_lower_stmt(parent, s, info->stack);
+      return;
+   }
+   else if (inst == NULL)
       fatal_at(vlog_loc(info->node), "a fork cannot be used in a constant "
                "function");
 
@@ -6905,7 +6912,13 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_value_t count = mir_const(g->mu, t_offset, nstmts);
-   vlog_lower_fork_control(g, FORK_JOIN, count, wait_for);
+   if (vlog_subkind(v) < V_JOIN_OBSERVED)
+      vlog_lower_fork_control(g, FORK_JOIN, count, wait_for);
+   else if (mir_get_parent(g->mu) != NULL) {
+      vlog_lower_fork_control(g, FORK_JOIN, count, 0);
+      vlog_lower_fork_control(g, FORK_REPORT, MIR_NULL_VALUE,
+                              vlog_subkind(v) == V_JOIN_FINAL);
+   }
 
    if (wait_for > 0) {
       mir_block_t resume_bb = mir_add_block(g->mu);
@@ -6935,6 +6948,31 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 
    ACLEAR(info.targets);
+}
+
+static void vlog_lower_exit(vlog_gen_t *g, vlog_node_t v)
+{
+   // Terminate the program, see 1800-2023 section 24.7
+
+   if (mir_get_kind(g->mu) == MIR_UNIT_FUNCTION)
+      fatal_at(vlog_loc(v), "sorry, $exit cannot be used in a function");
+
+   mir_value_t killed =
+      vlog_lower_fork_control(g, FORK_KILL, MIR_NULL_VALUE, 0);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t test = mir_build_cmp(g->mu, MIR_CMP_NEQ, killed,
+                                    mir_const(g->mu, t_offset, 0));
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+
+   mir_build_cond(g->mu, test, wait_bb, next_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   mir_build_wait(g->mu, next_bb);   // The process is never resumed
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
 }
 
 static void vlog_lower_wait_fork(vlog_gen_t *g, vlog_node_t v)
@@ -7042,7 +7080,10 @@ static void vlog_lower_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       vlog_lower_seq_block(g, s, gs);
       break;
    case V_SYS_TCALL:
-      vlog_lower_sys_tfcall(g, s);
+      if (icmp(vlog_ident(s), "$exit"))
+         vlog_lower_exit(g, s);
+      else
+         vlog_lower_sys_tfcall(g, s);
       break;
    case V_IF:
       vlog_lower_if(g, s, gs);
@@ -7190,8 +7231,12 @@ static void vlog_lower_initial(vlog_gen_t *g, vlog_node_t v)
 
    vlog_lower_stmts(g, v, &gs);
 
-   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
+      if (vlog_flags(v) & VLOG_F_PROGRAM)
+         vlog_lower_fork_control(g, FORK_END, MIR_NULL_VALUE, 0);
+
       mir_build_return(g->mu, MIR_NULL_VALUE);
+   }
 }
 
 static void vlog_lower_final(vlog_gen_t *g, vlog_node_t v)

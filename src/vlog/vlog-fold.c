@@ -54,6 +54,7 @@ typedef enum {
 } fold_state_t;
 
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx);
+static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context);
 static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx);
 static bool format_message(text_buf_t *tb, vlog_node_t call, int first,
                            fold_ctx_t *ctx);
@@ -335,6 +336,13 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       {
          // See 1800-2023 section 11.2.1 for list of constant system functions
          switch (vlog_subkind(v)) {
+         case V_SYSTF_TYPE_MATCH:
+            {
+               fold_state_t left = get_size_state(vlog_param(v, 0), ctx);
+               fold_state_t right = get_size_state(vlog_param(v, 1), ctx);
+               fold_state_t state = MAX(left, right);
+               return state == FOLD_CONST ? FOLD_POSSIBLE : state;
+            }
          case V_SYSTF_BITS:
          case V_SYSTF_SIZE:
          case V_SYSTF_LEFT:
@@ -1117,28 +1125,14 @@ static vlog_node_t fold_param_value(vlog_node_t v, fold_ctx_t *ctx)
 
    // Replace the expression by a reference to an array parameter with the
    // same type
-   vlog_node_t type = vlog_value_type(value), elem = type;
+   vlog_node_t type = vlog_value_type(value);
    const int ndims = vlog_unpacked_dims(value);
 
    vlog_node_t d = vlog_new(V_LOCALPARAM);
    vlog_set_loc(d, vlog_loc(value));
    vlog_set_ident(d, vlog_has_ident(v) ? vlog_ident(v) : ident_new("value"));
 
-   for (int i = 0; i < ndims; i++) {
-      vlog_add_range(d, vlog_range(type, i));
-
-      vlog_node_t sub = vlog_element_type(elem, 0);
-      if (sub == NULL) {
-         sub = vlog_new(V_DATA_TYPE);
-         vlog_set_loc(sub, vlog_loc(elem));
-         vlog_set_subkind(sub, vlog_subkind(elem));
-         vlog_set_flags(sub, vlog_flags(elem));
-      }
-
-      elem = sub;
-   }
-
-   vlog_set_type(d, elem);
+   vlog_set_type(d, vlog_split_array_type(type, ndims, d));
    vlog_set_value(d, list);
 
    vlog_node_t ref = vlog_new(V_REF);
@@ -1174,8 +1168,12 @@ static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
       return v;
 
    int64_t result;
-   if (get_size_state(vlog_param(v, 0), ctx) != FOLD_CONST
-       || !vlog_type_query(v, &result))
+   if (get_size_state(vlog_param(v, 0), ctx) != FOLD_CONST)
+      return v;
+   else if (vlog_subkind(v) == V_SYSTF_TYPE_MATCH
+            && get_size_state(vlog_param(v, 1), ctx) != FOLD_CONST)
+      return v;
+   else if (!vlog_type_query(v, &result))
       return v;
 
    vlog_node_t n = vlog_new(V_NUMBER);
@@ -1297,6 +1295,18 @@ static vlog_node_t fold_ref(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static void find_type_query_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   *found |= vlog_kind(v) == V_SYS_FCALL
+      && vlog_is_type_query(vlog_subkind(v));
+}
+
+static bool copy_all_pred(vlog_node_t v, void *context)
+{
+   return true;
+}
+
 static void prune_if_generate(vlog_node_t v, fold_ctx_t *ctx)
 {
    // Discard the branches that are not taken before their contents are
@@ -1310,6 +1320,15 @@ static void prune_if_generate(vlog_node_t v, fold_ctx_t *ctx)
 
       if (vlog_has_value(c)) {
          vlog_node_t value = vlog_value(c);
+
+         bool query = false;
+         vlog_visit(value, find_type_query_cb, &query);
+
+         if (query) {
+            // Evaluate the dimensions of the types first
+            value = vlog_copy(value, copy_all_pred, NULL);
+            value = vlog_rewrite(value, NULL, vlog_fold_post_cb, ctx);
+         }
 
          switch (get_fold_state(value, ctx)) {
          case FOLD_CONST:

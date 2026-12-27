@@ -1155,6 +1155,8 @@ static void vlog_dump_fork(vlog_node_t v, int indent)
    case V_JOIN_ALL:  print_syntax("#join\n"); break;
    case V_JOIN_ANY:  print_syntax("#join_any\n"); break;
    case V_JOIN_NONE: print_syntax("#join_none\n"); break;
+   case V_JOIN_OBSERVED:
+   case V_JOIN_FINAL: print_syntax("#join_none /* report */\n"); break;
    }
 }
 

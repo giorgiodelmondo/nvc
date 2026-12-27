@@ -1,0 +1,12 @@
+generate 1 defer2.g[1]
+check 7
+7 1 abc 2.5 4
+show abcd 3 4
+task 1
+end of task 1
+end of task 0
+Assertion violation.
+prog
+prog observed 3
+Assertion violation.
+prog final 3

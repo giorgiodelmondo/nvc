@@ -1783,3 +1783,9 @@ ref3            verilog,gold
 param2          verilog,gold
 param3          verilog,gold
 ref4            verilog,fail,gold
+program1        verilog,gold
+program2        verilog,gold
+typeop1         verilog,gold
+typeop2         verilog,gold
+defer1          verilog,gold
+defer2          verilog,gold

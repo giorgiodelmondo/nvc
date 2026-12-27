@@ -74,6 +74,8 @@ typedef enum {
    V_JOIN_ALL,
    V_JOIN_ANY,
    V_JOIN_NONE,
+   V_JOIN_OBSERVED,    // Report of a deferred assertion
+   V_JOIN_FINAL,       // Same for assert final
 } vlog_join_kind_t;
 
 typedef enum {
@@ -376,7 +378,15 @@ typedef enum {
    V_SYSTF_INCREMENT,
    V_SYSTF_DIMENSIONS,
    V_SYSTF_UNPACKED_DIMENSIONS,
+   V_SYSTF_TYPE_MATCH,   // Comparison of types
 } vlog_systf_t;
+
+typedef enum {
+   V_ASSERT_CONCURRENT,
+   V_ASSERT_IMMEDIATE,
+   V_ASSERT_OBSERVED,    // Declared with assert #0
+   V_ASSERT_FINAL,
+} vlog_assert_kind_t;
 
 typedef enum {
    V_METHOD_USER,
@@ -424,6 +434,7 @@ typedef enum {
    VLOG_F_PACKAGE = (1 << 5),
    VLOG_F_TYPE_PARAM = (1 << 6),
    VLOG_F_INTERFACE = (1 << 7),
+   VLOG_F_PROGRAM = (1 << 8),
 } vlog_flags_t;
 
 typedef enum {

@@ -38,6 +38,7 @@
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
 static bool             untyped_pattern;
+static bool             in_program;
 static vlog_net_kind_t  implicit_kind;
 static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
@@ -84,6 +85,11 @@ static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
 static vlog_node_t p_parenthesised_expression(vlog_node_t dt);
 static vlog_node_t p_cast(vlog_node_t head);
 static bool scan_type_argument(void);
+static token_t peek_after_type_reference(void);
+static vlog_node_t make_type_match(vlog_node_t left, vlog_node_t right,
+                                   bool negate);
+static vlog_node_t p_type_reference(void);
+static vlog_node_t p_type_comparison(void);
 static vlog_node_t p_data_type(void);
 static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
                                               vlog_kind_t kind,
@@ -468,7 +474,7 @@ static bool scan_type_declaration(void)
    case tENUM:      case tSVINT:    case tINTEGER: case tSVREAL:
    case tSHORTREAL: case tREALTIME: case tBIT:     case tLOGIC:
    case tSHORTINT:  case tTIME:     case tLONGINT: case tBYTE:
-   case tSTRINGK:
+   case tSTRINGK:   case tTYPE:
       return true;
    case tID:
       {
@@ -1266,6 +1272,78 @@ static vlog_node_t p_enum_base_type(void)
    }
 }
 
+static vlog_node_t make_type_match(vlog_node_t left, vlog_node_t right,
+                                   bool negate)
+{
+   vlog_node_t call = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(call, ident_new("type"));
+   vlog_set_subkind(call, V_SYSTF_TYPE_MATCH);
+   vlog_add_param(call, left);
+   vlog_add_param(call, right);
+   vlog_set_loc(call, &state.last_loc);
+
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_number(zero, number_from_int(0));
+   vlog_set_loc(zero, &state.last_loc);
+
+   // The result has a single bit
+   vlog_node_t v = vlog_new(V_BINARY);
+   vlog_set_subkind(v, negate ? V_BINARY_LOG_EQ : V_BINARY_LOG_NEQ);
+   vlog_set_left(v, call);
+   vlog_set_right(v, zero);
+   vlog_set_loc(v, &state.last_loc);
+   return v;
+}
+
+static vlog_node_t p_type_reference(void)
+{
+   // type ( expression ) | type ( data_type )
+
+   BEGIN("type reference");
+
+   consume(tTYPE);
+   consume(tLPAREN);
+
+   vlog_node_t dt;
+   if (scan_type_argument())
+      dt = p_data_type();
+   else
+      dt = vlog_type_of(p_expression());
+
+   consume(tRPAREN);
+   return dt;
+}
+
+static vlog_node_t p_type_comparison(void)
+{
+   // type_reference == type_reference | type_reference != type_reference
+   //    | type_reference === type_reference
+   //    | type_reference !== type_reference
+
+   BEGIN("type comparison");
+
+   vlog_node_t left = p_type_reference();
+
+   bool negate = false;
+   switch (one_of(tLOGEQ, tLOGNEQ, tCASEEQ, tCASENEQ)) {
+   case tLOGNEQ:
+   case tCASENEQ:
+      negate = true;
+      break;
+   default:
+      break;
+   }
+
+   vlog_node_t right = peek() == tTYPE ? p_type_reference() : NULL;
+   if (right == NULL) {
+      parse_error(&state.last_loc, "the result of the type operator can only "
+                  "be compared with another type operator");
+      return p_expression();
+   }
+
+   return make_type_match(left, right, negate);
+}
+
 static vlog_node_t p_data_type(void)
 {
    // integer_vector_type [ signing ] { packed_dimension }
@@ -1389,6 +1467,9 @@ static vlog_node_t p_data_type(void)
    case tID:
       return p_packed_array_of(p_type_identifier());
 
+   case tTYPE:
+      return p_type_reference();
+
    case tSTRINGK:
       {
          consume(tSTRINGK);
@@ -1403,7 +1484,7 @@ static vlog_node_t p_data_type(void)
    default:
       one_of(tBIT, tLOGIC, tREG, tBYTE, tSHORTINT, tSVINT, tLONGINT, tINTEGER,
              tTIME, tSVREAL, tREALTIME, tSHORTREAL, tSTRUCT, tUNION, tENUM,
-             tEVENT, tID, tSTRINGK);
+             tEVENT, tID, tSTRINGK, tTYPE);
       return logic_type();
    }
 }
@@ -1457,6 +1538,7 @@ static vlog_node_t p_data_type_or_implicit(void)
    case tBYTE:
    case tEVENT:
    case tSTRINGK:
+   case tTYPE:
       return p_data_type();
    default:
       return p_implicit_data_type();
@@ -2178,6 +2260,26 @@ static void p_scope_arguments(vlog_node_t call, int nexprs)
       vlog_add_param(call, i < nexprs ? p_expression() : p_scope_name());
 }
 
+static token_t peek_after_type_reference(void)
+{
+   // The token after the closing parenthesis of a type operator
+
+   if (peek_nth(2) != tLPAREN)
+      return tEOF;
+
+   for (int n = 3, depth = 1; n < TOKENQ_SIZE - 1; n++) {
+      const token_t tok = peek_nth(n);
+      if (tok == tLPAREN)
+         depth++;
+      else if (tok == tRPAREN && --depth == 0)
+         return peek_nth(n + 1);
+      else if (tok == tEOF)
+         break;
+   }
+
+   return tEOF;
+}
+
 static bool scan_type_argument(void)
 {
    // True if the next tokens are a data type rather than an expression
@@ -2200,6 +2302,17 @@ static bool scan_type_argument(void)
    case tUNION:
    case tENUM:
       return true;
+   case tTYPE:
+      switch (peek_after_type_reference()) {
+      case tTICK:
+      case tLOGEQ:
+      case tLOGNEQ:
+      case tCASEEQ:
+      case tCASENEQ:
+         return false;
+      default:
+         return true;
+      }
    case tID:
       if (peek_nth(peek_scope() + 2) != tTICK) {
          vlog_node_t dt = peek_reference();
@@ -2932,6 +3045,10 @@ static void p_casting_type(vlog_node_t cast, vlog_node_t head)
    case tSTRINGK:
       vlog_set_type(cast, p_data_type());
       break;
+   case tTYPE:
+      vlog_set_type(cast, p_data_type());
+      check_no_unpacked_dims(vlog_type(cast), "the type of a cast");
+      break;
    default:
       {
          vlog_node_t dt = p_integer_atom_type();
@@ -3073,6 +3190,11 @@ static vlog_node_t p_primary(void)
    case tSHORTREAL:
    case tREALTIME:
       return p_cast(NULL);
+   case tTYPE:
+      if (peek_after_type_reference() == tTICK)
+         return p_cast(NULL);
+      else
+         return p_type_comparison();
    case tSTRING:
    case tNUMBER:
    case tUNSNUM:
@@ -3248,6 +3370,7 @@ static vlog_node_t p_nonbinary_expression(void)
    case tUNSIGNED:
    case tCONST:
    case tSTRINGK:
+   case tTYPE:
    case tBIT:
    case tLOGIC:
    case tREG:
@@ -5106,7 +5229,7 @@ static vlog_node_t p_wait_statement(void)
    return v;
 }
 
-static vlog_node_t p_case_item(vlog_case_kind_t kind)
+static vlog_node_t p_case_item(vlog_case_kind_t kind, vlog_node_t type)
 {
    // case_item_expression { , case_item_expression } : statement_or_null
    //   | range_list : statement_or_null
@@ -5122,6 +5245,9 @@ static vlog_node_t p_case_item(vlog_case_kind_t kind)
       do {
          if (kind == V_CASE_INSIDE)
             vlog_add_param(v, p_value_range());
+         else if (type != NULL)
+            vlog_add_param(v, make_type_match(type, p_type_reference(),
+                                               false));
          else
             vlog_add_param(v, p_expression());
       } while (optional(tCOMMA));
@@ -5163,7 +5289,18 @@ static vlog_node_t p_case_statement(void)
 
    consume(tLPAREN);
 
-   vlog_set_value(v, p_expression());
+   vlog_node_t type = NULL;
+   if (peek() == tTYPE && peek_after_type_reference() == tRPAREN) {
+      // Find the first item with the same type
+      type = p_type_reference();
+
+      vlog_node_t one = vlog_new(V_NUMBER);
+      vlog_set_number(one, number_from_int(1));
+      vlog_set_loc(one, &state.last_loc);
+      vlog_set_value(v, one);
+   }
+   else
+      vlog_set_value(v, p_expression());
 
    consume(tRPAREN);
 
@@ -5178,7 +5315,7 @@ static vlog_node_t p_case_statement(void)
    }
 
    do {
-      vlog_add_stmt(v, p_case_item(kind));
+      vlog_add_stmt(v, p_case_item(kind, type));
    } while (not_at_token(tENDCASE));
 
    consume(tENDCASE);
@@ -5365,44 +5502,56 @@ static vlog_node_t p_jump_statement(void)
    }
 }
 
-static vlog_node_t p_simple_immediate_assert_statement(void)
-{
-   // assert ( expression ) action_block
-
-   BEGIN("simple immediate assert statement");
-
-   consume(tASSERT);
-   consume(tLPAREN);
-
-   vlog_node_t v = vlog_new(V_ASSERT);
-   vlog_set_value(v, p_expression());
-
-   consume(tRPAREN);
-
-   p_action_block(v);
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static vlog_node_t p_simple_immediate_assertion_statement(void)
-{
-   // simple_immediate_assert_statement | simple_immediate_assume_statement
-   //   | simple_immediate_cover_statement
-
-   BEGIN("simple immediate assertion statement");
-
-   return p_simple_immediate_assert_statement();
-}
-
 static vlog_node_t p_immediate_assertion_statement(void)
 {
    // simple_immediate_assertion_statement
    //    | deferred_immediate_assertion_statement
+   //
+   // simple_immediate_assertion_statement ::=
+   //      assert ( expression ) action_block
+   //    | assume ( expression ) action_block
+   //    | cover ( expression ) statement_or_null
+   //
+   // The deferred statements have #0 or final after the first keyword
 
    BEGIN("immediate assertion statement");
 
-   return p_simple_immediate_assertion_statement();
+   vlog_node_t v = vlog_new(V_ASSERT);
+   vlog_set_subkind(v, V_ASSERT_IMMEDIATE);
+
+   const token_t kind = one_of(tASSERT, tASSUME, tCOVER);
+
+   if (optional(tHASH)) {
+      vlog_set_subkind(v, V_ASSERT_OBSERVED);
+
+      int64_t delay;
+      if (!vlog_get_const(p_unsigned_number(), &delay) || delay != 0)
+         parse_error(&state.last_loc, "the delay of a deferred assertion "
+                     "must be zero");
+   }
+   else if (optional(tFINAL))
+      vlog_set_subkind(v, V_ASSERT_FINAL);
+
+   consume(tLPAREN);
+
+   vlog_set_value(v, p_expression());
+
+   consume(tRPAREN);
+
+   if (kind == tCOVER) {
+      vlog_node_t c0 = vlog_new(V_COND), c1 = vlog_new(V_COND);
+      vlog_node_t s = p_statement_or_null();
+      if (s != NULL)
+         vlog_add_stmt(c0, s);
+
+      vlog_add_cond(v, c0);
+      vlog_add_cond(v, c1);   // Not an error if the expression is false
+   }
+   else
+      p_action_block(v);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 static vlog_node_t p_procedural_assertion_statement(void)
@@ -5578,6 +5727,8 @@ static vlog_node_t p_statement_item(ident_t id)
    case tCONTINUE:
       return p_jump_statement();
    case tASSERT:
+   case tASSUME:
+   case tCOVER:
       return p_procedural_assertion_statement();
    case tPLUSPLUS:
    case tMINUSMINUS:
@@ -5589,7 +5740,8 @@ static vlog_node_t p_statement_item(ident_t id)
    default:
       one_of(tID, tAT, tHASH, tBEGIN, tFORK, tSYSTASK, tVOID, tIF, tFOREVER,
              tWHILE, tREPEAT, tDO, tFOR, tWAIT, tCASE, tCASEX, tCASEZ, tIFIMPL,
-             tNBTRIGGER, tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT, tUNIQUE,
+             tNBTRIGGER, tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT,
+             tASSUME, tCOVER, tUNIQUE,
              tUNIQUE0, tPRIORITY, tBREAK, tCONTINUE, tFOREACH, tPLUSPLUS,
              tMINUSMINUS);
       drop_tokens_until(&state, tSEMI);
@@ -5626,6 +5778,14 @@ static vlog_node_t p_statement_or_null(void)
       return p_statement();
 }
 
+static void check_program_item(const char *what)
+{
+   // See 1800-2023 section 24.3
+
+   if (in_program)
+      parse_error(&state.last_loc, "a program cannot contain %s", what);
+}
+
 static vlog_node_t p_always_construct(void)
 {
    // always_keyword statement
@@ -5640,6 +5800,8 @@ static vlog_node_t p_always_construct(void)
    case tALWAYSLATCH: vlog_set_subkind(v, V_ALWAYS_LATCH); break;
    default:           vlog_set_subkind(v, V_ALWAYS_PLAIN); break;
    }
+
+   check_program_item("an always procedure");
 
    vlog_set_ident(v, default_label("always"));
    vlog_add_stmt(v, p_statement());
@@ -5674,6 +5836,9 @@ static vlog_node_t p_initial_construct(void)
 
    vlog_node_t v = vlog_new(V_INITIAL);
    vlog_set_ident(v, default_label("initial"));
+
+   if (in_program)
+      vlog_set_flags(v, VLOG_F_PROGRAM);
 
    vlog_node_t s = p_statement_or_null();
    if (s != NULL)
@@ -6699,6 +6864,7 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tLONGINT:
    case tTIME:
    case tSTRINGK:
+   case tTYPE:
    case tEVENT:
    case tVOID:
       return p_data_type_or_void();
@@ -6959,7 +7125,7 @@ static void p_parameter_declaration(vlog_node_t mod)
 
    consume(tPARAMETER);
 
-   if (optional(tTYPE)) {
+   if (peek_nth(2) != tLPAREN && optional(tTYPE)) {
       p_list_of_type_assignments(mod, param_kind == V_PARAM_DECL);
       return;
    }
@@ -6977,7 +7143,7 @@ static void p_local_parameter_declaration(vlog_node_t parent)
 
    consume(tLOCALPARAM);
 
-   if (optional(tTYPE)) {
+   if (peek_nth(2) != tLPAREN && optional(tTYPE)) {
       p_list_of_type_assignments(parent, false);
       return;
    }
@@ -7236,6 +7402,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tTYPE:
    case tTIME:
    case tCONST:
    case tVAR:
@@ -7309,6 +7476,7 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tTYPE:
    case tIMPORT:
       p_data_declaration(parent, V_VAR_DECL);
       break;
@@ -7544,7 +7712,11 @@ static vlog_node_t p_case_generate_construct(void)
    consume(tCASE);
    consume(tLPAREN);
 
-   vlog_node_t selector = p_constant_expression();
+   vlog_node_t selector = NULL, type = NULL;
+   if (peek() == tTYPE && peek_after_type_reference() == tRPAREN)
+      type = p_type_reference();
+   else
+      selector = p_constant_expression();
 
    consume(tRPAREN);
 
@@ -7564,11 +7736,16 @@ static vlog_node_t p_case_generate_construct(void)
          // For multiple labels, OR them: (sel == l1) || (sel == l2)
          vlog_node_t cond = NULL;
          do {
-            vlog_node_t eq = vlog_new(V_BINARY);
-            vlog_set_subkind(eq, V_BINARY_LOG_EQ);
-            vlog_set_left(eq, selector);
-            vlog_set_right(eq, p_constant_expression());
-            vlog_set_loc(eq, CURRENT_LOC);
+            vlog_node_t eq;
+            if (type != NULL)
+               eq = make_type_match(type, p_type_reference(), false);
+            else {
+               eq = vlog_new(V_BINARY);
+               vlog_set_subkind(eq, V_BINARY_LOG_EQ);
+               vlog_set_left(eq, selector);
+               vlog_set_right(eq, p_constant_expression());
+               vlog_set_loc(eq, CURRENT_LOC);
+            }
 
             if (cond == NULL) {
                cond = eq;
@@ -7888,6 +8065,17 @@ static vlog_node_t p_concurrent_assertion_item(void)
       consume(tCOLON);
    }
 
+   if (peek_nth(2) == tHASH || peek_nth(2) == tFINAL) {
+      // The same as in an always_comb procedure, see 1800-2023 section
+      // 16.4.3
+      vlog_node_t v = vlog_new(V_ALWAYS);
+      vlog_set_subkind(v, V_ALWAYS_COMB);
+      vlog_set_ident(v, label ?: default_label("assert"));
+      vlog_add_stmt(v, p_immediate_assertion_statement());
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
    return p_concurrent_assertion_statement(label);
 }
 
@@ -7984,6 +8172,7 @@ static void p_module_common_item(vlog_node_t mod)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tTYPE:
    case tIMPORT:
       p_module_or_generate_item_declaration(mod);
       break;
@@ -9702,6 +9891,7 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tTYPE:
    case tIMPORT:
    case tFINAL:
    case tASSERT:
@@ -9731,6 +9921,7 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tRTRANIF0:
    case tRTRANIF1:
       p_gate_instantiation(mod);
+      check_program_item("a gate");
       break;
    case tSEMI:
       consume(tSEMI);   // Null item
@@ -9747,6 +9938,7 @@ static void p_module_or_generate_item(vlog_node_t mod)
          vlog_node_t ref = peek_reference();
          if (ref == NULL && !peek_scope()) {
             p_module_or_udp_instantiation(mod);
+            check_program_item("an instance");
             break;
          }
          else if (peek_scope() || is_data_type(ref) || peek_nth(2) == tID) {
@@ -9825,6 +10017,11 @@ static void p_non_port_module_item(vlog_node_t mod)
 
    BEGIN("non-port module item");
 
+   if (in_program && peek() == tCLASS) {
+      p_module_or_generate_item_declaration(mod);
+      return;
+   }
+
    switch (peek()) {
    case tALWAYS:
    case tALWAYSCOMB:
@@ -9897,6 +10094,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tTYPE:
    case tIMPORT:
    case tDEFPARAM:
    case tFINAL:
@@ -10444,7 +10642,7 @@ static void p_modport_declaration(vlog_node_t mod)
 static vlog_node_t p_module_or_interface(token_t start, token_t end)
 {
    EXTEND(start == tINTERFACE ? "interface declaration"
-          : "module declaration");
+          : start == tPROGRAM ? "program declaration" : "module declaration");
 
    const uint64_t save_scale = time_scale, save_prec = time_precision;
 
@@ -10458,6 +10656,10 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    const bool is_interface = start == tINTERFACE;
    if (is_interface)
       vlog_set_flags(mod, VLOG_F_INTERFACE);
+   else if (start == tPROGRAM)
+      vlog_set_flags(mod, VLOG_F_PROGRAM);
+
+   in_program = start == tPROGRAM;
 
    lifetime = 0;
    if (scan(tSTATIC, tAUTOMATIC))
@@ -10523,9 +10725,11 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
       ident_t name = p_identifier();
       if (id != name)
          error_at(&state.last_loc, "'%s' does not match %s name '%s'",
-                  istr(name), is_interface ? "interface" : "module",
-                  istr(id));
+                  istr(name), is_interface ? "interface"
+                  : in_program ? "program" : "module", istr(id));
    }
+
+   in_program = false;
 
    vlog_symtab_pop(symtab);
 
@@ -11215,72 +11419,6 @@ static vlog_node_t p_package_declaration(void)
    return v;
 }
 
-static vlog_node_t p_program_nonansi_header(void)
-{
-   // { attribute_instance } program [ lifetime ] program_identifier
-   //    { package_import_declaration } [ parameter_port_list ] list_of_ports ;
-
-   BEGIN("program non-ANSI header");
-
-   optional_attributes();
-
-   vlog_node_t v = vlog_new(V_PROGRAM);
-
-   consume(tPROGRAM);
-
-   lifetime = 0;
-   if (scan(tSTATIC, tAUTOMATIC))
-      lifetime = p_lifetime();
-
-   ident_t id, ext;
-   p_external_identifier(&id, &ext);
-   vlog_set_ident2(v, id);
-
-   ident_t qual = ident_prefix(lib_name(lib_work()), ext, '.');
-   vlog_set_ident(v, qual);
-
-   consume(tSEMI);
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static void p_non_port_program_item(vlog_node_t parent)
-{
-   // { attribute_instance } continuous_assign
-   //   | { attribute_instance } module_or_generate_item_declaration
-   //   | { attribute_instance } initial_construct
-   //   | { attribute_instance } final_construct
-   //   | { attribute_instance } concurrent_assertion_item
-   //   | timeunits_declaration
-   //   | program_generate_item
-
-   BEGIN("non-port program item");
-
-   optional_attributes();
-
-   switch (peek()) {
-   case tINITIAL:
-      vlog_add_stmt(parent, p_initial_construct());
-      break;
-   case tASSERT:
-   case tASSUME:
-   case tCOVER:
-      vlog_add_stmt(parent, p_concurrent_assertion_item());
-      break;
-   case tSEMI:
-      consume(tSEMI);   // Null item
-      break;
-   case tTIMEUNIT:
-   case tTIMEPREC:
-      p_timeunits_declaration(parent);
-      break;
-   default:
-      p_module_or_generate_item_declaration(parent);
-      break;
-   }
-}
-
 static vlog_node_t p_program_declaration(void)
 {
    // program_nonansi_header [ timeunits_declaration ] { program_item }
@@ -11295,31 +11433,7 @@ static vlog_node_t p_program_declaration(void)
 
    BEGIN("program declaration");
 
-   vlog_node_t v = p_program_nonansi_header();
-
-   vlog_symtab_push(symtab, v);
-
-   const uint64_t save_scale = time_scale, save_prec = time_precision;
-
-   while (not_at_token(tENDPROGRAM))
-      p_non_port_program_item(v);
-
-   time_scale = save_scale;
-   time_precision = save_prec;
-
-   vlog_symtab_pop(symtab);
-
-   consume(tENDPROGRAM);
-
-   if (optional(tCOLON)) {
-      ident_t name = p_identifier();
-      if (name != vlog_ident2(v))
-         parse_error(&state.last_loc, "'%s' does not match program name '%s'",
-                     istr(name), istr(vlog_ident2(v)));
-   }
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
+   return p_module_or_interface(tPROGRAM, tENDPROGRAM);
 }
 
 static bool scan_package_item(void)

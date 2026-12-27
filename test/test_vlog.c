@@ -1341,7 +1341,7 @@ START_TEST(test_class1)
    };
    expect_errors(expect);
 
-   do_parse_only(V_PROGRAM);
+   do_parse_only(V_MODULE);
 
    fail_unless(vlog_parse() == NULL);
 
@@ -1365,7 +1365,7 @@ START_TEST(test_class2)
    };
    expect_errors(expect);
 
-   do_parse_check(V_PROGRAM);
+   do_parse_check(V_MODULE);
 
    fail_unless(vlog_parse() == NULL);
 
@@ -2819,6 +2819,91 @@ START_TEST(test_ref1)
 }
 END_TEST
 
+START_TEST(test_program1)
+{
+   input_from_file(TESTDIR "/vlog/program1.sv");
+
+   const error_t expect[] = {
+      {  7, "a program cannot contain an always procedure" },
+      {  8, "a program cannot contain a gate" },
+      {  9, "a program cannot contain an instance" },
+      { 12, "'other' does not match program name 'program1'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_typeop1)
+{
+   input_from_file(TESTDIR "/vlog/typeop1.sv");
+
+   const error_t expect[] = {
+      {  7, "the result of the type operator can only be compared with "
+         "another type operator" },
+      {  8, "sorry, unpacked array types are not supported for the "
+         "type of a cast" },
+      { 10, "no visible declaration for 'nope'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_defer1)
+{
+   input_from_file(TESTDIR "/vlog/defer1.sv");
+
+   const error_t expect[] = {
+      {  7, "the delay of a deferred assertion must be zero" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_defer2)
+{
+   input_from_file(TESTDIR "/vlog/defer2.sv");
+
+   const error_t expect[] = {
+      {  8, "the action of a deferred assertion must be a call of a "
+         "subroutine" },
+      {  9, "the action of a deferred assertion must be a call of a "
+         "subroutine" },
+      { 10, "the action of a deferred assertion must be a call of a "
+         "subroutine" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2926,6 +3011,10 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_func6);
    tcase_add_test(tc, test_timeunit1);
    tcase_add_test(tc, test_ref1);
+   tcase_add_test(tc, test_program1);
+   tcase_add_test(tc, test_typeop1);
+   tcase_add_test(tc, test_defer1);
+   tcase_add_test(tc, test_defer2);
    suite_add_tcase(s, tc);
 
    return s;

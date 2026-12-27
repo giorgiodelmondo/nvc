@@ -1,0 +1,6 @@
+second 2
+second 5
+step 2 errors 0 time 25
+step 5 errors 0 time 45
+simulation finished as all programs have reached their end
+final 45

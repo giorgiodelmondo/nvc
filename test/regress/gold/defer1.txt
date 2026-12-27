@@ -1,0 +1,21 @@
+5 observed ok 1
+5 final ok 1
+10 observed ok 0
+10 final ok 0
+immediate
+after zero delay
+k=1
+fail 0
+pass 1
+fail 2
+11 assume 1
+11 cover 0
+12 n 5
+12 final n 5
+14 n 4
+14 final n 4
+end
+block
+child
+last
+kept
