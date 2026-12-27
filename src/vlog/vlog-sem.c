@@ -51,6 +51,7 @@ static void vlog_check_stmts(vlog_node_t v);
 static void vlog_check_func_fork_cb(vlog_node_t v, void *context);
 static bool vlog_check_named_event(vlog_node_t v);
 static void vlog_check_no_fork(vlog_node_t v, const char *where);
+static void vlog_check_no_timing(vlog_node_t v, bool func);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
 static type_mask_t vlog_check_string_method(vlog_node_t v);
@@ -889,6 +890,11 @@ static void vlog_check_func_decl(vlog_node_t v)
 
    vlog_check_const_func(v);
    vlog_visit_only(v, vlog_check_func_fork_cb, v, V_FORK);
+
+   // See 1800-2023 section 13.4
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++)
+      vlog_check_no_timing(vlog_stmt(v, i), true);
 }
 
 static void vlog_check_task_decl(vlog_node_t v)
@@ -1518,25 +1524,29 @@ static void vlog_check_inst_list(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
-static void vlog_check_no_timing(vlog_node_t v)
+static void vlog_check_no_timing(vlog_node_t v, bool func)
 {
+   const char *where =
+      func ? "functions" : "always_comb and always_latch procedures";
+
    switch (vlog_kind(v)) {
+   case V_FORK:
+      if (func)
+         break;   // Checked by vlog_check_func_fork_cb
+      // Fall-through
    case V_TIMING:
    case V_WAIT:
-   case V_FORK:
-      error_at(vlog_loc(v), "always_comb and always_latch procedures cannot "
-               "contain timing controls");
+      error_at(vlog_loc(v), "%s cannot contain timing controls", where);
       break;
    case V_BASSIGN:
       if (vlog_has_delay(v))
-         error_at(vlog_loc(v), "always_comb and always_latch procedures "
-                  "cannot contain timing controls");
+         error_at(vlog_loc(v), "%s cannot contain timing controls", where);
       break;
    case V_IF:
       {
          const int nconds = vlog_conds(v);
          for (int i = 0; i < nconds; i++)
-            vlog_check_no_timing(vlog_cond(v, i));
+            vlog_check_no_timing(vlog_cond(v, i), func);
       }
       break;
    case V_COND:
@@ -1552,7 +1562,7 @@ static void vlog_check_no_timing(vlog_node_t v)
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
-            vlog_check_no_timing(vlog_stmt(v, i));
+            vlog_check_no_timing(vlog_stmt(v, i), func);
       }
       break;
    default:
@@ -1579,7 +1589,7 @@ static void vlog_check_always(vlog_node_t v)
    case V_ALWAYS_LATCH:
       // See 1800-2023 section 9.2.2.2
       if (vlog_stmts(v) > 0)
-         vlog_check_no_timing(vlog_stmt(v, 0));
+         vlog_check_no_timing(vlog_stmt(v, 0), false);
       break;
    default:
       break;
