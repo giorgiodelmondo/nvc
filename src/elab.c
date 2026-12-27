@@ -112,6 +112,7 @@ typedef struct _elab_ctx {
    unsigned          nroots;
    tree_t            inst;
    bool              generate;    // Verilog generate block
+   bool              nested;      // Verilog module inside another module
    ident_t           dotted;
    ident_t           cloned;
    lib_t             library;
@@ -3229,9 +3230,36 @@ static elab_special_t *elab_type_params(vlog_node_t mod, vlog_node_t list,
    return es->module != NULL ? es : NULL;
 }
 
+static vlog_node_t elab_find_nested(ident_t modname, const elab_ctx_t *ctx)
+{
+   // Find a module declared inside one of the enclosing modules
+
+   for (const elab_ctx_t *it = ctx; it != NULL; it = it->parent) {
+      vlog_node_t body = it->out != NULL ? vlog_block_body(it->out) : NULL;
+      if (body == NULL)
+         break;
+
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) == V_NESTED && vlog_ident(s) == modname)
+            return vlog_ref(s);
+      }
+
+      if (!it->generate && !it->nested)
+         break;   // Do not search outside the module
+   }
+
+   return NULL;
+}
+
 static object_t *elab_find_verilog_module(ident_t modname,
                                           const elab_ctx_t *ctx)
 {
+   vlog_node_t nested = elab_find_nested(modname, ctx);
+   if (nested != NULL)
+      return vlog_to_object(nested);
+
    LOCAL_TEXT_BUF tb = tb_new();
    tb_istr(tb, lib_name(ctx->library));
    tb_append(tb, '.');
@@ -3559,6 +3587,9 @@ static void elab_find_stmt_binds(vlog_node_t v, vlog_node_t mod,
       case V_INST_LIST:
          elab_find_module_binds(vlog_ident(s), ctx);
          break;
+      case V_NESTED:
+         elab_find_binds(vlog_ref(s), ctx);
+         break;
       case V_GEN_BLOCK:
       case V_FOR_GENERATE:
          elab_find_stmt_binds(s, mod, ctx);
@@ -3801,21 +3832,27 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
 
+   // A nested module can use the names in the enclosing module so it is
+   // elaborated like a generate block
+   const bool nested =
+      vlog_kind(mod) == V_MODULE && (vlog_flags(mod) & VLOG_F_NESTED);
+
    elab_ctx_t new_ctx = {
       .dotted  = ndotted,
       .library = lib_require(ident_until(vlog_ident(mod), '.')),
       .interfaces = elab_has_interface_ports(mod),
       .module = mod,
+      .nested = nested,
    };
    elab_inherit_context(&new_ctx, ctx);
 
    vlog_node_t orig = mod;
 
-   if ((mod = elab_bound_module(mod, &new_ctx)) == NULL)
+   if (!nested && (mod = elab_bound_module(mod, &new_ctx)) == NULL)
       return;
 
    const bool has_hrefs =
-      mod != orig || (vlog_global_flags(orig) & VLOG_GF_HIER_REF);
+      nested || mod != orig || (vlog_global_flags(orig) & VLOG_GF_HIER_REF);
 
    if (vlog_has_type_params(mod)) {
       const elab_special_t *es = elab_type_params(mod, list, ctx);
@@ -3860,7 +3897,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    // The body is specific to the interface instances it is connected to
    const bool has_ifaces = elab_has_interface_ports(mod);
-   const bool shared = defparams.count == 0 && ncells == 0 && !has_ifaces;
+   const bool shared =
+      defparams.count == 0 && ncells == 0 && !has_ifaces && !nested;
 
    bool fresh = false;
    elab_instance_t *ei = NULL;
@@ -3870,7 +3908,11 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    if (!elab_can_clone_instance(ei, &new_ctx)) {
       fresh = true;
 
-      ident_t id = ident_sprintf("%s#%d", istr(vlog_ident(mod)), mc0->unique);
+      ident_t id;
+      if (nested)
+         id = ident_prefix(ndotted, vlog_ident2(mod), '%');
+      else
+         id = ident_sprintf("%s#%d", istr(vlog_ident(mod)), mc0->unique);
 
       ei = pool_calloc(ctx->pool, sizeof(elab_instance_t));
       ei->body = vlog_new_instance(mod, list, id);
@@ -3918,7 +3960,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          elab_sdf_replace_tchecks(ei->block, new_ctx.sdfmap);
       }
 
-      vlog_lower_instance(ctx->mir, ei->body, NULL, ei->block);
+      vlog_lower_instance(ctx->mir, ei->body, nested ? ctx->cloned : NULL,
+                          ei->block);
 
       if (shared)
          ghash_put(mc->instances, list, ei);   // Shared with other instances
@@ -3944,7 +3987,12 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       elab_verilog_processes(ei->body, &new_ctx);
    }
 
-   if (fresh) {
+   if (nested) {
+      // It can assign variables of the enclosing module
+      if ((new_ctx.drivers = ctx->drivers) != NULL)
+         vlog_drivers_add(new_ctx.drivers, ei->body);
+   }
+   else if (fresh) {
       new_ctx.drivers = vlog_drivers_new(ctx->mir, ctx->jit);
       vlog_drivers_add(new_ctx.drivers, ei->body);
    }
@@ -3965,7 +4013,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    if (new_ctx.sdfmap != NULL)
       hash_free(new_ctx.sdfmap);
 
-   if (new_ctx.drivers != NULL)
+   if (nested && new_ctx.drivers != NULL)
+      vlog_drivers_remove(new_ctx.drivers, ei->body);
+   else if (new_ctx.drivers != NULL)
       vlog_drivers_free(new_ctx.drivers);
 
    ACLEAR(defparams);
@@ -4268,6 +4318,7 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_FOR_GENERATE:
       case V_DEFPARAM:
       case V_BIND:
+      case V_NESTED:
          break;
       case V_SYS_TCALL:
          elab_verilog_message(s, ctx);
@@ -5926,6 +5977,7 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
       case V_FOR_GENERATE:
       case V_DEFPARAM:
       case V_BIND:
+      case V_NESTED:
          break;
       default:
          vlog_visit(s, elab_modport_target_cb, &rw);

@@ -44,6 +44,8 @@ static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
 static hash_t          *instances;
+static hset_t          *module_names;
+static unsigned         module_depth;
 static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
 static unsigned         next_bind;
@@ -103,6 +105,9 @@ static vlog_node_t p_select(ident_t id);
 static void p_method_call_body(vlog_node_t v);
 static vlog_net_kind_t p_net_type(void);
 static void p_module_or_generate_item(vlog_node_t mod);
+static vlog_node_t p_module_declaration(void);
+static vlog_node_t p_program_declaration(void);
+static vlog_node_t p_interface_declaration(void);
 static vlog_node_t p_generate_block(void);
 static void p_block_item_declaration(vlog_node_t parent);
 static vlog_node_t p_attribute_instance(void);
@@ -10100,6 +10105,9 @@ static void p_module_or_udp_instantiation(vlog_node_t mod)
    vlog_node_t v = vlog_new(V_INST_LIST);
    vlog_set_ident(v, p_identifier());
 
+   if (module_names != NULL)
+      hset_insert(module_names, vlog_ident(v));
+
    if (peek() == tHASH)
       p_parameter_value_assignment(v);
 
@@ -10545,6 +10553,86 @@ static void p_generate_region(vlog_node_t mod)
    consume(tENDGENERATE);
 }
 
+static void p_nested_module(vlog_node_t mod)
+{
+   // module_declaration | program_declaration | interface_declaration
+
+   BEGIN("nested module declaration");
+
+   // The state of the enclosing module is restored at the end
+   hash_t *const save_instances = instances;
+   const bool save_in_program = in_program;
+   const vlog_kind_t save_param_kind = param_kind;
+   const vlog_flags_t save_lifetime = lifetime;
+
+   instances = NULL;
+   param_kind = V_PARAM_DECL;
+
+   vlog_node_t inner;
+   switch (peek()) {
+   case tPROGRAM:   inner = p_program_declaration(); break;
+   case tINTERFACE: inner = p_interface_declaration(); break;
+   default:         inner = p_module_declaration(); break;
+   }
+
+   instances = save_instances;
+   in_program = save_in_program;
+   param_kind = save_param_kind;
+   lifetime = save_lifetime;
+
+   ident_t id = vlog_ident2(inner);
+
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) == V_NESTED && vlog_ident(s) == id) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inner));
+         diag_printf(d, "duplicate declaration of nested module %pQ", id);
+         diag_hint(d, vlog_loc(s), "previous declaration");
+         diag_hint(d, vlog_loc(inner), "duplicate declaration");
+         diag_emit(d);
+         return;
+      }
+   }
+
+   if (vlog_has_type_params(inner))
+      parse_error(vlog_loc(inner), "sorry, a nested module cannot have type "
+                  "parameters");
+
+   // The passes over the enclosing module do not visit the reference
+   vlog_node_t v = vlog_new(V_NESTED);
+   vlog_set_loc(v, vlog_loc(inner));
+   vlog_set_ident(v, id);
+   vlog_set_ref(v, inner);
+
+   vlog_add_stmt(mod, v);
+}
+
+static void add_implicit_instances(vlog_node_t mod)
+{
+   // A nested module without ports is instantiated once if there is no
+   // explicit instance, see 1800-2023 section 23.4
+
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_NESTED || vlog_ports(vlog_ref(s)) > 0
+          || hset_contains(module_names, vlog_ident(s)))
+         continue;
+
+      vlog_node_t inst = vlog_new(V_MOD_INST);
+      vlog_set_loc(inst, vlog_loc(s));
+      vlog_set_ident(inst, vlog_ident(s));
+
+      vlog_node_t list = vlog_new(V_INST_LIST);
+      vlog_set_loc(list, vlog_loc(s));
+      vlog_set_ident(list, vlog_ident(s));
+      vlog_add_stmt(list, inst);
+
+      vlog_add_stmt(mod, list);
+   }
+}
+
 static void p_non_port_module_item(vlog_node_t mod)
 {
    // generate_region | module_or_generate_item | specify_block
@@ -10652,6 +10740,11 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tTIMEPREC:
       p_timeunits_declaration(mod);
       break;
+   case tMODULE:
+   case tPROGRAM:
+   case tINTERFACE:
+      p_nested_module(mod);
+      break;
    default:
       one_of(tALWAYS, tALWAYSCOMB, tALWAYSFF, tALWAYSLATCH, tWIRE, tUWIRE,
              tSUPPLY0, tSUPPLY1, tTRI, tTRI0, tTRI1, tTRIAND, tTRIOR, tTRIREG,
@@ -10662,7 +10755,7 @@ static void p_non_port_module_item(vlog_node_t mod)
              tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tCASE,
              tFOR, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE,
              tSTRINGK, tIMPORT, tDEFPARAM, tBIND, tFINAL, tASSERT, tASSUME, tCOVER,
-             tSYSTASK, tSPECIFY, tGENERATE);
+             tSYSTASK, tSPECIFY, tGENERATE, tMODULE, tPROGRAM, tINTERFACE);
       drop_tokens_until(&state, tSEMI);
    }
 }
@@ -10672,8 +10765,16 @@ static bool scan_nonansi_interface_port(vlog_node_t mod)
    // The name in a declaration like "bus_if b;" or "bus_if.master b;" must
    // be in the list of ports
 
-   if (peek() == tINTERFACE)
-      return true;
+   if (peek() == tINTERFACE) {
+      // Declares a nested interface if there is no port with this name
+      const int nports = vlog_ports(mod);
+      for (int i = 0; i < nports; i++) {
+         if (peek_nth(2) == tID && vlog_ident(vlog_port(mod, i)) == peek_ident(2))
+            return true;
+      }
+
+      return peek_nth(2) != tID || peek_nth(3) == tCOMMA;
+   }
    else if (peek() != tID)
       return false;
 
@@ -11208,8 +11309,21 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
 
    vlog_set_loc(mod, &state.last_loc);
 
-   ident_t qual = ident_prefix(lib_name(lib_work()), ext, '.');
+   vlog_node_t outer = module_depth > 0
+      ? vlog_symtab_static_scope(symtab) : NULL;
+
+   ident_t qual;
+   if (outer != NULL) {
+      qual = ident_prefix(vlog_ident(outer), ext, '.');
+      vlog_set_flags(mod, VLOG_F_NESTED);
+   }
+   else
+      qual = ident_prefix(lib_name(lib_work()), ext, '.');
+
    vlog_set_ident(mod, qual);
+
+   if (module_depth++ == 0)
+      module_names = hset_new(16);
 
    vlog_symtab_push(symtab, mod);
 
@@ -11268,9 +11382,16 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
 
    in_program = false;
 
+   add_implicit_instances(mod);
+
    vlog_symtab_pop(symtab);
 
    free_instances();
+
+   if (--module_depth == 0) {
+      hset_free(module_names);
+      module_names = NULL;
+   }
 
    return mod;
 }

@@ -3205,6 +3205,39 @@ START_TEST(test_pattern7)
 }
 END_TEST
 
+START_TEST(test_nested2)
+{
+   input_from_file(TESTDIR "/vlog/nested2.sv");
+
+   const error_t expect[] = {
+      {  9, "sorry, a nested module cannot have type parameters" },
+      { 12, "duplicate declaration of nested module 'good'" },
+      { 15, "no visible declaration for 'y'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+
+   vlog_node_t s0 = vlog_stmt(m, 0);
+   fail_unless(vlog_kind(s0) == V_NESTED);
+
+   vlog_node_t good = vlog_ref(s0);
+   fail_unless(vlog_kind(good) == V_MODULE);
+   fail_unless(vlog_flags(good) & VLOG_F_NESTED);
+   ck_assert_str_eq(istr(vlog_ident(good)), "WORK.NESTED2.GOOD");
+
+   // One nested module and its implicit instance
+   fail_unless(vlog_stmts(good) == 3);
+   fail_unless(vlog_kind(vlog_stmt(good, 0)) == V_NESTED);
+   fail_unless(vlog_kind(vlog_stmt(good, 2)) == V_INST_LIST);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3328,6 +3361,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_bind1);
    tcase_add_test(tc, test_asgnexp2);
    tcase_add_test(tc, test_pattern7);
+   tcase_add_test(tc, test_nested2);
    suite_add_tcase(s, tc);
 
    return s;

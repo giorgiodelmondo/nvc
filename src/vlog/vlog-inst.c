@@ -210,6 +210,7 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
 typedef struct {
    vlog_node_t  block;
    hset_t      *names;
+   bool         nested;    // Module inside another module
 } block_copy_t;
 
 static void hier_names_cb(vlog_node_t v, void *ctx)
@@ -228,8 +229,14 @@ static void hier_names_cb(vlog_node_t v, void *ctx)
    case V_LOCAL_DECL:
    case V_TF_PORT_DECL:
    case V_FUNC_DECL:
+   case V_TASK_DECL:
+   case V_CLASS_DECL:
    case V_CAST:
-      if (vlog_has_type(v)) {
+      if (bc->nested)
+         hset_insert(bc->names, v);
+
+      if (vlog_kind(v) != V_TASK_DECL && vlog_kind(v) != V_CLASS_DECL
+          && vlog_has_type(v)) {
          vlog_node_t type = vlog_type(v);
          if (vlog_kind(type) != V_TYPE_DECL)
             vlog_visit(type, hier_names_cb, ctx);
@@ -262,11 +269,11 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
       return bc == NULL || hset_contains(bc->names, v);
    case V_INTERFACE_PORT:
    case V_MODPORT:
-      return bc == NULL;
+      return bc == NULL || bc->nested;
    case V_FUNC_DECL:
    case V_TASK_DECL:
    case V_CLASS_DECL:
-      return true;
+      return bc == NULL || !bc->nested || hset_contains(bc->names, v);
    default:
       return false;
    }
@@ -302,6 +309,22 @@ static void rename_tf_decls(vlog_node_t v, ident_t prefix)
    }
 }
 
+static void rewrite_nested(vlog_node_t v, vlog_rewrite_pre_fn_t pre_fn,
+                           vlog_rewrite_post_fn_t post_fn, void *ctx)
+{
+   // Modules declared inside other modules are not visited with these
+
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      if (vlog_kind(s) == V_NESTED) {
+         vlog_node_t mod = vlog_ref(s);
+         vlog_rewrite(mod, pre_fn, post_fn, ctx);
+         rewrite_nested(mod, pre_fn, post_fn, ctx);
+      }
+   }
+}
+
 vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
 {
    vlog_node_t v = vlog_new(V_INST_BODY);
@@ -326,9 +349,17 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
       should_not_reach_here();
    }
 
+   // The declarations in the enclosing module must not be copied
+   const bool nested =
+      vlog_kind(mod) == V_MODULE && (vlog_flags(mod) & VLOG_F_NESTED);
+
    vlog_node_t copy;
-   if (vlog_kind(mod) == V_GEN_BLOCK) {
-      block_copy_t bc = { .block = mod, .names = hset_new(16) };
+   if (nested || vlog_kind(mod) == V_GEN_BLOCK) {
+      block_copy_t bc = {
+         .block = mod,
+         .names = hset_new(16),
+         .nested = nested
+      };
       vlog_visit(mod, hier_names_cb, &bc);
       copy = vlog_copy(mod, copy_instance_pred, &bc);
       hset_free(bc.names);
@@ -391,6 +422,7 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
    rename_tf_decls(v, id);
 
    vlog_rewrite(v, NULL, fixup_refs_cb, map);
+   rewrite_nested(v, NULL, fixup_refs_cb, map);
 
    hash_free(map);
    return v;
@@ -704,6 +736,25 @@ static vlog_node_t fix_port_nets(vlog_node_t mod)
    return mod;
 }
 
+static vlog_node_t resolve_types(vlog_node_t mod)
+{
+   // Complete the parts which depend on the values of type parameters
+
+   mod = vlog_rewrite(mod, NULL, complete_types_cb, NULL);
+   mod = fix_port_nets(mod);
+   vlog_visit_only(mod, resolve_members_cb, NULL, V_MEMBER_REF);
+   mod = vlog_rewrite(mod, resolve_patterns_cb, NULL, NULL);
+
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) == V_NESTED)
+         vlog_set_ref(s, resolve_types(vlog_ref(s)));
+   }
+
+   return mod;
+}
+
 vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
 {
    // Make a copy of a module with type parameters where these have the
@@ -796,10 +847,5 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
 
    *inst = list;
 
-   copy = vlog_rewrite(copy, NULL, complete_types_cb, NULL);
-   copy = fix_port_nets(copy);
-   vlog_visit_only(copy, resolve_members_cb, NULL, V_MEMBER_REF);
-   copy = vlog_rewrite(copy, resolve_patterns_cb, NULL, NULL);
-
-   return copy;
+   return resolve_types(copy);
 }

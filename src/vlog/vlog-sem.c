@@ -3531,6 +3531,9 @@ void vlog_check(vlog_node_t v)
    case V_ASSUME:
    case V_BIND:
       break;
+   case V_NESTED:
+      vlog_check(vlog_ref(v));
+      break;
    case V_ASSERT:
       vlog_check_assert(v);
       break;

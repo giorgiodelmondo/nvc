@@ -1540,6 +1540,9 @@ void vlog_dump(vlog_node_t v, int indent)
       tab(indent);
       print_syntax("#bind%s\n", istr(vlog_ident(v)));
       break;
+   case V_NESTED:
+      vlog_dump(vlog_ref(v), indent);
+      break;
    case V_STRENGTH:
       vlog_dump_strength(v, indent);
       break;

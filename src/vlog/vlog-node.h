@@ -218,6 +218,7 @@ typedef enum {
    V_INTERFACE_PORT,
    V_MODPORT,
    V_BIND,
+   V_NESTED,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -452,6 +453,7 @@ typedef enum {
    VLOG_F_INTERFACE = (1 << 7),
    VLOG_F_PROGRAM = (1 << 8),
    VLOG_F_GENERATE = (1 << 9),
+   VLOG_F_NESTED = (1 << 10),
 } vlog_flags_t;
 
 typedef enum {

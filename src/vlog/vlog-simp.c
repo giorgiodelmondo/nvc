@@ -1116,6 +1116,9 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
    case V_USER_FCALL:
    case V_USER_TCALL:
       return simp_call_args(v);
+   case V_NESTED:
+      vlog_simp(vlog_ref(v));
+      return v;
    default:
       return v;
    }
