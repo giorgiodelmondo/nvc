@@ -962,6 +962,7 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
          else {
             vstring_op_t op = args[0].integer;
             args[0].integer = x_string_op(op, args + 1);
+            args[1].integer = 0;   // The result may be a four-state vector
          }
       }
       break;
