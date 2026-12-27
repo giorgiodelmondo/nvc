@@ -61,6 +61,6 @@ module gencall1;
     assert (a.g.q[1].p === 8'd4);
     a.m = 8'd4;
     #1 assert (a.g.q[1].s === 8'd7);
-    $finish;
+    $display("PASSED"); $finish;
   end
 endmodule

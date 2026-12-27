@@ -27,6 +27,6 @@ module force7;
     force q = q + 1; #1 n = q; #1;
     repeat (2) begin force q = a; a = a + 1; #1 chk(26, q === a); release q; end
     #5 a = 0; #1 chk(27, g.z === 4);
-    $finish;
+    $display("PASSED"); $finish;
   end
 endmodule

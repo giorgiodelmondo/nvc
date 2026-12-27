@@ -1802,7 +1802,7 @@ force7          verilog
 ppargs1         verilog
 edge4           verilog
 mathfn1         verilog
-recurse9        verilog,fail,gold
+recurse9        shell,gold
 wave15          wave,verilog
 vwavemem3       wave,verilog,dump-arrays
 wave16          shell

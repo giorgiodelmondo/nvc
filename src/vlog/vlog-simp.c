@@ -215,13 +215,14 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
 {
    const vlog_kind_t kind = vlog_kind(v);
    if (kind == V_BASSIGN || kind == V_NBASSIGN || kind == V_OP_ASSIGN
-       || kind == V_ASSIGN)
+       || kind == V_ASSIGN || kind == V_FORCE)
       build_index_sensitivity(ctrl, vlog_target(v), set, is_comb);
 
    switch (vlog_kind(v)) {
    case V_NBASSIGN:
    case V_BASSIGN:
    case V_ASSIGN:
+   case V_FORCE:
    case V_UNARY:
    case V_OP_ASSIGN:
       build_sensitivity(ctrl, vlog_value(v), set, is_comb);
@@ -424,6 +425,8 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_NULL:
    case V_WAIT:   // Only the wait fork statement
    case V_EVENT_TRIGGER:
+   case V_RELEASE:
+   case V_DEASSIGN:
    case V_DISABLE:
    case V_BREAK:
    case V_CONTINUE:

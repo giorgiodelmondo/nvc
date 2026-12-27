@@ -35,6 +35,6 @@ module defelem1; import pk::*;
     p = '{default: '0}; chk(20, p === '0); p = '{default: 'x}; chk(21, p === 'x);
     clk = 1; #1 chk(22, ff === {2{5'b10011}});
     p = (bad == 0) ? '{default: Z} : '0; chk(23, p === {2{5'b10011}});
-    $finish;
+    $display("PASSED"); $finish;
   end
 endmodule

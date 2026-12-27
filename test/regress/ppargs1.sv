@@ -32,6 +32,6 @@ module ppargs1;
 `line 100 "other.sv" 0
     `CHK(12, `__LINE__ == 100)
     `CHK(13, `__FILE__ == "other.sv")
-    if (bad != 0) $fatal(1, "%0d checks failed", bad); $finish;
+    if (bad != 0) $fatal(1, "%0d checks failed", bad); $display("PASSED"); $finish;
   end
 endmodule
