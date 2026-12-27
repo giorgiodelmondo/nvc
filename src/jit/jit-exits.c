@@ -684,11 +684,15 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
          int32_t       count  = args[2].integer;
          jit_scalar_t  value  = { .integer = args[3].integer };
          bool          scalar = args[4].integer;
+         void         *context = args[5].pointer;
+         int32_t       site   = args[6].integer;
 
          if (scalar)
-            x_force_signal(shared, offset, count, &value.integer);
+            x_force_signal(shared, offset, count, &value.integer,
+                           context, site);
          else
-            x_force_signal(shared, offset, count, value.pointer);
+            x_force_signal(shared, offset, count, value.pointer,
+                           context, site);
       }
       break;
 

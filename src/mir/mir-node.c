@@ -2735,6 +2735,24 @@ void mir_build_force_signal(mir_unit_t *mu, mir_value_t target,
    MIR_ASSERT(mir_is_offset(mu, count), "force count is not offset type");
 }
 
+void mir_build_force_follow(mir_unit_t *mu, mir_value_t target,
+                            mir_value_t count, mir_value_t values,
+                            mir_value_t context, mir_value_t site)
+{
+   // A positive number identifies a statement in this context which forces
+   // the signal and the same negative number only changes the value if that
+   // statement was the last to force it
+
+   mir_build_5(mu, MIR_OP_FORCE_SIGNAL, MIR_NULL_TYPE, MIR_NULL_STAMP,
+               target, count, values, context, site);
+
+   MIR_ASSERT(mir_is_signal(mu, target), "force target is not signal");
+   MIR_ASSERT(mir_is_offset(mu, count), "force count is not offset type");
+   MIR_ASSERT(mir_is(mu, context, MIR_TYPE_CONTEXT),
+              "force context is not a context");
+   MIR_ASSERT(mir_is_offset(mu, site), "force site is not offset type");
+}
+
 void mir_build_release_signal(mir_unit_t *mu, mir_value_t target,
                               mir_value_t count, mir_value_t mode)
 {

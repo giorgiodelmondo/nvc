@@ -80,7 +80,7 @@ void x_sched_force(sig_shared_t *ss, uint32_t offset, int32_t count,
                    void *values);
 void x_sched_release(sig_shared_t *ss, uint32_t offset, int32_t count);
 void x_force_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
-                    void *values);
+                    void *values, void *context, int32_t site);
 void x_release_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
                       release_mode_t mode);
 void x_deposit_signal(sig_shared_t *ss, uint32_t offset, int32_t count,

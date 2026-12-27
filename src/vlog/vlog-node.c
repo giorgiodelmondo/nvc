@@ -256,7 +256,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_TARGET),
 
    // V_FORCE
-   (I_TARGET | I_VALUE),
+   (I_TARGET | I_VALUE | I_IVAL),
 
    // V_RELEASE
    (I_TARGET | I_VALUE),

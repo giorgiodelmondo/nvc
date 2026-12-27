@@ -680,6 +680,9 @@ void mir_build_sched_force(mir_unit_t *mu, mir_value_t target,
                            mir_value_t count, mir_value_t values);
 void mir_build_sched_release(mir_unit_t *mu, mir_value_t target,
                              mir_value_t count);
+void mir_build_force_follow(mir_unit_t *mu, mir_value_t target,
+                            mir_value_t count, mir_value_t values,
+                            mir_value_t context, mir_value_t site);
 void mir_build_force_signal(mir_unit_t *mu, mir_value_t target,
                             mir_value_t count, mir_value_t values);
 void mir_build_release_signal(mir_unit_t *mu, mir_value_t target,

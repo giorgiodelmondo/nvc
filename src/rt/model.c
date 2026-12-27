@@ -1681,6 +1681,9 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
    case SOURCE_FORCING:
    case SOURCE_DEPOSIT:
       {
+         new->u.pseudo.context = old->u.pseudo.context;
+         new->site = old->site;
+
          waveform_t *w_new = &(new->u.pseudo.waveforms);
          waveform_t *w_old = &(old->u.pseudo.waveforms);
          w_new->when = w_old->when;
@@ -4130,6 +4133,7 @@ void sched_force(rt_model_t *m, rt_signal_t *s, const void *values,
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
       copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
       src->u.pseudo.waveforms.when = m->now;
+      src->site = 0;
       src->disconnected = 0;
 
       waveform_t *w = alloc_waveform(m);
@@ -4167,8 +4171,8 @@ void sched_release(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
    }
 }
 
-void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
-                  int offset, size_t count)
+static void force_from_site(rt_model_t *m, rt_signal_t *s, const void *values,
+                            int offset, size_t count, void *context, int site)
 {
    RT_LOCK(s->lock);
 
@@ -4181,9 +4185,26 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       count -= n->width;
       assert(count >= 0);
 
-      n->flags |= NET_F_FORCED;
+      if (site < 0 && !(n->flags & NET_F_FORCED)) {
+         vptr += n->width * n->size;
+         continue;
+      }
 
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      if (site < 0) {
+         // The expression changed after the statement was executed
+         if (src->site != -site || src->u.pseudo.context != context) {
+            vptr += n->width * n->size;
+            continue;
+         }
+      }
+      else {
+         src->site = site;
+         src->u.pseudo.context = context;
+      }
+
+      n->flags |= NET_F_FORCED;
+
       copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
       src->u.pseudo.waveforms.when = m->now;
       src->disconnected = 0;
@@ -4194,6 +4215,12 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
       vptr += n->width * n->size;
    }
+}
+
+void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
+                  int offset, size_t count)
+{
+   force_from_site(m, s, values, offset, count, NULL, 0);
 }
 
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
@@ -4469,6 +4496,7 @@ static void async_stimulus(rt_model_t *m, void *arg)
          n->flags |= NET_F_FORCED;
          copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
          src->u.pseudo.waveforms.when = m->now;
+         src->site = 0;
          src->disconnected = 0;
          vptr += n->width * n->size;
       }
@@ -5767,7 +5795,7 @@ void x_sched_release(sig_shared_t *ss, uint32_t offset, int32_t count)
 }
 
 void x_force_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
-                    void *values)
+                    void *values, void *context, int32_t site)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
 
@@ -5776,7 +5804,7 @@ void x_force_signal(sig_shared_t *ss, uint32_t offset, int32_t count,
 
    check_postponed(0, proc);
 
-   force_signal(m, s, values, offset, count);
+   force_from_site(m, s, values, offset, count, context, site);
 }
 
 void x_release_signal(sig_shared_t *ss, uint32_t offset, int32_t count,

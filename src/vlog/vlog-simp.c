@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "array.h"
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
@@ -28,6 +29,14 @@
 #include <inttypes.h>
 #include <string.h>
 #include <stdlib.h>
+
+typedef struct {
+   vlog_node_t    mod;
+   A(vlog_node_t) pending;    // Statements to add to the enclosing scope
+   A(unsigned)    scopes;     // Start of each scope in the above
+   unsigned       nforces;
+   unsigned       in_class;
+} simp_ctx_t;
 
 static vlog_node_t simp_net_decl(vlog_node_t decl, vlog_node_t mod)
 {
@@ -919,13 +928,142 @@ static vlog_node_t simp_assert(vlog_node_t v)
    return new;
 }
 
+static void find_locals_cb(vlog_node_t v, void *context)
+{
+   bool *result = context;
+
+   if (!vlog_has_ref(v))
+      return;
+
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+      *result = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static bool is_static_target(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_CONCAT) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         if (!is_static_target(vlog_param(v, i)))
+            return false;
+      }
+
+      return true;
+   }
+
+   return vlog_longest_static_prefix(v) == v;
+}
+
+static vlog_node_t simp_force(vlog_node_t v, simp_ctx_t *ctx)
+{
+   // The target follows the value of the expression until it is released,
+   // see 1800-2023 section 10.6.  Add a process which is sensitive to the
+   // expression and has the same number as the statement: this has an
+   // effect only if the statement was the last one to force the target.
+
+   if (vlog_kind(v) == V_FORCE && vlog_ival(v) != 0)
+      return v;   // Already done
+
+   vlog_node_t target = vlog_target(v), value = vlog_value(v);
+
+   bool have_locals = false;
+   vlog_visit_only(target, find_locals_cb, &have_locals, V_REF);
+   vlog_visit_only(value, find_locals_cb, &have_locals, V_REF);
+
+   if (have_locals || ctx->in_class > 0 || ctx->scopes.count == 0
+       || !is_static_target(target))
+      return v;
+
+   vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
+   vlog_set_loc(ctrl, vlog_loc(v));
+
+   hset_t *set = hset_new(16);
+   build_sensitivity(ctrl, value, set, false);
+   hset_free(set);
+
+   if (vlog_params(ctrl) == 0)
+      return v;
+
+   const int site = ++(ctx->nforces);
+
+   vlog_node_t stmts[2];
+   for (int i = 0; i < 2; i++) {
+      stmts[i] = vlog_new(V_FORCE);
+      vlog_set_loc(stmts[i], vlog_loc(v));
+      vlog_set_target(stmts[i], target);
+      vlog_set_value(stmts[i], value);
+      vlog_set_ival(stmts[i], i == 0 ? site : -site);
+   }
+
+   vlog_node_t timing = vlog_new(V_TIMING);
+   vlog_set_loc(timing, vlog_loc(v));
+   vlog_set_value(timing, ctrl);
+   vlog_add_stmt(timing, stmts[1]);
+
+   vlog_node_t always = vlog_new(V_ALWAYS);
+   vlog_set_loc(always, vlog_loc(v));
+   vlog_set_subkind(always, V_ALWAYS_PLAIN);
+   vlog_set_ident(always, ident_sprintf("force#%d", site));
+   vlog_add_stmt(always, timing);
+
+   APUSH(ctx->pending, always);
+
+   return stmts[0];
+}
+
+static vlog_node_t simp_scope(vlog_node_t v, simp_ctx_t *ctx)
+{
+   const unsigned first = APOP(ctx->scopes);
+   for (int i = first; i < ctx->pending.count; i++)
+      vlog_add_stmt(v, ctx->pending.items[i]);
+
+   ctx->pending.count = first;
+   return v;
+}
+
+static void vlog_simp_pre_cb(vlog_node_t v, void *context)
+{
+   simp_ctx_t *ctx = context;
+
+   switch (vlog_kind(v)) {
+   case V_CLASS_DECL:
+      ctx->in_class++;
+      break;
+   case V_GEN_BLOCK:
+   case V_MODULE:
+   case V_PROGRAM:
+      APUSH(ctx->scopes, ctx->pending.count);
+      break;
+   default:
+      break;
+   }
+}
+
 static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
 {
+   simp_ctx_t *ctx = context;
+
    switch (vlog_kind(v)) {
    case V_NET_DECL:
-      return simp_net_decl(v, context);
+      return simp_net_decl(v, ctx->mod);
    case V_PORT_DECL:
-      return simp_port_decl(v, context);
+      return simp_port_decl(v, ctx->mod);
+   case V_CLASS_DECL:
+      ctx->in_class--;
+      return v;
+   case V_FORCE:
+      return simp_force(v, ctx);
+   case V_GEN_BLOCK:
+   case V_MODULE:
+   case V_PROGRAM:
+      return simp_scope(v, ctx);
    case V_TIMING:
       return simp_timing(v);
    case V_ALWAYS:
@@ -944,8 +1082,12 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
       return simp_bit_select(v);
    case V_BASSIGN:
    case V_NBASSIGN:
-   case V_ASSIGN:
       return simp_assign(v);
+   case V_ASSIGN:
+      if (vlog_has_ident(v))
+         return simp_assign(v);
+      else
+         return simp_force(v, ctx);   // Legacy procedural assign
    case V_USER_FCALL:
    case V_USER_TCALL:
       return simp_call_args(v);
@@ -959,5 +1101,9 @@ void vlog_simp(vlog_node_t mod)
    if (vlog_has_type_params(mod))
       return;   // Simplified when the types are known
 
-   vlog_rewrite(mod, NULL, vlog_simp_cb, mod);
+   simp_ctx_t ctx = { .mod = mod };
+   vlog_rewrite(mod, vlog_simp_pre_cb, vlog_simp_cb, &ctx);
+
+   ACLEAR(ctx.pending);
+   ACLEAR(ctx.scopes);
 }

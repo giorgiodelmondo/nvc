@@ -196,6 +196,7 @@ typedef struct {
 typedef struct {
    rt_nexus_t *nexus;
    waveform_t  waveforms;
+   void       *context;    // Of the statement that forced the signal
 } rt_pseudo_t;
 
 typedef struct _rt_source {
@@ -206,6 +207,7 @@ typedef struct _rt_source {
    unsigned        fastqueued : 1;
    unsigned        sigqueued : 1;
    unsigned        was_active : 1;
+   unsigned        site : 28;     // Number of the statement for a force
    union {
       rt_port_t      port;
       rt_driver_t    driver;

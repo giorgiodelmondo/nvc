@@ -6057,6 +6057,11 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
       unpacked = vlog_lower_cast(g, lvalues[0].type, value);
    }
 
+   const int site = vlog_kind(v) == V_FORCE ? vlog_ival(v) : 0;
+   mir_value_t context = MIR_NULL_VALUE;
+   if (site != 0)
+      context = mir_build_context_upref(g->mu, 1);
+
    mir_type_t t_offset = mir_offset_type(g->mu);
    for (int i = 0, offset = 0; i < nlvalues;
         offset += lvalues[i].size, i++) {
@@ -6092,7 +6097,11 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
          values = mir_build_array_ref(g->mu, unpacked, pos);
       }
 
-      mir_build_force_signal(g->mu, nets, lvalues[i].count, values);
+      if (site == 0)
+         mir_build_force_signal(g->mu, nets, lvalues[i].count, values);
+      else
+         mir_build_force_follow(g->mu, nets, lvalues[i].count, values, context,
+                                mir_const(g->mu, t_offset, site));
 
       if (!mir_is_null(merge_bb)) {
          mir_build_jump(g->mu, merge_bb);
