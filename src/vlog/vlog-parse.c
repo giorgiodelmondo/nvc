@@ -1356,14 +1356,19 @@ static vlog_node_t p_var_data_type(void)
 
    BEGIN("var data type");
 
+   if (optional(tVAR))
+      return p_data_type_or_implicit();
+
    return p_data_type();
 }
 
-static vlog_node_t p_variable_port_type(void)
+static vlog_node_t p_variable_port_type(bool *is_var)
 {
    // var_data_type
 
    BEGIN("variable port type");
+
+   *is_var = peek() == tVAR;
 
    return p_var_data_type();
 }
@@ -1394,9 +1399,30 @@ static void p_list_of_port_identifiers(vlog_node_t mod, v_port_kind_t kind,
    } while (optional(tCOMMA));
 }
 
+static void add_port_var(vlog_node_t mod, vlog_node_t port)
+{
+   // The port is a variable even if its data type can be used for a net
+
+   vlog_node_t v = vlog_new(V_VAR_DECL);
+   vlog_set_ident(v, vlog_ident(port));
+   vlog_set_type(v, vlog_type(port));
+   vlog_set_loc(v, vlog_loc(port));
+
+   const int nranges = vlog_ranges(port);
+   for (int i = 0; i < nranges; i++)
+      vlog_add_range(v, vlog_range(port, i));
+
+   if (vlog_has_value(port) && vlog_subkind(port) != V_PORT_INPUT)
+      vlog_set_value(v, vlog_value(port));
+
+   vlog_set_ref(port, v);
+   vlog_add_decl(mod, v);
+}
+
 static void p_list_of_variable_port_identifiers(vlog_node_t mod,
                                                 v_port_kind_t kind,
-                                                vlog_node_t datatype)
+                                                vlog_node_t datatype,
+                                                bool is_var)
 {
    // port_identifier { variable_dimension } [ = constant_expression ]
    //   { , port_identifier { variable_dimension } [ = constant_expression ] }
@@ -1419,6 +1445,9 @@ static void p_list_of_variable_port_identifiers(vlog_node_t mod,
 
       vlog_add_decl(mod, v);
       vlog_symtab_put(symtab, v);
+
+      if (is_var)
+         add_port_var(mod, v);
 
       declare_port(mod, v);
    } while (optional(tCOMMA));
@@ -1452,8 +1481,12 @@ static void p_input_declaration(vlog_node_t mod)
    vlog_net_kind_t kind;
    switch (peek()) {
    case tREG:
-      dt = p_variable_port_type();
-      p_list_of_variable_port_identifiers(mod, V_PORT_INPUT, dt);
+   case tVAR:
+      {
+         bool is_var;
+         dt = p_variable_port_type(&is_var);
+         p_list_of_variable_port_identifiers(mod, V_PORT_INPUT, dt, is_var);
+      }
       break;
    default:
       p_net_port_type(&kind, &dt);
@@ -1473,9 +1506,11 @@ static void p_output_declaration(vlog_node_t mod)
 
    switch (peek()) {
    case tREG:
+   case tVAR:
       {
-         vlog_node_t dt = p_variable_port_type();
-         p_list_of_variable_port_identifiers(mod, V_PORT_OUTPUT, dt);
+         bool is_var;
+         vlog_node_t dt = p_variable_port_type(&is_var);
+         p_list_of_variable_port_identifiers(mod, V_PORT_OUTPUT, dt, is_var);
       }
       break;
    default:
@@ -1508,9 +1543,9 @@ static void p_port_declaration(vlog_node_t mod)
 }
 
 static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net,
-                              bool *is_net, vlog_node_t *dt)
+                              bool *is_net, bool *is_var, vlog_node_t *dt)
 {
-   // [ port_direction ] net_port_type
+   // [ port_direction ] net_port_type | [ port_direction ] variable_port_type
 
    BEGIN("net port header");
 
@@ -1521,6 +1556,13 @@ static void p_net_port_header(v_port_kind_t *dir, vlog_net_kind_t *net,
    else if (optional(tOUTPUT))
       *dir = V_PORT_OUTPUT;
 
+   if (peek() == tVAR) {
+      *is_net = false;
+      *dt = p_variable_port_type(is_var);
+      return;
+   }
+
+   *is_var = false;
    *is_net = scan(tSUPPLY0, tSUPPLY1, tTRI, tTRIAND, tTRIOR, tTRIREG,
                   tTRI0, tTRI1, tUWIRE, tWIRE, tWAND, tWOR);
 
@@ -1537,6 +1579,10 @@ static void add_port_net(vlog_node_t mod, vlog_node_t port,
    vlog_set_ident(v, vlog_ident(port));
    vlog_set_type(v, vlog_type(port));
    vlog_set_loc(v, vlog_loc(port));
+
+   const int nranges = vlog_ranges(port);
+   for (int i = 0; i < nranges; i++)
+      vlog_add_range(v, vlog_range(port, i));
 
    if (vlog_has_value(port) && vlog_subkind(port) != V_PORT_INPUT)
       vlog_set_value(v, vlog_value(port));
@@ -9481,7 +9527,8 @@ static void p_interface_port_declaration(vlog_node_t mod)
 
 static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
                                     vlog_net_kind_t *net, bool *is_net,
-                                    vlog_node_t *dt, vlog_node_t *iface)
+                                    bool *is_var, vlog_node_t *dt,
+                                    vlog_node_t *iface)
 {
    // [ net_port_header | interface_port_header ] port_identifier
    //     { unpacked_dimension } [ = constant_expression ]
@@ -9509,7 +9556,7 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    }
 
    if (peek() != tID || scan_type_identifier())
-      p_net_port_header(kind, net, is_net, dt);
+      p_net_port_header(kind, net, is_net, is_var, dt);
    else if (*dt == NULL)
       *dt = implicit_type();
 
@@ -9534,9 +9581,10 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    vlog_add_decl(mod, v);
    vlog_symtab_put(symtab, v);
 
-   if (*is_net && vlog_ranges(v) == 0
-       && (*net != V_NET_WIRE || !is_implicit_data_type(*dt)))
+   if (*is_net && (*net != V_NET_WIRE || !is_implicit_data_type(*dt)))
       add_port_net(mod, v, *net);
+   else if (*is_var)
+      add_port_var(mod, v);
 
    vlog_node_t ref = vlog_new(V_REF);
    vlog_set_loc(ref, CURRENT_LOC);
@@ -9558,11 +9606,12 @@ static void p_list_of_port_declarations(vlog_node_t mod)
    if (peek() != tRPAREN) {
       v_port_kind_t kind = V_PORT_INPUT;
       vlog_net_kind_t net = V_NET_WIRE;
-      bool is_net = false;
+      bool is_net = false, is_var = false;
       vlog_node_t dt = NULL, iface = NULL;
       do {
          optional_attributes();
-         p_ansi_port_declaration(mod, &kind, &net, &is_net, &dt, &iface);
+         p_ansi_port_declaration(mod, &kind, &net, &is_net, &is_var, &dt,
+                                 &iface);
       } while (optional(tCOMMA));
    }
 

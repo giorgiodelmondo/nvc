@@ -2717,6 +2717,25 @@ START_TEST(test_package3)
 }
 END_TEST
 
+START_TEST(test_ports3)
+{
+   input_from_file(TESTDIR "/vlog/ports3.sv");
+
+   const error_t expect[] = {
+      {  4, "'a' cannot be assigned in a procedural block" },
+      {  7, "'d' cannot be assigned in a procedural block" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2820,6 +2839,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_comb1);
    tcase_add_test(tc, test_package2);
    tcase_add_test(tc, test_package3);
+   tcase_add_test(tc, test_ports3);
    suite_add_tcase(s, tc);
 
    return s;

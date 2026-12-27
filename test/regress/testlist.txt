@@ -1761,3 +1761,5 @@ intf5           verilog,gold
 intf6           shell
 intf7           verilog,gold
 intf8           verilog,gold
+vport3          verilog,gold
+vport4          verilog,gold

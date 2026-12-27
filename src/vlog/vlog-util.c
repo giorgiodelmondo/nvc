@@ -1359,6 +1359,46 @@ static bool is_twostate_type(vlog_node_t dt)
    }
 }
 
+bool is_net_data_type(vlog_node_t dt)
+{
+   // True if a net can have this type, see 1800-2023 section 6.7.1
+
+   switch (vlog_kind(dt)) {
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+      return is_dependent_type(dt) || is_net_data_type(vlog_type(dt));
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         if (vlog_flags(dt) & VLOG_F_PACKED)
+            return !is_twostate_type(dt);
+
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++) {
+            if (!is_net_data_type(vlog_type(vlog_decl(dt, i))))
+               return false;
+         }
+
+         return true;
+      }
+   case V_DATA_TYPE:
+      if (vlog_has_type(dt))
+         return is_net_data_type(vlog_type(dt));
+
+      switch (vlog_subkind(dt)) {
+      case DT_IMPLICIT:
+      case DT_LOGIC:
+      case DT_INTEGER:
+      case DT_TIME:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
 bool vlog_has_unpacked_dims(vlog_node_t dt)
 {
    while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL) {

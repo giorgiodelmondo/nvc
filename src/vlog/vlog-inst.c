@@ -465,6 +465,51 @@ static bool has_parameter(vlog_node_t mod, ident_t name)
    return false;
 }
 
+static vlog_node_t replace_nets_cb(vlog_node_t v, void *ctx)
+{
+   return hash_get(ctx, v) ?: v;
+}
+
+static vlog_node_t fix_port_nets(vlog_node_t mod)
+{
+   // A port with the type of a parameter is a variable if the value of the
+   // parameter is not a type that a net can have
+
+   hash_t *map = NULL;
+   const int nports = vlog_ports(mod);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_ref(vlog_port(mod, i));
+      if (vlog_kind(port) != V_PORT_DECL || !vlog_has_ref(port))
+         continue;
+
+      vlog_node_t net = vlog_ref(port);
+      if (vlog_kind(net) != V_NET_DECL || is_net_data_type(vlog_type(net)))
+         continue;
+
+      vlog_node_t var = vlog_new(V_VAR_DECL);
+      vlog_set_loc(var, vlog_loc(net));
+      vlog_set_ident(var, vlog_ident(net));
+      vlog_set_type(var, vlog_type(net));
+
+      const int nranges = vlog_ranges(net);
+      for (int j = 0; j < nranges; j++)
+         vlog_add_range(var, vlog_range(net, j));
+
+      if (map == NULL)
+         map = hash_new(16);
+
+      hash_put(map, net, var);
+      vlog_set_ref(port, var);
+   }
+
+   if (map != NULL) {
+      mod = vlog_rewrite(mod, NULL, replace_nets_cb, map);
+      hash_free(map);
+   }
+
+   return mod;
+}
+
 vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
 {
    // Make a copy of a module with type parameters where these have the
@@ -558,6 +603,7 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
    *inst = list;
 
    copy = vlog_rewrite(copy, NULL, complete_types_cb, NULL);
+   copy = fix_port_nets(copy);
    vlog_visit_only(copy, resolve_members_cb, NULL, V_MEMBER_REF);
    copy = vlog_rewrite(copy, resolve_patterns_cb, NULL, NULL);
 

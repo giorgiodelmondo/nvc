@@ -109,7 +109,10 @@ static vlog_node_t simp_port_decl(vlog_node_t v, vlog_node_t mod)
       return v;   // Item of a modport
 
    vlog_node_t dt = vlog_type(v), decl;
-   if (is_implicit_data_type(dt)) {
+   if (is_implicit_data_type(dt)
+       || (vlog_subkind(v) != V_PORT_OUTPUT && is_net_data_type(dt))) {
+      // An input or inout port is a net unless declared with the var
+      // keyword, see 1800-2023 section 23.2.2.3
       decl = vlog_new(V_NET_DECL);
       vlog_set_subkind(decl, V_NET_WIRE);
    }

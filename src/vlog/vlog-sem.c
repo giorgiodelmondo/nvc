@@ -209,7 +209,9 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
          vlog_check_variable_lvalue(vlog_ref(v), where);
          return;
       }
-      else if (!is_implicit_data_type(vlog_type(v)))
+      else if (!is_implicit_data_type(vlog_type(v))
+               && (vlog_subkind(v) == V_PORT_OUTPUT
+                   || !is_net_data_type(vlog_type(v))))
          return;
       break;
    case V_HIER_REF:

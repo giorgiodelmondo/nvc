@@ -56,6 +56,7 @@ bool vlog_has_unpacked_dims(vlog_node_t dt);
 bool vlog_make_packed_array(vlog_node_t v, vlog_node_t elem);
 vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth);
 bool is_implicit_data_type(vlog_node_t v);
+bool is_net_data_type(vlog_node_t dt);
 vlog_node_t vlog_longest_static_prefix(vlog_node_t v);
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b);
 uint32_t vlog_hash_node(vlog_node_t v);

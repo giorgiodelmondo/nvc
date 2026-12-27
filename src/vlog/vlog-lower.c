@@ -8560,80 +8560,6 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    mir_put_unit(mc, mu);
 }
 
-static void vlog_add_driven_decls(vlog_node_t v, hset_t *set)
-{
-   switch (vlog_kind(v)) {
-   case V_REF:
-      if (vlog_has_ref(v)) {
-         vlog_node_t d = vlog_ref(v);
-         hset_insert(set, d);
-         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
-            hset_insert(set, vlog_ref(d));
-      }
-      break;
-   case V_BIT_SELECT:
-   case V_PART_SELECT:
-      vlog_add_driven_decls(vlog_value(v), set);
-      break;
-   case V_CONCAT:
-      {
-         const int nparams = vlog_params(v);
-         for (int i = 0; i < nparams; i++)
-            vlog_add_driven_decls(vlog_param(v, i), set);
-      }
-      break;
-   default:
-      break;
-   }
-}
-
-static bool vlog_port_has_driver(vlog_node_t body, vlog_node_t port,
-                                 hset_t **set)
-{
-   // True if a continuous assignment or gate in the module drives the
-   // net of an input port
-   if (*set == NULL) {
-      *set = hset_new(16);
-
-      const int nstmts = vlog_stmts(body);
-      for (int i = 0; i < nstmts; i++) {
-         vlog_node_t s = vlog_stmt(body, i);
-         switch (vlog_kind(s)) {
-         case V_ASSIGN:
-         case V_GATE_INST:
-            vlog_add_driven_decls(vlog_target(s), *set);
-            break;
-         default:
-            break;
-         }
-      }
-   }
-
-   vlog_node_t d = vlog_ref(port);
-   if (vlog_kind(d) == V_NET_DECL && vlog_has_value(d))
-      return true;
-
-   return hset_contains(*set, port) || hset_contains(*set, d);
-}
-
-static bool vlog_is_initialised_var(vlog_node_t v)
-{
-   switch (vlog_kind(v)) {
-   case V_REF:
-      if (!vlog_has_ref(v))
-         return false;
-      else {
-         vlog_node_t d = vlog_ref(v);
-         return vlog_kind(d) == V_VAR_DECL && vlog_has_value(d);
-      }
-   case V_BIT_SELECT:
-   case V_PART_SELECT:
-      return vlog_is_initialised_var(vlog_value(v));
-   default:
-      return false;
-   }
-}
-
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -8667,7 +8593,6 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    };
 
    hash_t *map = hash_new(16);
-   hset_t *driven = NULL;
 
    const int vhdl_ndecls = tree_decls(b);
    const int vlog_ndecls = vlog_decls(body);
@@ -8739,10 +8664,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             else if (vlog_is_pulled_net(vlog_ref(port)) && !vlog_is_net(value))
                break;   // Pull driver cannot be added to a variable
             else if (vlog_subkind(port) == V_PORT_INPUT
-                     && !vlog_is_net(value)
-                     && (vlog_ranges(port) == 0
-                         || vlog_is_initialised_var(value)
-                         || vlog_port_has_driver(body, port, &driven)))
+                     && !vlog_is_net(value))
                break;   // Port net is separate from the variable
 
             vlog_select_t lvalue = vlog_lower_select(&g, vlog_value(v));
@@ -8761,8 +8683,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                      && !vlog_is_net(value) && vlog_is_net(port))
                break;    // Variable is assigned from the resolved net
             else if (vlog_subkind(port) == V_PORT_OUTPUT
-                     && vlog_is_net(value) && !vlog_is_net(port)
-                     && vlog_ranges(port) == 0)
+                     && vlog_is_net(value) && !vlog_is_net(port))
                break;    // Net has a driver with the value of the variable
 
             // Cannot collapse port if select not in range
@@ -9030,9 +8951,6 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    vlog_lower_cleanup(&g);
 
    hash_free(map);
-
-   if (driven != NULL)
-      hset_free(driven);
 
    mir_optimise(mu, MIR_PASS_O1);
    mir_put_unit(mc, mu);

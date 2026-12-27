@@ -1,0 +1,11 @@
+nets z zzzz z zzzz zz z z
+zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz zzzz z zzzz z
+variables 0 0 x xx xx
+z xx z xx
+zzzz xxxx
+00000000000000000000000000000000 00000000000000000000000000000000
+zzzz xxxx
+4 5 6 6 7 6
+00
+ff
+55 00
