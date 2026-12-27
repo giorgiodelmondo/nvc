@@ -2421,7 +2421,8 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
 
 static bool is_driven_vlog_net(rt_nexus_t *n)
 {
-   // True for a Verilog net that is no longer Z after initialisation
+   // True for a Verilog net that has a known bit or is driven to Z after
+   // initialisation: a net is X before its drivers are evaluated
    if (n->size != 1 || n->signal->resolution == NULL)
       return false;
    else if (tree_kind(n->signal->where) != T_VERILOG)
@@ -2429,7 +2430,7 @@ static bool is_driven_vlog_net(rt_nexus_t *n)
 
    const uint8_t *value = nexus_effective(n);
    for (int i = 0; i < n->width; i++) {
-      if (value[i] != LOGIC_Z)
+      if (value[i] != LOGIC_Z && (value[i] & LOGIC_X) != LOGIC_X)
          return true;
    }
 
