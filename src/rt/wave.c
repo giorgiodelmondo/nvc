@@ -55,6 +55,7 @@ typedef A(glob_t) glob_array_t;
 typedef struct _fst_data fst_data_t;
 
 typedef void (*fst_fmt_fn_t)(rt_watch_t *, fst_data_t *);
+typedef void (*fst_part_fn_t)(fst_data_t *, int, const void *);
 
 typedef struct {
    int64_t  mult;
@@ -68,7 +69,14 @@ typedef struct {
 } fst_enum_t;
 
 typedef struct {
+   unsigned  count;
+   uint64_t *values;
+   ident_t  *names;
+} fst_names_t;
+
+typedef struct {
    fst_fmt_fn_t                 fn;
+   fst_part_fn_t                partfn;    // Only for Verilog types
    enum fstVarType              vartype;
    enum fstSupplementalDataType sdt;
    unsigned                     size;
@@ -76,9 +84,19 @@ typedef struct {
       const char    *map;
       fst_unit_t    *units;
       fst_enum_t     literals;
+      fst_names_t    names;
       fstEnumHandle  enumh;
    } u;
 } fst_type_t;
+
+// One variable of a Verilog object
+typedef struct {
+   fst_type_t *type;
+   unsigned    offset;    // First element of the signal
+   unsigned    size;      // Number of elements
+} fst_part_t;
+
+typedef A(fst_part_t) part_array_t;
 
 typedef struct _fst_data {
    wave_dumper_t *dumper;
@@ -89,6 +107,8 @@ typedef struct _fst_data {
    uint8_t       *last;
    unsigned       size;
    unsigned       count;
+   fst_part_t    *parts;     // Only for Verilog objects
+   fst_data_t    *next;      // Other views of the same signal
    fstHandle      handle[];
 } fst_data_t;
 
@@ -185,18 +205,27 @@ static void fst_close(rt_model_t *m, void *arg)
    fstWriterClose(wd->fst_ctx);
 
    if (wd->vcdfile) {
-      void *xc = fstReaderOpen(wd->tmpfst);
-      if (xc == NULL)
-         fatal("fstReaderOpen failed for temporary FST file");
+      if (wd->dumped.count == 0) {
+         // The FST reader does not accept a file without variables
+         fprintf(wd->vcdfile, "$version\n\t%s\n$end\n$timescale\n\t1fs\n"
+                 "$end\n$enddefinitions $end\n#%"PRIu64"\n",
+                 PACKAGE_STRING, model_now(m, NULL));
+      }
+      else {
+         void *xc = fstReaderOpen(wd->tmpfst);
+         if (xc == NULL)
+            fatal("fstReaderOpen failed for temporary FST file");
 
-      fstReaderSetVcdExtensions(xc, 1);
-      if (!fstReaderProcessHier(xc, wd->vcdfile))
-         fatal("fstReaderProcessHier failed");
+         fstReaderSetVcdExtensions(xc, 1);
+         if (!fstReaderProcessHier(xc, wd->vcdfile))
+            fatal("fstReaderProcessHier failed");
 
-      fstReaderSetFacProcessMaskAll(xc);
-      fstReaderIterBlocks(xc, NULL, NULL, wd->vcdfile);
+         fstReaderSetFacProcessMaskAll(xc);
+         fstReaderIterBlocks(xc, NULL, NULL, wd->vcdfile);
 
-      fstReaderClose(xc);
+         fstReaderClose(xc);
+      }
+
       fclose(wd->vcdfile);
       wd->vcdfile = NULL;
 
@@ -364,6 +393,87 @@ static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
    }
 }
 
+static void fst_part_logic(fst_data_t *data, int nth, const void *value)
+{
+   const fst_part_t *part = &(data->parts[nth]);
+   const uint8_t *p = value;
+
+   char small[256], *buf = small;
+   if (part->size > sizeof(small))
+      buf = xmalloc(part->size);
+
+   for (int i = 0; i < part->size; i++)
+      buf[i] = part->type->u.map[p[i] & 3];
+
+   WV(data->dumper, EmitValueChange, data->handle[nth], buf);
+
+   if (buf != small)
+      free(buf);
+}
+
+static void fst_part_real(fst_data_t *data, int nth, const void *value)
+{
+   WV(data->dumper, EmitValueChange, data->handle[nth], value);
+}
+
+static void fst_part_enum(fst_data_t *data, int nth, const void *value)
+{
+   const fst_part_t *part = &(data->parts[nth]);
+   const uint8_t *p = value;
+   assert(part->size <= 64);
+
+   char buf[80];
+   const char *text = buf;
+   size_t len;
+
+   uint64_t bits = 0;
+   bool defined = true, same = true;
+   for (int i = 0; i < part->size; i++) {
+      bits = (bits << 1) | (p[i] & 1);
+      defined &= !(p[i] & 2);
+      same &= (p[i] & 3) == (p[0] & 3);
+   }
+
+   if (defined) {
+      const fst_names_t *names = &(part->type->u.names);
+      int pos = 0;
+      for (; pos < names->count && names->values[pos] != bits; pos++);
+
+      if (pos < names->count) {
+         text = istr(names->names[pos]);
+         len = ident_len(names->names[pos]);
+      }
+      else   // Not one of the named values
+         len = checked_sprintf(buf, sizeof(buf), "%u'd%"PRIu64,
+                               part->size, bits);
+   }
+   else if (same) {
+      buf[0] = "01zx"[p[0] & 3];
+      len = 1;
+   }
+   else {
+      len = checked_sprintf(buf, sizeof(buf), "%u'b", part->size);
+      for (int i = 0; i < part->size; i++)
+         buf[len++] = "01zx"[p[i] & 3];
+   }
+
+   WV(data->dumper, EmitVariableLengthValueChange, data->handle[nth],
+      text, len);
+}
+
+static void fst_fmt_parts(fst_data_t *data)
+{
+   const size_t elemsz = signal_size(data->signal);
+   const uint8_t *value = signal_value(data->signal);
+
+   for (int i = 0; i < data->count; i++) {
+      const fst_part_t *part = &(data->parts[i]);
+      const size_t offset = part->offset * elemsz;
+      if (fst_changed(data, offset, part->size * elemsz))
+         (*part->type->partfn)(data, i, value + offset);
+   }
+}
+
 static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
                          void *user)
 {
@@ -374,15 +484,19 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
       data->dumper->last_time = now;
    }
 
-   if (likely(data != NULL))
-      (*data->type->fn)(w, data);
+   for (; data != NULL; data = data->next) {
+      if (data->parts != NULL)
+         fst_fmt_parts(data);
+      else
+         (*data->type->fn)(w, data);
 
-   if (data->count > 1 && data->last == NULL) {
-      // Every element was written: from now on compare with this copy
-      const size_t nbytes =
-         signal_width(data->signal) * signal_size(data->signal);
-      data->last = xmalloc(nbytes);
-      memcpy(data->last, signal_value(data->signal), nbytes);
+      if (data->count > 1 && data->last == NULL) {
+         // Every element was written: from now on compare with this copy
+         const size_t nbytes =
+            signal_width(data->signal) * signal_size(data->signal);
+         data->last = xmalloc(nbytes);
+         memcpy(data->last, signal_value(data->signal), nbytes);
+      }
    }
 }
 
@@ -1070,22 +1184,43 @@ static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
       return wd->datatypes[dt];
 
    fst_type_t *ft = xcalloc(sizeof(fst_type_t));
+   ft->sdt    = FST_SDT_NONE;
+   ft->partfn = fst_part_logic;
+   ft->u.map  = "01zx";
+   ft->size   = 1;
 
    switch (dt) {
    case DT_LOGIC:
    case DT_IMPLICIT:
-      ft->sdt     = FST_SDT_NONE;
       ft->vartype = FST_VT_SV_LOGIC;
-      ft->fn      = fst_fmt_verilog;
-      ft->u.map   = "01zx";
-      ft->size    = 1;
       break;
    case DT_INTEGER:
-      ft->sdt     = FST_SDT_NONE;
       ft->vartype = FST_VT_VCD_INTEGER;
-      ft->fn      = fst_fmt_verilog;
-      ft->u.map   = "01zx";
-      ft->size    = 1;
+      break;
+   case DT_BIT:
+      ft->vartype = FST_VT_SV_BIT;
+      break;
+   case DT_BYTE:
+      ft->vartype = FST_VT_SV_BYTE;
+      break;
+   case DT_SHORTINT:
+      ft->vartype = FST_VT_SV_SHORTINT;
+      break;
+   case DT_INT:
+      ft->vartype = FST_VT_SV_INT;
+      break;
+   case DT_LONGINT:
+      ft->vartype = FST_VT_SV_LONGINT;
+      break;
+   case DT_TIME:
+      ft->vartype = FST_VT_VCD_TIME;
+      break;
+   case DT_REAL:
+   case DT_REALTIME:
+   case DT_SHORTREAL:   // Also stored in double precision
+      ft->vartype = FST_VT_VCD_REAL;
+      ft->partfn  = fst_part_real;
+      ft->size    = 0;
       break;
    default:
       goto poison;
@@ -1099,37 +1234,246 @@ static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
    return NULL;
 }
 
-static void fst_create_verilog_words(wave_dumper_t *wd, fst_data_t *data,
-                                     int *pos, vlog_node_t v, int dim,
-                                     enum fstVarDir dir, const char *packed,
-                                     text_buf_t *tb)
+static fst_type_t *fst_get_enum_type(wave_dumper_t *wd, vlog_node_t v)
 {
-   if (dim == vlog_ranges(v)) {
-      tb_cat(tb, packed);
+   fst_type_t *ft = hash_get(wd->typecache, v);
+   if (ft != NULL)
+      return ft;
 
-      data->handle[(*pos)++] = WV(wd, CreateVar2, data->type->vartype,
-         dir,
-         data->size,
-         tb_get(tb),
-         0,
-         NULL,
-         FST_SVT_NONE,
-         data->type->sdt);
+   const int ndecls = vlog_decls(v);
+   const unsigned size = vlog_size(v);
+
+   uint64_t *values LOCAL = xmalloc_array(ndecls, sizeof(uint64_t));
+   const uint64_t mask = size < 64 ? (UINT64_C(1) << size) - 1 : UINT64_MAX;
+
+   bool known = size <= 64;
+   for (int i = 0; i < ndecls && known; i++) {
+      int64_t value;
+      known = vlog_get_const(vlog_decl(v, i), &value);
+      values[i] = value & mask;
    }
-   else {
-      // Words are stored in index order starting from the left bound
-      vlog_node_t r = vlog_range(v, dim);
-      int64_t left, right;
-      vlog_bounds(r, &left, &right);
 
-      const size_t pfxlen = tb_len(tb);
-      const unsigned length = vlog_size(r);
-      for (unsigned i = 0; i < length; i++) {
-         tb_trim(tb, pfxlen);
-         tb_printf(tb, "[%"PRIi64"]", left < right ? left + i : left - i);
-         fst_create_verilog_words(wd, data, pos, v, dim + 1, dir, packed, tb);
+   if (known) {
+      ft = xcalloc(sizeof(fst_type_t));
+      ft->sdt     = FST_SDT_NONE;
+      ft->vartype = FST_VT_GEN_STRING;
+      ft->partfn  = fst_part_enum;
+      ft->size    = 0;
+
+      ft->u.names.count  = ndecls;
+      ft->u.names.names  = xmalloc_array(ndecls, sizeof(ident_t));
+      ft->u.names.values = values;
+      values = NULL;
+
+      for (int i = 0; i < ndecls; i++)
+         ft->u.names.names[i] = vlog_ident(vlog_decl(v, i));
+   }
+   else
+      ft = fst_get_data_type(wd, DT_LOGIC);
+
+   hash_put(wd->typecache, v, ft);
+   return ft;
+}
+
+typedef struct {
+   wave_dumper_t    *wd;
+   tree_t            where;
+   fst_data_t       *data;      // NULL if only collecting the parts
+   const fst_data_t *primary;   // Variables are aliases of these
+   part_array_t      parts;
+   unsigned          pos;
+   enum fstVarDir    dir;
+   text_buf_t       *tb;
+   gtkw_writer_t    *gtkw;
+} fst_vlog_t;
+
+static void fst_verilog_part(fst_vlog_t *ctx, fst_type_t *ft, unsigned offset,
+                             unsigned size)
+{
+   if (ft == NULL)
+      return;   // Not supported
+
+   if (ctx->data == NULL && ctx->primary == NULL) {
+      fst_part_t part = { .type = ft, .offset = offset, .size = size };
+      APUSH(ctx->parts, part);
+      return;
+   }
+
+   const int nth = ctx->pos++;
+   const fstHandle alias =
+      ctx->primary != NULL ? ctx->primary->handle[nth] : 0;
+
+   wave_dumper_t *wd = ctx->wd;
+   fstHandle handle = WV(wd, CreateVar2, ft->vartype, ctx->dir,
+                         size * ft->size, tb_get(ctx->tb), alias, NULL,
+                         FST_SVT_NONE, ft->sdt);
+
+   if (ctx->data != NULL)
+      ctx->data->handle[nth] = handle;
+
+   gtkw_end_of_signal(ctx->gtkw, tb_get(ctx->tb));
+}
+
+static void fst_verilog_value(fst_vlog_t *ctx, vlog_node_t v, int dim,
+                              unsigned offset)
+{
+   // Create the variables for a value of type V with the name in the text
+   // buffer, which is overwritten.  The first DIM ranges have an index in
+   // the name already.
+
+   wave_dumper_t *wd = ctx->wd;
+   text_buf_t *tb = ctx->tb;
+
+   vlog_node_t type = vlog_get_type(v);
+   switch (vlog_kind(type)) {
+   case V_ENUM_DECL:
+      fst_verilog_part(ctx, fst_get_enum_type(wd, type), offset,
+                       vlog_size(type));
+      break;
+
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      if (vlog_flags(type) & VLOG_F_PACKED) {
+         const unsigned size = vlog_size(type);
+         tb_printf(tb, "[%u:0]", size - 1);
+         fst_verilog_part(ctx, fst_get_data_type(wd, DT_LOGIC), offset, size);
       }
+      else if (vlog_kind(type) == V_STRUCT_DECL) {
+         const bool create = ctx->data != NULL || ctx->primary != NULL;
+         size_t hlen = 0;
+
+         if (create)
+            WV(wd, SetScope, FST_ST_VCD_STRUCT, tb_get(tb), NULL);
+
+         if (ctx->gtkw != NULL) {
+            hlen = tb_len(ctx->gtkw->hier);
+            tb_printf(ctx->gtkw->hier, ".%s", tb_get(tb));
+         }
+
+         const int ndecls = vlog_decls(type);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(type, i);
+            tb_rewind(tb);
+            tb_istr(tb, vlog_ident(d));
+            fst_verilog_value(ctx, vlog_type(d), 0, offset);
+            offset += vlog_size(vlog_type(d));
+         }
+
+         if (ctx->gtkw != NULL)
+            tb_trim(ctx->gtkw->hier, hlen);
+
+         if (create)
+            WV0(wd, SetUpscope);
+      }
+      break;
+
+   case V_DATA_TYPE:
+      {
+         const int nranges = vlog_ranges(type);
+
+         unsigned size = vlog_size(type);
+         for (int i = 0; i < dim; i++)
+            size /= MAX(1, vlog_size(vlog_range(type, i)));
+
+         if (dim < nranges
+             && vlog_subkind(vlog_range(type, dim)) == V_DIM_UNPACKED) {
+            // Member of a structure which is an array
+            vlog_node_t r = vlog_range(type, dim);
+            const unsigned length = vlog_size(r);
+            if (!should_dump_array(ctx->where, length))
+               return;
+
+            int64_t left, right;
+            vlog_bounds(r, &left, &right);
+
+            char *prefix LOCAL = xstrdup(tb_get(tb));
+            for (unsigned i = 0; i < length; i++) {
+               tb_rewind(tb);
+               tb_printf(tb, "%s[%"PRIi64"]", prefix,
+                         left < right ? left + i : left - i);
+               fst_verilog_value(ctx, type, dim + 1,
+                                 offset + i * (size / length));
+            }
+         }
+         else if (vlog_has_type(type) && dim == nranges)
+            fst_verilog_value(ctx, vlog_type(type), 0, offset);
+         else if (vlog_has_type(type) || nranges - dim > 1) {
+            // More than one packed dimension
+            const data_type_t dt =
+               vlog_has_type(type) ? DT_LOGIC : vlog_subkind(type);
+            tb_printf(tb, "[%u:0]", size - 1);
+            fst_verilog_part(ctx, fst_get_data_type(wd, dt), offset, size);
+         }
+         else {
+            const data_type_t dt = vlog_subkind(type);
+            if (dim < nranges
+                && (dt == DT_LOGIC || dt == DT_IMPLICIT || dt == DT_BIT)) {
+               int64_t left, right;
+               vlog_bounds(vlog_range(type, dim), &left, &right);
+               tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
+            }
+            fst_verilog_part(ctx, fst_get_data_type(wd, dt), offset, size);
+         }
+      }
+      break;
+
+   default:
+      break;   // Not supported
    }
+}
+
+static void fst_verilog_words(fst_vlog_t *ctx, vlog_node_t v, int dim,
+                              unsigned offset, unsigned stride)
+{
+   // Memories have one variable per word named like m[3][7:0]
+
+   if (dim == vlog_ranges(v)) {
+      fst_verilog_value(ctx, vlog_type(v), 0, offset);
+      return;
+   }
+
+   // Words are stored in index order starting from the left bound
+   vlog_node_t r = vlog_range(v, dim);
+   int64_t left, right;
+   vlog_bounds(r, &left, &right);
+
+   char *prefix LOCAL = xstrdup(tb_get(ctx->tb));
+   const unsigned length = vlog_size(r);
+   for (unsigned i = 0; i < length; i++) {
+      tb_rewind(ctx->tb);
+      tb_printf(ctx->tb, "%s[%"PRIi64"]", prefix,
+                left < right ? left + i : left - i);
+      fst_verilog_words(ctx, v, dim + 1, offset + i * (stride / length),
+                        stride / length);
+   }
+}
+
+static bool fst_can_alias(const fst_data_t *primary, const part_array_t *parts)
+{
+   // True if the variables would have the same values as those of the
+   // signal that was dumped first
+
+   if (primary->count != parts->count)
+      return false;
+   else if (primary->parts == NULL) {
+      // The primary signal was declared in VHDL
+      const fst_part_t *p = &(parts->items[0]);
+      return p->type->vartype != FST_VT_GEN_STRING
+         && primary->size == p->size * p->type->size
+         && (primary->type->vartype == p->type->vartype
+             || (primary->type->vartype == FST_VT_SV_LOGIC
+                 && p->type->partfn == fst_part_logic));
+   }
+
+   for (int i = 0; i < parts->count; i++) {
+      const fst_part_t *a = &(primary->parts[i]), *b = &(parts->items[i]);
+      if (a->offset != b->offset || a->size != b->size
+          || a->type->partfn != b->type->partfn
+          || (a->type != b->type && a->type->partfn == fst_part_enum))
+         return false;
+   }
+
+   return true;
 }
 
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
@@ -1141,55 +1485,10 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    if (s == NULL)
       return;
 
-   // A port collapsed into the net it is connected to: dumped below as
-   // an alias of that net's variable
-   const bool collapsed = (s->where != wrap);
-
-   vlog_node_t type = vlog_type(v);
-   if (vlog_kind(type) != V_DATA_TYPE)
-      return;  // Not supported
-
-   vlog_node_t d0 = NULL;
-   const int nranges = vlog_ranges(type);
-   if (nranges > 1)
-      return;
-   else if (nranges == 1) {
-      d0 = vlog_range(type, 0);
-      if (vlog_subkind(d0) == V_DIM_UNPACKED)
-         return;
-   }
-
-   const data_type_t dt = vlog_subkind(type);
-   fst_type_t *ft = fst_get_data_type(wd, dt);
-   if (ft == NULL)
-      return;
-
-   tb_rewind(tb);
-   tb_istr(tb, vlog_ident(v));
-
-   switch (dt) {
-   case DT_IMPLICIT:
-   case DT_LOGIC:
-   case DT_BIT:
-      if (d0 != NULL) {
-         int64_t left, right;
-         vlog_bounds(d0, &left, &right);
-
-         tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
-      }
-      break;
-   default:
-      break;
-   }
-
-   // Memories have one variable per word named like m[3][7:0]
    const int nunpacked = vlog_ranges(v);
    const unsigned words = vlog_size(v);
    if (nunpacked > 0 && !should_dump_array(wrap, words))
       return;
-
-   char *packed LOCAL = xstrdup(tb_get(tb) + ident_len(vlog_ident(v)));
-   tb_trim(tb, ident_len(vlog_ident(v)));
 
    // Ports of a Verilog module are translated to VHDL port declarations
    // with the same name as the net or variable
@@ -1203,48 +1502,81 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       }
    }
 
-   if (collapsed) {
-      rt_watch_t *w = find_watch(&(s->nexus), fst_event_cb);
-      if (w == NULL || nunpacked > 0)
-         return;   // Did not dump the primary signal, or a memory
+   fst_vlog_t ctx = { .wd = wd, .where = wrap, .dir = dir, .tb = tb };
 
-      const fst_data_t *primary = w->user_data;
-      if (primary->count != 1 || primary->type->vartype != ft->vartype
-          || primary->size != ft->size * vlog_size(type))
-         return;   // Cannot handle for now
+   const unsigned width = signal_width(s);
 
-      tb_cat(tb, packed);
-      WV(wd, CreateVar2, ft->vartype, dir, primary->size, tb_get(tb),
-         primary->handle[0], NULL, FST_SVT_NONE, ft->sdt);
+   tb_rewind(tb);
+   tb_istr(tb, vlog_ident(v));
+   fst_verilog_words(&ctx, v, 0, 0, width);
 
-      gtkw_end_of_signal(wd->gtkw, tb_get(tb));
-      return;
+   if (ctx.parts.count == 0)
+      return;   // Not supported
+
+   rt_watch_t *w = NULL;
+   if (s->where != wrap) {
+      // A port collapsed into the net it is connected to: an alias of the
+      // variables of that net if they have the same types
+      if ((w = find_watch(&(s->nexus), fst_event_cb)) != NULL) {
+         for (const fst_data_t *it = w->user_data; it; it = it->next) {
+            if (fst_can_alias(it, &ctx.parts)) {
+               ctx.primary = it;
+               break;
+            }
+         }
+      }
+
+      if (ctx.primary == NULL && tree_kind(s->where) != T_VERILOG) {
+         ACLEAR(ctx.parts);
+         return;   // Values are stored in another way
+      }
    }
 
-   fst_data_t *data = xcalloc_flex(sizeof(fst_data_t), words,
-                                   sizeof(fstHandle));
-   data->type   = ft;
-   data->count  = words;
-   data->size   = ft->size * vlog_size(type);
-   data->dumper = wd;
+   fst_data_t *data = NULL;
+   if (ctx.primary == NULL) {
+      const fst_part_t *first = &(ctx.parts.items[0]);
+      assert(ctx.parts.items[ctx.parts.count - 1].offset
+             + ctx.parts.items[ctx.parts.count - 1].size <= width);
 
-   int pos = 0;
-   fst_create_verilog_words(wd, data, &pos, v, 0, dir, packed, tb);
-   assert(pos == words);
+      data = xcalloc_flex(sizeof(fst_data_t), ctx.parts.count,
+                          sizeof(fstHandle));
+      data->type   = first->type;
+      data->count  = ctx.parts.count;
+      data->size   = first->size * first->type->size;
+      data->parts  = ctx.parts.items;
+      data->decl   = wrap;
+      data->signal = s;
+      data->dumper = wd;
 
-   assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
-   data->decl   = wrap;
-   data->signal = s;
-   data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
-
-   const int width = signal_width(data->signal);
-   model_set_event_cb(wd->model, data->signal, 0, width, data->watch);
-
-   APUSH(wd->dumped, data);
+      ctx.data = data;
+   }
 
    if (nunpacked == 0)
-      gtkw_end_of_signal(wd->gtkw, tb_get(tb));
+      ctx.gtkw = wd->gtkw;
+
+   tb_rewind(tb);
+   tb_istr(tb, vlog_ident(v));
+   fst_verilog_words(&ctx, v, 0, 0, width);
+   assert(ctx.pos == ctx.parts.count);
+
+   if (data == NULL)
+      ACLEAR(ctx.parts);
+   else if (w != NULL) {
+      // Another view of a signal that is dumped already
+      fst_data_t *primary = w->user_data;
+      data->watch   = w;
+      data->next    = primary->next;
+      primary->next = data;
+   }
+   else {
+      assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
+
+      data->watch = watch_new(wd->model, fst_event_cb, data,
+                              WATCH_POSTPONED, 1);
+      model_set_event_cb(wd->model, s, 0, width, data->watch);
+
+      APUSH(wd->dumped, data);
+   }
 }
 
 static hset_t *fst_ambiguous_names(tree_t block)
@@ -1579,13 +1911,22 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
    return wd;
 }
 
-void wave_dumper_free(wave_dumper_t *wd)
+static void fst_free_dumped(wave_dumper_t *wd)
 {
    for (int i = 0; i < wd->dumped.count; i++) {
-      free(wd->dumped.items[i]->last);
-      free(wd->dumped.items[i]);
+      for (fst_data_t *it = wd->dumped.items[i], *next; it; it = next) {
+         next = it->next;
+         free(it->parts);
+         free(it->last);
+         free(it);
+      }
    }
    ACLEAR(wd->dumped);
+}
+
+void wave_dumper_free(wave_dumper_t *wd)
+{
+   fst_free_dumped(wd);
 
    hash_free(wd->typecache);
    free(wd->file);
@@ -1599,11 +1940,7 @@ void wave_dumper_restart_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
    if (wd->live == NULL && wd->fst_ctx == NULL)
       return;   // Already closed
 
-   for (int i = 0; i < wd->dumped.count; i++) {
-      free(wd->dumped.items[i]->last);
-      free(wd->dumped.items[i]);
-   }
-   ACLEAR(wd->dumped);
+   fst_free_dumped(wd);
 
    if (wd->live != NULL)
       lvw_restart(wd->live);
