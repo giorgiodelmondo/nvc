@@ -54,6 +54,8 @@ bool vlog_is_element(vlog_node_t v);
 bool vlog_is_ref_port(vlog_node_t v);
 vlog_node_t vlog_type_of(vlog_node_t v);
 bool vlog_type_match(vlog_node_t a, vlog_node_t b);
+bool vlog_has_type_keys(vlog_node_t v);
+vlog_node_t vlog_find_type_key(vlog_node_t v, vlog_node_t dt, int skip);
 void vlog_type_name(vlog_node_t type, text_buf_t *tb);
 vlog_node_t vlog_split_array_type(vlog_node_t type, int ndims, vlog_node_t to);
 bool vlog_is_array(vlog_node_t v);

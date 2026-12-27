@@ -37,6 +37,14 @@ static bool is_incomplete_pattern(vlog_node_t v)
       && (!vlog_has_type(v) || vlog_kind(vlog_type(v)) == V_TYPE_DECL);
 }
 
+static bool is_unresolved_key(vlog_node_t key)
+{
+   // The name of a member or of a data type if there is no such member
+
+   return vlog_kind(key) == V_REF
+      && (!vlog_has_ref(key) || is_data_type(vlog_ref(key)));
+}
+
 static vlog_node_t copy_pattern(vlog_node_t v)
 {
    // Copy an assignment pattern without a type as the original may be used
@@ -60,11 +68,13 @@ static vlog_node_t copy_pattern(vlog_node_t v)
 
       if (vlog_has_left(item)) {
          vlog_node_t key = vlog_left(item);
-         if (vlog_kind(key) == V_REF && !vlog_has_ref(key)) {
+         if (is_unresolved_key(key)) {
             // Will refer to a member of the structure
             vlog_node_t ref = vlog_new(V_REF);
             vlog_set_loc(ref, vlog_loc(key));
             vlog_set_ident(ref, vlog_ident(key));
+            if (vlog_has_ref(key))
+               vlog_set_ref(ref, vlog_ref(key));   // May be a data type
             key = ref;
          }
 
@@ -495,23 +505,31 @@ static void resolve_pattern(vlog_node_t v, vlog_node_t dt)
 
       if (vlog_has_left(item)) {
          vlog_node_t key = vlog_left(item);
-         if (vlog_kind(key) == V_REF && !vlog_has_ref(key)) {
-            if (!is_record) {
+         if (is_data_type(key))
+            elem = key;
+         else if (is_unresolved_key(key)) {
+            vlog_node_t type = vlog_has_ref(key) ? vlog_ref(key) : NULL;
+            bool found = false;
+
+            if (!is_record && type == NULL) {
                error_at(vlog_loc(key), "cannot use structure pattern key with "
                         "this data type");
                return;
             }
 
-            const int ndecls = vlog_decls(dt);
+            const int ndecls = is_record ? vlog_decls(dt) : 0;
             for (int j = 0; j < ndecls; j++) {
                vlog_node_t d = vlog_decl(dt, j);
                if (vlog_ident(d) == vlog_ident(key)) {
                   vlog_set_ref(key, (elem = d));
+                  found = true;
                   break;
                }
             }
 
-            if (!vlog_has_ref(key)) {
+            if (!found && type != NULL)
+               vlog_set_left(item, (elem = type));
+            else if (!found) {
                diag_t *d = diag_new(DIAG_ERROR, vlog_loc(key));
                diag_printf(d, "struct or union has no field %pQ",
                            vlog_ident(key));

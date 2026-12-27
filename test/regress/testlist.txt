@@ -1814,3 +1814,4 @@ gencall2        verilog
 bind1           verilog
 bind2           shell
 asgnexp1        verilog
+pattern6        verilog

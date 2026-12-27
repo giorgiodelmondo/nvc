@@ -3491,16 +3491,38 @@ static bool vlog_is_whole_default(vlog_node_t dt, int skip, vlog_node_t def)
    return true;
 }
 
+static mir_value_t vlog_lower_type_key(vlog_gen_t *g, vlog_node_t item,
+                                       mir_type_t type)
+{
+   // Value of a member or element with the data type which is the key
+
+   vlog_node_t dt = vlog_get_type(vlog_left(item));
+
+   if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_STRING
+       && vlog_unpacked_dims(dt) == 0)
+      return vlog_lower_string_part(g, vlog_right(item), type);
+   else
+      return vlog_lower_as_type(g, vlog_right(item), type);
+}
+
 static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
                                            int skip, mir_type_t type,
+                                           vlog_node_t pattern,
                                            vlog_node_t def)
 {
-   // Apply the default value to each member of a nested structure or
-   // each element of an array, see 1800-2023 section 10.9
+   // Apply the default value and those for a data type to each member of a
+   // nested structure or each element of an array, see 1800-2023
+   // section 10.9
+
+   vlog_node_t item = vlog_find_type_key(pattern, dt, skip);
 
    dt = vlog_get_type(dt);
 
-   if (mir_get_size(g->mu, type) == 32 && vlog_kind(dt) == V_DATA_TYPE
+   if (item != NULL)
+      return vlog_lower_type_key(g, item, type);
+   else if (def == NULL)
+      ;
+   else if (mir_get_size(g->mu, type) == 32 && vlog_kind(dt) == V_DATA_TYPE
        && vlog_subkind(dt) == DT_STRING)
       return vlog_lower_string_part(g, def, type);
    else if (vlog_is_whole_default(dt, skip, def))
@@ -3508,14 +3530,15 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
 
    if (vlog_kind(dt) == V_DATA_TYPE && vlog_unpacked_dims(dt) > skip) {
       const int nunpacked = vlog_unpacked_dims(dt);
+      const int next = vlog_has_type_keys(pattern) ? skip + 1 : nunpacked;
       unsigned count = 1;
-      for (int i = skip; i < nunpacked; i++)
+      for (int i = skip; i < next; i++)
          count *= vlog_size(vlog_range(dt, i));
 
       const unsigned size = mir_get_size(g->mu, type) / count;
       mir_type_t t_elem = vlog_slice_type(g, type, size, false);
       mir_value_t elem =
-         vlog_lower_pattern_fill(g, dt, nunpacked, t_elem, def);
+         vlog_lower_pattern_fill(g, dt, next, t_elem, pattern, def);
       return vlog_repeat_vector(g, type, elem, count);
    }
 
@@ -3527,7 +3550,10 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
             && vlog_ranges(dt) - skip + vlog_has_type(dt) > 1)
       nelems = vlog_size(vlog_range(dt, skip));
    else if (vlog_kind(dt) == V_DATA_TYPE && vlog_has_type(dt))
-      return vlog_lower_pattern_fill(g, vlog_type(dt), 0, type, def);
+      return vlog_lower_pattern_fill(g, vlog_type(dt), 0, type, pattern, def);
+   else if (def == NULL)
+      fatal_at(vlog_loc(pattern), "missing value in assignment pattern and "
+               "there is no default");
    else
       return vlog_lower_as_type(g, def, type);
 
@@ -3543,7 +3569,7 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
       mir_type_t t_part = vlog_slice_type(g, type, size, false);
       mir_value_t part =
          vlog_lower_pattern_fill(g, elem, is_struct ? 0 : skip + 1,
-                                 t_part, def);
+                                 t_part, pattern, def);
       result = mir_build_insert(g->mu, part, result,
                                 mir_const(g->mu, t_offset, offset));
       offset += size;
@@ -3565,7 +3591,7 @@ static vlog_node_t vlog_pattern_elem(vlog_node_t v, const unsigned *keys,
          return vlog_right(vlog_param(v, i));
    }
 
-   if (def == NULL)
+   if (def == NULL && !vlog_has_type_keys(v))
       fatal_at(vlog_loc(v), "missing value in assignment pattern and there "
                "is no default");
 
@@ -3600,15 +3626,16 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
    }
 
    if (nset < nfirst) {
-      if (def == NULL)
+      if (def == NULL && !vlog_has_type_keys(v))
          fatal_at(vlog_loc(v), "missing value in assignment pattern and there "
                   "is no default");
 
       mir_value_t value;
-      if (vlog_kind(def) == V_PATTERN_EXPR)
+      if (def != NULL && vlog_kind(def) == V_PATTERN_EXPR
+          && vlog_find_type_key(v, dt, 1) == NULL)
          value = vlog_lower_as_type(g, def, t_elem);
       else
-         value = vlog_lower_pattern_fill(g, dt, 1, t_elem, def);
+         value = vlog_lower_pattern_fill(g, dt, 1, t_elem, v, def);
 
       vlog_unpack_at(g, value, mir_build_array_ref(g->mu, bits, zero));
 
@@ -3689,6 +3716,8 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
 
       if (!vlog_has_left(item))
          def = vlog_right(item);
+      else if (is_data_type(vlog_left(item)))
+         continue;   // Used for the elements without another key
       else if (vlog_kind(vlog_left(item)) == V_EMPTY) {
          keys[i] = i;   // Associated by position
 
@@ -3737,7 +3766,7 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
 
             mir_value_t cast;
             if (elem == def)
-               cast = vlog_lower_pattern_fill(g, dt, 1, t_elem, def);
+               cast = vlog_lower_pattern_fill(g, dt, 1, t_elem, v, def);
             else
                cast = vlog_lower_as_type(g, elem, t_elem);
 
@@ -3757,7 +3786,7 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
             const type_info_t *fti = vlog_type_info(g, vlog_type(f));
             mir_value_t cast;
             if (elem == def)
-               cast = vlog_lower_pattern_fill(g, f, 0, fti->type, def);
+               cast = vlog_lower_pattern_fill(g, f, 0, fti->type, v, def);
             else
                cast = vlog_lower_as_object(g, elem, fti);
 

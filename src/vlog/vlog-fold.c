@@ -437,6 +437,9 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          for (int i = 0; i < nparams; i++) {
             vlog_node_t item = vlog_param(v, i);
             state = MAX(state, get_fold_state(vlog_right(item), ctx));
+
+            if (vlog_has_left(item) && is_data_type(vlog_left(item)))
+               state = MAX(state, get_size_state(vlog_left(item), ctx));
          }
 
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
@@ -795,6 +798,66 @@ static bool is_position(vlog_node_t item)
    return vlog_has_left(item) && vlog_kind(vlog_left(item)) == V_EMPTY;
 }
 
+static vlog_node_t fold_other_elements(vlog_node_t v, vlog_node_t value,
+                                       vlog_node_t def, int *next,
+                                       unsigned *repeat)
+{
+   // Value of the elements without an index in an assignment pattern: this
+   // is given by a type key or the default item and is also that of each
+   // element of a nested array
+
+   const int nranges = vlog_ranges(v), first = *next;
+   unsigned count = 1;
+
+   if (vlog_kind(value) != V_PATTERN_EXPR)
+      return def;
+
+   const bool type_keys = vlog_has_type_keys(value);
+
+   for (int i = first; type_keys && i <= nranges; i++) {
+      vlog_node_t item = vlog_find_type_key(value, v, i);
+      if (item != NULL) {
+         *next = i;
+         *repeat = count;
+         return vlog_right(item);
+      }
+
+      if (i < nranges)
+         count *= vlog_size(vlog_range(v, i));
+   }
+
+   if (def != NULL && (vlog_kind(def) == V_PATTERN_EXPR || vlog_is_array(def)))
+      return def;
+
+   vlog_node_t elem = vlog_value_type(vlog_type(v));
+   if (elem != NULL && vlog_kind(elem) == V_STRUCT_DECL
+       && (type_keys || def != NULL)
+       && (def == NULL || !vlog_type_match(elem, def))) {
+      // Apply the type keys and the default value to each member
+      vlog_node_t new = vlog_new(V_PATTERN_EXPR);
+      vlog_set_loc(new, vlog_loc(value));
+      vlog_set_type(new, elem);
+
+      const int nparams = vlog_params(value);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t item = vlog_param(value, i);
+         if (!vlog_has_left(item) || is_data_type(vlog_left(item)))
+            vlog_add_param(new, item);
+      }
+
+      def = new;
+   }
+
+   if (def != NULL) {
+      for (int i = first; i < nranges; i++)
+         *repeat *= vlog_size(vlog_range(v, i));
+
+      *next = nranges;
+   }
+
+   return def;
+}
+
 static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
                                         int dim, vlog_node_t flat,
                                         fold_ctx_t *ctx)
@@ -879,6 +942,12 @@ static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
             def = vlog_right(item);
             continue;
          }
+         else if (is_data_type(vlog_left(item))) {
+            if (get_size_state(vlog_left(item), ctx) != FOLD_CONST)
+               return FOLD_LATER;
+
+            continue;
+         }
 
          vlog_node_t key = fold_const_expr(vlog_left(item), ctx);
 
@@ -895,8 +964,13 @@ static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
       }
    }
 
+   int next = dim + 1;
+   unsigned repeat = 1;
+   vlog_node_t other =
+      fold_other_elements(v, value, def, &next, &repeat);
+
    for (int i = 0; i < nelems; i++) {
-      vlog_node_t p = elems[i] ?: def;
+      vlog_node_t p = elems[i] ?: other;
       if (p == NULL) {
          error_at(vlog_loc(value), "missing value for the element of array "
                   "parameter %pQ with index %"PRIi64, vlog_ident(v),
@@ -904,16 +978,10 @@ static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
          return FOLD_NON_CONST;
       }
 
-      int next = dim + 1;
-      unsigned repeat = 1;
-      if (p == def && vlog_kind(p) != V_PATTERN_EXPR && !vlog_is_array(p)) {
-         // The default value is that of each element of a nested array
-         for (; next < vlog_ranges(v); next++)
-            repeat *= vlog_size(vlog_range(v, next));
-      }
-
-      for (int j = 0; j < repeat; j++) {
-         const fold_state_t state = fold_array_elements(v, p, next, flat, ctx);
+      const bool explicit = elems[i] != NULL;
+      for (int j = 0; j < (explicit ? 1 : repeat); j++) {
+         const fold_state_t state =
+            fold_array_elements(v, p, explicit ? dim + 1 : next, flat, ctx);
          if (state != FOLD_CONST)
             return state;
       }

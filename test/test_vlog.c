@@ -3183,6 +3183,28 @@ START_TEST(test_asgnexp2)
 }
 END_TEST
 
+START_TEST(test_pattern7)
+{
+   input_from_file(TESTDIR "/vlog/pattern7.sv");
+
+   const error_t expect[] = {
+      {  7, "struct or union has no field 'zz'" },
+      {  8, "cannot use structure pattern key with this data type" },
+      { 19, "an unpacked array is not compatible with a value which is not" },
+      { 21, "an unpacked array is not compatible with a value which is not" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3305,6 +3327,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_trireg2);
    tcase_add_test(tc, test_bind1);
    tcase_add_test(tc, test_asgnexp2);
+   tcase_add_test(tc, test_pattern7);
    suite_add_tcase(s, tc);
 
    return s;

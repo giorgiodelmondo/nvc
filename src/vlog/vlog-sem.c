@@ -1906,7 +1906,7 @@ static void vlog_check_untyped_pattern(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
-      if (vlog_has_left(item))
+      if (vlog_has_left(item) && !is_data_type(vlog_left(item)))
          vlog_check_expr(vlog_left(item));
 
       vlog_node_t right = vlog_right(item);
@@ -2898,7 +2898,9 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
-      if (vlog_kind(dt) == V_DATA_TYPE && vlog_has_left(item))
+      const bool type_key =
+         vlog_has_left(item) && is_data_type(vlog_left(item));
+      if (vlog_kind(dt) == V_DATA_TYPE && vlog_has_left(item) && !type_key)
          vlog_check_expr(vlog_left(item));
 
       vlog_node_t right = vlog_right(item);
@@ -2910,7 +2912,11 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
 
       // Type of the element or member with this value
       vlog_node_t elem = NULL;
-      if (vlog_kind(dt) != V_STRUCT_DECL)
+      if (type_key && is_dependent_type(vlog_left(item)))
+         continue;   // Checked in each instance
+      else if (type_key)
+         elem = vlog_value_type(vlog_left(item));
+      else if (vlog_kind(dt) != V_STRUCT_DECL)
          elem = vlog_element_type(dt, 0);
       else if (vlog_kind(vlog_left(item)) == V_REF)
          elem = vlog_has_ref(vlog_left(item)) ? vlog_ref(vlog_left(item)) : NULL;

@@ -2801,7 +2801,8 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
 
    for (int i = 0; i < nranges; i++) {
       vlog_node_t ar = vlog_range(a, i), br = vlog_range(b, i);
-      if (vlog_subkind(ar) != vlog_subkind(br))
+      if (vlog_subkind(ar) != vlog_subkind(br)
+          || ((vlog_flags(ar) ^ vlog_flags(br)) & VLOG_F_SIGNED))
          return false;
       else if (vlog_subkind(ar) == V_DIM_UNSIZED)
          continue;
@@ -2816,6 +2817,184 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
    }
 
    return true;
+}
+
+static vlog_node_t next_type(vlog_node_t v)
+{
+   // Type of the elements after the dimensions of this node, or NULL if
+   // it is not made of another type
+
+   switch (vlog_kind(v)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+      {
+         vlog_node_t type = vlog_type(v);
+         if (vlog_ranges(v) > 0) {
+            // The dimensions of the type were added to the object
+            while (vlog_has_unpacked_dims(type))
+               type = vlog_type(type);
+         }
+
+         return type;
+      }
+   case V_TYPE_DECL:
+      return vlog_type(v);
+   case V_DATA_TYPE:
+      return vlog_has_type(v) ? vlog_type(v) : NULL;
+   default:
+      return NULL;
+   }
+}
+
+static vlog_node_t type_dimension(vlog_node_t v, int nth, vlog_node_t *base)
+{
+   // Does not allocate any nodes as it is also used when lowering
+
+   for (; v != NULL; v = next_type(v)) {
+      switch (vlog_kind(v)) {
+      case V_VAR_DECL:
+      case V_NET_DECL:
+      case V_PORT_DECL:
+      case V_LOCAL_DECL:
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+      case V_TYPE_DECL:
+      case V_DATA_TYPE:
+         {
+            const int nranges = vlog_ranges(v);
+            if (nth < nranges)
+               return vlog_range(v, nth);
+
+            nth -= nranges;
+         }
+         break;
+      default:
+         break;
+      }
+
+      *base = v;
+   }
+
+   return NULL;
+}
+
+static bool type_part_signed(vlog_node_t v, int skip, vlog_node_t base)
+{
+   // The sign of the elements of an array is kept in the last dimension
+   // before those of the element
+
+   vlog_node_t r, tmp;
+   for (int i = MAX(0, skip - 1); (r = type_dimension(v, i, &tmp)); i++) {
+      if (vlog_flags(r) & VLOG_F_SIGNED)
+         return true;
+   }
+
+   if (!vlog_is_signed(base))
+      return false;
+   else if (skip == 0)
+      return true;
+
+   // A part of a signed vector is unsigned
+   const int nranges =
+      vlog_kind(base) == V_DATA_TYPE ? vlog_ranges(base) : 0;
+   for (int i = 0; i < nranges; i++) {
+      if (type_dimension(v, skip - 1, &tmp) == vlog_range(base, i))
+         return false;
+   }
+
+   return true;
+}
+
+static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type)
+{
+   // True if the type of the parts of an object after selecting an element
+   // in the first SKIP dimensions matches another type, see 1800-2023
+   // section 6.22.1
+
+   vlog_node_t abase = NULL, bbase = NULL;
+   for (int i = 0;; i++) {
+      vlog_node_t ar = type_dimension(dt, skip + i, &abase);
+      vlog_node_t br = type_dimension(type, i, &bbase);
+
+      if (ar == NULL && br == NULL)
+         break;
+      else if (ar == NULL || br == NULL
+               || is_unpacked_dim(ar) != is_unpacked_dim(br))
+         return false;
+      else if (vlog_subkind(ar) == V_DIM_UNSIZED
+               || vlog_subkind(br) == V_DIM_UNSIZED) {
+         if (vlog_subkind(ar) != vlog_subkind(br))
+            return false;
+
+         continue;
+      }
+
+      int64_t aleft, aright, bleft, bright;
+      if (!vlog_bounds(ar, &aleft, &aright)
+          || !vlog_bounds(br, &bleft, &bright)
+          || aleft != bleft || aright != bright)
+         return false;
+   }
+
+   if (abase == bbase)
+      return true;
+   else if (abase == NULL || bbase == NULL
+            || vlog_kind(abase) != V_DATA_TYPE
+            || vlog_kind(bbase) != V_DATA_TYPE)
+      return false;
+
+   const data_type_t akind = vlog_subkind(abase), bkind = vlog_subkind(bbase);
+
+   if (vlog_is_real(abase) || vlog_is_real(bbase))
+      return vlog_is_real(abase) && vlog_is_real(bbase)
+         && (akind == DT_SHORTREAL) == (bkind == DT_SHORTREAL);
+
+   switch (akind) {
+   case DT_STRING:
+   case DT_EVENT:
+      return akind == bkind;
+   default:
+      if (bkind == DT_STRING || bkind == DT_EVENT || vlog_is_queue(abase)
+          || vlog_is_queue(bbase))
+         return false;
+   }
+
+   return is_twostate_type(abase) == is_twostate_type(bbase)
+      && type_part_signed(dt, skip, abase) == type_part_signed(type, 0, bbase);
+}
+
+bool vlog_has_type_keys(vlog_node_t v)
+{
+   // True if an assignment pattern has items like "int: 1"
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      if (vlog_has_left(item) && is_data_type(vlog_left(item)))
+         return true;
+   }
+
+   return false;
+}
+
+vlog_node_t vlog_find_type_key(vlog_node_t v, vlog_node_t dt, int skip)
+{
+   // Item of an assignment pattern for a member or element of this type or
+   // NULL if there is none.  The last one is used if several keys match, see
+   // 1800-2023 section 10.9
+
+   for (int i = vlog_params(v) - 1; i >= 0; i--) {
+      vlog_node_t item = vlog_param(v, i);
+      if (vlog_has_left(item) && is_data_type(vlog_left(item))
+          && type_part_match(dt, skip, vlog_left(item)))
+         return item;
+   }
+
+   return NULL;
 }
 
 static void format_type_range(vlog_node_t r, text_buf_t *tb)

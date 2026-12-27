@@ -485,6 +485,8 @@ static void vlog_dump_pattern_expr(vlog_node_t v)
       vlog_node_t item = vlog_param(v, i);
       if (!vlog_has_left(item))
          print_syntax("#default: ");
+      else if (vlog_kind(vlog_left(item)) == V_TYPE_DECL)
+         print_syntax("%s: ", istr(vlog_ident(vlog_left(item))));
       else if (vlog_kind(vlog_left(item)) != V_EMPTY) {
          vlog_dump(vlog_left(item), 0);
          print_syntax(": ");

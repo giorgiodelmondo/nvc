@@ -3073,6 +3073,34 @@ static void p_pattern_replication(vlog_node_t expr, vlog_node_t count,
    consume(tRBRACE);
 }
 
+static bool is_member_key(vlog_node_t dt)
+{
+   // True if the next tokens are a name used as the key of an assignment
+   // pattern which is not certainly a data type or constant index
+
+   if (peek() != tID || peek_nth(2) != tCOLON)
+      return false;
+   else if (dt == NULL || is_dependent_type(dt))
+      return true;   // Depends on the actual type
+
+   switch (vlog_kind(dt)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++) {
+            if (vlog_ident(vlog_decl(dt, i)) == peek_ident(1))
+               return true;
+         }
+
+         vlog_node_t d = peek_reference();
+         return d == NULL || !is_data_type(d);
+      }
+   default:
+      return peek_reference() == NULL;
+   }
+}
+
 static void p_assignment_pattern(vlog_node_t expr)
 {
    // '{ expression { , expression } }
@@ -3109,7 +3137,11 @@ static void p_assignment_pattern(vlog_node_t expr)
 
          vlog_set_right(v, p_pattern_or_expression(type));
       }
-      else if (peek() == tID && peek_nth(2) == tCOLON) {
+      else if (is_member_key(dt)) {
+         vlog_node_t type = peek_reference();
+         if (type != NULL && !is_data_type(type))
+            type = NULL;
+
          ident_t id = p_identifier();
          vlog_node_t member = NULL;
 
@@ -3154,7 +3186,7 @@ static void p_assignment_pattern(vlog_node_t expr)
                break;
             }
          }
-         else if (untyped_pattern && !have_error) {
+         else if (untyped_pattern && type == NULL && !have_error) {
             diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
             diag_printf(d, "sorry, names cannot be used in the assignment "
                         "pattern of a parameter without its type");
@@ -3163,12 +3195,30 @@ static void p_assignment_pattern(vlog_node_t expr)
             have_error = true;
          }
 
+         if (type != NULL && !vlog_has_ref(ref)) {
+            // Can be a member with the same name when the type is known
+            vlog_set_ref(ref, type);
+            member = type;
+         }
+
          vlog_set_left(v, ref);
          vlog_set_loc(v, &state.last_loc);
 
          consume(tCOLON);
 
          vlog_set_right(v, p_pattern_or_expression(member));
+      }
+      else if (scan_type_argument()) {
+         vlog_node_t type = p_data_type();
+         vlog_set_left(v, type);
+         vlog_set_loc(v, CURRENT_LOC);
+
+         consume(tCOLON);
+
+         if (is_dependent_type(type))
+            type = get_type_parameter(type);
+
+         vlog_set_right(v, p_pattern_or_expression(type));
       }
       else {
          vlog_node_t type = vlog_element_type(dt, vlog_params(expr));
