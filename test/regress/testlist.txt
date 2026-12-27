@@ -1799,3 +1799,4 @@ semaphore1      verilog,fail,gold
 gencall1        verilog
 defelem1        verilog
 ppargs1         verilog
+mathfn1         verilog

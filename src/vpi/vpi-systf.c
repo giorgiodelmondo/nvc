@@ -2552,7 +2552,7 @@ static PLI_INT32 real_unary_tf(double (*fn)(double))
    return 0;
 }
 
-static PLI_INT32 pow_tf(PLI_BYTE8 *userdata)
+static PLI_INT32 real_binary_tf(double (*fn)(double, double))
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
    assert(call != NULL);
@@ -2574,13 +2574,28 @@ static PLI_INT32 pow_tf(PLI_BYTE8 *userdata)
 
    s_vpi_value result = {
       .format = vpiRealVal,
-      .value = { .real = pow(lval.value.real, rval.value.real) },
+      .value = { .real = (*fn)(lval.value.real, rval.value.real) },
    };
 
    vpi_put_value(call, &result, NULL, 0);
 
    vpi_release_handle(call);
    return 0;
+}
+
+static PLI_INT32 pow_tf(PLI_BYTE8 *userdata)
+{
+   return real_binary_tf(pow);
+}
+
+static PLI_INT32 atan2_tf(PLI_BYTE8 *userdata)
+{
+   return real_binary_tf(atan2);
+}
+
+static PLI_INT32 hypot_tf(PLI_BYTE8 *userdata)
+{
+   return real_binary_tf(hypot);
 }
 
 static PLI_INT32 sqrt_tf(PLI_BYTE8 *userdata)
@@ -2601,6 +2616,51 @@ static PLI_INT32 cos_tf(PLI_BYTE8 *userdata)
 static PLI_INT32 tan_tf(PLI_BYTE8 *userdata)
 {
    return real_unary_tf(tan);
+}
+
+static PLI_INT32 asin_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(asin);
+}
+
+static PLI_INT32 acos_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(acos);
+}
+
+static PLI_INT32 atan_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(atan);
+}
+
+static PLI_INT32 sinh_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(sinh);
+}
+
+static PLI_INT32 cosh_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(cosh);
+}
+
+static PLI_INT32 tanh_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(tanh);
+}
+
+static PLI_INT32 asinh_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(asinh);
+}
+
+static PLI_INT32 acosh_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(acosh);
+}
+
+static PLI_INT32 atanh_tf(PLI_BYTE8 *userdata)
+{
+   return real_unary_tf(atanh);
 }
 
 static PLI_INT32 ln_tf(PLI_BYTE8 *userdata)
@@ -3285,6 +3345,72 @@ static s_vpi_systf_data builtins[] = {
       .tfname      = "$floor",
       .sysfunctype = vpiRealFunc,
       .calltf      = floor_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$asin",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = asin_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$acos",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = acos_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$atan",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = atan_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$sinh",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = sinh_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$cosh",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = cosh_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$tanh",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = tanh_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$asinh",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = asinh_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$acosh",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = acosh_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$atanh",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = atanh_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$atan2",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = atan2_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$hypot",
+      .sysfunctype = vpiRealFunc,
+      .calltf      = hypot_tf
    }
 };
 
