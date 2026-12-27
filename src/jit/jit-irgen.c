@@ -817,6 +817,17 @@ static int irgen_size_bits(jit_irgen_t *g, mir_type_t type)
    }
 }
 
+static int irgen_data_slots(jit_irgen_t *g, mir_type_t uarray)
+{
+   // Slots before the bounds: a signal or a pointer to the elements
+
+   mir_type_t elem = mir_get_elem(g->mu, uarray);
+   if (mir_get_class(g->mu, elem) == MIR_TYPE_SIGNAL)
+      return mir_get_slots(g->mu, elem);
+   else
+      return 1;
+}
+
 static int irgen_size_bytes(jit_irgen_t *g, mir_type_t type)
 {
    switch (mir_get_class(g->mu, type)) {
@@ -1906,7 +1917,7 @@ static void irgen_op_load(jit_irgen_t *g, mir_value_t n)
 
    case MIR_TYPE_UARRAY:
       {
-         const int slots = mir_get_slots(g->mu, mir_get_elem(g->mu, type));
+         const int slots = irgen_data_slots(g, type);
          for (int i = 0; i < slots; i++) {
             jit_value_t slot = irgen_get_slot(g, n, i);
             j_load(g, JIT_SZ_PTR, slot, addr);
@@ -1988,7 +1999,7 @@ static void irgen_op_store(jit_irgen_t *g, mir_value_t n)
 
    case MIR_TYPE_UARRAY:
       {
-         const int slots = mir_get_slots(g->mu, mir_get_elem(g->mu, type));
+         const int slots = irgen_data_slots(g, type);
          for (int i = 0; i < slots; i++) {
             j_store(g, JIT_SZ_PTR, irgen_get_slot(g, arg1, i), addr);
             addr = jit_addr_from_value(addr, sizeof(void *));
@@ -2091,10 +2102,9 @@ static void irgen_op_wrap(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_uarray_right(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
-   mir_type_t elem = mir_get_elem(g->mu, mir_get_type(g->mu, arg0));
 
    const int dim = irgen_get_const(g, n, 1);
-   const int slots = mir_get_slots(g->mu, elem);
+   const int slots = irgen_data_slots(g, mir_get_type(g->mu, arg0));
 
    jit_value_t left   = irgen_get_slot(g, arg0, slots + dim*2);
    jit_value_t length = irgen_get_slot(g, arg0, slots + 1 + dim*2);
@@ -2111,10 +2121,9 @@ static void irgen_op_uarray_right(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_uarray_left(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
-   mir_type_t elem = mir_get_elem(g->mu, mir_get_type(g->mu, arg0));
 
    const int dim = irgen_get_const(g, n, 1);
-   const int slots = mir_get_slots(g->mu, elem);
+   const int slots = irgen_data_slots(g, mir_get_type(g->mu, arg0));
 
    j_mov(g, g->map[n.id], irgen_get_slot(g, arg0, slots + dim*2));
 }
@@ -2122,10 +2131,9 @@ static void irgen_op_uarray_left(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_uarray_dir(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
-   mir_type_t elem = mir_get_elem(g->mu, mir_get_type(g->mu, arg0));
 
    const int dim = irgen_get_const(g, n, 1);
-   const int slots = mir_get_slots(g->mu, elem);
+   const int slots = irgen_data_slots(g, mir_get_type(g->mu, arg0));
 
    jit_value_t length = irgen_get_slot(g, arg0, slots + 1 + dim*2);
    j_cmp(g, JIT_CC_LT, length, jit_value_from_int64(0));
@@ -2139,10 +2147,9 @@ static void irgen_op_uarray_dir(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_uarray_len(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
-   mir_type_t elem = mir_get_elem(g->mu, mir_get_type(g->mu, arg0));
 
    const int dim = irgen_get_const(g, n, 1);
-   const int slots = mir_get_slots(g->mu, elem);
+   const int slots = irgen_data_slots(g, mir_get_type(g->mu, arg0));
 
    jit_value_t result = g->map[n.id];
    jit_value_t length = irgen_get_slot(g, arg0, slots + 1 + dim*2);
@@ -2154,9 +2161,7 @@ static void irgen_op_unwrap(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
 
-   mir_type_t elem = mir_get_elem(g->mu, mir_get_type(g->mu, arg0));
-
-   const int slots = mir_get_slots(g->mu, elem);
+   const int slots = irgen_data_slots(g, mir_get_type(g->mu, arg0));
    for (int i = 0; i < slots; i++)
       j_mov(g, irgen_get_slot(g, n, i), irgen_get_slot(g, arg0, i));
 }

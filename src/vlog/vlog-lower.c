@@ -1609,7 +1609,9 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       type = vlog_target_type(g, target, &lvalue1);
    }
 
-   if (mir_is_null(value)) {
+   if (mir_is_null(value) && vlog_kind(rhs) == V_DYNAMIC_NEW)
+      value = vlog_lower_rvalue(g, rhs);
+   else if (mir_is_null(value)) {
       vlog_check_array_size(target, rhs);
       mir_type_t context = vlog_assign_context(g, type, rhs);
       value = vlog_lower_with_context(g, rhs, context);
@@ -2808,6 +2810,54 @@ static void vlog_lower_defer_group(vlog_gen_t *g, vlog_node_t v,
    args[1] = mir_build_closure(g->mu, sym, t_offset, &context, 1);
 }
 
+static mir_value_t vlog_lower_dynamic_query(vlog_gen_t *g, vlog_node_t v)
+{
+   // Array query function for a dynamic array: the left bound is always
+   // zero and the right bound of an empty array is -1
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
+
+   vlog_node_t decl = vlog_ref(vlog_param(v, 0));
+
+   vlog_select_t array = vlog_lower_select(g, vlog_param(v, 0));
+   mir_value_t len =
+      mir_build_uarray_len(g->mu, mir_build_load(g->mu, array.obj), 0);
+
+   mir_value_t result;
+   switch (vlog_subkind(v)) {
+   case V_SYSTF_BITS:
+      {
+         vlog_node_t dt = vlog_type(decl);
+         while (vlog_has_unpacked_dims(dt))
+            dt = vlog_type(dt);
+
+         mir_value_t scale = mir_const(g->mu, t_offset, vlog_bits(dt));
+         result = mir_build_mul(g->mu, t_offset, len, scale);
+      }
+      break;
+   case V_SYSTF_SIZE:
+      result = len;
+      break;
+   case V_SYSTF_RIGHT:
+   case V_SYSTF_HIGH:
+      result = mir_build_sub(g->mu, t_offset, len,
+                             mir_const(g->mu, t_offset, 1));
+      break;
+   case V_SYSTF_LEFT:
+   case V_SYSTF_LOW:
+      result = mir_const(g->mu, t_offset, 0);
+      break;
+   case V_SYSTF_INCREMENT:
+      result = mir_const(g->mu, t_offset, -1);
+      break;
+   default:
+      should_not_reach_here();
+   }
+
+   return mir_build_cast(g->mu, t_integer, result);
+}
+
 static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
 {
    const int nparams = vlog_params(v);
@@ -2946,6 +2996,12 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
             return mir_build_binary(g->mu, MIR_VEC_MUL, t_integer, len,
                                     mir_const_vec(g->mu, t_integer, 8, 0));
          }
+         else if (vlog_is_dynamic(vlog_param(v, 0))
+                  && vlog_ranges(vlog_ref(vlog_param(v, 0))) == 1
+                  && (vlog_params(v) == 1
+                      || (vlog_get_const(vlog_param(v, 1), &nth)
+                          && nth == 1)))
+            return vlog_lower_dynamic_query(g, v);
          else if (subk == V_SYSTF_BITS)
             fatal_at(vlog_loc(v), "cannot determine size of argument to %pQ",
                      vlog_ident(v));

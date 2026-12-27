@@ -44,6 +44,7 @@ typedef struct {
    unsigned       later;
    const char    *scope;
    bool           retry;
+   bool           anysize;   // Size of a dynamic array is not used
 } fold_ctx_t;
 
 typedef enum {
@@ -77,6 +78,8 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t right = get_fold_state(vlog_right(v), ctx);
          return MAX(left, right);
       }
+      else if (vlog_subkind(v) == V_DIM_UNSIZED && ctx->anysize)
+         return FOLD_CONST;   // The size is not part of the type
       else {
          ctx->nonconst = NULL;
          return FOLD_NON_CONST;
@@ -163,6 +166,9 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
       else
          return get_fold_state(vlog_left(v), ctx);
    case V_SYS_FCALL:
+      if (vlog_is_type_query(vlog_subkind(v)))
+         return FOLD_CONST;   // Always an integer
+      // Fall-through
    case V_CONCAT:
    case V_STREAM:
       {
@@ -180,6 +186,30 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
       ctx->nonconst = NULL;
       return FOLD_NON_CONST;
    }
+}
+
+static fold_state_t get_query_state(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // State of the first argument of a function which depends on a type
+
+   fold_state_t state;
+   switch (vlog_subkind(v)) {
+   case V_SYSTF_TYPE_MATCH:
+      ctx->anysize = true;
+      state = MAX(get_size_state(vlog_param(v, 0), ctx),
+                  get_size_state(vlog_param(v, 1), ctx));
+      break;
+   case V_SYSTF_DIMENSIONS:
+   case V_SYSTF_UNPACKED_DIMENSIONS:
+      ctx->anysize = true;
+      // Fall-through
+   default:
+      state = get_size_state(vlog_param(v, 0), ctx);
+      break;
+   }
+
+   ctx->anysize = false;
+   return state;
 }
 
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
@@ -338,9 +368,7 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          switch (vlog_subkind(v)) {
          case V_SYSTF_TYPE_MATCH:
             {
-               fold_state_t left = get_size_state(vlog_param(v, 0), ctx);
-               fold_state_t right = get_size_state(vlog_param(v, 1), ctx);
-               fold_state_t state = MAX(left, right);
+               fold_state_t state = get_query_state(v, ctx);
                return state == FOLD_CONST ? FOLD_POSSIBLE : state;
             }
          case V_SYSTF_BITS:
@@ -353,7 +381,7 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          case V_SYSTF_DIMENSIONS:
          case V_SYSTF_UNPACKED_DIMENSIONS:
             {
-               fold_state_t state = get_size_state(vlog_param(v, 0), ctx);
+               fold_state_t state = get_query_state(v, ctx);
                if (vlog_params(v) > 1)
                   state = MAX(state, get_fold_state(vlog_param(v, 1), ctx));
 
@@ -1168,12 +1196,10 @@ static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
       return v;
 
    int64_t result;
-   if (get_size_state(vlog_param(v, 0), ctx) != FOLD_CONST)
+   if (get_query_state(v, ctx) != FOLD_CONST)
       return v;
-   else if (vlog_subkind(v) == V_SYSTF_TYPE_MATCH
-            && get_size_state(vlog_param(v, 1), ctx) != FOLD_CONST)
-      return v;
-   else if (!vlog_type_query(v, &result))
+
+   if (!vlog_type_query(v, &result))
       return v;
 
    vlog_node_t n = vlog_new(V_NUMBER);

@@ -2841,6 +2841,24 @@ START_TEST(test_program1)
 }
 END_TEST
 
+START_TEST(test_dynarr1)
+{
+   input_from_file(TESTDIR "/vlog/dynarr1.sv");
+
+   const error_t expect[] = {
+      {  4, "expression is not a constant" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_typeop1)
 {
    input_from_file(TESTDIR "/vlog/typeop1.sv");
@@ -3015,6 +3033,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_typeop1);
    tcase_add_test(tc, test_defer1);
    tcase_add_test(tc, test_defer2);
+   tcase_add_test(tc, test_dynarr1);
    suite_add_tcase(s, tc);
 
    return s;

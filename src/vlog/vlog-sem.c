@@ -2537,6 +2537,10 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
    if (vlog_subkind(v) == V_SYSTF_BITS && !is_data_type(p)
        && vlog_is_string(p))
       return TM_INTEGRAL;   // Depends on the value
+   else if (vlog_is_dynamic(p) && max > 1)
+      return TM_INTEGRAL;   // Same for the bounds of a dynamic array
+   else if (vlog_is_dynamic(p) && vlog_subkind(v) == V_SYSTF_BITS)
+      return TM_INTEGRAL;
 
    const type_mask_t allow =
       TM_INTEGRAL | TM_REAL | TM_STRUCT | TM_UNION | TM_CONST;

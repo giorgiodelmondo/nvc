@@ -594,8 +594,11 @@ typedef struct {
 
 static void query_range(vlog_node_t v, query_dims_t *q)
 {
-   if (q->total++ == q->nth)
-      q->found = vlog_bounds(v, &(q->left), &(q->right));
+   if (q->total++ == q->nth) {
+      // The bounds of a dynamic array are only known at runtime
+      q->found = vlog_subkind(v) != V_DIM_UNSIZED
+         && vlog_bounds(v, &(q->left), &(q->right));
+   }
 }
 
 static void query_width(int64_t width, query_dims_t *q)
@@ -1281,6 +1284,23 @@ bool vlog_is_unsized(vlog_node_t v)
    }
 
    return false;
+}
+
+bool vlog_is_dynamic(vlog_node_t v)
+{
+   // True if the expression is the name of a dynamic array
+
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return false;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+      return vlog_is_unsized(d);
+   default:
+      return false;
+   }
 }
 
 bool is_top_level(vlog_node_t v)
@@ -2604,6 +2624,23 @@ vlog_node_t vlog_type_of(vlog_node_t v)
 {
    // The self-determined type of an expression, see 1800-2023 section 6.23
 
+   if (vlog_is_dynamic(v)) {
+      vlog_node_t decl = vlog_ref(v), dt = vlog_type(decl);
+      while (vlog_has_unpacked_dims(dt))
+         dt = vlog_type(dt);   // Dimensions were added to the object
+
+      vlog_node_t d = vlog_new(V_TYPE_DECL);
+      vlog_set_loc(d, vlog_loc(v));
+      vlog_set_ident(d, ident_new("type"));
+      vlog_set_type(d, dt);
+
+      const int nranges = vlog_ranges(decl);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(d, vlog_range(decl, i));
+
+      return d;
+   }
+
    vlog_node_t type = declared_type(v);
    if (type != NULL) {
       const int ndims = vlog_unpacked_dims(type);
@@ -2719,6 +2756,8 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
       vlog_node_t ar = vlog_range(a, i), br = vlog_range(b, i);
       if (vlog_subkind(ar) != vlog_subkind(br))
          return false;
+      else if (vlog_subkind(ar) == V_DIM_UNSIZED)
+         continue;
 
       int64_t aleft, aright, bleft, bright;
       if (!vlog_get_const(vlog_left(ar), &aleft)

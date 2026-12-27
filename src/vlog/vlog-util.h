@@ -45,6 +45,7 @@ bool vlog_is_string(vlog_node_t v);
 bool vlog_is_string_char(vlog_node_t v);
 bool vlog_is_string_update(vlog_node_t v);
 bool vlog_is_unsized(vlog_node_t v);
+bool vlog_is_dynamic(vlog_node_t v);
 bool vlog_is_element(vlog_node_t v);
 bool vlog_is_ref_port(vlog_node_t v);
 vlog_node_t vlog_type_of(vlog_node_t v);

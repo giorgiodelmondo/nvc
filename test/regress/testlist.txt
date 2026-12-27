@@ -1789,3 +1789,4 @@ typeop1         verilog,gold
 typeop2         verilog,gold
 defer1          verilog,gold
 defer2          verilog,fail,gold
+dynarr1         verilog,gold
