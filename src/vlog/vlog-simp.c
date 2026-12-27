@@ -584,7 +584,8 @@ static vlog_node_t simp_bit_select(vlog_node_t v)
       return v;
 
    vlog_node_t value = vlog_value(v);
-   if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
+   if (vlog_kind(value) == V_HIER_REF
+       && (!vlog_has_ref(value) || is_dependent_type(vlog_get_type(value))))
       return v;
 
    const int nparams = vlog_params(v);

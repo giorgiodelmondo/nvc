@@ -121,3 +121,32 @@ nvc --work=lib2:lib2 -a bus.sv -e use0 -r use0 | tee out2
 
 grep "p 42 g " out1
 grep "p 42 g " out2
+
+# The parameters of a module cannot be used in the size of a declaration
+# or in the value of another parameter as this is not elaborated yet
+cat >size.sv <<'END'
+module sub; parameter W = 3; endmodule
+module size1; sub s(); logic [s.W-1:0] v; endmodule
+module size2; sub s(); sub #(s.W + 1) t(); endmodule
+module size3;
+  bus b(1'b0);
+  logic v = b.r;
+endmodule
+END
+
+nvc -a bus.sv size.sv
+for t in size1 size2; do
+  if nvc -e $t >out 2>&1; then
+    exit 1
+  fi
+
+  cat out
+  grep -F "the value of 'W' is not known when this declaration is elaborated" out
+done
+
+if nvc -e size3 -r size3 >out 2>&1; then
+  exit 1
+fi
+
+cat out
+grep -F "'r' cannot be used here as this instance has not yet been elaborated" out

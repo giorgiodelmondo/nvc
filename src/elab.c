@@ -2556,10 +2556,19 @@ typedef A(tree_t) block_list_t;
 typedef struct {
    const elab_ctx_t *ctx;      // Scope for names resolved early or NULL
    rt_scope_t       *scope;
+   vlog_node_t       defparam;
 } elab_rewrite_t;
 
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg);
 static void elab_check_modport_target(vlog_node_t v, const elab_rewrite_t *rw);
+
+static void elab_rewrite_pre_cb(vlog_node_t v, void *arg)
+{
+   // The target of a parameter override is not the value of the parameter
+   elab_rewrite_t *rw = arg;
+   if (vlog_kind(v) == V_DEFPARAM)
+      rw->defparam = vlog_target(v);
+}
 
 static void elab_early_names(vlog_node_t v, const elab_ctx_t *ctx)
 {
@@ -2567,7 +2576,7 @@ static void elab_early_names(vlog_node_t v, const elab_ctx_t *ctx)
    // and parameter values are known when this part of the module is lowered
 
    elab_rewrite_t rw = { .ctx = ctx };
-   vlog_rewrite(v, NULL, elab_rewrite_hier_ref_cb, &rw);
+   vlog_rewrite(v, elab_rewrite_pre_cb, elab_rewrite_hier_ref_cb, &rw);
 }
 
 static bool elab_has_interface_ports(vlog_node_t mod)
@@ -2945,7 +2954,7 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t inst, int nth,
 {
    assert(vlog_kind(inst) == V_MOD_INST);
 
-   const int nports = vlog_ports(mod);
+   const int nports = vlog_kind(mod) == V_PROGRAM ? 0 : vlog_ports(mod);
    const int nparams = vlog_params(inst);
 
    if (nparams > nports) {
@@ -3188,6 +3197,260 @@ static elab_special_t *elab_type_params(vlog_node_t mod, vlog_node_t list,
    return es->module != NULL ? es : NULL;
 }
 
+static object_t *elab_find_verilog_module(ident_t modname,
+                                          const elab_ctx_t *ctx)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, lib_name(ctx->library));
+   tb_append(tb, '.');
+   tb_istr(tb, modname);
+   tb_upcase(tb);
+
+   ident_t qual = ident_new(tb_get(tb));
+
+   object_t *obj = lib_get_generic(ctx->library, qual, NULL);
+   if (obj == NULL) {
+      // Look in the other libraries on the command line as well
+      find_module_params_t params = {
+         .name = ident_rfrom(qual, '.')
+      };
+      lib_for_all(elab_find_module_cb, &params);
+      obj = params.result;
+   }
+
+   return obj;
+}
+
+typedef struct {
+   vlog_node_t  body;     // Contains the instances
+   vlog_node_t *models;   // Contents of each interface with its parameters
+   unsigned     count;
+   vlog_node_t  defparam; // Target of the last parameter override
+   const elab_ctx_t *ctx;
+} elab_local_t;
+
+static vlog_node_t elab_local_names_cb(vlog_node_t v, void *arg);
+static vlog_node_t elab_find_enum_name(vlog_node_t body, ident_t id);
+static elab_defparam_t *elab_new_defparam(vlog_node_t v,
+                                          const elab_ctx_t *ctx);
+
+static void elab_local_defparams(elab_local_t *local, ident_t label,
+                                 defparam_list_t *out)
+{
+   if (label == NULL)
+      return;
+
+   elab_match_defparams(label, local->ctx, out);
+
+   const int nstmts = vlog_stmts(local->body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(local->body, i);
+      if (vlog_kind(s) != V_DEFPARAM)
+         continue;
+
+      elab_defparam_t *dp = elab_new_defparam(s, local->ctx);
+      if (dp != NULL && dp->npath == 1 && dp->path[0] == label) {
+         const defparam_entry_t e = { dp, 1 };
+         APUSH(*out, e);
+      }
+   }
+}
+
+static void elab_local_pre_cb(vlog_node_t v, void *arg)
+{
+   elab_local_t *local = arg;
+   if (vlog_kind(v) == V_DEFPARAM)
+      local->defparam = vlog_target(v);
+}
+
+static vlog_node_t elab_local_interface(elab_local_t *local, vlog_node_t prefix)
+{
+   ident_t name = vlog_ident(prefix);
+
+   // Find the contents of an interface which is instantiated in the same
+   // module or generate block but is not elaborated yet
+
+   const int nstmts = vlog_stmts(local->body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t list = vlog_stmt(local->body, i);
+      if (vlog_kind(list) != V_INST_LIST)
+         continue;
+
+      bool found = false;
+      const int ninsts = vlog_stmts(list);
+      for (int j = 0; j < ninsts && !found; j++)
+         found = vlog_ident(vlog_stmt(list, j)) == name;
+
+      if (!found)
+         continue;
+
+      if (local->models == NULL)
+         local->models = xcalloc_array(nstmts, sizeof(vlog_node_t));
+
+      if (local->models[i] == list)
+         return NULL;   // Depends on its own parameters
+
+      defparam_list_t defparams = AINIT;
+      elab_local_defparams(local, elab_mod_ref_name(prefix), &defparams);
+
+      if (defparams.count == 0 && local->models[i] != NULL)
+         return local->models[i];
+
+      vlog_node_t shared = local->models[i];
+
+      object_t *obj = elab_find_verilog_module(vlog_ident(list), local->ctx);
+      vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+      if (mod == NULL || !vlog_is_interface(mod)) {
+         ACLEAR(defparams);
+         return NULL;
+      }
+
+      local->models[i] = list;
+
+      const int nparams = vlog_params(list);
+      for (int j = 0; j < nparams; j++)
+         vlog_rewrite(vlog_param(list, j), NULL, elab_local_names_cb, local);
+
+      if (vlog_has_type_params(mod)) {
+         const elab_special_t *es = elab_type_params(mod, list, local->ctx);
+         if (es == NULL) {
+            ACLEAR(defparams);
+            return NULL;
+         }
+
+         mod = es->module;
+         list = es->list;
+      }
+
+      ident_t id = ident_uniq("%s#model", istr(vlog_ident(mod)));
+      vlog_node_t model = vlog_new_instance(mod, list, id);
+
+      if (defparams.count > 0)
+         elab_apply_defparams(mod, model, &defparams);
+
+      vlog_fold(model, local->ctx->mir, local->ctx->jit);
+
+      local->models[i] = defparams.count > 0 ? shared : model;
+      local->count++;
+
+      ACLEAR(defparams);
+      return model;
+   }
+
+   return NULL;
+}
+
+static vlog_node_t elab_local_names_cb(vlog_node_t v, void *arg)
+{
+   elab_local_t *local = arg;
+
+   if (vlog_kind(v) != V_HIER_REF || v == local->defparam)
+      return v;
+
+   vlog_node_t prefix = vlog_value(v);
+   if (vlog_has_value(prefix))
+      return v;
+
+   vlog_node_t model = elab_local_interface(local, prefix);
+   if (model == NULL)
+      return v;
+
+   vlog_node_t name = elab_find_enum_name(model, vlog_ident(v));
+   if (name != NULL) {
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_loc(ref, vlog_loc(v));
+      vlog_set_ident(ref, vlog_ident(v));
+      vlog_set_ref(ref, name);
+      return ref;
+   }
+
+   const int ndecls = vlog_decls(model);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(model, i);
+      switch (vlog_kind(d)) {
+      case V_LOCALPARAM:
+         if (vlog_ident(d) == vlog_ident(v)) {
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_loc(ref, vlog_loc(v));
+            vlog_set_ident(ref, vlog_ident(v));
+            vlog_set_ref(ref, d);
+            return ref;
+         }
+         break;
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         // Replaced by the object in the instance later
+         if (vlog_ident(d) == vlog_ident(v)) {
+            vlog_set_ref(v, d);
+            return v;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return v;
+}
+
+static void elab_unknown_name_cb(vlog_node_t v, void *arg)
+{
+   if (vlog_kind(v) == V_HIER_REF)
+      error_at(vlog_loc(v), "the value of %pQ is not known when this "
+               "declaration is elaborated", vlog_ident(v));
+}
+
+static void elab_unknown_range_cb(vlog_node_t v, void *arg)
+{
+   if (vlog_kind(v) == V_DIMENSION)
+      vlog_visit(v, elab_unknown_name_cb, NULL);
+}
+
+static void elab_local_names(vlog_node_t body, const elab_ctx_t *ctx)
+{
+   // The size of a declaration can depend on the parameters of an interface
+   // instantiated in the same scope.  These are calculated from the
+   // parameters of the instance as this is only elaborated later.
+
+   elab_local_t local = { .body = body, .ctx = ctx };
+   vlog_rewrite(body, elab_local_pre_cb, elab_local_names_cb, &local);
+
+   if (local.count > 0)
+      vlog_fold(body, ctx->mir, ctx->jit);
+
+   free(local.models);
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      switch (vlog_kind(d)) {
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         vlog_visit(vlog_type(d), elab_unknown_range_cb, NULL);
+         const int nranges = vlog_ranges(d);
+         for (int j = 0; j < nranges; j++)
+            vlog_visit(vlog_range(d, j), elab_unknown_name_cb, NULL);
+         break;
+      case V_LOCALPARAM:
+         vlog_visit(d, elab_unknown_name_cb, NULL);
+         break;
+      default:
+         break;
+      }
+   }
+
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_INST_LIST)
+         continue;
+
+      const int nparams = vlog_params(s);
+      for (int j = 0; j < nparams; j++)
+         vlog_visit(vlog_param(s, j), elab_unknown_name_cb, NULL);
+   }
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst, int nth,
                                 const elab_ctx_t *ctx)
@@ -3287,6 +3550,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
       vlog_fold(ei->body, ctx->mir, ctx->jit);
 
+      if (vlog_global_flags(orig) & VLOG_GF_HIER_REF)
+         elab_local_names(ei->body, &new_ctx);
+
       ei->block = tree_new(T_BLOCK);
       tree_set_loc(ei->block, vlog_loc(list));
       tree_set_ident(ei->block, ndotted);
@@ -3352,30 +3618,6 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       vlog_drivers_free(new_ctx.drivers);
 
    ACLEAR(defparams);
-}
-
-static object_t *elab_find_verilog_module(ident_t modname,
-                                          const elab_ctx_t *ctx)
-{
-   LOCAL_TEXT_BUF tb = tb_new();
-   tb_istr(tb, lib_name(ctx->library));
-   tb_append(tb, '.');
-   tb_istr(tb, modname);
-   tb_upcase(tb);
-
-   ident_t qual = ident_new(tb_get(tb));
-
-   object_t *obj = lib_get_generic(ctx->library, qual, NULL);
-   if (obj == NULL) {
-      // Look in the other libraries on the command line as well
-      find_module_params_t params = {
-         .name = ident_rfrom(qual, '.')
-      };
-      lib_for_all(elab_find_module_cb, &params);
-      obj = params.result;
-   }
-
-   return obj;
 }
 
 static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
@@ -3471,6 +3713,8 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    ident_t id2 = ident_prefix(ctx->dotted, vlog_ident(v), '%');
    vlog_node_t body = vlog_new_instance(v, NULL, id2);
    vlog_fold(body, ctx->mir, ctx->jit);
+
+   elab_local_names(body, &new_ctx);
 
    tree_t wrap = tree_new(T_VERILOG);
    tree_set_ident(wrap, id);
@@ -5008,6 +5252,36 @@ static bool elab_is_block_path(vlog_node_t prefix, tree_t where)
    return vlog_find_block(where, id) != NULL;
 }
 
+static vlog_node_t elab_find_enum_name(vlog_node_t body, ident_t id)
+{
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      switch (vlog_kind(d)) {
+      case V_TYPE_DECL:
+      case V_VAR_DECL:
+      case V_NET_DECL:
+         {
+            vlog_node_t type = vlog_type(d);
+            if (vlog_kind(type) != V_ENUM_DECL)
+               break;
+
+            const int nnames = vlog_decls(type);
+            for (int j = 0; j < nnames; j++) {
+               vlog_node_t name = vlog_decl(type, j);
+               if (vlog_ident(name) == id)
+                  return name;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return NULL;
+}
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 {
    const elab_rewrite_t *rw = arg;
@@ -5033,7 +5307,18 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
             vlog_set_ref(v, d);
       }
       return v;
+   case V_BIT_SELECT:
+      {
+         // The type may not have been known when this was checked
+         vlog_node_t value = vlog_value(v);
+         if (!early && vlog_kind(value) == V_HIER_REF && vlog_has_ref(value)
+             && vlog_is_real(value))
+            error_at(vlog_loc(v), "value of type 'real' cannot be indexed");
+      }
+      return v;
    case V_HIER_REF:
+      if (v == rw->defparam)
+         return v;
       break;
    default:
       return v;
@@ -5143,12 +5428,22 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       }
    }
 
+   vlog_node_t body = vlog_block_body(b);
+
+   vlog_node_t name = body != NULL ? elab_find_enum_name(body, id) : NULL;
+   if (name != NULL) {
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_loc(ref, vlog_loc(v));
+      vlog_set_ident(ref, id);
+      vlog_set_ref(ref, name);
+      return ref;
+   }
+
    if (early)
       return v;
 
    // The name of a modport or of another instance is allowed in the
    // connection of an interface port, see elab_connect_interface
-   vlog_node_t body = vlog_block_body(b);
    if (body != NULL && elab_find_modport(body, id) != NULL)
       return v;
 

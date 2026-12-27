@@ -1,0 +1,12 @@
+sink 1: 9 1ff 1ff 9 0bff -1
+sink 2: 3 7 7 3 2f -1
+sink 3: 12 fff fff 12 5fff -1
+300 4 -5 1
+hey 3 4
+1 1 fff 7
+8 8 14 7 B
+12 9
+0
+100
+200
+300

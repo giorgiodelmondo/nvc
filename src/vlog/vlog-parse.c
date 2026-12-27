@@ -1664,7 +1664,9 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
       return call;
    }
 
-   if (member != NULL && vlog_kind(member) == V_ENUM_NAME) {
+   if (member != NULL && vlog_kind(member) == V_ENUM_NAME
+       && vlog_has_value(member)
+       && vlog_kind(vlog_value(member)) == V_NUMBER) {
       vlog_node_t ref = vlog_new(V_REF);
       vlog_set_ident(ref, suffix);
       vlog_set_ref(ref, member);
@@ -1686,6 +1688,7 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
       case V_PORT_DECL:
       case V_PARAM_DECL:
       case V_LOCALPARAM:
+      case V_ENUM_NAME:
          vlog_set_ref(v, member);
          break;
       default:

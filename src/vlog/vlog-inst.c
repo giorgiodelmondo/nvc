@@ -88,8 +88,43 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
    return local;
 }
 
+typedef struct {
+   vlog_node_t  block;
+   hset_t      *names;
+} block_copy_t;
+
+static void hier_names_cb(vlog_node_t v, void *ctx)
+{
+   block_copy_t *bc = ctx;
+
+   switch (vlog_kind(v)) {
+   case V_MOD_REF:
+      hset_insert(bc->names, v);
+      break;
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_TYPE_DECL:
+   case V_LOCALPARAM:
+   case V_PARAM_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+   case V_CAST:
+      if (vlog_has_type(v)) {
+         vlog_node_t type = vlog_type(v);
+         if (vlog_kind(type) != V_TYPE_DECL)
+            vlog_visit(type, hier_names_cb, ctx);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static bool copy_instance_pred(vlog_node_t v, void *ctx)
 {
+   block_copy_t *bc = ctx;
+
    switch (vlog_kind(v)) {
    case V_REF:
       switch (vlog_kind(vlog_ref(v))) {
@@ -100,11 +135,15 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
          return false;
       }
    case V_MOD_REF:
+      // Do not copy the declarations outside a block that contain a
+      // hierarchical name
+      return bc == NULL || hset_contains(bc->names, v);
+   case V_INTERFACE_PORT:
+   case V_MODPORT:
+      return bc == NULL;
    case V_FUNC_DECL:
    case V_TASK_DECL:
    case V_CLASS_DECL:
-   case V_INTERFACE_PORT:
-   case V_MODPORT:
       return true;
    default:
       return false;
@@ -164,7 +203,15 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
       should_not_reach_here();
    }
 
-   vlog_node_t copy = vlog_copy(mod, copy_instance_pred, NULL);
+   vlog_node_t copy;
+   if (vlog_kind(mod) == V_GEN_BLOCK) {
+      block_copy_t bc = { .block = mod, .names = hset_new(16) };
+      vlog_visit(mod, hier_names_cb, &bc);
+      copy = vlog_copy(mod, copy_instance_pred, &bc);
+      hset_free(bc.names);
+   }
+   else
+      copy = vlog_copy(mod, copy_instance_pred, NULL);
 
    hash_t *map = hash_new(16);
 
@@ -228,11 +275,17 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
 
 static bool copy_generate_pred(vlog_node_t v, void *ctx)
 {
+   block_copy_t *bc = ctx;
+
    switch (vlog_kind(v)) {
    case V_REF:
       return vlog_kind(vlog_ref(v)) == V_GENVAR_DECL;
+   case V_MOD_REF:
+      // Hierarchical names inside the block are bound to a different
+      // object in each copy
+      return hset_contains(bc->names, v);
    case V_GEN_BLOCK:
-      return v == ctx;
+      return v == bc->block;
    case V_FUNC_DECL:
    case V_TASK_DECL:
       return true;
@@ -247,7 +300,12 @@ vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
    assert(vlog_kind(v) == V_GEN_BLOCK);
    assert(vlog_kind(genvar) == V_GENVAR_DECL);
 
-   vlog_node_t copy = vlog_copy(v, copy_generate_pred, v);
+   block_copy_t bc = { .block = v, .names = hset_new(16) };
+   vlog_visit(v, hier_names_cb, &bc);
+
+   vlog_node_t copy = vlog_copy(v, copy_generate_pred, &bc);
+
+   hset_free(bc.names);
 
    ident_t id = ident_sprintf("%s[%d]", istr(vlog_ident(v)), value);
    vlog_set_ident(copy, id);

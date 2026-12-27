@@ -376,7 +376,9 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
    }
 
    tree_t b = vlog_walk_mod_refs(prefix, where);
-   assert(b != NULL);
+   if (b == NULL)
+      jit_msg(vlog_loc(v), DIAG_FATAL, "%pQ cannot be used here as this "
+              "instance has not yet been elaborated", vlog_ident(v));
 
    tree_t h = tree_decl(b, 0);
    assert(tree_kind(h) == T_HIER);

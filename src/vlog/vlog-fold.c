@@ -80,8 +80,14 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
          ctx->nonconst = NULL;
          return FOLD_NON_CONST;
       }
-   case V_DATA_TYPE:
    case V_TYPE_DECL:
+      if (vlog_flags(v) & VLOG_F_TYPE_PARAM) {
+         // Object in an interface which has the type of a parameter
+         ctx->later++;
+         return FOLD_LATER;
+      }
+      // Fall-through
+   case V_DATA_TYPE:
    case V_VAR_DECL:
    case V_NET_DECL:
    case V_PORT_DECL:
@@ -205,6 +211,7 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          switch (vlog_kind(d)) {
          case V_PARAM_DECL:
          case V_LOCALPARAM:
+         case V_ENUM_NAME:
             // The value is known when the interface is elaborated
             ctx->later++;
             return FOLD_LATER;
@@ -214,10 +221,11 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          }
       }
       else {
-         // May be a parameter if the prefix is an interface port
+         // May be a parameter if the prefix is an interface
          vlog_node_t prefix = vlog_value(v);
          if (!vlog_has_value(prefix) && vlog_has_ref(prefix)
-             && vlog_kind(vlog_ref(prefix)) == V_INTERFACE_PORT) {
+             && (vlog_kind(vlog_ref(prefix)) == V_INTERFACE_PORT
+                 || vlog_kind(vlog_ref(prefix)) == V_MOD_INST)) {
             ctx->later++;
             return FOLD_LATER;
          }
