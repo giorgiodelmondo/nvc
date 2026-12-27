@@ -1,1 +1,0 @@
-the value of array parameter 'D' must be an assignment pattern or an array

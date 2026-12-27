@@ -2497,6 +2497,44 @@ START_TEST(test_driver1)
 }
 END_TEST
 
+START_TEST(test_param1)
+{
+   const error_t expect[] = {
+      {  7, "expected 4 elements for array parameter 'D' but have 3" },
+      {  8, "the value of array parameter 'D' must be an assignment pattern " },
+      {  9, "the value of parameter 'S' cannot be an array" },
+      { 10, "array with 3 elements is not compatible with an array with 4 " },
+      { 10, "expected 4 elements for array parameter 'D' but have 3" },
+      { 11, "missing value for the element of array parameter 'D' with " },
+      { 12, "index 7 outside of 'D' range 0:3" },
+      { 13, "the elements of the arrays have different types" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/elab/param1.sv");
+
+   analyse_file();
+
+   object_t *obj = lib_get_generic(lib_work(), ident_new("WORK.PARAM1"), NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = get_mir();
+   unit_registry_t *ur = get_registry();
+   jit_t *j = jit_new(ur, mc);
+   rt_model_t *m = model_new(j, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, j, ur, mc, NULL, NULL, m);
+   fail_unless(top == NULL);
+
+   model_free(m);
+   jit_free(j);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_elab_tests(void)
 {
    Suite *s = suite_create("elab");
@@ -2621,6 +2659,7 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_issue1638);
    tcase_add_test(tc, test_assert8);
    tcase_add_test(tc, test_driver1);
+   tcase_add_test(tc, test_param1);
    suite_add_tcase(s, tc);
 
    return s;

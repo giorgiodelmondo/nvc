@@ -1782,6 +1782,4 @@ ref2            verilog,gold
 ref3            verilog,gold
 param2          verilog,gold
 param3          verilog,gold
-param4          verilog,fail,gold
-param5          verilog,fail,gold
 ref4            verilog,fail,gold
