@@ -304,12 +304,15 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
          mir_build_sched_event(mu, nets, one);
       }
 
+      mir_value_t upref = mir_build_var_upref(mu, hops, out_var.id);
+      mir_value_t out = mir_build_load(mu, upref);
+
       if (vlog_stmts(table) > 0) {
-         mir_value_t upref = mir_build_var_upref(mu, hops, out_var.id);
-         mir_value_t out = mir_build_load(mu, upref);
          vlog_node_t init = vlog_value(vlog_stmt(table, 0));
          mir_build_map_const(mu, vlog_lower_rvalue(mu, init), out, one);
       }
+
+      mir_build_drive_signal(mu, out, one);
 
       for (int i = 0; i < nports - 1; i++)
          mir_build_store(mu, last_vars[i], mir_const_vec(mu, t_logic, 1, 1));
@@ -507,7 +510,12 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
 
       mir_value_t upref = mir_build_var_upref(mu, hops, out_var.id);
       mir_value_t out = mir_build_load(mu, upref);
-      mir_build_deposit_signal(mu, out, one, drive);
+
+      // Primitives which are waiting for the same event must read the
+      // old value: update the output in the next delta cycle
+      mir_type_t t_time = mir_time_type(mu);
+      mir_value_t zero = mir_const(mu, t_time, 0);
+      mir_build_sched_waveform(mu, out, one, drive, zero, zero);
 
       mir_build_wait(mu, start_bb);
    }

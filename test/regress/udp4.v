@@ -28,7 +28,7 @@ endprimitive
 
 module udp4;
   reg c = 0, d = 0, r = 0, dr = 1;
-  wire q0, q1, q2, t, i0, i1, i2;
+  wire q0, q1, q2, p0, p1, p2, t, i0, i1, i2;
   wire dt = dr ? 1'b0 : ~t;
   reg [7:0] seen;
   integer i, errors = 0, changes = 0;
@@ -36,6 +36,10 @@ module udp4;
   ff_udp u0 (q0, d, c);
   ff_udp u1 (q1, q0, c);
   ff_udp u2 (q2, q1, c);
+
+  ff_udp w2 (p2, p1, c);                 // In the opposite order
+  ff_udp w1 (p1, p0, c);
+  ff_udp w0 (p0, d, c);
 
   ff_udp ut (t, dt, c);                  // Divides by two
 
@@ -46,8 +50,9 @@ module udp4;
   always @(t) changes = changes + 1;
 
   task check(input [2:0] want);
-    if ({q0, q1, q2} !== want) begin
-      $display("FAILED at %0t: %b%b%b, expected %b", $time, q0, q1, q2, want);
+    if ({q0, q1, q2} !== want || {p0, p1, p2} !== want) begin
+      $display("FAILED at %0t: %b%b%b %b%b%b, expected %b", $time, q0, q1, q2,
+               p0, p1, p2, want);
       errors = errors + 1;
     end
   endtask
