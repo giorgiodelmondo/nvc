@@ -222,6 +222,24 @@ static fold_state_t get_query_state(vlog_node_t v, fold_ctx_t *ctx)
    return state;
 }
 
+static fold_state_t get_type_state(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // A value cannot be converted to a type until its size is known
+
+   if (is_implicit_data_type(v) && vlog_ranges(v) == 0)
+      return FOLD_CONST;   // Type of the value
+
+   switch (get_size_state(v, ctx)) {
+   case FOLD_POSSIBLE:
+      ctx->later++;
+      // Fall-through
+   case FOLD_LATER:
+      return FOLD_LATER;
+   default:
+      return FOLD_CONST;
+   }
+}
+
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
 {
    switch (vlog_kind(v)) {
@@ -234,13 +252,17 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          vlog_node_t d = vlog_ref(v);
          switch (vlog_kind(d)) {
          case V_LOCALPARAM:
+         case V_ENUM_NAME:
+            if (get_type_state(vlog_type(d), ctx) != FOLD_CONST)
+               return FOLD_LATER;
+            else if (!vlog_has_value(d))
+               return FOLD_CONST;   // Not yet passed to vlog_simp
+
             return get_fold_state(vlog_value(d), ctx);
          case V_PARAM_DECL:
          case V_GENVAR_DECL:
             ctx->later++;
             return FOLD_LATER;
-         case V_ENUM_NAME:
-            return FOLD_CONST;
          default:
             ctx->nonconst = d;
             return FOLD_NON_CONST;
@@ -449,6 +471,8 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
          if (vlog_subkind(v) == V_CAST_WIDTH)
             state = MAX(state, get_fold_state(vlog_left(v), ctx));
+         else if (vlog_subkind(v) == V_CAST_TYPE)
+            state = MAX(state, get_type_state(vlog_type(v), ctx));
 
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
@@ -1027,6 +1051,9 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
 
    vlog_node_t value = vlog_value(v);
    fold_state_t state = get_fold_state(value, ctx);
+   if (state != FOLD_NON_CONST)
+      state = MAX(state, get_type_state(vlog_type(v), ctx));
+
    if (state == FOLD_CONST && needs_conversion(v))
       state = FOLD_POSSIBLE;
 
@@ -1471,10 +1498,31 @@ static vlog_node_t fold_bit_select(vlog_node_t v, fold_ctx_t *ctx)
    return cast;
 }
 
+static void fold_func_types_cb(vlog_node_t v, void *context)
+{
+   switch (vlog_kind(v)) {
+   case V_FUNC_DECL:
+   case V_TF_PORT_DECL:
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_LOCALPARAM:
+   case V_CAST:
+      if (vlog_has_type(v))
+         (void)get_type_state(vlog_type(v), context);
+      break;
+   default:
+      break;
+   }
+}
+
 static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
 {
    assert(ctx->func == v);
    ctx->func = NULL;
+
+   // The types may also depend on parameters which do not have a value yet
+   if (ctx->later == 0)
+      vlog_visit(v, fold_func_types_cb, ctx);
 
    if (ctx->later == 0) {
       vlog_set_flags(v, VLOG_F_FOLDED);

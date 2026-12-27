@@ -211,7 +211,86 @@ typedef struct {
    vlog_node_t  block;
    hset_t      *names;
    bool         nested;    // Module inside another module
+   hash_t      *enums;     // Enumerations that depend on a parameter
 } block_copy_t;
+
+typedef struct {
+   hset_t *visited;
+   bool    found;
+} find_param_t;
+
+static void find_param_cb(vlog_node_t v, void *ctx);
+
+static void find_param(vlog_node_t v, find_param_t *fp)
+{
+   if (!fp->found && !hset_contains(fp->visited, v)) {
+      hset_insert(fp->visited, v);
+      vlog_visit(v, find_param_cb, fp);
+   }
+}
+
+static void find_param_cb(vlog_node_t v, void *ctx)
+{
+   find_param_t *fp = ctx;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_PARAM_DECL:
+         case V_GENVAR_DECL:
+            fp->found = true;
+            break;
+         case V_LOCALPARAM:
+            find_param(d, fp);
+            break;
+         case V_ENUM_NAME:
+            find_param(vlog_type(d), fp);
+            break;
+         default:
+            break;
+         }
+      }
+      break;
+   case V_USER_FCALL:
+      fp->found = true;   // Functions are always copied
+      break;
+   case V_DATA_TYPE:
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+   case V_VAR_DECL:
+   case V_LOCALPARAM:
+   case V_CAST:
+   case V_PATTERN_EXPR:
+      if (vlog_has_type(v))
+         find_param(vlog_type(v), fp);
+      break;
+   default:
+      break;
+   }
+}
+
+static bool is_dependent_enum(vlog_node_t v, block_copy_t *bc)
+{
+   // The names of an enumeration refer to its type and must be copied
+   // together with it
+
+   if (bc->enums == NULL)
+      bc->enums = hash_new(16);
+
+   static const char yes, no;
+   const void *known = hash_get(bc->enums, v);
+   if (known == NULL) {
+      find_param_t fp = { .visited = hset_new(16) };
+      find_param(v, &fp);
+      hset_free(fp.visited);
+
+      hash_put(bc->enums, v, (void *)(known = fp.found ? &yes : &no));
+   }
+
+   return known == &yes;
+}
 
 static void hier_names_cb(vlog_node_t v, void *ctx)
 {
@@ -266,14 +345,18 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
    case V_MOD_REF:
       // Do not copy the declarations outside a block that contain a
       // hierarchical name
-      return bc == NULL || hset_contains(bc->names, v);
+      return bc->names == NULL || hset_contains(bc->names, v);
    case V_INTERFACE_PORT:
    case V_MODPORT:
-      return bc == NULL || bc->nested;
+      return bc->names == NULL || bc->nested;
    case V_FUNC_DECL:
    case V_TASK_DECL:
    case V_CLASS_DECL:
-      return bc == NULL || !bc->nested || hset_contains(bc->names, v);
+      return !bc->nested || hset_contains(bc->names, v);
+   case V_ENUM_DECL:
+      return is_dependent_enum(v, bc);
+   case V_ENUM_NAME:
+      return is_dependent_enum(vlog_type(v), bc);
    default:
       return false;
    }
@@ -353,19 +436,18 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
    const bool nested =
       vlog_kind(mod) == V_MODULE && (vlog_flags(mod) & VLOG_F_NESTED);
 
-   vlog_node_t copy;
+   block_copy_t bc = { .block = mod, .nested = nested };
    if (nested || vlog_kind(mod) == V_GEN_BLOCK) {
-      block_copy_t bc = {
-         .block = mod,
-         .names = hset_new(16),
-         .nested = nested
-      };
+      bc.names = hset_new(16);
       vlog_visit(mod, hier_names_cb, &bc);
-      copy = vlog_copy(mod, copy_instance_pred, &bc);
-      hset_free(bc.names);
    }
-   else
-      copy = vlog_copy(mod, copy_instance_pred, NULL);
+
+   vlog_node_t copy = vlog_copy(mod, copy_instance_pred, &bc);
+
+   if (bc.names != NULL)
+      hset_free(bc.names);
+   if (bc.enums != NULL)
+      hash_free(bc.enums);
 
    hash_t *map = hash_new(16);
 
@@ -444,6 +526,10 @@ static bool copy_generate_pred(vlog_node_t v, void *ctx)
    case V_FUNC_DECL:
    case V_TASK_DECL:
       return true;
+   case V_ENUM_DECL:
+      return is_dependent_enum(v, bc);
+   case V_ENUM_NAME:
+      return is_dependent_enum(vlog_type(v), bc);
    default:
       return false;
    }
@@ -461,6 +547,8 @@ vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
    vlog_node_t copy = vlog_copy(v, copy_generate_pred, &bc);
 
    hset_free(bc.names);
+   if (bc.enums != NULL)
+      hash_free(bc.enums);
 
    ident_t id = ident_sprintf("%s[%d]", istr(vlog_ident(v)), value);
    vlog_set_ident(copy, id);

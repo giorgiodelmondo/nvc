@@ -1816,3 +1816,5 @@ bind2           shell
 asgnexp1        verilog
 pattern6        verilog
 nested1         verilog
+constw1         verilog
+udp4            verilog
