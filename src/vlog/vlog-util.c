@@ -152,6 +152,7 @@ unsigned vlog_size(vlog_node_t v)
    case V_PORT_DECL:
    case V_TF_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       {
          unsigned size = 1;
@@ -167,8 +168,6 @@ unsigned vlog_size(vlog_node_t v)
 
          return size;
       }
-   case V_PARAM_DECL:
-      // TODO: this should have unpacked dimensions as above
    case V_FUNC_DECL:
       return 1;  // No unpacked dimensions
    case V_PART_SELECT:
@@ -244,6 +243,7 @@ unsigned vlog_total_elements(vlog_node_t decl)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       return vlog_is_unsized(decl) ? 1 : vlog_size(decl);
    default:
@@ -518,6 +518,7 @@ int64_t vlog_bits(vlog_node_t v)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       {
          // The unpacked dimensions of the type were added to the object
@@ -653,6 +654,7 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       {
          const int nranges = vlog_ranges(v);
@@ -668,7 +670,6 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
 
          return query_dims(dt, q);
       }
-   case V_PARAM_DECL:
    case V_GENVAR_DECL:
    case V_TF_PORT_DECL:
    case V_FUNC_DECL:
@@ -1017,6 +1018,7 @@ bool vlog_is_string(vlog_node_t v)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_TYPE_DECL:
       if (vlog_ranges(v) > 0)
@@ -1024,7 +1026,6 @@ bool vlog_is_string(vlog_node_t v)
       // Fall-through
    case V_TF_PORT_DECL:
    case V_FUNC_DECL:
-   case V_PARAM_DECL:
       return vlog_has_type(v) && vlog_is_string(vlog_type(v));
    case V_REF:
    case V_MEMBER_REF:
@@ -1136,6 +1137,7 @@ bool vlog_is_element(vlog_node_t v)
    case V_PORT_DECL:
    case V_LOCAL_DECL:
    case V_TF_PORT_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       return vlog_ranges(decl) == vlog_params(v);
    default:
@@ -1179,6 +1181,7 @@ int vlog_unpacked_dims(vlog_node_t v)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       if (vlog_ranges(v) > 0)
          return vlog_is_unsized(v) ? 0 : vlog_ranges(v);
@@ -1206,6 +1209,22 @@ int vlog_unpacked_dims(vlog_node_t v)
    }
 }
 
+bool vlog_is_ref_port(vlog_node_t v)
+{
+   // True for a subroutine argument which is passed by reference
+
+   if (vlog_kind(v) != V_TF_PORT_DECL)
+      return false;
+
+   switch (vlog_subkind(v)) {
+   case V_PORT_REF:
+   case V_PORT_CONST_REF:
+      return true;
+   default:
+      return false;
+   }
+}
+
 bool vlog_is_array(vlog_node_t v)
 {
    // True for an expression whose value is an unpacked array, such as the
@@ -1225,6 +1244,7 @@ int vlog_max_selects(vlog_node_t v)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       nunpacked = vlog_ranges(decl);
       break;
@@ -1623,6 +1643,7 @@ vlog_node_t vlog_value_type(vlog_node_t v)
    case V_NET_DECL:
    case V_PORT_DECL:
    case V_LOCAL_DECL:
+   case V_PARAM_DECL:
    case V_LOCALPARAM:
       if (vlog_unpacked_dims(v) > 0 && vlog_ranges(v) > 0) {
          vlog_node_t type = vlog_new(V_DATA_TYPE);
@@ -1674,7 +1695,6 @@ vlog_node_t vlog_value_type(vlog_node_t v)
    case V_DATA_TYPE:
    case V_TF_PORT_DECL:
    case V_FUNC_DECL:
-   case V_PARAM_DECL:
    case V_CLASS_NEW:
    case V_DYNAMIC_NEW:
    case V_CAST:
@@ -1791,9 +1811,10 @@ vlog_node_t vlog_longest_static_prefix(vlog_node_t v)
       case V_GENVAR_DECL:
       case V_ENUM_NAME:
       case V_TYPE_DECL:
-      case V_TF_PORT_DECL:
       case V_FUNC_DECL:
          return NULL;
+      case V_TF_PORT_DECL:
+         return vlog_is_ref_port(vlog_ref(v)) ? v : NULL;
       default:
          return v;
       }
@@ -2051,6 +2072,7 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
          case V_VAR_DECL:
          case V_PORT_DECL:
          case V_LOCAL_DECL:
+         case V_PARAM_DECL:
          case V_LOCALPARAM:
             {
                const int nunpacked = vlog_ranges(decl);

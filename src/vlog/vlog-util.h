@@ -46,6 +46,7 @@ bool vlog_is_string_char(vlog_node_t v);
 bool vlog_is_string_update(vlog_node_t v);
 bool vlog_is_unsized(vlog_node_t v);
 bool vlog_is_element(vlog_node_t v);
+bool vlog_is_ref_port(vlog_node_t v);
 bool vlog_is_array(vlog_node_t v);
 int vlog_max_selects(vlog_node_t v);
 bool is_top_level(vlog_node_t v);

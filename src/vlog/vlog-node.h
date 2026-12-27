@@ -31,6 +31,8 @@ typedef enum {
    V_PORT_INPUT,
    V_PORT_OUTPUT,
    V_PORT_INOUT,
+   V_PORT_REF,         // Only for subroutines
+   V_PORT_CONST_REF,
 } v_port_kind_t;
 
 typedef enum {

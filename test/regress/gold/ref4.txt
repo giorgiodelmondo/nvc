@@ -1,0 +1,1 @@
+the type of an argument passed by reference must be the same as that of 'x'

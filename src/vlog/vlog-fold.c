@@ -378,6 +378,12 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       }
    case V_PATTERN_EXPR:
       {
+         if (!vlog_has_type(v)) {
+            // The value of a parameter in an instance
+            ctx->later++;
+            return FOLD_LATER;
+         }
+
          fold_state_t state = get_size_state(vlog_type(v), ctx);
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
@@ -588,70 +594,14 @@ static bool needs_conversion(vlog_node_t v)
    }
 }
 
-static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
-                                        int dim, vlog_node_t flat,
-                                        fold_ctx_t *ctx)
-{
-   // Append the elements of an array parameter to a list in which each one
-   // is a constant with the type of the element
-
-   const unsigned nelems = vlog_size(vlog_range(v, dim));
-   const int nparams = vlog_params(value);
-
-   if (nparams != nelems) {
-      error_at(vlog_loc(value), "expected %u elements for array parameter "
-               "%pQ but have %d", nelems, vlog_ident(v), nparams);
-      return FOLD_NON_CONST;
-   }
-
-   for (int i = 0; i < nparams; i++) {
-      vlog_node_t p = vlog_param(value, i);
-
-      if (dim + 1 < vlog_ranges(v)) {
-         if (vlog_kind(p) != V_CONCAT || vlog_has_value(p)) {
-            error_at(vlog_loc(p), "sorry, only array parameters with a list "
-                     "of elements are supported");
-            return FOLD_NON_CONST;
-         }
-
-         const fold_state_t state =
-            fold_array_elements(v, p, dim + 1, flat, ctx);
-         if (state != FOLD_CONST)
-            return state;
-
-         continue;
-      }
-
-      vlog_node_t elem = vlog_new(V_LOCALPARAM);
-      vlog_set_loc(elem, vlog_loc(p));
-      vlog_set_ident(elem, vlog_ident(v));
-      vlog_set_type(elem, vlog_type(v));
-      vlog_set_value(elem, p);
-
-      const fold_state_t state = get_fold_state(p, ctx);
-      if (state == FOLD_NON_CONST) {
-         fold_report_non_const(elem, ctx);
-         return state;
-      }
-      else if (state == FOLD_LATER)
-         return state;
-      else if (state == FOLD_POSSIBLE || needs_conversion(elem)
-               || vlog_kind(p) == V_REF) {
-         if ((p = fold_call_thunk(elem, ctx)) == NULL)
-            return FOLD_NON_CONST;
-      }
-
-      vlog_add_param(flat, p);
-   }
-
-   return FOLD_CONST;
-}
-
 static bool is_flat_array(vlog_node_t v)
 {
    // True if the value was replaced by fold_array_param
 
    vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) != V_CONCAT || vlog_has_value(value))
+      return false;
+
    const int nparams = vlog_params(value);
    if (nparams != vlog_size(v))
       return false;
@@ -660,6 +610,10 @@ static bool is_flat_array(vlog_node_t v)
       vlog_node_t p = vlog_param(value, i);
       switch (vlog_kind(p)) {
       case V_REAL:
+         break;
+      case V_STRING:
+         if (!vlog_is_string(vlog_type(v)))
+            return false;
          break;
       case V_NUMBER:
          if (number_is_fill(vlog_number(p))
@@ -674,12 +628,256 @@ static bool is_flat_array(vlog_node_t v)
    return true;
 }
 
+static vlog_node_t fold_whole_array(vlog_node_t v, fold_ctx_t *ctx,
+                                    fold_state_t *state)
+{
+   // Return a list with the values of the elements of an expression which
+   // is an unpacked array
+
+   if (vlog_kind(v) == V_REF && vlog_kind(vlog_ref(v)) == V_LOCALPARAM) {
+      vlog_node_t d = vlog_ref(v);
+      if (is_flat_array(d)) {
+         *state = FOLD_CONST;
+         return vlog_value(d);
+      }
+
+      ctx->later++;
+      *state = FOLD_LATER;
+      return NULL;
+   }
+
+   *state = get_fold_state(v, ctx);
+   if (*state == FOLD_NON_CONST)
+      fold_report_non_const(v, ctx);
+
+   if (*state == FOLD_NON_CONST || *state == FOLD_LATER)
+      return NULL;
+
+   *state = FOLD_NON_CONST;
+
+   vlog_node_t type = vlog_value_type(v);
+   const int ndims = vlog_unpacked_dims(v);
+   unsigned nelems = 1;
+   for (int i = 0; i < ndims; i++)
+      nelems *= vlog_size(vlog_range(type, i));
+
+   vlog_node_t bits = fold_call_thunk(v, ctx);
+   if (bits == NULL)
+      return NULL;
+   else if (vlog_kind(bits) != V_NUMBER || nelems == 0
+            || number_width(vlog_number(bits)) % nelems != 0) {
+      error_at(vlog_loc(v), "sorry, an array of this type cannot be the value "
+               "of a parameter");
+      return NULL;
+   }
+
+   number_t n = vlog_number(bits);
+   const unsigned size = number_width(n) / nelems;
+   const unsigned nwords = (size + 63) / 64;
+
+   uint64_t *awords LOCAL = xcalloc_array(nwords, sizeof(uint64_t));
+   uint64_t *bwords LOCAL = xcalloc_array(nwords, sizeof(uint64_t));
+
+   vlog_node_t list = vlog_new(V_CONCAT);
+   vlog_set_loc(list, vlog_loc(v));
+
+   for (int i = 0; i < nelems; i++) {
+      // The first element is at the left
+      const unsigned right = (nelems - 1 - i) * size;
+
+      memset(awords, '\0', nwords * sizeof(uint64_t));
+      memset(bwords, '\0', nwords * sizeof(uint64_t));
+
+      for (int j = 0; j < size; j++) {
+         const vlog_logic_t bit = number_bit(n, right + j);
+         awords[j / 64] |= (uint64_t)(bit & 1) << (j % 64);
+         bwords[j / 64] |= (uint64_t)(bit >> 1) << (j % 64);
+      }
+
+      jit_scalar_t abits, bbits;
+      if (size > 64) {
+         abits.pointer = awords;
+         bbits.pointer = bwords;
+      }
+      else {
+         abits.integer = awords[0];
+         bbits.integer = bwords[0];
+      }
+
+      vlog_node_t elem = vlog_new(V_NUMBER);
+      vlog_set_loc(elem, vlog_loc(v));
+      vlog_set_number(elem, number_from_jit(size, vlog_is_signed(v), abits,
+                                            bbits));
+
+      vlog_add_param(list, elem);
+   }
+
+   *state = FOLD_CONST;
+   return list;
+}
+
+static fold_state_t fold_array_element(vlog_node_t v, vlog_node_t p,
+                                       vlog_node_t flat, fold_ctx_t *ctx)
+{
+   vlog_node_t elem = vlog_new(V_LOCALPARAM);
+   vlog_set_loc(elem, vlog_loc(p));
+   vlog_set_ident(elem, vlog_ident(v));
+   vlog_set_type(elem, vlog_type(v));
+   vlog_set_value(elem, p);
+
+   const fold_state_t state = get_fold_state(p, ctx);
+   if (state == FOLD_NON_CONST) {
+      fold_report_non_const(elem, ctx);
+      return state;
+   }
+   else if (state == FOLD_LATER)
+      return state;
+   else if (state == FOLD_POSSIBLE || needs_conversion(elem)
+            || vlog_kind(p) == V_REF) {
+      if ((p = fold_call_thunk(elem, ctx)) == NULL)
+         return FOLD_NON_CONST;
+   }
+
+   vlog_add_param(flat, p);
+   return FOLD_CONST;
+}
+
+static bool is_position(vlog_node_t item)
+{
+   return vlog_has_left(item) && vlog_kind(vlog_left(item)) == V_EMPTY;
+}
+
+static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
+                                        int dim, vlog_node_t flat,
+                                        fold_ctx_t *ctx)
+{
+   // Append the elements of an array parameter to a list in which each one
+   // is a constant with the type of the element
+
+   if (dim == vlog_ranges(v))
+      return fold_array_element(v, value, flat, ctx);
+
+   const vlog_kind_t kind = vlog_kind(value);
+
+   if (kind != V_PATTERN_EXPR && vlog_is_array(value)) {
+      fold_state_t state;
+      vlog_node_t list = fold_whole_array(value, ctx, &state);
+      if (list == NULL)
+         return state;
+
+      unsigned total = 1;
+      const int nranges = vlog_ranges(v);
+      for (int i = dim; i < nranges; i++)
+         total *= vlog_size(vlog_range(v, i));
+
+      const int nparams = vlog_params(list);
+      if (nparams != total) {
+         error_at(vlog_loc(value), "expected %u elements for array parameter "
+                  "%pQ but have %d", total, vlog_ident(v), nparams);
+         return FOLD_NON_CONST;
+      }
+
+      for (int i = 0; i < nparams; i++) {
+         state = fold_array_element(v, vlog_param(list, i), flat, ctx);
+         if (state != FOLD_CONST)
+            return state;
+      }
+
+      return FOLD_CONST;
+   }
+   else if (kind != V_PATTERN_EXPR
+            && (kind != V_CONCAT || vlog_has_value(value))) {
+      if (dim > 0)   // Otherwise reported by vlog_check
+         error_at(vlog_loc(value), "the value of array parameter %pQ must be "
+                  "an assignment pattern or an array", vlog_ident(v));
+      return FOLD_NON_CONST;
+   }
+
+   vlog_node_t range = vlog_range(v, dim);
+   const unsigned nelems = vlog_size(range);
+   const int nparams = vlog_params(value);
+
+   vlog_node_t *elems LOCAL = xcalloc_array(nelems + 1, sizeof(vlog_node_t));
+   vlog_node_t def = NULL;
+
+   int64_t left, right, count = nparams;
+   if (!vlog_bounds(range, &left, &right))
+      return FOLD_LATER;
+
+   if (vlog_has_value(value)) {
+      vlog_node_t repeat = fold_const_expr(vlog_value(value), ctx);
+      if (repeat == NULL || !vlog_get_const(repeat, &count))
+         return FOLD_LATER;
+
+      count *= nparams;
+   }
+
+   if (kind == V_CONCAT || is_position(vlog_param(value, 0))) {
+      if (count != nelems) {
+         error_at(vlog_loc(value), "expected %u elements for array parameter "
+                  "%pQ but have %"PRIi64, nelems, vlog_ident(v), count);
+         return FOLD_NON_CONST;
+      }
+
+      for (int i = 0; i < nelems; i++) {
+         vlog_node_t p = vlog_param(value, i % nparams);
+         elems[i] = kind == V_CONCAT ? p : vlog_right(p);
+      }
+   }
+   else {
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t item = vlog_param(value, i);
+         if (!vlog_has_left(item)) {
+            def = vlog_right(item);
+            continue;
+         }
+
+         vlog_node_t key = fold_const_expr(vlog_left(item), ctx);
+
+         int64_t index;
+         if (key == NULL || !vlog_get_const(key, &index))
+            return FOLD_LATER;
+         else if (index < MIN(left, right) || index > MAX(left, right)) {
+            error_at(vlog_loc(item), "index %"PRIi64" outside of %pQ range "
+                     "%"PRIi64":%"PRIi64, index, vlog_ident(v), left, right);
+            return FOLD_NON_CONST;
+         }
+
+         elems[llabs(index - left)] = vlog_right(item);
+      }
+   }
+
+   for (int i = 0; i < nelems; i++) {
+      vlog_node_t p = elems[i] ?: def;
+      if (p == NULL) {
+         error_at(vlog_loc(value), "missing value for the element of array "
+                  "parameter %pQ with index %"PRIi64, vlog_ident(v),
+                  left < right ? left + i : left - i);
+         return FOLD_NON_CONST;
+      }
+
+      int next = dim + 1;
+      unsigned repeat = 1;
+      if (p == def && vlog_kind(p) != V_PATTERN_EXPR && !vlog_is_array(p)) {
+         // The default value is that of each element of a nested array
+         for (; next < vlog_ranges(v); next++)
+            repeat *= vlog_size(vlog_range(v, next));
+      }
+
+      for (int j = 0; j < repeat; j++) {
+         const fold_state_t state = fold_array_elements(v, p, next, flat, ctx);
+         if (state != FOLD_CONST)
+            return state;
+      }
+   }
+
+   return FOLD_CONST;
+}
+
 static vlog_node_t fold_array_param(vlog_node_t v, fold_ctx_t *ctx)
 {
    vlog_node_t value = vlog_value(v);
-   if (vlog_kind(value) != V_CONCAT || vlog_has_value(value))
-      return v;   // Was an earlier error
-   else if (is_implicit_data_type(vlog_type(v))
+   if (is_implicit_data_type(vlog_type(v))
             && vlog_ranges(vlog_type(v)) == 0)
       return v;   // Only constant selects are supported
 
@@ -899,6 +1097,56 @@ static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx)
          vlog_set_value(v, value);
    }
 
+   return v;
+}
+
+static vlog_node_t fold_param_value(vlog_node_t v, fold_ctx_t *ctx)
+{
+   if (!vlog_has_value(v) || is_data_type(vlog_value(v))
+       || !vlog_is_array(vlog_value(v)))
+      return fold_const_value(v, ctx);
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) == V_REF && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
+      return v;
+
+   fold_state_t state;
+   vlog_node_t list = fold_whole_array(value, ctx, &state);
+   if (list == NULL)
+      return v;
+
+   // Replace the expression by a reference to an array parameter with the
+   // same type
+   vlog_node_t type = vlog_value_type(value), elem = type;
+   const int ndims = vlog_unpacked_dims(value);
+
+   vlog_node_t d = vlog_new(V_LOCALPARAM);
+   vlog_set_loc(d, vlog_loc(value));
+   vlog_set_ident(d, vlog_has_ident(v) ? vlog_ident(v) : ident_new("value"));
+
+   for (int i = 0; i < ndims; i++) {
+      vlog_add_range(d, vlog_range(type, i));
+
+      vlog_node_t sub = vlog_element_type(elem, 0);
+      if (sub == NULL) {
+         sub = vlog_new(V_DATA_TYPE);
+         vlog_set_loc(sub, vlog_loc(elem));
+         vlog_set_subkind(sub, vlog_subkind(elem));
+         vlog_set_flags(sub, vlog_flags(elem));
+      }
+
+      elem = sub;
+   }
+
+   vlog_set_type(d, elem);
+   vlog_set_value(d, list);
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_loc(ref, vlog_loc(value));
+   vlog_set_ident(ref, vlog_ident(d));
+   vlog_set_ref(ref, d);
+
+   vlog_set_value(v, ref);
    return v;
 }
 
@@ -1129,9 +1377,13 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    case V_CONCAT:
       return fold_concat(v, context);
    case V_STREAM:
-   case V_PARAM_ASSIGN:
    case V_ENUM_NAME:
+      return fold_const_value(v, context);
+   case V_PARAM_ASSIGN:
+      return fold_param_value(v, context);
    case V_DEFPARAM:
+      if (vlog_is_array(vlog_value(v)))
+         return v;   // Evaluated when the parameter is folded
       return fold_const_value(v, context);
    case V_CAST:
       return fold_cast(v, context);

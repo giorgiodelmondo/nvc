@@ -189,6 +189,8 @@ static void vlog_dump_port_decl(vlog_node_t v, int indent)
    switch (vlog_subkind(v)) {
    case V_PORT_INPUT: print_syntax("#input"); break;
    case V_PORT_INOUT: print_syntax("#inout"); break;
+   case V_PORT_REF: print_syntax("#ref"); break;
+   case V_PORT_CONST_REF: print_syntax("#const #ref"); break;
    case V_PORT_OUTPUT: print_syntax("#output"); break;
    }
 
@@ -1001,6 +1003,10 @@ static void vlog_dump_param_decl(vlog_node_t v, int indent)
 
    vlog_dump(vlog_type(v), indent);
    print_syntax(" %s", istr(vlog_ident(v)));
+
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++)
+      vlog_dump(vlog_range(v, i), indent);
 
    if (vlog_has_value(v)) {
       print_syntax(" = ");

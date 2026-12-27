@@ -1777,3 +1777,11 @@ intra3          verilog,gold
 intra4          verilog,gold
 timeunit1       verilog,gold
 timeunit2       verilog,gold
+ref1            verilog,gold
+ref2            verilog,gold
+ref3            verilog,gold
+param2          verilog,gold
+param3          verilog,gold
+param4          verilog,fail,gold
+param5          verilog,fail,gold
+ref4            verilog,fail,gold

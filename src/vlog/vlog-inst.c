@@ -28,6 +28,65 @@
 
 #include <assert.h>
 
+static void resolve_pattern(vlog_node_t v, vlog_node_t dt);
+
+static vlog_node_t copy_pattern(vlog_node_t v)
+{
+   // Copy an assignment pattern without a type as the original may be used
+   // by several instances
+
+   vlog_node_t copy = vlog_new(V_PATTERN_EXPR);
+   vlog_set_loc(copy, vlog_loc(v));
+
+   if (vlog_has_value(v))
+      vlog_set_value(copy, vlog_value(v));
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i), right = vlog_right(item);
+      if (vlog_kind(right) == V_PATTERN_EXPR && !vlog_has_type(right))
+         right = copy_pattern(right);
+
+      vlog_node_t new = vlog_new(V_PATTERN_ITEM);
+      vlog_set_loc(new, vlog_loc(item));
+      vlog_set_right(new, right);
+
+      if (vlog_has_left(item))
+         vlog_set_left(new, vlog_left(item));
+
+      vlog_add_param(copy, new);
+   }
+
+   return copy;
+}
+
+static vlog_node_t pattern_to_list(vlog_node_t v)
+{
+   // List of the elements of an array which does not have a type that can
+   // be used for an assignment pattern
+
+   vlog_node_t list = vlog_new(V_CONCAT);
+   vlog_set_loc(list, vlog_loc(v));
+
+   const int nparams = vlog_params(v);
+   bool valid = !vlog_has_value(v);
+   for (int i = 0; valid && i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i), right = vlog_right(item);
+      if (!vlog_has_left(item) || vlog_kind(vlog_left(item)) != V_EMPTY)
+         valid = false;
+      else if (vlog_kind(right) == V_PATTERN_EXPR && !vlog_has_type(right))
+         vlog_add_param(list, pattern_to_list(right));
+      else
+         vlog_add_param(list, right);
+   }
+
+   if (!valid)
+      error_at(vlog_loc(v), "sorry, only a list of elements is supported for "
+               "an array parameter of this type");
+
+   return list;
+}
+
 static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
 {
    vlog_node_t value = NULL;
@@ -75,15 +134,48 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
 
    if (vlog_kind(value) == V_REF) {
       vlog_node_t decl = vlog_ref(value);
-      if (vlog_kind(decl) == V_LOCALPARAM && !vlog_is_fill(vlog_value(decl)))
+      if (vlog_kind(decl) == V_LOCALPARAM && vlog_ranges(decl) == 0
+          && !vlog_is_fill(vlog_value(decl)))
          value = vlog_value(decl);
+   }
+
+   if (vlog_ranges(decl) == 0 && vlog_is_array(value)) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst ?: decl));
+      diag_printf(d, "the value of parameter %pQ cannot be an array",
+                  vlog_ident(decl));
+      diag_hint(d, vlog_loc(decl), "parameter declared here");
+      diag_emit(d);
+      return NULL;
    }
 
    vlog_node_t local = vlog_new(V_LOCALPARAM);
    vlog_set_loc(local, vlog_loc(decl));
    vlog_set_ident(local, vlog_ident(decl));
-   vlog_set_value(local, value);
    vlog_set_type(local, vlog_type(decl));
+
+   const int nranges = vlog_ranges(decl);
+   for (int i = 0; i < nranges; i++)
+      vlog_add_range(local, vlog_range(decl, i));
+
+   const bool untyped =
+      vlog_kind(value) == V_PATTERN_EXPR && !vlog_has_type(value);
+
+   if (untyped) {
+      vlog_node_t dt = vlog_type(decl);
+      const bool implicit = is_implicit_data_type(dt) && vlog_ranges(dt) == 0;
+
+      if (nranges > 0 && (implicit || vlog_is_real(dt)))
+         value = pattern_to_list(value);
+      else {
+         value = copy_pattern(value);
+         resolve_pattern(value, implicit ? NULL : vlog_value_type(local));
+      }
+   }
+
+   vlog_set_value(local, value);
+
+   if (untyped || (nranges > 0 && inst != NULL))
+      vlog_check(local);   // Could not be checked during analysis
 
    return local;
 }

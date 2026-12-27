@@ -37,6 +37,7 @@
 
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
+static bool             untyped_pattern;
 static vlog_net_kind_t  implicit_kind;
 static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
@@ -493,7 +494,7 @@ static bool scan_tf_item_declaration(void)
    if (scan_type_declaration())
       return true;
 
-   return scan(tINPUT, tOUTPUT, tINOUT, tLOCALPARAM, tPARAMETER, tCONST,
+   return scan(tINPUT, tOUTPUT, tINOUT, tREF, tLOCALPARAM, tPARAMETER, tCONST,
                tVAR, tSTATIC, tAUTOMATIC, tIMPORT);
 }
 
@@ -2693,13 +2694,18 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
 
    BEGIN("expression");
 
+   const bool save_untyped = untyped_pattern;
+   untyped_pattern = false;
+
    vlog_node_t head;
    if (dt != NULL && peek() == tLPAREN)
       head = p_parenthesised_expression(dt);
    else
       head = p_nonbinary_expression();
 
-   return p_binary_expression(head, 0, dt);
+   vlog_node_t v = p_binary_expression(head, 0, dt);
+   untyped_pattern = save_untyped;
+   return v;
 }
 
 static vlog_node_t get_type_parameter(vlog_node_t dt)
@@ -2762,7 +2768,7 @@ static void p_assignment_pattern(vlog_node_t expr)
    vlog_node_t dt = NULL;
    if (vlog_has_type(expr))
       dt = vlog_type(expr);   // Not known for a type parameter
-   else
+   else if (!untyped_pattern)
       parse_error(CURRENT_LOC, "cannot determine type of assignment pattern");
 
    bool have_error = false;
@@ -2825,6 +2831,14 @@ static void p_assignment_pattern(vlog_node_t expr)
                }
                break;
             }
+         }
+         else if (untyped_pattern && !have_error) {
+            diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
+            diag_printf(d, "sorry, names cannot be used in the assignment "
+                        "pattern of a parameter without its type");
+            diag_hint(d, NULL, "write the type before the pattern");
+            diag_emit(d);
+            have_error = true;
          }
 
          vlog_set_left(v, ref);
@@ -6403,7 +6417,17 @@ static v_port_kind_t p_tf_port_direction(void)
 
    BEGIN("task or function port direction");
 
-   return p_port_direction();
+   switch (peek()) {
+   case tCONST:
+      consume(tCONST);
+      consume(tREF);
+      return V_PORT_CONST_REF;
+   case tREF:
+      consume(tREF);
+      return V_PORT_REF;
+   default:
+      return p_port_direction();
+   }
 }
 
 static void p_tf_port_dimensions(vlog_node_t port)
@@ -6440,7 +6464,7 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
 
    skip_over_attributes();
 
-   if (scan(tINPUT, tOUTPUT, tINOUT)) {
+   if (scan(tINPUT, tOUTPUT, tINOUT, tREF, tCONST)) {
       *kind = p_tf_port_direction();
       optional(tVAR);
       *dt = p_data_type_or_implicit();
@@ -6537,6 +6561,7 @@ static void p_tf_item_declaration(vlog_node_t tf)
    case tINPUT:
    case tOUTPUT:
    case tINOUT:
+   case tREF:
       p_tf_port_declaration(tf);
       break;
    case tCONST:
@@ -6836,6 +6861,16 @@ static vlog_node_t p_array_param_pattern(vlog_node_t dt, int ndims)
    return v;
 }
 
+static bool is_list_param(vlog_node_t v)
+{
+   // True if the type of an array parameter cannot be used for an assignment
+   // pattern
+
+   vlog_node_t dt = vlog_type(v);
+   return vlog_is_real(dt) || is_dependent_type(dt)
+      || (is_implicit_data_type(dt) && vlog_ranges(dt) == 0);
+}
+
 static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
 {
    // parameter_identifier { unpacked_dimension }
@@ -6847,23 +6882,16 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
    vlog_set_ident(v, p_identifier());
    vlog_set_type(v, datatype);
 
-   while (peek() == tLSQUARE) {
-      vlog_node_t dim = p_unpacked_dimension();
-      if (kind == V_LOCALPARAM)
-         vlog_add_range(v, dim);
-      else
-         parse_error(vlog_loc(dim), "sorry, unpacked array parameters are "
-                     "not yet supported");
-   }
+   while (peek() == tLSQUARE)
+      vlog_add_range(v, p_unpacked_dimension());
 
-   if (kind == V_LOCALPARAM)
-      add_type_dimensions(v, datatype);
-   else
-      check_no_unpacked_dims(datatype, "parameters");
+   add_type_dimensions(v, datatype);
 
    if (optional(tEQ)) {
-      if (peek() == tTICK && kind == V_LOCALPARAM && vlog_ranges(v) > 0)
+      if (peek() == tTICK && vlog_ranges(v) > 0 && is_list_param(v))
          vlog_set_value(v, p_array_param_pattern(datatype, vlog_ranges(v)));
+      else if (vlog_ranges(v) > 0)
+         vlog_set_value(v, p_pattern_or_expression(v));
       else if (!is_implicit_data_type(datatype))
          vlog_set_value(v, p_mintypmax_expression(datatype));
       else
@@ -9458,6 +9486,13 @@ static vlog_node_t p_param_expression(void)
 
    if (scan_type_argument())
       return p_data_type();
+   else if (peek() == tTICK) {
+      // The type is known when the module is elaborated
+      untyped_pattern = true;
+      vlog_node_t v = p_assignment_pattern_expression(NULL);
+      untyped_pattern = false;
+      return v;
+   }
    else
       return p_expression();   // TODO
 }

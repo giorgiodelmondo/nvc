@@ -2791,6 +2791,34 @@ START_TEST(test_timeunit1)
 }
 END_TEST
 
+START_TEST(test_ref1)
+{
+   input_from_file(TESTDIR "/vlog/ref1.sv");
+
+   const error_t expect[] = {
+      {  4, "cannot assign to constant 'x'" },
+      {  5, "cannot assign to constant 'x'" },
+      {  7, "argument 'x' is passed by reference and cannot be the target " },
+      {  7, "argument 'x' is passed by reference and cannot be used in a " },
+      {  8, "the argument for 'x' must be a variable, an element of an " },
+      {  8, "the argument for 'x' must be a variable, an element of an " },
+      {  8, "the argument for 'x' must be a variable, an element of an " },
+      {  8, "the argument for 'x' must be a variable, an element of an " },
+      {  8, "cannot assign to constant 'k'" },
+      {  8, "the argument for 'x' must be a variable, an element of an " },
+      {  8, "the argument for 'x' must be a variable, an element of an " },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -2897,6 +2925,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_ports3);
    tcase_add_test(tc, test_func6);
    tcase_add_test(tc, test_timeunit1);
+   tcase_add_test(tc, test_ref1);
    suite_add_tcase(s, tc);
 
    return s;

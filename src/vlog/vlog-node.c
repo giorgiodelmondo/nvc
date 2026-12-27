@@ -166,7 +166,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_STMTS),
 
    // V_PARAM_DECL
-   (I_IDENT | I_VALUE | I_TYPE),
+   (I_IDENT | I_VALUE | I_TYPE | I_RANGES),
 
    // V_COND_EXPR
    (I_VALUE | I_LEFT | I_RIGHT),
