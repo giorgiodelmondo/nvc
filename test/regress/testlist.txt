@@ -1818,3 +1818,4 @@ pattern6        verilog
 nested1         verilog
 constw1         verilog
 udp4            verilog
+repl2           verilog

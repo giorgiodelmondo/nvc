@@ -4909,6 +4909,40 @@ static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static mir_value_t vlog_lower_copies(vlog_gen_t *g, mir_value_t part,
+                                     int width, int repeat)
+{
+   // Join copies of a vector in a number of steps which only grows with
+   // the logarithm of the count as each step makes a new vector
+
+   if (repeat == 1)
+      return part;
+
+   mir_type_t type = mir_vec4_type(g->mu, width * repeat, false);
+
+   if (width == 1) {
+      // Sign extension copies the bit whatever its value is
+      mir_type_t t_bit = mir_vec4_type(g->mu, 1, true);
+      mir_type_t t_signed = mir_vec4_type(g->mu, repeat, true);
+      mir_value_t bit = mir_build_cast(g->mu, t_bit, part);
+      return mir_build_cast(g->mu, type, mir_build_cast(g->mu, t_signed, bit));
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const int half = repeat / 2, odd = repeat % 2;
+
+   mir_value_t low = vlog_lower_copies(g, part, width, half);
+   mir_value_t result = mir_build_cast(g->mu, type, low);
+   result = mir_build_insert(g->mu, low, result,
+                             mir_const(g->mu, t_offset, odd * width));
+
+   if (odd)
+      result = mir_build_insert(g->mu, part, result,
+                                mir_const(g->mu, t_offset, 0));
+
+   return result;
+}
+
 static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
                                    mir_type_t context)
 {
@@ -5006,8 +5040,13 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
 
          if (vlog_has_value(v)) {
             int64_t cval = vlog_must_be_const(vlog_value(v));
-            size *= (repeat = MAX(0, cval));
+            repeat = MAX(0, cval);
          }
+
+         // Only one copy if it is repeated
+         const int width = size;
+         if (repeat == 0)
+            size = 0;
 
          mir_type_t type = mir_vec4_type(g->mu, size, false);
 
@@ -5022,13 +5061,14 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
 
          mir_type_t t_offset = mir_offset_type(g->mu);
 
-         for (int i = 0, pos = size; i < repeat; i++) {
-            for (int j = nparams - 1; j >= 0; j--) {
-               pos -= mir_get_size(g->mu, mir_get_type(g->mu, inputs[j]));
-               result = mir_build_insert(g->mu, inputs[j], result,
-                                         mir_const(g->mu, t_offset, pos));
-            }
+         for (int j = nparams - 1, pos = size; j >= 0 && repeat > 0; j--) {
+            pos -= mir_get_size(g->mu, mir_get_type(g->mu, inputs[j]));
+            result = mir_build_insert(g->mu, inputs[j], result,
+                                      mir_const(g->mu, t_offset, pos));
          }
+
+         if (repeat > 1)
+            result = vlog_lower_copies(g, result, width, repeat);
 
          return vlog_widen_vector(g, result, context);
       }
