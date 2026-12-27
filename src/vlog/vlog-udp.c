@@ -287,6 +287,14 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
    mir_value_t result_var = mir_add_var(mu, t_logic, MIR_NULL_STAMP,
                                         ident_new("result"), MIR_VAR_TEMP);
 
+   // The value of each input when the table was last evaluated: other
+   // events may happen at the same time as the edge of the clock
+   mir_value_t *last_vars LOCAL =
+      xmalloc_array(nports - 1, sizeof(mir_value_t));
+   for (int i = 0; i < nports - 1; i++)
+      last_vars[i] = mir_add_var(mu, t_logic, MIR_NULL_STAMP,
+                                 ident_sprintf("last%d", i), 0);
+
    {
       mir_value_t one = mir_const(mu, t_offset, 1);
 
@@ -302,6 +310,9 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
          vlog_node_t init = vlog_value(vlog_stmt(table, 0));
          mir_build_map_const(mu, vlog_lower_rvalue(mu, init), out, one);
       }
+
+      for (int i = 0; i < nports - 1; i++)
+         mir_build_store(mu, last_vars[i], mir_const_vec(mu, t_logic, 1, 1));
 
       mir_build_return(mu, MIR_NULL_VALUE);
    }
@@ -323,18 +334,37 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
       level_map['1'] = logic1;
       level_map['x'] = level_map['X'] = logicX;
 
-      mir_value_t *mem LOCAL = xmalloc_array(nports * 2, sizeof(mir_value_t));
-      mir_value_t *in_regs = mem, *in_nets = mem + nports;
+      mir_value_t *mem LOCAL = xmalloc_array(nports * 3, sizeof(mir_value_t));
+      mir_value_t *in_regs = mem, *last_regs = mem + nports;
+      mir_value_t *changed = mem + nports * 2, any = MIR_NULL_VALUE;
 
       for (int i = 1; i < nports; i++) {
          mir_value_t upref = mir_build_var_upref(mu, hops, in_vars[i - 1].id);
          mir_value_t nets = mir_build_load(mu, upref);
          mir_value_t value = mir_build_load(mu, mir_build_resolved(mu, nets));
          in_regs[i - 1] = mir_build_pack(mu, t_logic, value);
-         in_nets[i - 1] = nets;
+         last_regs[i - 1] = mir_build_load(mu, last_vars[i - 1]);
+         mir_build_store(mu, last_vars[i - 1], in_regs[i - 1]);
+
+         mir_value_t neq =
+            mir_build_binary(mu, MIR_VEC_CASE_NEQ, t_logic, in_regs[i - 1],
+                             last_regs[i - 1]);
+         changed[i - 1] = mir_build_test(mu, neq);
+
+         if (mir_is_null(any))
+            any = changed[i - 1];
+         else
+            any = mir_build_or(mu, any, changed[i - 1]);
       }
 
-      mir_block_t test_bb = start_bb;
+      mir_block_t test_bb = mir_add_block(mu);
+      mir_block_t same_bb = mir_add_block(mu);
+      mir_build_cond(mu, any, test_bb, same_bb);
+
+      mir_set_cursor(mu, same_bb, MIR_APPEND);
+      mir_build_wait(mu, start_bb);
+
+      mir_set_cursor(mu, test_bb, MIR_APPEND);
 
       const int nentries = vlog_params(table);
       for (int i = 0; i < nentries; i++) {
@@ -353,7 +383,7 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
                {
                   const unsigned val = vlog_ival(sym);
                   if (val == '*')
-                     cmp = mir_build_event_flag(mu, in_nets[j], one);
+                     cmp = changed[j];
                   else if (val != '?')
                      cmp = vlog_udp_cmp(mu, in_regs[j], val, level_map);
                }
@@ -364,14 +394,11 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
                   const unsigned left = vlog_ival(vlog_left(sym));
                   const unsigned right = vlog_ival(vlog_right(sym));
 
-                  cmp = mir_build_event_flag(mu, in_nets[j], one);
+                  cmp = changed[j];
 
                   if (left != '?') {
-                     mir_value_t last_ptr =
-                        mir_build_last_value(mu, in_nets[j]);
-                     mir_value_t last = mir_build_load(mu, last_ptr);
-                     mir_value_t packed = mir_build_pack(mu, t_logic, last);
-                     mir_value_t eq = vlog_udp_cmp(mu, packed, left, level_map);
+                     mir_value_t eq = vlog_udp_cmp(mu, last_regs[j], left,
+                                                   level_map);
                      cmp = mir_build_and(mu, cmp, eq);
                   }
 
