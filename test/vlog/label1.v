@@ -2,23 +2,23 @@ module label1;
   reg r;
 
   initial
-    name: fork  // OK
+    name1: fork  // OK
       r = 1;
-    join: name
+    join: name1
 
   initial
-    name: fork : name  // Error
+    name2: fork : name2  // Error
       r = 1;
-    join: name
+    join: name2
 
   initial
-    name: begin  // OK
+    name3: begin  // OK
       r = 1;
-    end: name
+    end: name3
 
   initial
-    name: begin : name  // Error
+    name4: begin : name4  // Error
       r = 1;
-    end: name
+    end: name4
 
 endmodule // label1

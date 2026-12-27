@@ -2459,7 +2459,8 @@ static c_callback *find_systf(ident_t name)
 
 bool vpi_is_systf(ident_t name)
 {
-   return find_systf(name) != NULL;
+   // Not known when the VPI library was not initialised
+   return global_context == NULL || find_systf(name) != NULL;
 }
 
 PLI_INT32 vpi_func_type(ident_t name)

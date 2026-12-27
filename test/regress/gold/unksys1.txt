@@ -1,2 +1,4 @@
+** Warning: system task or function '$foo_bar' is not supported unless it is provided by a VPI plugin
+** Warning: system task or function '$foo_func' is not supported unless it is provided by a VPI plugin
 a
 ** Fatal: 1fs+0: system task '$foo_bar' is not supported

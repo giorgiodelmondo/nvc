@@ -4,8 +4,8 @@ module systf1;
   int   x, d[];
   const int k = 1;
   initial begin
-    $nosuch(1);                          // Warning
-    x = $nosuch2;                        // Warning
+    x = 0;
+    x = 1;
     $display("%s", $typename(e));        // OK
     if ($cast(e, 1)) x = 1;              // OK
     $cast(e);                            // Error

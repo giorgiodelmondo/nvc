@@ -2493,6 +2493,8 @@ START_TEST(test_cast2)
    input_from_file(TESTDIR "/vlog/cast2.sv");
 
    const error_t expect[] = {
+      {  8, "sorry, class 'c' is not supported here as it is declared "
+        "outside of the module or program" },
       { 13, "cannot cast value of type 'struct' to 'int'" },
       { 14, "cannot cast value of type 'int' to 'struct'" },
       { 15, "cannot cast value of type 'class' to 'int'" },
@@ -2518,6 +2520,8 @@ START_TEST(test_bits2)
    input_from_file(TESTDIR "/vlog/bits2.sv");
 
    const error_t expect[] = {
+      {  4, "sorry, class 'c' is not supported here as it is declared "
+        "outside of the module or program" },
       {  8, "system function '$bits' takes one argument" },
       {  9, "sorry, '$bits' is not supported for this type" },
       { 10, "sorry, '$bits' is not supported for this type" },
@@ -2975,10 +2979,6 @@ START_TEST(test_systf1)
    input_from_file(TESTDIR "/vlog/systf1.sv");
 
    const error_t expect[] = {
-      {  7, "system task or function '$nosuch' is not supported unless it is "
-        "provided by a VPI plugin" },
-      {  8, "system task or function '$nosuch2' is not supported unless it is "
-        "provided by a VPI plugin" },
       { 11, "$cast takes two arguments" },
       { 12, "cannot assign to constant 'k'" },
       { 13, "target cannot be assigned in a procedural block" },
