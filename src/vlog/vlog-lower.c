@@ -4370,9 +4370,8 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
       return vlog_lower_pattern_expr(g, v, context);
    case V_CAST:
       {
-         // The operand is self-determined
-         mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
-
+         // The result is the value a variable of this type would have after
+         // the operand is assigned to it, see 1800-2023 section 6.24.1
          mir_type_t type;
          if (vlog_subkind(v) == V_CAST_TYPE)
             type = vlog_type_info(g, vlog_type(v))->type;
@@ -4382,7 +4381,7 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
             type = mir_vec4_type(g->mu, width, issigned);
          }
 
-         mir_value_t cast = vlog_lower_cast(g, type, value);
+         mir_value_t cast = vlog_lower_as_type(g, vlog_value(v), type);
 
          if (vlog_subkind(v) == V_CAST_TYPE) {
             const type_info_t *ti = vlog_type_info(g, vlog_type(v));

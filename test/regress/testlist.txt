@@ -1764,3 +1764,4 @@ intf8           verilog,gold
 vport3          verilog,gold
 vport4          verilog,gold
 constpat2       verilog,gold
+cast6           verilog,gold

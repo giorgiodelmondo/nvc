@@ -1,0 +1,29 @@
+add 12c 012c 012c ffffff9c
+mul 4e20 4e20 00004e20 0000000000004e20
+un ff37 ff38 00c8 0000 0000
+shift 0c80 000c ffe7 fce0 9000
+signed fff6 dcd8 ff42 ffffff42 0164
+sdiv ffdf fffe 0002 ffff
+cond 012c ff9c 009c
+cat 002c c863 190c8
+cmp 0001 0000 0001
+bit 104 00000104 09c4
+narrow c f4 c
+x 000000001x0z0011 xxxxxxxxxxxxxxxx 00000000110x1011
+nest 012d 00f4 17d78400
+type 4e20 012c 0000000000004e20 2c
+wide 0000000010000000000000000 ffffffffe0000000000000001
+real 44.000000 -10.000000 5 203
+sign 0022 00f6 ffe4
+ctx d0900 12d 12c
+par 9c40 0190 ffffffff 190 400
+assign 012c 4e20 2 9000 12c 4e20
+pow 9c40 0200
+sz 16 16
+fffffffffffffffffffffff9c
+ffffffff
+017
+00c7
+upd 0065 0064 0200
+true
+case ok
