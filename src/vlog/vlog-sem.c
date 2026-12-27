@@ -56,6 +56,7 @@ static void vlog_check_no_fork(vlog_node_t v, const char *where);
 static void vlog_check_no_timing(vlog_node_t v, bool func);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
+static void vlog_check_no_inc_dec(vlog_node_t v);
 static type_mask_t vlog_check_string_method(vlog_node_t v);
 static type_mask_t vlog_check_mod_ref(vlog_node_t v);
 static type_mask_t vlog_check_ref(vlog_node_t v);
@@ -553,10 +554,10 @@ static void inc_dec_not_procedural_cb(vlog_node_t v, void *context)
             "outside a procedural statement");
 }
 
-static void inc_dec_in_target_cb(vlog_node_t v, void *context)
+static void assign_op_not_procedural_cb(vlog_node_t v, void *context)
 {
-   error_at(vlog_loc(v), "sorry, increment and decrement operators in the "
-            "target of another assignment operator are not supported");
+   error_at(vlog_loc(v), "an assignment cannot be used as an expression "
+            "outside a procedural statement");
 }
 
 static bool has_output_ports(vlog_node_t sub)
@@ -590,19 +591,16 @@ static void vlog_check_no_inc_dec(vlog_node_t v)
 {
    vlog_visit_only(v, inc_dec_not_procedural_cb, NULL, V_PREFIX);
    vlog_visit_only(v, inc_dec_not_procedural_cb, NULL, V_POSTFIX);
+   vlog_visit_only(v, assign_op_not_procedural_cb, NULL, V_OP_ASSIGN);
    vlog_visit_only(v, output_args_not_procedural_cb, NULL, V_USER_FCALL);
 }
 
 static void vlog_check_assign_op_target(vlog_node_t v)
 {
-   // The target is evaluated once for reading and once for writing
    vlog_node_t target = vlog_target(v);
    if (vlog_is_string(target))
       error_at(vlog_loc(target), "a string cannot be the target of an "
                "assignment operator");
-
-   vlog_visit_only(target, inc_dec_in_target_cb, NULL, V_PREFIX);
-   vlog_visit_only(target, inc_dec_in_target_cb, NULL, V_POSTFIX);
 }
 
 static void vlog_check_assign(vlog_node_t v)
@@ -758,6 +756,9 @@ static void vlog_check_net_decl(vlog_node_t v)
 
    vlog_check_ranges(v);
    vlog_check_initial_value(v);
+
+   if (vlog_has_value(v))
+      vlog_check_no_inc_dec(vlog_value(v));
 }
 
 static void vlog_check_var_decl(vlog_node_t v)
@@ -1818,6 +1819,8 @@ static void vlog_check_conn_value(vlog_node_t v)
 {
    if (!vlog_check_named_event(v))
       vlog_check_expr_or_array(v);
+
+   vlog_check_no_inc_dec(v);
 }
 
 static void vlog_check_modport_target(vlog_node_t v)
@@ -2809,13 +2812,28 @@ static type_mask_t vlog_check_dynamic_new(vlog_node_t v)
 
 static type_mask_t vlog_check_op_assign(vlog_node_t v)
 {
-   vlog_node_t target = vlog_target(v);
+   vlog_node_t target = vlog_target(v), value = vlog_value(v);
+
+   if (vlog_kind(target) == V_STREAM) {
+      error_at(vlog_loc(target), "sorry, a streaming concatenation cannot be "
+               "the target of an assignment in an expression");
+      return TM_ERROR;
+   }
+
    type_mask_t tmask = vlog_check_expr(target);
 
    vlog_check_variable_lvalue(target, target);
+
+   if (vlog_subkind(v) == V_ASSIGN_EQUALS) {
+      // Only allowed as an expression
+      type_mask_t vmask = vlog_check_expr_or_array(value);
+      vlog_check_same_type(target, tmask, value, vmask);
+      return tmask;
+   }
+
    vlog_check_assign_op_target(v);
 
-   vlog_check_expr(vlog_value(v));
+   vlog_check_expr(value);
 
    return tmask;
 }
@@ -3191,6 +3209,8 @@ static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
    case V_PREFIX:
    case V_POSTFIX:
       return vlog_check_prefix_postfix(v);
+   case V_OP_ASSIGN:
+      return vlog_check_op_assign(v);
    case V_INSIDE:
       return vlog_check_inside(v);
    case V_PATTERN_EXPR:

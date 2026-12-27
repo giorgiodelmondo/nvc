@@ -88,6 +88,13 @@ struct _gen_stack {
    cover_obj_t   cscope;
 };
 
+typedef struct {
+   vlog_node_t node;
+   mir_value_t value;
+} saved_value_t;
+
+typedef A(saved_value_t) saved_list_t;
+
 typedef struct _vlog_gen vlog_gen_t;
 
 typedef struct {
@@ -106,6 +113,7 @@ struct _vlog_gen {
    bool           deferred;
    hset_t        *shared;     // Local variables used in a fork
    fork_info_t   *fork;       // Set for a process started by a fork
+   saved_list_t   saved;        // Values of expressions evaluated earlier
    unsigned       nforks;
 };
 
@@ -1615,9 +1623,11 @@ static void vlog_lower_partial_store(vlog_gen_t *g, const vlog_select_t *lvalue,
    vlog_store_object(g, lvalue->obj, lvalue->nelems, new);
 }
 
-static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
-                                 mir_value_t value, vlog_node_t rhs)
+static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
+                                        mir_value_t value, vlog_node_t rhs)
 {
+   // Returns the value after conversion to the type of the target
+
    unsigned nlvalues = 1, targetsz = 0;
    mir_type_t type;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
@@ -1653,7 +1663,7 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
 
    if (mir_is(g->mu, value, MIR_TYPE_UARRAY)) {
       mir_build_store(g->mu, lvalues[0].obj, value);
-      return;
+      return value;
    }
 
    mir_value_t cast = vlog_lower_assign_cast(g, target, type, value);
@@ -1801,6 +1811,8 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       assert(nlvalues == 1);
       mir_build_store(g->mu, lvalues[0].obj, cast);
    }
+
+   return cast;
 }
 
 static mir_value_t vlog_string_operand(vlog_gen_t *g, vlog_node_t v,
@@ -2518,6 +2530,50 @@ static mir_value_t vlog_lower_inside(vlog_gen_t *g, vlog_node_t value,
    return result;
 }
 
+static void vlog_save_index(vlog_gen_t *g, vlog_node_t v)
+{
+   if (!vlog_has_side_effects(v))
+      return;
+
+   const saved_value_t new = { v, vlog_lower_rvalue(g, v) };
+   APUSH(g->saved, new);
+}
+
+static void vlog_save_indexes(vlog_gen_t *g, vlog_node_t v)
+{
+   // The target of an assignment operator is read and written but the
+   // expressions in it must only be evaluated once, see 1800-2023 section
+   // 11.4.1
+
+   switch (vlog_kind(v)) {
+   case V_BIT_SELECT:
+      {
+         vlog_save_indexes(g, vlog_value(v));
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_save_index(g, vlog_param(v, i));
+      }
+      break;
+   case V_PART_SELECT:
+      vlog_save_indexes(g, vlog_value(v));
+      vlog_save_index(g, vlog_left(v));
+      break;
+   case V_MEMBER_REF:
+      vlog_save_indexes(g, vlog_value(v));
+      break;
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_save_indexes(g, vlog_param(v, i));
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
 {
    // The value is that of the binary expression "target op expression",
@@ -2528,8 +2584,7 @@ static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
    vlog_binary_t op;
    switch (vlog_subkind(v)) {
    case V_ASSIGN_EQUALS:
-      vlog_assign_variable(g, target, MIR_NULL_VALUE, expr);
-      return vlog_lower_rvalue(g, target);
+      return vlog_assign_variable(g, target, MIR_NULL_VALUE, expr);
    case V_ASSIGN_PLUS:     op = V_BINARY_PLUS; break;
    case V_ASSIGN_MINUS:    op = V_BINARY_MINUS; break;
    case V_ASSIGN_TIMES:    op = V_BINARY_TIMES; break;
@@ -2545,6 +2600,9 @@ static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
    default:
       CANNOT_HANDLE(v);
    }
+
+   const int nsaved = g->saved.count;
+   vlog_save_indexes(g, target);
 
    mir_value_t cur, value;
    switch (op) {
@@ -2606,6 +2664,8 @@ static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
 
    value = vlog_lower_cast(g, mir_get_type(g->mu, cur), value);
    vlog_assign_variable(g, target, value, NULL);
+
+   ATRIM(g->saved, nsaved);
    return value;
 }
 
@@ -3722,6 +3782,9 @@ static mir_value_t vlog_lower_inc_dec(vlog_gen_t *g, vlog_node_t v)
    vlog_node_t target = vlog_target(v);
    const bool minus = vlog_subkind(v) == V_INCDEC_MINUS;
 
+   const int nsaved = g->saved.count;
+   vlog_save_indexes(g, target);
+
    mir_value_t prev = vlog_lower_rvalue(g, target), next;
    mir_type_t type = mir_get_type(g->mu, prev);
 
@@ -3741,6 +3804,8 @@ static mir_value_t vlog_lower_inc_dec(vlog_gen_t *g, vlog_node_t v)
    }
 
    vlog_assign_variable(g, target, next, NULL);
+
+   ATRIM(g->saved, nsaved);
 
    // The value of a postfix expression is that before the operation, see
    // 1800-2023 section 11.4.2
@@ -4825,6 +4890,11 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
    const mir_saved_loc_t old_loc =
       _mir_push_debug_info(g->mu, is_const ? &LOC_INVALID : vlog_loc(v));
 
+   for (int i = 0; i < g->saved.count; i++) {
+      if (g->saved.items[i].node == v)
+         return vlog_widen_vector(g, g->saved.items[i].value, context);
+   }
+
    if (mir_is_string(g->mu, context))
       return vlog_lower_string(g, v);
 
@@ -5003,7 +5073,8 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          return mir_const_real(g->mu, t_double, vlog_dval(v));
       }
    case V_OP_ASSIGN:
-      return vlog_lower_operator_assignment(g, v);
+      return vlog_widen_vector(g, vlog_lower_operator_assignment(g, v),
+                               context);
    case V_CLASS_NEW:
       if (vlog_is_queue(v))
          return vlog_lower_queue_new(g, v);
@@ -5417,6 +5488,13 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
       }
    case V_EMPTY:
       return MIR_NULL_VALUE;
+   case V_OP_ASSIGN:
+      if (vlog_subkind(v) != V_ASSIGN_EQUALS) {
+         mir_value_t target = vlog_lower_trigger(g, vlog_target(v));
+         mir_value_t value = vlog_lower_trigger(g, vlog_value(v));
+         return vlog_or_triggers(g, 2, target, value);
+      }
+      // Fall-through
    case V_UNARY:
    case V_CAST:
       return vlog_lower_trigger(g, vlog_value(v));
@@ -7851,6 +7929,10 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
       break;
    case V_EMPTY:
       break;
+   case V_OP_ASSIGN:
+      if (vlog_subkind(v) != V_ASSIGN_EQUALS)
+         vlog_lower_sensitivity(g, vlog_target(v));
+      // Fall-through
    case V_UNARY:
    case V_CAST:
       vlog_lower_sensitivity(g, vlog_value(v));
@@ -8653,6 +8735,8 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
 
    if (g->shared != NULL)
       hset_free(g->shared);
+
+   ACLEAR(g->saved);
 }
 
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)

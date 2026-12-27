@@ -2393,8 +2393,6 @@ START_TEST(test_incdec2)
    const error_t expect[] = {
       {  4, "increment and decrement operators cannot be used" },
       {  5, "increment and decrement operators cannot be used" },
-      {  7, "sorry, increment and decrement operators in the target of" },
-      {  8, "sorry, increment and decrement operators in the target of" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -3157,6 +3155,34 @@ START_TEST(test_bind1)
 }
 END_TEST
 
+START_TEST(test_asgnexp2)
+{
+   input_from_file(TESTDIR "/vlog/asgnexp2.sv");
+
+   const error_t expect[] = {
+      {  4, "an assignment cannot be used as an expression outside a" },
+      {  6, "an assignment cannot be used as an expression outside a" },
+      {  8, "'w2' cannot be assigned in a procedural block" },
+      {  9, "sorry, an unpacked array cannot be used as a whole here" },
+      { 10, "sorry, a streaming concatenation cannot be the target of an" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_only(V_MODULE);
+   vlog_check(m);
+
+   vlog_node_t b = vlog_stmt(vlog_stmt(m, vlog_stmts(m) - 1), 0);
+   ck_assert_int_eq(vlog_kind(b), V_SEQ_BLOCK);
+
+   vlog_node_t v = vlog_value(vlog_stmt(b, 0));
+   ck_assert_int_eq(vlog_kind(v), V_OP_ASSIGN);
+   ck_assert_int_eq(vlog_subkind(v), V_ASSIGN_EQUALS);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3278,6 +3304,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_index1);
    tcase_add_test(tc, test_trireg2);
    tcase_add_test(tc, test_bind1);
+   tcase_add_test(tc, test_asgnexp2);
    suite_add_tcase(s, tc);
 
    return s;

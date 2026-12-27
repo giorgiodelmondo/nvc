@@ -158,6 +158,7 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
       return get_size_state(vlog_value(v), ctx);
    case V_PREFIX:
    case V_POSTFIX:
+   case V_OP_ASSIGN:
       return get_size_state(vlog_target(v), ctx);
    case V_BINARY:
    case V_COND_EXPR:

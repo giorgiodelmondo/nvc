@@ -353,6 +353,7 @@ unsigned vlog_width(vlog_node_t v)
       return 1;
    case V_PREFIX:
    case V_POSTFIX:
+   case V_OP_ASSIGN:
       return vlog_width(vlog_target(v));
    case V_MIN_TYP_MAX:
    case V_SPECPARAM:
@@ -895,6 +896,7 @@ bool vlog_is_signed(vlog_node_t v)
       }
    case V_PREFIX:
    case V_POSTFIX:
+   case V_OP_ASSIGN:
       return vlog_is_signed(vlog_target(v));
    case V_CAST:
       if (vlog_subkind(v) == V_CAST_TYPE)
@@ -956,6 +958,7 @@ bool vlog_is_real(vlog_node_t v)
       return vlog_subkind(v) == V_METHOD_STRING_ATOREAL;
    case V_PREFIX:
    case V_POSTFIX:
+   case V_OP_ASSIGN:
       return vlog_is_real(vlog_target(v));
    case V_BIT_SELECT:
    case V_MIN_TYP_MAX:
@@ -1083,6 +1086,8 @@ bool vlog_is_string(vlog_node_t v)
       }
    case V_COND_EXPR:
       return vlog_is_string(vlog_left(v)) || vlog_is_string(vlog_right(v));
+   case V_OP_ASSIGN:
+      return vlog_is_string(vlog_target(v));
    case V_MIN_TYP_MAX:
       return vlog_is_string(vlog_value(v));
    case V_CAST:
@@ -1228,6 +1233,8 @@ int vlog_unpacked_dims(vlog_node_t v)
       return MAX(0, vlog_unpacked_dims(vlog_value(v)) - vlog_params(v));
    case V_PART_SELECT:
       return vlog_unpacked_dims(vlog_value(v));
+   case V_OP_ASSIGN:
+      return vlog_unpacked_dims(vlog_target(v));
    case V_COND_EXPR:
       return MAX(vlog_unpacked_dims(vlog_left(v)),
                  vlog_unpacked_dims(vlog_right(v)));
@@ -1736,6 +1743,8 @@ vlog_node_t vlog_value_type(vlog_node_t v)
          return select_array_type(vlog_value_type(vlog_value(v)), 0, v);
       else
          return NULL;
+   case V_OP_ASSIGN:
+      return vlog_value_type(vlog_target(v));
    case V_COND_EXPR:
       return vlog_value_type(vlog_left(v)) ?: vlog_value_type(vlog_right(v));
    case V_STRUCT_DECL:
@@ -2047,6 +2056,8 @@ vlog_node_t vlog_get_type(vlog_node_t v)
          return vlog_get_type(vlog_ref(v));
       else
          return NULL;
+   case V_OP_ASSIGN:
+      return vlog_get_type(vlog_target(v));
    case V_MOD_INST:
    case V_PART_SELECT:
    case V_CONCAT:
@@ -2561,6 +2572,8 @@ static bool is_twostate_expr(vlog_node_t v)
    case V_BINARY:
    case V_COND_EXPR:
       return is_twostate_expr(vlog_left(v)) && is_twostate_expr(vlog_right(v));
+   case V_OP_ASSIGN:
+      return is_twostate_expr(vlog_target(v));
    case V_CONCAT:
       {
          const int nparams = vlog_params(v);
@@ -2626,6 +2639,8 @@ static vlog_node_t declared_type(vlog_node_t v)
       }
    case V_CAST:
       return vlog_subkind(v) == V_CAST_TYPE ? vlog_value_type(v) : NULL;
+   case V_OP_ASSIGN:
+      return declared_type(vlog_target(v));
    case V_PATTERN_EXPR:
       return vlog_value_type(v);
    case V_COND_EXPR:

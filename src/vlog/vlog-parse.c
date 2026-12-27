@@ -86,6 +86,7 @@ static vlog_node_t p_nonbinary_expression(void);
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
                                        vlog_node_t dt);
 static vlog_node_t p_parenthesised_expression(vlog_node_t dt);
+static vlog_node_t p_operator_assignment(vlog_node_t lhs);
 static vlog_node_t p_cast(vlog_node_t head);
 static bool scan_type_argument(void);
 static token_t peek_after_type_reference(void);
@@ -3309,13 +3310,40 @@ static vlog_node_t p_cast(vlog_node_t head)
    return v;
 }
 
+static bool scan_assignment_operator(void)
+{
+   return scan(tEQ, tPLUSEQ, tMINUSEQ, tTIMESEQ, tDIVEQ, tPERCENTEQ, tAMPEQ,
+               tBAREQ, tCARETEQ, tLSLEQ, tLSREQ, tASLEQ, tASREQ);
+}
+
+static bool is_lvalue(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_STREAM:
+      return true;
+   case V_CONCAT:
+      return !vlog_has_value(v);
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t p_parenthesised_expression(vlog_node_t dt)
 {
    // ( mintypmax_expression ) | ( mintypmax_expression ) ' ( expression )
+   //   | ( operator_assignment )
 
    consume(tLPAREN);
 
    vlog_node_t v = p_mintypmax_expression(dt);
+
+   if (scan_assignment_operator() && is_lvalue(v))
+      v = p_operator_assignment(v);
 
    consume(tRPAREN);
 
@@ -4140,6 +4168,8 @@ static bool may_be_real(vlog_node_t v)
       return may_be_real(vlog_left(v)) || may_be_real(vlog_right(v));
    case V_UNARY:
       return may_be_real(vlog_value(v));
+   case V_OP_ASSIGN:
+      return may_be_real(vlog_target(v));
    case V_COND_EXPR:
       return may_be_real(vlog_left(v)) || may_be_real(vlog_right(v));
    default:
@@ -4721,7 +4751,7 @@ static vlog_node_t p_operator_assignment(vlog_node_t lhs)
    vlog_set_subkind(v, p_assignment_operator());
    vlog_set_target(v, lhs);
 
-   vlog_set_value(v, p_expression());
+   vlog_set_value(v, p_pattern_or_expression(lhs));
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;

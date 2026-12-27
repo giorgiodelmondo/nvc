@@ -576,6 +576,7 @@ void vlog_bind_patterns(vlog_node_t v)
 
    switch (vlog_kind(v)) {
    case V_BASSIGN:
+   case V_OP_ASSIGN:
    case V_NBASSIGN:
    case V_ASSIGN:
    case V_FORCE:
@@ -610,6 +611,7 @@ static void resolve_patterns_cb(vlog_node_t v, void *ctx)
 
    switch (vlog_kind(v)) {
    case V_BASSIGN:
+   case V_OP_ASSIGN:
    case V_NBASSIGN:
    case V_ASSIGN:
       resolve_operand(vlog_value(v), vlog_target(v));

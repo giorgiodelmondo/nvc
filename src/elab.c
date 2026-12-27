@@ -5648,6 +5648,7 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       }
       return v;
    case V_BASSIGN:
+   case V_OP_ASSIGN:
    case V_NBASSIGN:
    case V_ASSIGN:
    case V_FORCE:
