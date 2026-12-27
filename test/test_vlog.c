@@ -3022,6 +3022,63 @@ START_TEST(test_dynarr2)
 }
 END_TEST
 
+START_TEST(test_queue1)
+{
+   input_from_file(TESTDIR "/vlog/queue1.sv");
+
+   const error_t expect[] = {
+      { 30, "functions cannot contain timing controls" },
+      {  9, "value of type 'mailbox' is not compatible with 'int'" },
+      { 10, "value of type 'integral' is not compatible with 'mailbox'" },
+      { 11, "value is not compatible with the target as they are mailboxes "
+        "for different types" },
+      { 12, "value of type 'mailbox' is not compatible with 'semaphore'" },
+      { 13, "method 'get' does not return a value and cannot be used in an "
+        "expression" },
+      { 14, "wrong number of arguments for method 'put'" },
+      { 15, "wrong number of arguments for method 'put'" },
+      { 17, "value of type 'string' is not compatible with 'int'" },
+      { 18, "invalid operands for binary expression" },
+      { 19, "sorry, messages with this type are not supported" },
+      { 20, "target cannot be assigned in a procedural block" },
+      { 21, "sorry, waiting for a change of a semaphore or mailbox is not "
+        "supported: use one of the methods which block" },
+      { 22, "too many arguments for method 'new'" },
+      { 23, "wrong number of arguments for method 'get'" },
+      { 28, "always_comb and always_latch procedures cannot contain timing "
+        "controls" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_queue2)
+{
+   input_from_file(TESTDIR "/vlog/queue2.sv");
+
+   const error_t expect[] = {
+      {  5, "a mailbox has no method named 'foo'" },
+      {  6, "new class expression must have class type" },
+      {  7, "ignoring result of method 'num' called as a statement" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3138,6 +3195,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_class4);
    tcase_add_test(tc, test_systf1);
    tcase_add_test(tc, test_dynarr2);
+   tcase_add_test(tc, test_queue1);
+   tcase_add_test(tc, test_queue2);
    suite_add_tcase(s, tc);
 
    return s;

@@ -210,6 +210,8 @@ static type_t trans_type(trans_gen_t *g, vlog_node_t decl,
 
    case DT_LONGINT:
    case DT_TIME:
+   case DT_SEMAPHORE:   // Number of the object
+   case DT_MAILBOX:
       return trans_sized_type(decl, packed_type, 64);
 
    case DT_REAL:

@@ -2892,9 +2892,17 @@ static void irgen_op_string_op(jit_irgen_t *g, mir_value_t n)
    for (int i = 1; i < 4; i++)
       j_send(g, i, irgen_get_arg(g, n, i));
 
+   // Both planes of a four-state value are needed for a message
+   mir_value_t arg = mir_get_arg(g->mu, n, 1);
+   if (mir_is(g->mu, arg, MIR_TYPE_VEC4))
+      j_send(g, 4, irgen_get_slot(g, arg, 1));
+
    macro_exit(g, JIT_EXIT_STRING_OP);
 
    j_recv(g, g->map[n.id], 0);
+
+   if (mir_is(g->mu, n, MIR_TYPE_VEC4))
+      j_recv(g, irgen_get_slot(g, n, 1), 1);
 }
 
 static void irgen_op_trigger_event(jit_irgen_t *g, mir_value_t n)

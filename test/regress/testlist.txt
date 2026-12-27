@@ -1794,3 +1794,5 @@ typename1       verilog,gold
 dyncast1        verilog,gold
 shortreal1      verilog,gold
 dynarr2         verilog,gold
+mailbox1        verilog,gold
+semaphore1      verilog,fail,gold

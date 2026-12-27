@@ -109,6 +109,7 @@ static void p_action_block(vlog_node_t parent);
 static vlog_flags_t p_lifetime(void);
 static vlog_node_t p_package_scoped_identifier(void);
 static vlog_node_t p_type_identifier(void);
+static ident_t p_identifier(void);
 
 typedef struct {
    ident_t   name;
@@ -426,11 +427,104 @@ static vlog_node_t get_data_type(ident_t id)
    return v;
 }
 
+static int scan_queue_type(void)
+{
+   // Number of tokens in the name if this is the name of one of the
+   // built-in classes, see 1800-2023 sections 15.3 and 15.4
+
+   if (peek() != tID)
+      return 0;
+
+   int ntokens = 1;
+   if (peek_scope()) {
+      if (!icmp(peek_ident(1), "std") || peek_nth(3) != tID)
+         return 0;
+
+      ntokens = 3;
+   }
+
+   ident_t id = peek_ident(ntokens);
+   if (!icmp(id, "mailbox") && !icmp(id, "semaphore"))
+      return 0;
+   else if (ntokens == 1 && vlog_symtab_query(symtab, id) != NULL)
+      return 0;   // Hidden by another declaration
+
+   switch (peek_nth(ntokens + 1)) {
+   case tID:
+   case tHASH:
+   case tLSQUARE:
+   case tRPAREN:
+   case tCOMMA:
+   case tSEMI:
+      return ntokens;
+   default:
+      return 0;
+   }
+}
+
+static bool scan_queue_declaration(void)
+{
+   // There could also be a module with this name
+
+   int n = scan_queue_type();
+   if (n == 0)
+      return false;
+   else if (peek_nth(++n) == tHASH) {
+      if (peek_nth(++n) != tLPAREN)
+         return false;
+
+      for (int depth = 0; n < TOKENQ_SIZE - 3; n++) {
+         const token_t tok = peek_nth(n);
+         if (tok == tLPAREN)
+            depth++;
+         else if (tok == tRPAREN && --depth == 0)
+            break;
+      }
+
+      if (n == TOKENQ_SIZE - 3)
+         return true;
+
+      n++;
+   }
+
+   return peek_nth(n) == tID && peek_nth(n + 1) != tLPAREN;
+}
+
+static vlog_node_t p_queue_type(void)
+{
+   // [ std :: ] semaphore | [ std :: ] mailbox [ # ( data_type ) ]
+
+   BEGIN("built-in class type");
+
+   if (scan_queue_type() == 3) {
+      consume(tID);
+      consume(tSCOPE);
+   }
+
+   const bool is_mailbox = icmp(p_identifier(), "mailbox");
+
+   vlog_node_t v = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(v, is_mailbox ? DT_MAILBOX : DT_SEMAPHORE);
+
+   if (is_mailbox && optional(tHASH)) {
+      consume(tLPAREN);
+      if (peek() != tRPAREN)
+         vlog_set_value(v, p_data_type());
+      consume(tRPAREN);
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
 static bool scan_type_identifier(void)
 {
    // True if the next tokens are a type name followed by the name of the
    // object being declared as in "t x" or "t [3:0] x"
    assert(peek() == tID);
+
+   if (scan_queue_type())
+      return true;
 
    const int scope = peek_scope();
 
@@ -477,7 +571,9 @@ static bool scan_type_declaration(void)
    case tSTRINGK:   case tTYPE:
       return true;
    case tID:
-      {
+      if (scan_queue_type())
+         return true;
+      else {
          vlog_node_t dt = peek_reference();
          return dt != NULL && is_data_type(dt);
       }
@@ -1465,7 +1561,10 @@ static vlog_node_t p_data_type(void)
       }
 
    case tID:
-      return p_packed_array_of(p_type_identifier());
+      if (scan_queue_type())
+         return p_queue_type();
+      else
+         return p_packed_array_of(p_type_identifier());
 
    case tTYPE:
       return p_type_reference();
@@ -2020,7 +2119,8 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
          && vlog_subkind(type) == DT_EVENT;
 
       if (is_event || vlog_is_string(prefix) || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
-          || peek_nth(2) == tLPAREN || vlog_is_dynamic(prefix)) {
+          || peek_nth(2) == tLPAREN || vlog_is_dynamic(prefix)
+          || vlog_is_queue(prefix)) {
          vlog_node_t call = vlog_new(V_METHOD_CALL);
          vlog_set_value(call, prefix);
 
@@ -2346,7 +2446,9 @@ static bool scan_type_argument(void)
          return true;
       }
    case tID:
-      if (peek_nth(peek_scope() + 2) != tTICK) {
+      if (scan_queue_type())
+         return true;
+      else if (peek_nth(peek_scope() + 2) != tTICK) {
          vlog_node_t dt = peek_reference();
          return dt != NULL && is_data_type(dt);
       }
@@ -4475,7 +4577,7 @@ static vlog_node_t p_class_new(vlog_node_t dt)
 
    consume(tNEW);
 
-   if (dt == NULL || vlog_kind(dt) != V_CLASS_DECL) {
+   if (dt == NULL || (vlog_kind(dt) != V_CLASS_DECL && !vlog_is_queue(dt))) {
       error_at(&state.last_loc, "new class expression must have class type");
       dt = NULL;
    }
@@ -5652,7 +5754,8 @@ static vlog_node_t p_method_call_statement(vlog_node_t call)
       return v;
    }
 
-   if (vlog_subkind(call) != V_METHOD_USER)
+   if (vlog_subkind(call) != V_METHOD_USER && !vlog_is_blocking_method(call)
+       && vlog_subkind(call) != V_METHOD_KEY_PUT)
       warn_at(vlog_loc(call), "ignoring result of method %pQ called as a "
               "statement", vlog_ident(call));
 
@@ -6357,8 +6460,12 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
    else
       add_type_dimensions(v, datatype);
 
-   if (optional(tEQ))
-      vlog_set_value(v, p_pattern_or_expression(v));
+   if (optional(tEQ)) {
+      if (peek() == tNEW && vlog_is_queue(v))
+         vlog_set_value(v, p_class_new(vlog_get_type(v)));
+      else
+         vlog_set_value(v, p_pattern_or_expression(v));
+   }
 
    vlog_set_loc(v, CURRENT_LOC);
    vlog_symtab_put(symtab, v);
@@ -10008,7 +10115,7 @@ static void p_module_or_generate_item(vlog_node_t mod)
       p_parameter_override(mod);
       break;
    case tID:
-      if (peek_nth(2) == tCOLON) {
+      if (peek_nth(2) == tCOLON || scan_queue_declaration()) {
          p_module_common_item(mod);
          break;
       }

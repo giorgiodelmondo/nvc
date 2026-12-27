@@ -5540,6 +5540,10 @@ static void elab_modport_target_cb(vlog_node_t v, void *arg)
       if (vlog_subkind(v) == V_SYSTF_CAST)
          elab_check_modport_target(vlog_param(v, 0), arg);
       break;
+   case V_METHOD_CALL:
+      if (vlog_method_target(v) != NULL)
+         elab_check_modport_target(vlog_method_target(v), arg);
+      break;
    default:
       break;
    }

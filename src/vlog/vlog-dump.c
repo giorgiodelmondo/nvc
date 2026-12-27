@@ -765,6 +765,9 @@ static void vlog_dump_data_type(vlog_node_t v, int indent)
    case DT_SHORTINT: print_syntax("#shortint"); atom = true; break;
    case DT_LONGINT: print_syntax("#longint"); atom = true; break;
    case DT_EVENT: print_syntax("#event"); break;
+   case DT_STRING: print_syntax("#string"); break;
+   case DT_SEMAPHORE: print_syntax("semaphore"); break;
+   case DT_MAILBOX: print_syntax("mailbox"); break;
    default: should_not_reach_here();
    }
 

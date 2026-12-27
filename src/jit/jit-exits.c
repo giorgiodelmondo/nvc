@@ -957,8 +957,12 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
 
    case JIT_EXIT_STRING_OP:
       {
-         vstring_op_t op = args[0].integer;
-         args[0].integer = x_string_op(op, args + 1);
+         if (args[0].integer >= QUEUE_NEW)
+            x_queue_op(args[0].integer, args);
+         else {
+            vstring_op_t op = args[0].integer;
+            args[0].integer = x_string_op(op, args + 1);
+         }
       }
       break;
 

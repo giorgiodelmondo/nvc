@@ -44,7 +44,8 @@ typedef uint32_t type_mask_t;
     | TM(DT_INT) | TM(DT_LONGINT) | TM(DT_TIME) | TM(DT_BIT) | TM_ENUM \
     | TM(DT_IMPLICIT))
 #define TM_REAL (TM(DT_REAL) | TM(DT_SHORTREAL))
-#define TM_STRICT (TM_STRUCT | TM_UNION | TM_CLASS)
+#define TM_QUEUE (TM(DT_SEMAPHORE) | TM(DT_MAILBOX))
+#define TM_STRICT (TM_STRUCT | TM_UNION | TM_CLASS | TM_QUEUE)
 #define TM_STRING TM(DT_STRING)
 
 static void vlog_check_decls(vlog_node_t v);
@@ -147,6 +148,8 @@ static const char *type_mask_str(type_mask_t tm)
    case TM_UNION: return "union";
    case TM_ENUM: return "enum";
    case TM(DT_EVENT): return "event";
+   case TM(DT_SEMAPHORE): return "semaphore";
+   case TM(DT_MAILBOX): return "mailbox";
    default: return (tm & TM_INTEGRAL) ? "integral" : "unknown";
    }
 }
@@ -311,6 +314,13 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
    }
    else if (((lmask | rmask) & TM_STRICT) == 0)
       return;   // Convertible
+   else if (vlog_kind(right) == V_NULL && (lmask & TM_QUEUE))
+      vlog_set_type(right, vlog_get_type(left));
+   else if ((lmask & rmask & TM_QUEUE) != 0) {
+      if (!vlog_type_match(left, right))
+         error_at(vlog_loc(right), "value is not compatible with the target "
+                  "as they are mailboxes for different types");
+   }
    else if (lmask & rmask) {
       if (vlog_kind(left) == V_NULL)
          vlog_set_type(left, vlog_get_type(right));
@@ -697,7 +707,8 @@ static void vlog_check_initial_value(vlog_node_t v)
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
    if (vlog_is_array(v) || vlog_is_array(value)
-       || (get_type_mask(vlog_type(v)) & TM_STRUCT) || (rmask & TM_STRUCT))
+       || (get_type_mask(vlog_type(v)) & (TM_STRUCT | TM_QUEUE))
+       || (rmask != TM_ERROR && (rmask & (TM_STRUCT | TM_QUEUE))))
       vlog_check_same_type(v, get_type_mask(vlog_type(v)), value, rmask);
 }
 
@@ -1337,8 +1348,9 @@ static void vlog_check_argument(vlog_node_t port, vlog_node_t arg,
    // Other types are converted
 
    type_mask_t pmask = get_type_mask(port);
-   if (vlog_is_array(port) || vlog_is_array(arg) || (pmask & TM_STRUCT)
-       || (mask != TM_ERROR && (mask & TM_STRUCT))
+   if (vlog_is_array(port) || vlog_is_array(arg)
+       || (pmask & (TM_STRUCT | TM_QUEUE))
+       || (mask != TM_ERROR && (mask & (TM_STRUCT | TM_QUEUE)))
        || only_string(pmask) || only_string(mask))
       vlog_check_same_type(port, pmask, arg, mask);
 }
@@ -1599,11 +1611,21 @@ static void vlog_check_cond(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
+static void queue_event_cb(vlog_node_t v, void *context)
+{
+   if (vlog_is_queue_method(v))
+      error_at(vlog_loc(v), "sorry, waiting for a change of a semaphore or "
+               "mailbox is not supported: use one of the methods which "
+               "block");
+}
+
 static void vlog_check_event_control(vlog_node_t v)
 {
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++)
       vlog_check_expr(vlog_param(v, i));
+
+   vlog_visit_only(v, queue_event_cb, NULL, V_METHOD_CALL);
 }
 
 static void vlog_check_delay_control(vlog_node_t v)
@@ -1691,6 +1713,10 @@ static void vlog_check_no_timing(vlog_node_t v, bool func)
    case V_TIMING:
    case V_WAIT:
       error_at(vlog_loc(v), "%s cannot contain timing controls", where);
+      break;
+   case V_VOID_CALL:
+      if (vlog_is_blocking_method(vlog_value(v)))
+         error_at(vlog_loc(v), "%s cannot contain timing controls", where);
       break;
    case V_BASSIGN:
       if (vlog_has_delay(v))
@@ -1910,6 +1936,9 @@ static void vlog_check_enum_name(vlog_node_t v)
 
 static void vlog_check_wait(vlog_node_t v)
 {
+   if (vlog_has_value(v))
+      vlog_visit_only(vlog_value(v), queue_event_cb, NULL, V_METHOD_CALL);
+
    vlog_check_stmts(v);
 }
 
@@ -2094,7 +2123,7 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    if (tmask == TM_ERROR)
       return TM_ERROR;
    else if (!(tmask & TM_INTEGRAL)
-            && !((tmask & (TM_STRUCT | TM_STRING))
+            && !((tmask & (TM_STRUCT | TM_STRING | TM_QUEUE))
                  && vlog_is_array(vlog_value(v)))) {
       error_at(vlog_loc(v), "value of type '%s' cannot be indexed",
                type_mask_str(tmask));
@@ -2347,6 +2376,15 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
       rmask |= TM_INTEGRAL;
    }
 
+   if (vlog_kind(left) == V_NULL && (rmask & TM_QUEUE)) {
+      vlog_set_type(left, vlog_get_type(right));
+      lmask = rmask;
+   }
+   else if (vlog_kind(right) == V_NULL && (lmask & TM_QUEUE)) {
+      vlog_set_type(right, vlog_get_type(left));
+      rmask = lmask;
+   }
+
    // See table 11-1 in 1800-2023 section 11.3 for allowed operand types
    type_mask_t allow = TM_ANY, result = lmask & rmask;
    switch (vlog_subkind(v)) {
@@ -2398,7 +2436,8 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    }
 
    if (lmask & rmask & allow) {
-      vlog_check_same_type(left, lmask, right, rmask);
+      if (vlog_kind(left) != V_NULL)
+         vlog_check_same_type(left, lmask, right, rmask);
       return result;
    }
 
@@ -2702,6 +2741,13 @@ static type_mask_t vlog_check_class_new(vlog_node_t v)
    for (int i = 0; i < nparams; i++)
       vlog_check_expr(vlog_param(v, i));
 
+   if (vlog_has_type(v) && vlog_is_queue(v)) {
+      if (nparams > 1)
+         error_at(vlog_loc(v), "too many arguments for method 'new'");
+
+      return get_type_mask(vlog_type(v));
+   }
+
    return TM_CLASS;
 }
 
@@ -2921,8 +2967,85 @@ static type_mask_t vlog_check_string_method(vlog_node_t v)
    return mask == TM_ERROR ? TM_ERROR : result | (mask & TM_CONST);
 }
 
+static bool vlog_check_message(vlog_node_t v, type_mask_t mask)
+{
+   if (mask == TM_ERROR)
+      return false;
+   else if (vlog_is_array(v) || !(mask & (TM_INTEGRAL | TM_REAL | TM_STRING
+                                          | TM_STRUCT | TM_QUEUE))) {
+      error_at(vlog_loc(v), "sorry, messages with this type are not "
+               "supported");
+      return false;
+   }
+
+   return true;
+}
+
+static type_mask_t vlog_check_queue_method(vlog_node_t v, bool is_stmt)
+{
+   // Methods of semaphores and mailboxes, see 1800-2023 section 15
+
+   const vlog_method_t method = vlog_subkind(v);
+   if (!is_stmt && (vlog_is_blocking_method(v) || method == V_METHOD_KEY_PUT)) {
+      error_at(vlog_loc(v), "method %pQ does not return a value and cannot "
+               "be used in an expression", vlog_ident(v));
+      return TM_ERROR;
+   }
+
+   vlog_check_expr(vlog_value(v));
+
+   int min = 1, max = 1;
+   switch (method) {
+   case V_METHOD_KEY_GET:
+   case V_METHOD_KEY_TRY_GET:
+   case V_METHOD_KEY_PUT:
+      min = 0;
+      break;
+   case V_METHOD_QUEUE_NUM:
+      min = max = 0;
+      break;
+   default:
+      break;
+   }
+
+   const int nparams = vlog_params(v);
+   if (nparams < min || nparams > max) {
+      error_at(vlog_loc(v), "wrong number of arguments for method %pQ",
+               vlog_ident(v));
+      return TM_ERROR;
+   }
+   else if (nparams == 0)
+      return TM(DT_INT);
+
+   vlog_node_t p = vlog_param(v, 0);
+   type_mask_t mask = vlog_check_expr_or_array(p);
+
+   if (max == 1 && min == 0) {
+      if (mask != TM_ERROR && !(mask & (TM_INTEGRAL | TM_REAL)))
+         error_at(vlog_loc(p), "argument of method %pQ cannot have type '%s'",
+                  vlog_ident(v), type_mask_str(mask));
+      return TM(DT_INT);
+   }
+
+   if (vlog_method_target(v) != NULL)
+      vlog_check_variable_lvalue(p, p);
+
+   vlog_node_t type = vlog_get_type(vlog_value(v));
+   if (type != NULL && vlog_has_value(type)) {
+      vlog_node_t message = vlog_value(type);
+      vlog_check_same_type(message, get_type_mask(message), p, mask);
+   }
+   else
+      vlog_check_message(p, mask);
+
+   return TM(DT_INT);
+}
+
 static type_mask_t vlog_check_method_call(vlog_node_t v)
 {
+   if (vlog_is_queue_method(v))
+      return vlog_check_queue_method(v, false);
+
    if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED) {
       vlog_node_t event = vlog_value(v);
       if (vlog_params(v) > 0)
@@ -3268,7 +3391,10 @@ void vlog_check(vlog_node_t v)
       vlog_check_super_call(v);
       break;
    case V_VOID_CALL:
-      vlog_check_expr(vlog_value(v));
+      if (vlog_is_queue_method(vlog_value(v)))
+         vlog_check_queue_method(vlog_value(v), true);
+      else
+         vlog_check_expr(vlog_value(v));
       break;
    case V_EVENT_CONTROL:
       vlog_check_event_control(v);

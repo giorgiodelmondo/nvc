@@ -1,0 +1,14 @@
+1 1
+0
+0
+1 1
+3 one
+4 three
+4 start 1
+4 start 2
+14 end 1
+14 end 2
+14 start 3
+24 end 3
+24 done
+semaphore or mailbox is null

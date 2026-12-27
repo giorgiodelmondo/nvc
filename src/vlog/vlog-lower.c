@@ -217,6 +217,8 @@ static bool vlog_is_vector_type(vlog_node_t v)
       case DT_LONGINT:
       case DT_BYTE:
       case DT_STRING:
+      case DT_SEMAPHORE:
+      case DT_MAILBOX:
          return true;
       default:
          return false;
@@ -339,6 +341,8 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_LONGINT:
    case DT_BYTE:
    case DT_EVENT:   // Changes value when triggered
+   case DT_SEMAPHORE:   // Number of the object
+   case DT_MAILBOX:
       ti->twostate = true;
       ti->size = vlog_size(v);
       ti->type = vlog_twostate_type(g, ti->size, issigned);
@@ -707,7 +711,7 @@ static bool vlog_has_string_type(vlog_gen_t *g, mir_value_t value)
    return mir_is_string(g->mu, mir_get_type(g->mu, value));
 }
 
-static mir_value_t vlog_string_op(vlog_gen_t *g, vstring_op_t op,
+static mir_value_t vlog_string_op(vlog_gen_t *g, int op,
                                   mir_type_t type, int nargs, ...)
 {
    mir_value_t args[3];
@@ -1926,7 +1930,8 @@ static bool vlog_has_side_effects(vlog_node_t v)
    case V_INSIDE:
    case V_METHOD_CALL:
       {
-         if (vlog_has_side_effects(vlog_value(v)))
+         if (vlog_is_queue_method(v)
+             || vlog_has_side_effects(vlog_value(v)))
             return true;
 
          const int nparams = vlog_params(v);
@@ -4327,6 +4332,239 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
    return result;
 }
 
+static mir_value_t vlog_lower_queue_new(vlog_gen_t *g, vlog_node_t v)
+{
+   mir_type_t t_word = mir_vec2_type(g->mu, 64, true);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(v));
+
+   mir_value_t arg;
+   if (vlog_params(v) > 0) {
+      mir_type_t t_int = mir_vec2_type(g->mu, 32, true);
+      arg = vlog_lower_as_type(g, vlog_param(v, 0), t_int);
+      arg = mir_build_cast(g->mu, t_word, arg);
+   }
+   else
+      arg = mir_const_vec(g->mu, t_word, 0, 0);
+
+   const bool is_mailbox = vlog_subkind(vlog_get_type(v)) == DT_MAILBOX;
+   return vlog_string_op(g, QUEUE_NEW, ti->type, 2, arg,
+                         mir_const(g->mu, t_offset, is_mailbox));
+}
+
+static uint64_t vlog_message_tag(vlog_gen_t *g, vlog_node_t v, mir_type_t type)
+{
+   // The type of a message is only checked for a mailbox without a type.
+   // It does not matter if a vector has two or four states.
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   vlog_node_t dt = vlog_value_type(v);
+   while (dt != NULL && vlog_kind(dt) == V_TYPE_DECL)
+      dt = vlog_type(dt);
+
+   const vlog_kind_t kind = dt != NULL ? vlog_kind(dt) : V_DATA_TYPE;
+
+   if (mir_is_string(g->mu, type))
+      tb_cat(tb, "string");
+   else if (mir_get_class(g->mu, type) == MIR_TYPE_REAL)
+      tb_cat(tb, "real");
+   else if (kind == V_ENUM_DECL || (dt != NULL && vlog_is_queue(dt))
+            || (kind == V_STRUCT_DECL && !(vlog_flags(dt) & VLOG_F_PACKED)))
+      vlog_type_name(dt, tb);
+   else
+      tb_printf(tb, "%d%s", mir_get_size(g->mu, type),
+                mir_get_signed(g->mu, type) ? " signed" : "");
+
+   uint64_t hash = UINT64_C(0xcbf29ce484222325);
+   for (const char *p = tb_get(tb); *p; p++)
+      hash = (hash ^ (unsigned char)*p) * UINT64_C(0x100000001b3);
+
+   return hash >> 2;
+}
+
+static void vlog_lower_add_message(vlog_gen_t *g, mir_value_t value)
+{
+   mir_type_t type = mir_get_type(g->mu, value);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   if (mir_is_string(g->mu, type)
+       || mir_get_class(g->mu, type) == MIR_TYPE_REAL) {
+      vlog_string_op(g, QUEUE_ADD, t_offset, 1, value);
+      return;
+   }
+
+   const int size = mir_get_size(g->mu, type);
+   value = mir_build_cast(g->mu, mir_vec4_type(g->mu, size, false), value);
+
+   for (int pos = 0; pos < size; pos += 64) {
+      mir_type_t t_part = mir_vec4_type(g->mu, MIN(size - pos, 64), false);
+      mir_value_t part = mir_build_extract(g->mu, t_part, value,
+                                           mir_const(g->mu, t_offset, pos));
+      vlog_string_op(g, QUEUE_ADD, t_offset, 1, part);
+   }
+}
+
+static mir_value_t vlog_lower_get_message(vlog_gen_t *g, mir_type_t type)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   if (mir_is_string(g->mu, type)
+       || mir_get_class(g->mu, type) == MIR_TYPE_REAL)
+      return vlog_string_op(g, QUEUE_WORD, type, 1,
+                            mir_const(g->mu, t_offset, 0));
+
+   const int size = mir_get_size(g->mu, type);
+   mir_type_t t_full = mir_vec4_type(g->mu, size, false);
+   mir_value_t result = vlog_lower_zero(g, t_full);
+
+   for (int pos = 0; pos < size; pos += 64) {
+      mir_type_t t_part = mir_vec4_type(g->mu, MIN(size - pos, 64), false);
+      mir_value_t part = vlog_string_op(g, QUEUE_WORD, t_part, 1,
+                                        mir_const(g->mu, t_offset, pos / 64));
+      if (size <= 64)
+         result = part;
+      else
+         result = mir_build_insert(g->mu, part, result,
+                                   mir_const(g->mu, t_offset, pos));
+   }
+
+   return mir_build_cast(g->mu, type, result);
+}
+
+static mir_value_t vlog_lower_queue_method(vlog_gen_t *g, vlog_node_t v)
+{
+   // Semaphores and mailboxes, see 1800-2023 sections 15.3 and 15.4
+
+   mir_type_t t_int = mir_vec2_type(g->mu, 32, true);
+   mir_type_t t_word = mir_vec2_type(g->mu, 64, true);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   const vlog_method_t method = vlog_subkind(v);
+   const bool blocking = vlog_is_blocking_method(v);
+   vlog_node_t target = vlog_method_target(v);
+
+   mir_value_t queue = vlog_lower_rvalue(g, vlog_value(v));
+   mir_value_t try = mir_const(g->mu, t_offset, !blocking);
+   mir_value_t result;
+
+   switch (method) {
+   case V_METHOD_QUEUE_NUM:
+      result = vlog_string_op(g, QUEUE_NUM, t_word, 1, queue);
+      return mir_build_cast(g->mu, t_int, result);
+
+   case V_METHOD_KEY_GET:
+   case V_METHOD_KEY_TRY_GET:
+   case V_METHOD_KEY_PUT:
+      {
+         mir_value_t keys;
+         if (vlog_params(v) > 0) {
+            keys = vlog_lower_as_type(g, vlog_param(v, 0), t_int);
+            keys = mir_build_cast(g->mu, t_word, keys);
+         }
+         else
+            keys = mir_const_vec(g->mu, t_word, 1, 0);
+
+         const queue_op_t op =
+            method == V_METHOD_KEY_PUT ? QUEUE_PUT_KEYS : QUEUE_GET_KEYS;
+         result = vlog_string_op(g, op, t_word, 3, queue, keys, try);
+      }
+      break;
+
+   default:
+      {
+         vlog_node_t dt = vlog_get_type(vlog_value(v)), p = vlog_param(v, 0);
+         mir_type_t type = MIR_NULL_TYPE;
+         if (vlog_has_value(dt))
+            type = vlog_type_info(g, vlog_value(dt))->type;
+         else if (target != NULL)
+            type = vlog_type_info(g, vlog_get_type(p))->type;
+
+         if (target == NULL) {
+            mir_value_t value;
+            if (mir_is_null(type) ? (vlog_is_string(p)
+                                     || vlog_kind(p) == V_STRING)
+                : mir_is_string(g->mu, type))
+               value = vlog_lower_string(g, p);
+            else if (mir_is_null(type))
+               value = vlog_lower_rvalue(g, p);
+            else
+               value = vlog_lower_as_type(g, p, type);
+
+            type = mir_get_type(g->mu, value);
+            vlog_lower_add_message(g, value);
+         }
+
+         const uint64_t tag =
+            vlog_has_value(dt) ? 0 : vlog_message_tag(g, p, type);
+         mir_value_t id = mir_const(g->mu, t_offset, tag);
+
+         queue_op_t op = QUEUE_GET;
+         if (target == NULL)
+            op = QUEUE_PUT;
+         else if (method == V_METHOD_QUEUE_PEEK
+                  || method == V_METHOD_QUEUE_TRY_PEEK)
+            op = QUEUE_PEEK;
+
+         result = vlog_string_op(g, op, t_word, 3, queue, id, try);
+
+         if (target != NULL && !blocking) {
+            mir_block_t get_bb = mir_add_block(g->mu);
+            mir_block_t cont_bb = mir_add_block(g->mu);
+
+            mir_value_t one = mir_const_vec(g->mu, t_word, 1, 0);
+            mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+            mir_value_t eq = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic,
+                                              result, one);
+            mir_build_cond(g->mu, vlog_lower_test(g, eq), get_bb, cont_bb);
+
+            mir_set_cursor(g->mu, get_bb, MIR_APPEND);
+            vlog_assign_variable(g, target, vlog_lower_get_message(g, type),
+                                 NULL);
+            mir_build_jump(g->mu, cont_bb);
+
+            mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+         }
+         else if (target != NULL) {
+            mir_block_t wait_bb = mir_add_block(g->mu);
+            mir_block_t resume_bb = mir_add_block(g->mu);
+            mir_block_t get_bb = mir_add_block(g->mu);
+
+            mir_build_cond(g->mu, vlog_lower_test(g, result), get_bb, wait_bb);
+
+            mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+            mir_build_wait(g->mu, resume_bb);
+
+            mir_set_cursor(g->mu, resume_bb, MIR_APPEND);
+            vlog_string_op(g, QUEUE_RESUME, t_offset, 0);
+            mir_build_jump(g->mu, get_bb);
+
+            mir_set_cursor(g->mu, get_bb, MIR_APPEND);
+            vlog_assign_variable(g, target, vlog_lower_get_message(g, type),
+                                 NULL);
+            return mir_const_vec(g->mu, t_int, 1, 0);
+         }
+      }
+      break;
+   }
+
+   if (blocking) {
+      mir_block_t wait_bb = mir_add_block(g->mu);
+      mir_block_t cont_bb = mir_add_block(g->mu);
+
+      mir_build_cond(g->mu, vlog_lower_test(g, result), cont_bb, wait_bb);
+
+      mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+      mir_build_wait(g->mu, cont_bb);
+
+      mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+      return mir_const_vec(g->mu, t_int, 1, 0);
+   }
+
+   return mir_build_cast(g->mu, t_int, result);
+}
+
 static mir_value_t vlog_lower_string_method(vlog_gen_t *g, vlog_node_t v)
 {
    // See 1800-2023 section 6.16
@@ -4571,7 +4809,9 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
    case V_METHOD_CALL:
       {
          mir_value_t value;
-         if (vlog_subkind(v) >= V_METHOD_STRING_LEN)
+         if (vlog_is_queue_method(v))
+            value = vlog_lower_queue_method(g, v);
+         else if (vlog_subkind(v) >= V_METHOD_STRING_LEN)
             value = vlog_lower_string_method(g, v);
          else {
             value = vlog_lower_method_call(g, v);
@@ -4712,7 +4952,9 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
    case V_OP_ASSIGN:
       return vlog_lower_operator_assignment(g, v);
    case V_CLASS_NEW:
-      {
+      if (vlog_is_queue(v))
+         return vlog_lower_queue_new(g, v);
+      else {
          const type_info_t *ti = vlog_type_info(g, vlog_type(v));
          mir_value_t context = mir_build_context_upref(g->mu, 0);  // XXX
          return mir_build_protected_init(g->mu, ti->type, context,
@@ -4739,6 +4981,9 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
    case V_NULL:
       {
          const type_info_t *ti = vlog_type_info(g, vlog_type(v));
+         if (vlog_is_queue(v))
+            return mir_const_vec(g->mu, ti->type, 0, 0);
+
          return mir_build_null(g->mu, ti->type);
       }
    case V_PATTERN_EXPR:

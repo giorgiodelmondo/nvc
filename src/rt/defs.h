@@ -81,6 +81,19 @@ typedef enum {
 } fork_op_t;
 
 typedef enum {
+   QUEUE_NEW = 0x40,      // Create a semaphore or mailbox
+   QUEUE_ADD,             // Append to the message being built
+   QUEUE_PUT,
+   QUEUE_GET,
+   QUEUE_PEEK,
+   QUEUE_WORD,            // Part of the message which was received
+   QUEUE_RESUME,          // Receive the message the process waited for
+   QUEUE_NUM,
+   QUEUE_GET_KEYS,
+   QUEUE_PUT_KEYS,
+} queue_op_t;
+
+typedef enum {
    VSTRING_ADD_BITS,      // Append characters to the string being built
    VSTRING_ADD_STRING,    // Append copies of another string
    VSTRING_FINISH,        // Returns the string that was built

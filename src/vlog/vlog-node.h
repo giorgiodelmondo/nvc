@@ -236,6 +236,8 @@ typedef enum {
    DT_REALTIME,
    DT_EVENT,
    DT_STRING,
+   DT_SEMAPHORE,
+   DT_MAILBOX,
 } data_type_t;
 
 typedef enum {
@@ -418,6 +420,16 @@ typedef enum {
    V_METHOD_STRING_BINTOA,
    V_METHOD_STRING_REALTOA,
    V_METHOD_ARRAY_DELETE,
+   V_METHOD_QUEUE_GET,      // First method of semaphores and mailboxes
+   V_METHOD_QUEUE_PEEK,
+   V_METHOD_QUEUE_PUT,
+   V_METHOD_QUEUE_TRY_GET,
+   V_METHOD_QUEUE_TRY_PEEK,
+   V_METHOD_QUEUE_TRY_PUT,
+   V_METHOD_QUEUE_NUM,
+   V_METHOD_KEY_GET,
+   V_METHOD_KEY_TRY_GET,
+   V_METHOD_KEY_PUT,
 } vlog_method_t;
 
 typedef enum {

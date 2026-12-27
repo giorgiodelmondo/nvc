@@ -420,6 +420,10 @@ static void find_drivers_cb(vlog_node_t v, void *context)
       if (vlog_subkind(v) == V_SYSTF_CAST)
          add_driver(vd, vlog_param(v, 0), v);
       break;
+   case V_METHOD_CALL:
+      if (vlog_method_target(v) != NULL)
+         add_driver(vd, vlog_method_target(v), v);
+      break;
    case V_USER_FCALL:
    case V_USER_TCALL:
       if (!vlog_has_ref(v) || vlog_has_value(v))

@@ -166,6 +166,9 @@ typedef struct _rt_model {
    unsigned           triggertabsz;
    unsigned           ntriggers;
    uint64_t           fork_serial;
+   A(rt_queue_t *)    queues;
+   A(uint64_t)        msgbuf;     // Message being built
+   rt_message_t      *message;    // Last message received
 } rt_model_t;
 
 typedef struct {
@@ -599,6 +602,40 @@ static void cleanup_signal(rt_model_t *m, rt_signal_t *s)
    free(s->index);
 }
 
+static void free_queue(rt_queue_t *q)
+{
+   for (rt_message_t *it = q->messages, *tmp; it; it = tmp) {
+      tmp = it->next;
+      free(it);
+   }
+
+   for (rt_waiter_t *it = q->waiters, *tmp; it; it = tmp) {
+      tmp = it->next;
+      free(it->message);
+      free(it);
+   }
+
+   free(q);
+}
+
+static void leave_queue(rt_proc_t *proc)
+{
+   // The process was terminated while it was waiting
+
+   for (rt_waiter_t **p = &(proc->fork->queue->waiters); *p; ) {
+      rt_waiter_t *w = *p;
+      if (w->proc == proc) {
+         *p = w->next;
+         free(w->message);
+         free(w);
+      }
+      else
+         p = &(w->next);
+   }
+
+   proc->fork->queue = NULL;
+}
+
 static void free_process(rt_model_t *m, rt_proc_t *proc)
 {
    if (proc->fork != NULL) {
@@ -609,6 +646,7 @@ static void free_process(rt_model_t *m, rt_proc_t *proc)
       for (int i = 0; i < proc->fork->children.count; i++)
          free_process(m, proc->fork->children.items[i]);
       ACLEAR(proc->fork->children);
+      free(proc->fork->message);
       free(proc->fork);
    }
 
@@ -673,6 +711,12 @@ void model_free(rt_model_t *m)
 
    if (m->root != NULL)
       cleanup_scope(m, m->root);
+
+   for (int i = 0; i < m->queues.count; i++)
+      free_queue(m->queues.items[i]);
+   ACLEAR(m->queues);
+   ACLEAR(m->msgbuf);
+   free(m->message);
 
    for (int i = 0; i < MAX_THREADS; i++) {
       model_thread_t *thread = m->threads[i];
@@ -3216,6 +3260,9 @@ static void kill_process(rt_model_t *m, rt_proc_t *proc)
 
    if (f->armed != NULL)
       clear_event(m, &(f->armed->pending), &(proc->wakeable));
+
+   if (f->queue != NULL)
+      leave_queue(proc);
 
    f->killed = true;
 
@@ -5867,6 +5914,253 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
    setup_process(m, p, tb_get(tb));
 
    APUSH(s->procs, p);
+}
+
+static rt_message_t *copy_message(const rt_message_t *msg)
+{
+   const size_t size = sizeof(rt_message_t) + msg->nwords * sizeof(uint64_t);
+   rt_message_t *new = xmalloc(size);
+   memcpy(new, msg, size);
+   new->next = NULL;
+   return new;
+}
+
+static void check_message_type(uint64_t expect, const rt_message_t *msg)
+{
+   if (expect != msg->tag)
+      jit_msg(NULL, DIAG_FATAL, "type of the message in the mailbox is "
+              "different from the type of the variable");
+}
+
+static void append_message(rt_queue_t *q, rt_message_t *msg)
+{
+   msg->next = NULL;
+   *(q->tail) = msg;
+   q->tail = &(msg->next);
+   q->count++;
+}
+
+static rt_waiter_t *wait_for_queue(rt_queue_t *q)
+{
+   // Processes are resumed in the order of arrival
+
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL)
+      jit_msg(NULL, DIAG_FATAL, "cannot wait for a semaphore or mailbox in "
+              "this context");
+
+   rt_waiter_t *w = xcalloc(sizeof(rt_waiter_t));
+   w->proc = proc;
+
+   rt_waiter_t **p = &(q->waiters);
+   while (*p != NULL)
+      p = &((*p)->next);
+   *p = w;
+
+   get_fork(proc)->queue = q;
+   return w;
+}
+
+static void resume_waiter(rt_model_t *m, rt_waiter_t **p)
+{
+   rt_waiter_t *w = *p;
+   *p = w->next;
+
+   w->proc->fork->queue = NULL;
+   wakeup_one(m, &(w->proc->wakeable));
+   free(w);
+}
+
+static void send_message(rt_model_t *m, rt_queue_t *q, rt_message_t *msg)
+{
+   for (rt_waiter_t *w; (w = q->waiters) != NULL; ) {
+      check_message_type(w->tag, msg);
+
+      const bool peek = w->peek;
+      w->proc->fork->message = peek ? copy_message(msg) : msg;
+      resume_waiter(m, &(q->waiters));
+
+      if (!peek)
+         return;
+   }
+
+   append_message(q, msg);
+}
+
+static int64_t receive_message(rt_model_t *m, rt_queue_t *q, bool peek,
+                               uint64_t tag, bool try)
+{
+   rt_message_t *msg = q->messages;
+   if (msg == NULL) {
+      if (!try) {
+         rt_waiter_t *w = wait_for_queue(q);
+         w->peek = peek;
+         w->tag  = tag;
+      }
+
+      return 0;
+   }
+   else if (try && msg->tag != tag)
+      return -1;
+
+   check_message_type(tag, msg);
+
+   free(m->message);
+
+   if (peek)
+      m->message = copy_message(msg);
+   else {
+      m->message = msg;
+
+      if ((q->messages = msg->next) == NULL)
+         q->tail = &(q->messages);
+      q->count--;
+
+      if (q->waiters != NULL) {
+         // There is space for the message of the first process
+         append_message(q, q->waiters->message);
+         resume_waiter(m, &(q->waiters));
+      }
+   }
+
+   return 1;
+}
+
+static rt_queue_t *get_queue(rt_model_t *m, int64_t id)
+{
+   if (id <= 0 || id > m->queues.count)
+      jit_msg(NULL, DIAG_FATAL, "semaphore or mailbox is null");
+
+   return m->queues.items[id - 1];
+}
+
+void x_queue_op(queue_op_t op, jit_scalar_t *args)
+{
+   // The first element of the array is the operation and the results are
+   // returned in the first two
+
+   rt_model_t *m = get_model();
+   const int64_t arg0 = args[1].integer;
+   const int64_t arg1 = args[2].integer;
+   const int64_t arg2 = args[3].integer;
+
+   TRACE("queue op=%d args=%"PRIi64",%"PRIi64",%"PRIi64, op, arg0, arg1,
+         arg2);
+
+   int64_t result = 0;
+
+   switch (op) {
+   case QUEUE_NEW:
+      {
+         // The first argument is the number of keys or the capacity
+         if (arg0 < 0)
+            jit_msg(NULL, DIAG_FATAL, "argument of method new is negative");
+
+         rt_queue_t *q = xcalloc(sizeof(rt_queue_t));
+         q->tail = &(q->messages);
+
+         if (arg1)
+            q->bound = arg0;
+         else
+            q->count = arg0;
+
+         APUSH(m->queues, q);
+         result = m->queues.count;
+      }
+      break;
+
+   case QUEUE_ADD:
+      APUSH(m->msgbuf, args[1].integer);
+      APUSH(m->msgbuf, args[4].integer);
+      break;
+
+   case QUEUE_PUT:
+      {
+         const int nwords = m->msgbuf.count;
+         rt_message_t *msg =
+            xmalloc_flex(sizeof(rt_message_t), nwords, sizeof(uint64_t));
+         msg->next   = NULL;
+         msg->tag    = arg1;
+         msg->nwords = nwords;
+         memcpy(msg->words, m->msgbuf.items, nwords * sizeof(uint64_t));
+
+         ARESIZE(m->msgbuf, 0);
+
+         rt_queue_t *q = get_queue(m, arg0);
+         if (q->bound == 0 || q->count < q->bound) {
+            send_message(m, q, msg);
+            result = 1;
+         }
+         else if (arg2)
+            free(msg);
+         else
+            wait_for_queue(q)->message = msg;
+      }
+      break;
+
+   case QUEUE_GET:
+   case QUEUE_PEEK:
+      result = receive_message(m, get_queue(m, arg0), op == QUEUE_PEEK, arg1,
+                               arg2);
+      break;
+
+   case QUEUE_RESUME:
+      {
+         rt_fork_t *f = get_fork(get_active_proc());
+         free(m->message);
+         m->message = f->message;
+         f->message = NULL;
+      }
+      break;
+
+   case QUEUE_WORD:
+      assert(m->message != NULL && arg0 * 2 + 1 < m->message->nwords);
+      args[0].integer = m->message->words[arg0 * 2];
+      args[1].integer = m->message->words[arg0 * 2 + 1];
+      return;
+
+   case QUEUE_NUM:
+      result = get_queue(m, arg0)->count;
+      break;
+
+   case QUEUE_GET_KEYS:
+      {
+         rt_queue_t *q = get_queue(m, arg0);
+         if (arg1 < 0)
+            jit_msg(NULL, DIAG_FATAL, "number of keys is negative");
+         else if (q->count >= arg1) {
+            q->count -= arg1;
+            result = 1;
+         }
+         else if (!arg2)
+            wait_for_queue(q)->keys = arg1;
+      }
+      break;
+
+   case QUEUE_PUT_KEYS:
+      {
+         rt_queue_t *q = get_queue(m, arg0);
+         if (arg1 < 0)
+            jit_msg(NULL, DIAG_FATAL, "number of keys is negative");
+
+         q->count += arg1;
+
+         for (rt_waiter_t **p = &(q->waiters); *p; ) {
+            if ((*p)->keys <= q->count) {
+               q->count -= (*p)->keys;
+               resume_waiter(m, p);
+            }
+            else
+               p = &((*p)->next);
+         }
+      }
+      break;
+
+   default:
+      should_not_reach_here();
+   }
+
+   args[0].integer = result;
 }
 
 void x_fork_process(const ffi_closure_t *closure)

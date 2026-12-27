@@ -83,7 +83,32 @@ typedef enum {
    REPORT_QUEUED,      // Waiting for the end of the active regions
 } report_stage_t;
 
-// Only for processes which are the parent or the child in a fork
+typedef struct _rt_message {
+   struct _rt_message *next;
+   uint64_t            tag;      // Identifies the type
+   unsigned            nwords;
+   uint64_t            words[];
+} rt_message_t;
+
+typedef struct _rt_waiter {
+   struct _rt_waiter *next;
+   rt_proc_t         *proc;
+   rt_message_t      *message;   // Of a process which waits for space
+   uint64_t           tag;
+   int64_t            keys;
+   bool               peek;
+} rt_waiter_t;
+
+// A semaphore or mailbox
+typedef struct {
+   rt_message_t  *messages;
+   rt_message_t **tail;
+   rt_waiter_t   *waiters;
+   int64_t        count;     // Number of messages or keys
+   int64_t        bound;
+} rt_queue_t;
+
+// Only for processes which are related by a fork or wait for a queue
 typedef struct {
    rt_proc_t    *parent;
    rt_join_t    *join;
@@ -98,6 +123,8 @@ typedef struct {
    bool          keep;      // Next resumption does not cancel reports
    report_stage_t report : 8;
    proc_list_t   children;
+   rt_queue_t   *queue;     // Suspended until this has a message or keys
+   rt_message_t *message;   // Received while the process was suspended
 } rt_fork_t;
 
 typedef struct _rt_proc {

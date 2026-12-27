@@ -298,7 +298,8 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
    case V_METHOD_CALL:
-      if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED)
+      if (vlog_subkind(v) == V_METHOD_EVENT_TRIGGERED
+          || vlog_is_queue_method(v))
          return FOLD_NON_CONST;
       else if (vlog_subkind(v) >= V_METHOD_STRING_LEN) {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);

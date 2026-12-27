@@ -166,6 +166,10 @@ unsigned vlog_size(vlog_node_t v)
             size *= vlog_size(vlog_type(v));   // Packed array of structures
          else if (vlog_kind(v) == V_DATA_TYPE && vlog_subkind(v) == DT_STRING)
             size *= 32;   // Number of an entry in the table of strings
+         else if (vlog_kind(v) == V_DATA_TYPE
+                  && (vlog_subkind(v) == DT_SEMAPHORE
+                      || vlog_subkind(v) == DT_MAILBOX))
+            size *= 64;   // Number of the object
 
          return size;
       }
@@ -480,6 +484,8 @@ int64_t vlog_bits(vlog_node_t v)
          return 32;
       case DT_STRING:
       case DT_EVENT:
+      case DT_SEMAPHORE:
+      case DT_MAILBOX:
          return 0;
       default:
          return vlog_size(v);
@@ -625,6 +631,8 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
          switch (vlog_subkind(v)) {
          case DT_STRING:
          case DT_EVENT:
+         case DT_SEMAPHORE:
+         case DT_MAILBOX:
             return false;
          case DT_REAL:
          case DT_SHORTREAL:
@@ -862,6 +870,11 @@ bool vlog_is_signed(vlog_node_t v)
       case V_METHOD_STRING_ATOOCT:
       case V_METHOD_STRING_ATOBIN:
       case V_METHOD_STRING_ATOREAL:
+      case V_METHOD_QUEUE_TRY_GET:
+      case V_METHOD_QUEUE_TRY_PEEK:
+      case V_METHOD_QUEUE_TRY_PUT:
+      case V_METHOD_QUEUE_NUM:
+      case V_METHOD_KEY_TRY_GET:
          return true;
       default:
          return false;
@@ -1349,6 +1362,10 @@ bool is_dependent_type(vlog_node_t v)
       case V_DATA_TYPE:
          if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
             return true;
+         else if (vlog_kind(v) == V_DATA_TYPE && vlog_has_value(v)) {
+            v = vlog_value(v);   // Messages of a mailbox
+            break;
+         }
          else if (!vlog_has_type(v))
             return false;
 
@@ -1401,6 +1418,8 @@ static bool is_twostate_type(vlog_node_t dt)
       case DT_SHORTINT:
       case DT_LONGINT:
       case DT_BYTE:
+      case DT_SEMAPHORE:
+      case DT_MAILBOX:
          return true;
       default:
          return false;
@@ -2742,6 +2761,14 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
       if (vlog_subkind(a) != vlog_subkind(b))
          return false;
    }
+   else if (vlog_is_queue(a) || vlog_is_queue(b)) {
+      if (vlog_subkind(a) != vlog_subkind(b)
+          || vlog_has_value(a) != vlog_has_value(b))
+         return false;
+      else if (vlog_has_value(a)
+               && !vlog_type_match(vlog_value(a), vlog_value(b)))
+         return false;
+   }
    else if (is_twostate_type(a) != is_twostate_type(b)
             || vlog_is_signed(a) != vlog_is_signed(b))
       return false;
@@ -2866,6 +2893,8 @@ static void format_packed_type(vlog_node_t v, text_buf_t *tb)
             [DT_SHORTREAL] = { "shortreal", false, false },
             [DT_STRING]    = { "string", false, false },
             [DT_EVENT]     = { "event", false, false },
+            [DT_SEMAPHORE] = { "semaphore", false, false },
+            [DT_MAILBOX]   = { "mailbox", false, false },
          };
 
          const data_type_t dt = vlog_subkind(v);
@@ -2902,6 +2931,12 @@ static void format_packed_type(vlog_node_t v, text_buf_t *tb)
          if (!vlog_is_real(v) && issigned != names[dt].issigned
              && dt != DT_STRING && dt != DT_EVENT)
             tb_cat(tb, issigned ? " signed" : " unsigned");
+
+         if (vlog_has_value(v)) {
+            tb_cat(tb, "#(");
+            vlog_type_name(vlog_value(v), tb);
+            tb_append(tb, ')');
+         }
 
          for (int i = 0; i < nranges && !names[dt].atom; i++)
             format_type_range(vlog_range(v, i), tb);
@@ -2947,5 +2982,57 @@ void vlog_type_name(vlog_node_t type, text_buf_t *tb)
             tb_append(tb, '$');
          format_type_range(vlog_range(it, i), tb);
       }
+   }
+}
+
+bool vlog_is_queue(vlog_node_t v)
+{
+   // True for a semaphore or mailbox
+
+   vlog_node_t type = vlog_get_type(v);
+   if (type == NULL || vlog_kind(type) != V_DATA_TYPE || vlog_has_type(type))
+      return false;
+
+   const data_type_t dt = vlog_subkind(type);
+   return dt == DT_SEMAPHORE || dt == DT_MAILBOX;
+}
+
+bool vlog_is_queue_method(vlog_node_t v)
+{
+   return vlog_kind(v) == V_METHOD_CALL
+      && vlog_subkind(v) >= V_METHOD_QUEUE_GET;
+}
+
+bool vlog_is_blocking_method(vlog_node_t v)
+{
+   if (!vlog_is_queue_method(v))
+      return false;
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_QUEUE_GET:
+   case V_METHOD_QUEUE_PEEK:
+   case V_METHOD_QUEUE_PUT:
+   case V_METHOD_KEY_GET:
+      return true;
+   default:
+      return false;
+   }
+}
+
+vlog_node_t vlog_method_target(vlog_node_t v)
+{
+   // Returns the argument which is assigned by the method or NULL
+
+   if (!vlog_is_queue_method(v) || vlog_params(v) == 0)
+      return NULL;
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_QUEUE_GET:
+   case V_METHOD_QUEUE_PEEK:
+   case V_METHOD_QUEUE_TRY_GET:
+   case V_METHOD_QUEUE_TRY_PEEK:
+      return vlog_param(v, 0);
+   default:
+      return NULL;
    }
 }

@@ -362,6 +362,39 @@ static vlog_method_t get_builtin_method(vlog_symtab_t *st, vlog_kind_t kind,
    return b->method;
 }
 
+static void lookup_queue_method(vlog_node_t v, data_type_t dt)
+{
+   // See 1800-2023 sections 15.3 and 15.4
+
+   static const struct {
+      const char    *name;
+      data_type_t    type;
+      vlog_method_t  method;
+   } tab[] = {
+      { "get",      DT_SEMAPHORE, V_METHOD_KEY_GET },
+      { "try_get",  DT_SEMAPHORE, V_METHOD_KEY_TRY_GET },
+      { "put",      DT_SEMAPHORE, V_METHOD_KEY_PUT },
+      { "get",      DT_MAILBOX, V_METHOD_QUEUE_GET },
+      { "peek",     DT_MAILBOX, V_METHOD_QUEUE_PEEK },
+      { "put",      DT_MAILBOX, V_METHOD_QUEUE_PUT },
+      { "try_get",  DT_MAILBOX, V_METHOD_QUEUE_TRY_GET },
+      { "try_peek", DT_MAILBOX, V_METHOD_QUEUE_TRY_PEEK },
+      { "try_put",  DT_MAILBOX, V_METHOD_QUEUE_TRY_PUT },
+      { "num",      DT_MAILBOX, V_METHOD_QUEUE_NUM },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(tab); i++) {
+      if (tab[i].type == dt && icmp(vlog_ident(v), tab[i].name)) {
+         vlog_set_subkind(v, tab[i].method);
+         return;
+      }
+   }
+
+   vlog_set_subkind(v, V_METHOD_USER);
+   error_at(vlog_loc(v), "a %s has no method named %pQ",
+            dt == DT_MAILBOX ? "mailbox" : "semaphore", vlog_ident(v));
+}
+
 static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
@@ -372,7 +405,11 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
    }
 
    const vlog_kind_t kind = is_string ? V_DATA_TYPE : vlog_kind(type);
-   if (kind == V_CLASS_DECL) {
+   if (!is_string && vlog_is_queue(prefix)) {
+      lookup_queue_method(v, vlog_subkind(type));
+      return;
+   }
+   else if (kind == V_CLASS_DECL) {
       error_at(vlog_loc(v), "sorry, class method calls are not yet supported");
       return;
    }
