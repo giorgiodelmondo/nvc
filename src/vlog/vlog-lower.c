@@ -4798,9 +4798,17 @@ static mir_value_t vlog_lower_trigger_var(vlog_gen_t *g, vlog_node_t v)
    return var;
 }
 
+static mir_value_t vlog_lower_iff(vlog_gen_t *g, vlog_node_t v)
+{
+   assert(vlog_kind(v) == V_EVENT);
+   assert(vlog_params(v) > 0);
+
+   return vlog_lower_test(g, vlog_lower_rvalue(g, vlog_param(v, 0)));
+}
+
 static vlog_node_t vlog_variable_event(vlog_node_t v)
 {
-   // Return the element of an array of named events in an event control
+   // Return the event control for the element of an array of named events in an event control
    // if it is selected with an index which is not constant
 
    assert(vlog_kind(v) == V_EVENT_CONTROL);
@@ -4827,16 +4835,18 @@ static vlog_node_t vlog_variable_event(vlog_node_t v)
                   "events selected with a variable index cannot be used in "
                   "a list of events");
 
-      return value;
+      return p;
    }
 
    return NULL;
 }
 
-static void vlog_lower_wait_variable_event(vlog_gen_t *g, vlog_node_t v)
+static void vlog_lower_wait_variable_event(vlog_gen_t *g, vlog_node_t event)
 {
    // Wait for the element that is selected when the wait starts and
    // select it again each time the index changes
+
+   vlog_node_t v = vlog_value(event);
 
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_type_t t_bool = mir_bool_type(g->mu);
@@ -4895,6 +4905,15 @@ static void vlog_lower_wait_variable_event(vlog_gen_t *g, vlog_node_t v)
    mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, last, zero);
    mir_value_t old_range = mir_build_load(g->mu, range_var);
    mir_value_t test = mir_build_and(g->mu, cmp, old_range);
+
+   if (vlog_params(event) > 0) {
+      mir_block_t iff_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, test, iff_bb, loop_bb);
+
+      mir_set_cursor(g->mu, iff_bb, MIR_APPEND);
+      test = vlog_lower_iff(g, event);
+   }
+
    mir_build_cond(g->mu, test, cont_bb, loop_bb);
 
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
@@ -4956,19 +4975,21 @@ static mir_value_t vlog_lower_event_test(vlog_gen_t *g, vlog_node_t v,
 static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
 {
    // Wait until the value of an expression changes and not just the value
-   // of one of its operands, see 1800-2023 section 9.4.2
+   // of one of its operands, and until the condition after "iff" is true
+   // when the event happens, see 1800-2023 section 9.4.2
 
    assert(vlog_kind(v) == V_EVENT_CONTROL);
 
    const int nparams = vlog_params(v);
 
-   int ncomputed = 0;
+   int ntests = 0;
    for (int i = 0; i < nparams; i++) {
-      if (vlog_is_computed_event(vlog_param(v, i)))
-         ncomputed++;
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_is_computed_event(p) || vlog_params(p) > 0)
+         ntests++;
    }
 
-   if (ncomputed == 0)
+   if (ntests == 0)
       return false;
 
    mir_value_t trigger_var = vlog_lower_trigger_var(g, v);
@@ -4978,16 +4999,36 @@ static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_type_t t_trigger = mir_trigger_type(g->mu);
 
+   // Previous value of a computed event or number of times the trigger of
+   // an event with a condition has fired
    mir_value_t *vars LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
+   mir_value_t *triggers LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
+   mir_value_t *changes LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
    mir_value_t other = MIR_NULL_VALUE;
 
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
+      vars[i] = triggers[i] = changes[i] = MIR_NULL_VALUE;
+
       if (vlog_is_computed_event(p)) {
          mir_value_t value = vlog_lower_event_value(g, p);
          vars[i] = mir_add_var(g->mu, mir_get_type(g->mu, value),
                                MIR_NULL_STAMP, ident_uniq("event"), 0);
          mir_build_store(g->mu, vars[i], value);
+      }
+      else if (vlog_params(p) > 0) {
+         mir_value_t trigger = vlog_lower_trigger(g, p);
+         if (mir_is_null(trigger))
+            continue;   // Never happens
+
+         triggers[i] = mir_add_var(g->mu, t_trigger, MIR_NULL_STAMP,
+                                   ident_uniq("trigger"), 0);
+         mir_build_store(g->mu, triggers[i], trigger);
+
+         vars[i] = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                               ident_uniq("count"), 0);
+         mir_build_store(g->mu, vars[i],
+                         mir_build_trigger_count(g->mu, trigger));
       }
       else
          other = vlog_or_triggers(g, 2, other, vlog_lower_trigger(g, p));
@@ -5032,18 +5073,59 @@ static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
 
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
-      if (!vlog_is_computed_event(p))
+      if (mir_is_null(vars[i]))
          continue;
 
-      mir_value_t new = vlog_lower_event_value(g, p);
-      mir_value_t old = mir_build_load(g->mu, vars[i]);
-      mir_value_t change = vlog_lower_event_test(g, p, old, new);
-      mir_build_store(g->mu, vars[i], new);
+      mir_value_t change;
+      if (mir_is_null(triggers[i])) {
+         mir_value_t new = vlog_lower_event_value(g, p);
+         mir_value_t old = mir_build_load(g->mu, vars[i]);
+         change = vlog_lower_event_test(g, p, old, new);
+         mir_build_store(g->mu, vars[i], new);
+      }
+      else {
+         mir_value_t trigger = mir_build_load(g->mu, triggers[i]);
+         mir_value_t new = mir_build_trigger_count(g->mu, trigger);
+         mir_value_t old = mir_build_load(g->mu, vars[i]);
+         change = mir_build_cmp(g->mu, MIR_CMP_NEQ, old, new);
+         mir_build_store(g->mu, vars[i], new);
+      }
 
-      test = mir_is_null(test) ? change : mir_build_or(g->mu, test, change);
+      if (vlog_params(p) > 0)
+         changes[i] = change;
+      else if (mir_is_null(test))
+         test = change;
+      else
+         test = mir_build_or(g->mu, test, change);
    }
 
-   mir_build_cond(g->mu, test, cont_bb, loop_bb);
+   // Evaluate a condition only if its event has happened
+   for (int i = 0; i < nparams; i++) {
+      if (mir_is_null(changes[i]))
+         continue;
+
+      if (!mir_is_null(test)) {
+         mir_block_t next_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, test, cont_bb, next_bb);
+         mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+      }
+
+      mir_block_t iff_bb = mir_add_block(g->mu);
+      mir_block_t skip_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, changes[i], iff_bb, skip_bb);
+
+      mir_set_cursor(g->mu, iff_bb, MIR_APPEND);
+      mir_build_cond(g->mu, vlog_lower_iff(g, vlog_param(v, i)),
+                     cont_bb, skip_bb);
+
+      mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+      test = MIR_NULL_VALUE;
+   }
+
+   if (mir_is_null(test))
+      mir_build_jump(g->mu, loop_bb);
+   else
+      mir_build_cond(g->mu, test, cont_bb, loop_bb);
 
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
    return true;

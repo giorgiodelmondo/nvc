@@ -916,6 +916,7 @@ PROTECT           ?i:protect
 <VLOG>"continue"         { return KEYWORD_2005(tCONTINUE); }
 <VLOG>"foreach"          { return KEYWORD_2005(tFOREACH); }
 <VLOG>"inside"           { return KEYWORD_2005(tINSIDE); }
+<VLOG>"iff"              { return KEYWORD_2005(tIFF); }
 <VLOG>"PATHPULSE$"       { return tPATHPULSE; }
 
 <VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }

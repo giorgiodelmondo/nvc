@@ -2047,6 +2047,10 @@ static type_mask_t vlog_check_event(vlog_node_t v)
    }
 
    vlog_check_no_inc_dec(value);
+
+   if (vlog_params(v) > 0)
+      vlog_check_condition(vlog_param(v, 0));   // After "iff"
+
    return TM(DT_LOGIC);
 }
 

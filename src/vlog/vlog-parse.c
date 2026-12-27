@@ -3335,6 +3335,9 @@ static void p_event_expression(vlog_node_t ctrl)
 
          vlog_set_value(v, p_expression());
 
+         if (optional(tIFF))
+            vlog_add_param(v, p_expression());
+
          vlog_set_loc(v, CURRENT_LOC);
 
          vlog_add_param(ctrl, v);

@@ -608,5 +608,6 @@ void reset_sdf_parser(void);
 #define tMODPORT       664
 #define tCLOCKING      665
 #define tENDCLOCKING   666
+#define tIFF           667
 
 #endif  // _SCAN_H

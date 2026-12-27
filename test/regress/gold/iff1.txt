@@ -1,0 +1,35 @@
+n=2 m=1 q=1
+q=0
+n=2 m=5 q=0
+v=1 at 53
+v=3 at 55
+a ^ b at 56
+condition one at 56
+condition two at 56
+function at 56
+condition three at 57
+function at 57
+v + 1 at 58
+v[2:1]=10 at 58
+v=7 at 59
+v + 1 at 59
+v[2:1]=11 at 59
+v + 1 at 60
+v[2:1]=00 at 60
+v=3 at 61
+a ^ b at 61
+nested at 61
+e at 62
+condition one at 63
+condition two at 63
+function at 63
+nested at 63
+ea[0] at 64
+list r=0.0 s=a at 64
+list r=1.0 s=a at 66
+ea[1] at 66
+list r=2.0 s=b at 67
+list r=2.0 s=c at 68
+a ^ b at 69
+enabled at 85
+n=5 at 110

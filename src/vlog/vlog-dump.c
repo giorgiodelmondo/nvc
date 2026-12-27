@@ -336,6 +336,11 @@ static void vlog_dump_event(vlog_node_t v)
    }
 
    vlog_dump(vlog_value(v), 0);
+
+   if (vlog_params(v) > 0) {
+      print_syntax(" #iff ");
+      vlog_dump(vlog_param(v, 0), 0);
+   }
 }
 
 static void vlog_dump_event_control(vlog_node_t v)
