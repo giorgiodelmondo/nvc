@@ -1377,12 +1377,21 @@ START_TEST(test_class3)
 {
    input_from_file(TESTDIR "/vlog/class3.sv");
 
+   const error_t expect[] = {
+      { 31, "sorry, class 'uvm_object' is not supported here as it is "
+        "declared outside of the module or program" },
+      { 32, "sorry, class 'uvm_report_object' is not supported here as it is "
+        "declared outside of the module or program" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
    do_parse_check(V_PACKAGE);
    do_parse_check(V_MODULE);
 
    fail_unless(vlog_parse() == NULL);
 
-   fail_if_errors();
+   check_expected_errors();
 }
 END_TEST
 
@@ -2493,12 +2502,12 @@ START_TEST(test_cast2)
    input_from_file(TESTDIR "/vlog/cast2.sv");
 
    const error_t expect[] = {
-      {  8, "sorry, class 'c' is not supported here as it is declared "
-        "outside of the module or program" },
       { 13, "cannot cast value of type 'struct' to 'int'" },
       { 14, "cannot cast value of type 'int' to 'struct'" },
       { 15, "cannot cast value of type 'class' to 'int'" },
       { 16, "cannot cast value of type 'struct' to 'logic'" },
+      {  8, "sorry, class 'c' is not supported here as it is declared "
+        "outside of the module or program" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2520,12 +2529,12 @@ START_TEST(test_bits2)
    input_from_file(TESTDIR "/vlog/bits2.sv");
 
    const error_t expect[] = {
-      {  4, "sorry, class 'c' is not supported here as it is declared "
-        "outside of the module or program" },
       {  8, "system function '$bits' takes one argument" },
       {  9, "sorry, '$bits' is not supported for this type" },
       { 10, "sorry, '$bits' is not supported for this type" },
       { 11, "system function '$bits' takes one argument" },
+      {  4, "sorry, class 'c' is not supported here as it is declared "
+        "outside of the module or program" },
       { -1, NULL }
    };
    expect_errors(expect);
