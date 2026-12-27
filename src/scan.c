@@ -201,6 +201,23 @@ void push_buffer(const char *buf, size_t len, file_ref_t file_ref)
 void push_file(const char *file, const loc_t *srcloc)
 {
    int fd = open(file, O_RDONLY);
+   if (fd < 0 && !loc_invalid_p(srcloc)) {
+      // Search the directory of the file with the include directive
+      const char *from = loc_file_str(srcloc);
+      const char *sep = from ? strrchr(from, '/') : NULL;
+#ifdef __MINGW32__
+      const char *sep2 = from ? strrchr(from, '\\') : NULL;
+      if (sep == NULL || (sep2 != NULL && sep2 > sep))
+         sep = sep2;
+#endif
+      if (sep != NULL) {
+         char path[PATH_MAX];
+         checked_sprintf(path, sizeof(path), "%.*s%s", (int)(sep - from + 1),
+                         from, file);
+         fd = open(path, O_RDONLY);
+      }
+   }
+
    if (fd < 0) {
       for (int i = 0; i < include_dirs.count; i++) {
          char path[PATH_MAX];

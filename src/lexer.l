@@ -724,6 +724,7 @@ PROTECT           ?i:protect
 <VLOG>"`default_nettype" { return tDEFNETTYPE; }
 <VLOG>"`celldefine"      { }
 <VLOG>"`endcelldefine"   { }
+<VLOG>"`pragma"[^\r\n]*  { }
 <VLOG>"`begin_keywords"  { return tBEGINKEYWORDS; }
 <VLOG>"`end_keywords"    { return tENDKEYWORDS; }
 <VLOG>"`__nvc_push"      { return tNVCPUSH; }

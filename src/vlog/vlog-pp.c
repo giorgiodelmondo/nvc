@@ -69,6 +69,8 @@ static pp_mode_t      mode;
 static parse_state_t  state;
 static hash_t        *macro_args = NULL;
 static loc_stack_t    macro_locs;
+static int            line_delta;     // Changed by `line
+static char          *line_file;
 
 extern loc_t yylloc;
 extern yylval_t yylval;
@@ -703,6 +705,98 @@ static void p_actual_argument(macro_t *m, int pos)
    hash_put(macro_args, m->args.items[pos].name, buf);
 }
 
+static void expand_actual_arguments(macro_t *m, hash_t *args, hash_t *outer)
+{
+   // An argument may contain the arguments of the macro which this usage
+   // is part of and usages of other macros
+
+   text_buf_t *saved_output = output;
+   hash_t *saved_args = macro_args;
+   const bool saved_emit_locs = emit_locs;
+
+   macro_args = outer;
+   emit_locs = false;
+
+   for (int i = 0; i < m->args.count; i++) {
+      ident_t name = m->args.items[i].name;
+      char *text = hash_get(args, name);
+      if (text == NULL || (outer == NULL && strchr(text, '`') == NULL))
+         continue;
+
+      LOCAL_TEXT_BUF tb = output = tb_new();
+
+      APUSH(macro_locs, state.last_loc);
+      push_buffer(text, strlen(text), FILE_INVALID);
+
+      while (not_at_token(tEOF))
+         p_block_of_text();
+
+      consume(tEOF);
+
+      pop_buffer();
+      APOP(macro_locs);
+
+      hash_put(args, name, tb_claim(tb));
+      free(text);
+   }
+
+   output = saved_output;
+   macro_args = saved_args;
+   emit_locs = saved_emit_locs;
+}
+
+static const loc_t *source_loc(void)
+{
+   // The location of a token in a macro is that of the outermost usage
+
+   if (loc_invalid_p(&yylloc) && macro_locs.count > 0)
+      return &(macro_locs.items[0]);
+   else
+      return &yylloc;
+}
+
+static void p_line_compiler_directive(void)
+{
+   // `line number " filename " level
+
+   BEGIN("line compiler directive");
+
+   const int here = yylloc.first_line;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   while (not_at_token(tNEWLINE, tEOF)) {
+      const token_t tok = peek();
+      consume(tok);
+
+      switch (tok) {
+      case tTEXT:
+      case tID:
+      case tWHITESPACE:
+      case tSTRING:
+         tb_catn(tb, state.last_lval.span.ptr, state.last_lval.span.len);
+         break;
+      default:
+         break;
+      }
+   }
+
+   int number, level, pos = 0;
+   if (sscanf(tb_get(tb), " %d \"%*[^\"]\" %d%n", &number, &level, &pos) != 2
+       || pos == 0 || number < 1 || level < 0 || level > 2) {
+      error_at(&yylloc, "expected a line number, a file name and a level "
+               "after `line");
+      return;
+   }
+
+   const char *begin = strchr(tb_get(tb), '"');
+   const char *end = strchr(begin + 1, '"');
+
+   // The number is that of the line after the directive
+   free(line_file);
+   line_file = xstrndup(begin + 1, end - begin - 1);
+   line_delta = number - here - 1;
+}
+
 static void p_list_of_actual_arguments(macro_t *m)
 {
    // actual_argument { , actual_argument }
@@ -751,12 +845,17 @@ static void p_text_macro_usage(void)
    scan_buf_t span = state.last_lval.span;
 
    if (span.len == 9 && strncmp(span.ptr, "`__LINE__", span.len) == 0) {
-      tb_printf(output, "%d", yylloc.first_line);
+      tb_printf(output, "%d", source_loc()->first_line + line_delta);
       return;
    }
 
    if (span.len == 9 && strncmp(span.ptr, "`__FILE__", span.len) == 0) {
-      tb_printf(output, "\"%s\"", loc_file_str(&yylloc));
+      tb_printf(output, "\"%s\"", line_file ?: loc_file_str(source_loc()));
+      return;
+   }
+
+   if (span.len == 5 && strncmp(span.ptr, "`line", span.len) == 0) {
+      p_line_compiler_directive();
       return;
    }
 
@@ -805,6 +904,7 @@ static void p_text_macro_usage(void)
          macro_args = hash_new(16);
          p_list_of_actual_arguments(m);
          consume(tRPAREN);
+         expand_actual_arguments(m, macro_args, old_args);
       }
       else {
          error_at(&state.last_loc, "macro %pQ requires arguments", m->name);
@@ -1011,12 +1111,22 @@ static void p_include_compiler_directive(void)
 
    free(file_name);
 
+   const int saved_delta = line_delta;
+   char *saved_file = line_file;
+
+   line_delta = 0;
+   line_file = NULL;
+
    while (not_at_token(tEOF))
       p_block_of_text();
 
    consume(tEOF);
 
    pop_buffer();
+
+   free(line_file);
+   line_delta = saved_delta;
+   line_file = saved_file;
 
    if (emit_locs)
       tb_printf(output, "\n`__nvc_pop\n");
@@ -1176,6 +1286,10 @@ void vlog_preprocess(text_buf_t *tb, bool precise)
    assert(macro_args == NULL);
    assert(macro_locs.count == 0);
    output = NULL;
+
+   free(line_file);
+   line_file = NULL;
+   line_delta = 0;
 
    if (!opt_get_int(OPT_SINGLE_UNIT))
       free_macros();
