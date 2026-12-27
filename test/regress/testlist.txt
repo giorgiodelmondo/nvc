@@ -1800,3 +1800,4 @@ gencall1        verilog
 defelem1        verilog
 ppargs1         verilog
 mathfn1         verilog
+edge4           verilog

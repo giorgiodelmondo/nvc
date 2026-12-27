@@ -5220,6 +5220,9 @@ static bool vlog_is_computed_event(vlog_node_t v)
    assert(vlog_kind(v) == V_EVENT);
 
    vlog_node_t value = vlog_value(v);
+   if (vlog_subkind(v) == V_EVENT_EDGE && !vlog_is_array(value))
+      return true;   // Not every change is an edge
+
    switch (vlog_kind(value)) {
    case V_BIT_SELECT:
    case V_PART_SELECT:

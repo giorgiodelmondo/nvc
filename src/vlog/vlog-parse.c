@@ -3747,6 +3747,8 @@ static void p_event_expression(vlog_node_t ctrl)
             vlog_set_subkind(v, V_EVENT_POSEDGE);
          else if (optional(tNEGEDGE))
             vlog_set_subkind(v, V_EVENT_NEGEDGE);
+         else if (optional(tEDGE))
+            vlog_set_subkind(v, V_EVENT_EDGE);
          else
             vlog_set_subkind(v, V_EVENT_LEVEL);
 
