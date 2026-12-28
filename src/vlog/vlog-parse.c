@@ -5047,6 +5047,185 @@ static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
    return b;
 }
 
+static vlog_node_t array_element_index(vlog_node_t array, int nth)
+{
+   // Index of the element in a position counted from the left:
+   //    $left(array) - nth * $increment(array)
+
+   vlog_node_t query[2];
+   for (int i = 0; i < 2; i++) {
+      query[i] = vlog_new(V_SYS_FCALL);
+      vlog_set_ident(query[i], well_known(i ? W_DLR_INCREMENT : W_DLR_LEFT));
+      vlog_set_subkind(query[i], i ? V_SYSTF_INCREMENT : V_SYSTF_LEFT);
+      vlog_add_param(query[i], array);
+      vlog_set_loc(query[i], vlog_loc(array));
+   }
+
+   vlog_node_t pos = vlog_new(V_NUMBER);
+   vlog_set_number(pos, number_from_int(nth));
+   vlog_set_loc(pos, vlog_loc(array));
+
+   vlog_node_t off = vlog_new(V_BINARY);
+   vlog_set_subkind(off, V_BINARY_TIMES);
+   vlog_set_left(off, pos);
+   vlog_set_right(off, query[1]);
+   vlog_set_loc(off, vlog_loc(array));
+
+   vlog_node_t index = vlog_new(V_BINARY);
+   vlog_set_subkind(index, V_BINARY_MINUS);
+   vlog_set_left(index, query[0]);
+   vlog_set_right(index, off);
+   vlog_set_loc(index, vlog_loc(array));
+
+   return index;
+}
+
+static vlog_node_t pattern_element(vlog_node_t value, int nth, int count)
+{
+   // Select one element of the value assigned to a pattern
+
+   vlog_node_t type = NULL, d = NULL;
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+      if (vlog_has_ref(value)) {
+         d = vlog_ref(value);
+         type = vlog_get_type(value);
+      }
+      break;
+   default:
+      break;
+   }
+
+   if (type == NULL)
+      ;
+   else if (vlog_ranges(d) > 0) {
+      vlog_node_t dim = vlog_range(d, 0);
+
+      int64_t left, right;
+      if (vlog_subkind(dim) == V_DIM_UNPACKED
+          && vlog_get_const(vlog_left(dim), &left)
+          && vlog_get_const(vlog_right(dim), &right)
+          && llabs(left - right) + 1 != count) {
+         if (nth == 0)
+            parse_error(CURRENT_LOC, "assignment pattern has %d elements but "
+                        "the value has %"PRIi64, count,
+                        (int64_t)llabs(left - right) + 1);
+         return NULL;
+      }
+
+      vlog_node_t v = vlog_new(V_BIT_SELECT);
+      vlog_set_value(v, value);
+      vlog_add_param(v, array_element_index(value, nth));
+      vlog_set_loc(v, vlog_loc(value));
+      return v;
+   }
+   else if (vlog_kind(type) == V_STRUCT_DECL) {
+      const int nmembers = vlog_decls(type);
+      if (nmembers != count) {
+         if (nth == 0)
+            parse_error(CURRENT_LOC, "assignment pattern has %d elements but "
+                        "the value has %d", count, nmembers);
+         return NULL;
+      }
+
+      vlog_node_t m = vlog_decl(type, nth);
+
+      vlog_node_t v = vlog_new(V_MEMBER_REF);
+      vlog_set_ident(v, vlog_ident(m));
+      vlog_set_value(v, value);
+      vlog_set_ref(v, m);
+      vlog_set_loc(v, vlog_loc(value));
+      return v;
+   }
+
+   if (nth == 0)
+      parse_error(CURRENT_LOC, "sorry, this kind of value cannot be assigned "
+                  "to an assignment pattern");
+
+   return NULL;
+}
+
+static vlog_node_t p_pattern_assignment(void)
+{
+   // '{ variable_lvalue { , variable_lvalue } } = expression
+   //    | '{ variable_lvalue { , variable_lvalue } } <= expression
+
+   BEGIN("assignment to a pattern");
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+
+   consume(tTICK);
+   consume(tLBRACE);
+
+   SCOPED_A(vlog_node_t) targets = AINIT;
+   do {
+      vlog_node_t lhs = p_variable_lvalue();
+      APUSH(targets, lhs);
+   } while (optional(tCOMMA));
+
+   consume(tRBRACE);
+
+   const bool blocking = one_of(tEQ, tLE) != tLE;
+
+   SCOPED_A(vlog_node_t) values = AINIT;
+   if (peek() == tTICK && peek_nth(2) == tLBRACE) {
+      consume(tTICK);
+      consume(tLBRACE);
+
+      do {
+         vlog_node_t lhs = NULL;
+         if (values.count < targets.count)
+            lhs = targets.items[values.count];
+
+         vlog_node_t value = p_pattern_or_expression(lhs);
+         if (blocking && lhs != NULL)
+            value = save_right_side(b, lhs, value);
+
+         APUSH(values, value);
+      } while (optional(tCOMMA));
+
+      consume(tRBRACE);
+
+      if (values.count != targets.count) {
+         parse_error(CURRENT_LOC, "assignment pattern has %d elements but the "
+                     "value has %d", targets.count, values.count);
+         ATRIM(values, 0);
+      }
+   }
+   else {
+      vlog_node_t value = p_expression();
+
+      // The targets may be elements of the value
+      if (blocking && vlog_kind(value) != V_BIT_SELECT
+          && (!vlog_has_ref(value) || vlog_get_type(value) != NULL))
+         value = save_right_side(b, value, value);
+
+      for (int i = 0; i < targets.count; i++) {
+         vlog_node_t elem = pattern_element(value, i, targets.count);
+         if (elem == NULL)
+            break;
+
+         APUSH(values, elem);
+      }
+   }
+
+   for (int i = 0; i < values.count; i++) {
+      vlog_node_t v = vlog_new(blocking ? V_BASSIGN : V_NBASSIGN);
+      vlog_set_target(v, targets.items[i]);
+      vlog_set_value(v, values.items[i]);
+      vlog_set_loc(v, CURRENT_LOC);
+
+      vlog_add_stmt(b, v);
+   }
+
+   consume(tSEMI);
+
+   vlog_set_loc(b, CURRENT_LOC);
+   return b;
+}
+
 static vlog_node_t p_procedural_timing_control(void)
 {
    // delay_control | event_control | cycle_delay
@@ -6112,6 +6291,8 @@ static vlog_node_t p_statement_item(ident_t id)
          consume(tSEMI);
          return v;
       }
+   case tTICK:
+      return p_pattern_assignment();
    case tDISABLE:
       return p_disable_statement();
    case tAT:
