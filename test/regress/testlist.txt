@@ -1831,3 +1831,4 @@ macro6          verilog
 genindex1       verilog
 gate4           verilog
 small31         verilog
+intf9           shell

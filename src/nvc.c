@@ -297,6 +297,9 @@ static void do_file_list(const char *file, cmd_state_t *state)
             tb_append(tb, *p++);
       }
 
+      char *name = (char *)tb_get(tb);
+      vlog_pending_files(&name, 1);
+
       analyse_file(tb_get(tb), state);
    }
 
@@ -448,7 +451,10 @@ static int analyse(int argc, char **argv, cmd_state_t *state)
       if (argv[i][0] == '@')
          do_file_list(argv[i] + 1, state);
       else
+      {
+         vlog_pending_files(argv + i, next_cmd - i);
          analyse_file(argv[i], state);
+      }
    }
 
    if (state->vhpi != NULL)

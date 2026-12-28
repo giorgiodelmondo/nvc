@@ -128,6 +128,49 @@ typedef struct {
    bool      interface;
 } find_package_t;
 
+static char *const *pending_files;
+static int          n_pending_files;
+
+void vlog_pending_files(char *const *files, int count)
+{
+   // The file which is analysed next and those which follow it in the same
+   // command
+
+   pending_files = files;
+   n_pending_files = count;
+}
+
+static const char *base_name(const char *path)
+{
+   const char *base = path;
+   for (const char *p = path; *p != '\0'; p++) {
+      if (*p == '/' || *p == DIR_SEP[0])
+         base = p + 1;
+   }
+
+   return base;
+}
+
+static bool is_replaced_later(lib_t lib, ident_t qual, vlog_node_t v)
+{
+   // An interface can be declared after the modules that use it: the unit
+   // from an earlier run will be obsolete if its file is analysed again
+
+   if (n_pending_files == 0 || lib != lib_work() || lib_is_dirty(lib, qual))
+      return false;
+
+   const char *file = loc_file_str(vlog_loc(v));
+   if (file == NULL)
+      return false;
+
+   for (int i = 0; i < n_pending_files; i++) {
+      if (strcmp(base_name(pending_files[i]), base_name(file)) == 0)
+         return true;
+   }
+
+   return false;
+}
+
 static bool find_package_cb(lib_t lib, void *context)
 {
    find_package_t *params = context;
@@ -136,7 +179,8 @@ static bool find_package_cb(lib_t lib, void *context)
    vlog_node_t v = vlog_from_object(lib_get_generic(lib, qual, NULL));
    if (v == NULL)
       ;
-   else if (params->interface ? vlog_is_interface(v)
+   else if (params->interface
+            ? vlog_is_interface(v) && !is_replaced_later(lib, qual, v)
             : vlog_kind(v) == V_PACKAGE)
       params->result = vlog_to_object(v);
 

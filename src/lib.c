@@ -1029,6 +1029,14 @@ tree_t lib_get_qualified(ident_t qual)
    return tree;
 }
 
+bool lib_is_dirty(lib_t lib, ident_t ident)
+{
+   // True if the unit was analysed in this run and is not saved yet
+
+   lib_unit_t *lu = ghash_get(lib->lookup, ident);
+   return lu != NULL && lu->dirty;
+}
+
 timestamp_t lib_get_mtime(lib_t lib, ident_t ident)
 {
    lib_unit_t *lu = ghash_get(lib->lookup, ident);
