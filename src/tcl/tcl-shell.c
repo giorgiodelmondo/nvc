@@ -5174,6 +5174,76 @@ static bool shell_print_param(vlog_node_t v, vlog_node_t value,
 
 static bool shell_print_element(tcl_shell_t *sh, vlog_node_t type,
                                 const uint64_t *ptr, bool fourstate,
+                                const shell_format_t *fmt, text_buf_t *tb);
+
+static vlog_node_t shell_simple_struct(vlog_node_t type)
+{
+   // Declaration of an unpacked structure without members which are arrays
+   // or NULL for another type
+
+   vlog_node_t decl = vlog_get_type(type);
+   if (decl == NULL || vlog_kind(decl) != V_STRUCT_DECL
+       || (vlog_flags(decl) & VLOG_F_PACKED))
+      return NULL;
+
+   const int ndecls = vlog_decls(decl);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(decl, i);
+      if (vlog_is_array(d) || vlog_has_handles(d))
+         return NULL;
+   }
+
+   return ndecls > 0 ? decl : NULL;
+}
+
+static bool shell_print_struct(tcl_shell_t *sh, vlog_node_t type,
+                               const uint64_t *ptr, bool fourstate,
+                               const shell_format_t *fmt, text_buf_t *tb)
+{
+   // Members of a structure which is an element of a dynamic array
+
+   const unsigned size = vlog_size(type);
+   const uint64_t *planes[2] = { ptr, fourstate ? ptr + 1 : NULL };
+   if (size > 64) {
+      planes[0] = (const uint64_t *)(uintptr_t)ptr[0];
+      planes[1] = fourstate ? (const uint64_t *)(uintptr_t)ptr[1] : NULL;
+   }
+
+   tb_cat(tb, "'{");
+
+   const int ndecls = vlog_decls(type);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(type, i);
+      const unsigned width = vlog_size(vlog_type(d));
+      const unsigned offset = size - vlog_member_offset(type, d) - width;
+      const int nwords = (width + 63) / 64;
+
+      uint64_t *bits LOCAL = xcalloc_array(nwords * 2, sizeof(uint64_t));
+      for (int j = 0; j < 2; j++) {
+         for (unsigned k = 0; planes[j] != NULL && k < width; k++) {
+            const unsigned pos = offset + k;
+            const uint64_t bit = (planes[j][pos / 64] >> (pos % 64)) & 1;
+            bits[j * nwords + k / 64] |= bit << (k % 64);
+         }
+      }
+
+      if (i > 0)
+         tb_append(tb, ',');
+
+      tb_printf(tb, "%s:", istr(vlog_ident(d)));
+
+      const uint64_t wide[2] = { (uintptr_t)bits, (uintptr_t)(bits + nwords) };
+      if (!shell_print_element(sh, vlog_type(d), width > 64 ? wide : bits,
+                               fourstate, fmt, tb))
+         return false;
+   }
+
+   tb_append(tb, '}');
+   return true;
+}
+
+static bool shell_print_element(tcl_shell_t *sh, vlog_node_t type,
+                                const uint64_t *ptr, bool fourstate,
                                 const shell_format_t *fmt, text_buf_t *tb)
 {
    // Element of a dynamic array
@@ -5193,6 +5263,10 @@ static bool shell_print_element(tcl_shell_t *sh, vlog_node_t type,
    }
    else if (vlog_is_array(type) || vlog_has_handles(type))
       return false;
+
+   vlog_node_t st = shell_simple_struct(type);
+   if (st != NULL)
+      return shell_print_struct(sh, st, ptr, fourstate, fmt, tb);
 
    const unsigned width = vlog_size(type);
    const print_flags_t radix = fmt->flags & PRINT_F_RADIX;
