@@ -3294,6 +3294,32 @@ START_TEST(test_nested2)
 }
 END_TEST
 
+START_TEST(test_nettype2)
+{
+   input_from_file(TESTDIR "/vlog/nettype2.sv");
+
+   const error_t expect[] = {
+      { 2, "port 'a' must have an explicit net type or data type with "
+        "`default_nettype none" },
+      { 3, "port 'd' must have an explicit net type or data type with "
+        "`default_nettype none" },
+      { 3, "port 'e' must have an explicit net type or data type with "
+        "`default_nettype none" },
+      { 10, "port 'x' must have an explicit net type or data type with "
+        "`default_nettype none" },
+      { 19, "net 'r' cannot have a real type" },
+      { 20, "net 's' cannot have a real type" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   for (int i = 0; i < 3; i++)
+      vlog_check(do_parse_only(V_MODULE));
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3420,6 +3446,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_asgnexp2);
    tcase_add_test(tc, test_pattern7);
    tcase_add_test(tc, test_nested2);
+   tcase_add_test(tc, test_nettype2);
    suite_add_tcase(s, tc);
 
    return s;

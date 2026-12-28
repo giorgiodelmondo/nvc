@@ -753,6 +753,8 @@ static void vlog_check_net_decl(vlog_node_t v)
 
    if (get_type_mask(vlog_type(v)) == TM_STRING)
       error_at(vlog_loc(v), "net %pQ cannot have string type", vlog_ident(v));
+   else if (vlog_is_real(v))
+      error_at(vlog_loc(v), "net %pQ cannot have a real type", vlog_ident(v));
 
    vlog_check_ranges(v);
    vlog_check_initial_value(v);

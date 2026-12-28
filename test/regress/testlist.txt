@@ -1848,3 +1848,4 @@ specify7        verilog
 specify8        verilog
 specify9        verilog,no-specify
 notify1         verilog,fail,gold
+nettype2        verilog

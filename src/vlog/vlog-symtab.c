@@ -623,7 +623,7 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
       vlog_node_t decl = vlog_new(V_NET_DECL);
       vlog_set_ident(decl, name);
       vlog_set_loc(decl, vlog_loc(v));
-      vlog_set_subkind(decl, V_NET_WIRE);
+      vlog_set_subkind(decl, st->implicit);
 
       vlog_node_t dt = vlog_new(V_DATA_TYPE);
       vlog_set_subkind(dt, DT_LOGIC);
