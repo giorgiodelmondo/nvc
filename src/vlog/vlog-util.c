@@ -2141,6 +2141,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_LOCAL_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
+   case V_GENVAR_DECL:
    case V_FUNC_DECL:
    case V_CAST:
       return vlog_get_type(vlog_type(v));

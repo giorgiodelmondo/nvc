@@ -1876,3 +1876,4 @@ wavelog3        shell,tcl
 idle1           verilog
 idle2           shell
 libsave1        shell
+genvar1         verilog
