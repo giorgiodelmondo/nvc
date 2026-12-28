@@ -30,6 +30,11 @@
 #include <string.h>
 #include <inttypes.h>
 
+#ifdef __MINGW32__
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #define LINE_SIZE  32
 #define LINE_WORDS (LINE_SIZE / sizeof(intptr_t))
 #define MAX_HEAP   (UINT64_C(0x100000000) * LINE_SIZE)
@@ -383,6 +388,16 @@ static void mspace_gc(mspace_t *m)
 
       intptr_t *stack_top = (intptr_t *)state.cpu[i].sp;
       assert(stack_top <= limit);   // Stack must grow down
+
+#ifdef __MINGW32__
+      // The stack pointer of a suspended thread may be in the guard page if
+      // the function has not yet written to its frame
+      MEMORY_BASIC_INFORMATION mbi;
+      while (stack_top < limit
+             && VirtualQuery(stack_top, &mbi, sizeof(mbi)) != 0
+             && (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD)))
+         stack_top = (intptr_t *)((char *)mbi.BaseAddress + mbi.RegionSize);
+#endif
 
       for (intptr_t *p = stack_top; p < limit; p++) {
          mspace_mark_root(m, *p, &state);
