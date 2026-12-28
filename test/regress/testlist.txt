@@ -1821,3 +1821,4 @@ udp4            verilog
 repl2           verilog
 sens1           verilog
 reject1         normal
+modname1        verilog

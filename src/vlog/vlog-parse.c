@@ -10363,6 +10363,22 @@ void vlog_apply_bind(vlog_node_t mod, vlog_node_t bind)
    }
 }
 
+static bool scan_instantiation(void)
+{
+   // True if the tokens after an identifier can only belong to the
+   // instantiation of a module or primitive with this name
+
+   switch (peek_nth(2)) {
+   case tHASH:
+   case tLPAREN:
+      return true;
+   case tID:
+      return peek_nth(3) == tLPAREN || peek_nth(3) == tLSQUARE;
+   default:
+      return false;
+   }
+}
+
 static void p_module_or_generate_item(vlog_node_t mod)
 {
    // { attribute_instance } parameter_override
@@ -10481,6 +10497,12 @@ static void p_module_or_generate_item(vlog_node_t mod)
       else {
          vlog_node_t ref = peek_reference();
          if (ref == NULL && !peek_scope()) {
+            p_module_or_udp_instantiation(mod);
+            check_program_item("an instance");
+            break;
+         }
+         else if (!peek_scope() && !is_data_type(ref) && scan_instantiation()) {
+            // Modules have a separate name space, see 1800-2023 section 3.13
             p_module_or_udp_instantiation(mod);
             check_program_item("an instance");
             break;
