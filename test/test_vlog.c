@@ -3479,6 +3479,25 @@ START_TEST(test_heap1)
 }
 END_TEST
 
+START_TEST(test_struct4)
+{
+   input_from_file(TESTDIR "/vlog/struct4.sv");
+
+   const error_t expect[] = {
+      {  3, "member 'a' of a packed structure cannot have an initial value" },
+      {  3, "member 'a' of a packed structure cannot have an initial value" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3610,6 +3629,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_prop3);
    tcase_add_test(tc, test_dynarr3);
    tcase_add_test(tc, test_heap1);
+   tcase_add_test(tc, test_struct4);
    suite_add_tcase(s, tc);
 
    return s;

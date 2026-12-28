@@ -926,6 +926,9 @@ static void vlog_check_struct_decl(vlog_node_t v)
          if (get_type_mask(vlog_type(d)) == TM_STRING)
             error_at(vlog_loc(d), "member %pQ of a packed structure cannot "
                      "have string type", vlog_ident(d));
+         if (vlog_has_value(d))
+            error_at(vlog_loc(vlog_value(d)), "member %pQ of a packed "
+                     "structure cannot have an initial value", vlog_ident(d));
       }
    }
 

@@ -6431,20 +6431,23 @@ static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 static bool vlog_has_mixed_members(vlog_gen_t *g, vlog_node_t v)
 {
    // True for an unpacked structure with both two-state and four-state
-   // members which have different default values
+   // members which have different default values or with members which
+   // have an initial value
 
    vlog_node_t type = vlog_get_type(v);
    if (vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type))
       return vlog_is_array(type) && vlog_has_mixed_members(g, vlog_type(type));
    else if (vlog_kind(type) != V_STRUCT_DECL
-            || (vlog_flags(type) & VLOG_F_PACKED)
-            || vlog_type_info(g, type)->twostate)
+            || (vlog_flags(type) & VLOG_F_PACKED))
       return false;
+
+   const bool twostate = vlog_type_info(g, type)->twostate;
 
    const int ndecls = vlog_decls(type);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(type, i);
-      if (vlog_type_info(g, vlog_type(d))->twostate
+      if (vlog_has_value(d)
+          || (!twostate && vlog_type_info(g, vlog_type(d))->twostate)
           || vlog_has_mixed_members(g, vlog_type(d)))
          return true;
    }
@@ -6471,10 +6474,16 @@ static mir_value_t vlog_lower_type_default(vlog_gen_t *g, vlog_node_t v)
 
    const int ndecls = vlog_decls(type);
    for (int i = 0, offset = 0; i < ndecls; i++) {
-      vlog_node_t dt = vlog_type(vlog_decl(type, i));
-      const unsigned size = vlog_type_info(g, dt)->size;
+      vlog_node_t d = vlog_decl(type, i), dt = vlog_type(d);
+      const type_info_t *mti = vlog_type_info(g, dt);
+      const unsigned size = mti->size;
 
-      mir_value_t value = vlog_lower_type_default(g, dt);
+      mir_value_t value;
+      if (vlog_has_value(d))   // See 1800-2023 section 7.2.2
+         value = vlog_lower_initial_value(g, d, vlog_value(d), mti);
+      else
+         value = vlog_lower_type_default(g, dt);
+
       mir_type_t t_part = vlog_slice_type(g, ti->type, size, false);
       result = mir_build_insert(g->mu, mir_build_cast(g->mu, t_part, value),
                                 result, mir_const(g->mu, t_offset, offset));
@@ -10395,7 +10404,23 @@ static void vlog_lower_default_init(vlog_gen_t *g, mir_value_t ptr,
 
    mir_value_t init = vlog_lower_type_default(g, dt);
 
-   if (nelems > 1) {
+   if (nelems > 1 && vlog_has_mixed_members(g, dt)) {
+      // The planes of a four-state value may be different.  Must not add
+      // blocks here as the cursor may be in the middle of the entry block.
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t first = mir_build_array_ref(g->mu, ptr, zero);
+      mir_build_store(g->mu, first, init);
+
+      for (int done = 1; done < nelems; done *= 2) {
+         mir_value_t next = mir_const(g->mu, t_offset, done);
+         mir_value_t count =
+            mir_const(g->mu, t_offset, MIN(done, nelems - done));
+         mir_build_copy(g->mu, mir_build_array_ref(g->mu, ptr, next), first,
+                        count);
+      }
+   }
+   else if (nelems > 1) {
       mir_type_t t_offset = mir_offset_type(g->mu);
       mir_build_set(g->mu, ptr, init, mir_const(g->mu, t_offset, nelems));
    }
