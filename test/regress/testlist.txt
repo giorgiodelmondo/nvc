@@ -1835,7 +1835,6 @@ intf9           shell
 macro7          verilog
 static1         verilog
 genblk4         verilog,gold
-pattern6        verilog
 upname1         verilog,gold
 pattern7        verilog
 param17         verilog,gold,gN=9,gK=3,gU=text,gu1.R=2.25,gu1.S=5,g*.V=8'hAF
