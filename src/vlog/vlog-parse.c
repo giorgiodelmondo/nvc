@@ -4580,6 +4580,24 @@ static vlog_node_t p_primary(void)
       break;
    }
 
+   // The result of a function may be an array with methods and elements
+   if (scan(tDOT, tLSQUARE)) {
+      switch (vlog_kind(head)) {
+      case V_USER_FCALL:
+         if (!vlog_has_ref(head))
+            break;
+         // Fall-through
+      case V_ARRAY_METHOD:
+      case V_METHOD_CALL:
+         if (vlog_is_dynamic(head)
+             || (peek() == tDOT && vlog_is_string(head)))
+            head = p_index_select(p_member_select(head));
+         break;
+      default:
+         break;
+      }
+   }
+
    if (peek() == tTICK && peek_nth(2) == tLPAREN)
       return p_cast(head);
    else
@@ -6151,8 +6169,26 @@ static vlog_node_t p_subroutine_call_statement(void)
          const vlog_kind_t kind =
             peek() == tSYSTASK ? V_SYS_FCALL : V_USER_FCALL;
 
+         vlog_node_t call;
+         if (peek() == tID)
+            call = p_primary();   // May be a method of an object
+         else
+            call = p_subroutine_call(kind);
+
+         switch (vlog_kind(call)) {
+         case V_USER_FCALL:
+         case V_SYS_FCALL:
+         case V_METHOD_CALL:
+         case V_ARRAY_METHOD:
+            break;
+         default:
+            parse_error(vlog_loc(call), "only a function call can be cast to "
+                        "void");
+            break;
+         }
+
          v = vlog_new(V_VOID_CALL);
-         vlog_set_value(v, p_subroutine_call(kind));
+         vlog_set_value(v, call);
 
          consume(tRPAREN);
       }

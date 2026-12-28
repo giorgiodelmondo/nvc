@@ -1913,3 +1913,4 @@ wide8           verilog
 wide9           shell
 wide10          shell,tcl
 queue10         verilog
+queue8          verilog,gold

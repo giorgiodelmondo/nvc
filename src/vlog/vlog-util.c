@@ -772,6 +772,10 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
          q->unpacked = MAX(0, sub.unpacked - nparams);
          return true;
       }
+   case V_ARRAY_METHOD:
+      if (vlog_is_dynamic(v))
+         return query_dims(vlog_type(v), q);
+      // Fall-through
    default:
       if (vlog_is_real(v))
          return true;
@@ -845,6 +849,19 @@ bool vlog_type_query(vlog_node_t v, int64_t *result)
    return true;
 }
 
+static bool is_array_result(vlog_node_t v)
+{
+   // True for a dynamic array which is the result of a method or function
+
+   switch (vlog_kind(v)) {
+   case V_ARRAY_METHOD:
+   case V_USER_FCALL:
+      return vlog_is_dynamic(v);
+   default:
+      return false;
+   }
+}
+
 bool vlog_is_signed(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
@@ -873,7 +890,7 @@ bool vlog_is_signed(vlog_node_t v)
    case V_BIT_SELECT:
       if (vlog_is_element(v))
          return vlog_is_signed(vlog_value(v));
-      else if (!vlog_has_ref(vlog_value(v)))
+      else if (!is_array_result(vlog_value(v)) && !vlog_has_ref(vlog_value(v)))
          return false;
       else {
          vlog_node_t d = vlog_get_dim(vlog_value(v), vlog_params(v) - 1);
@@ -1150,7 +1167,8 @@ bool vlog_is_string(vlog_node_t v)
             return has_string_elements(value)
                && vlog_params(v) == all_unpacked_dims(value);
          default:
-            return false;
+            return is_array_result(value) && vlog_is_element(v)
+               && vlog_is_string(vlog_shape_leaf(vlog_shape_of(v)));
          }
       }
    case V_CONCAT:
@@ -1207,7 +1225,14 @@ bool vlog_is_string_char(vlog_node_t v)
       return has_string_elements(value)
          && vlog_params(v) == all_unpacked_dims(value) + 1;
    default:
-      return false;
+      {
+         if (!is_array_result(value))
+            return false;
+
+         const vlog_shape_t s = vlog_shape_of(value);
+         return vlog_params(v) == vlog_shape_unpacked(s) + 1
+            && vlog_is_string(vlog_shape_leaf(s));
+      }
    }
 }
 
@@ -1241,7 +1266,9 @@ bool vlog_is_element(vlog_node_t v)
    assert(vlog_kind(v) == V_BIT_SELECT);
 
    vlog_node_t value = vlog_value(v);
-   if (!vlog_has_ref(value))
+   if (is_array_result(value))
+      return vlog_shape_unpacked(vlog_shape_of(value)) == vlog_params(v);
+   else if (!vlog_has_ref(value))
       return false;
 
    vlog_node_t decl = vlog_ref(value);
@@ -2783,7 +2810,10 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       {
          // Only a whole element of an array has a type that can be named
          vlog_node_t value = vlog_value(v);
-         if (!vlog_has_ref(value)) {
+         if (is_array_result(value))
+            return vlog_is_element(v)
+               ? vlog_get_type(vlog_shape_leaf(vlog_shape_of(v))) : NULL;
+         else if (!vlog_has_ref(value)) {
             if (vlog_kind(value) == V_MEMBER_REF)
                return vlog_get_type(value);   // May be a dependent type
 
@@ -2875,6 +2905,11 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
       }
    case V_BIT_SELECT:
       return vlog_get_dim(vlog_value(v), vlog_params(v) + n);
+   case V_ARRAY_METHOD:
+   case V_USER_FCALL:
+      if (is_array_result(v))
+         return vlog_shape_dim(vlog_shape_of(v), n);
+      // Fall-through
    default:
       CANNOT_HANDLE(v);
    }
