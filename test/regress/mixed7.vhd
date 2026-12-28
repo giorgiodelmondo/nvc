@@ -27,7 +27,8 @@ begin
         wait until falling_edge(clk);
         din <= X"ab";
         wait until rising_edge(clk);
-        assert dout = X"UU" report to_hstring(dout);
+        -- The first value of the clock is an edge of the Verilog nets
+        assert dout = X"00" report to_hstring(dout);
         din <= X"cd";
         wait until rising_edge(clk);
         assert dout = X"ab" report to_hstring(dout);

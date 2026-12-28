@@ -147,6 +147,7 @@ typedef struct _rt_model {
    unsigned           n_programs;
    deferq_t           reschedq;
    deferq_t           zeroq;
+   deferq_t           combq;
    heap_t            *driving_heap;
    heap_t            *effective_heap;
    rt_callback_t     *phase_cbs[END_OF_SIMULATION + 1];
@@ -737,6 +738,7 @@ void model_free(rt_model_t *m)
    free(m->reinactiveq.tasks);
    free(m->reschedq.tasks);
    free(m->zeroq.tasks);
+   free(m->combq.tasks);
    free(m->driverq.tasks);
    free(m->next_driverq.tasks);
 
@@ -1007,6 +1009,19 @@ static bool is_final_proc(rt_proc_t *proc)
       && vlog_kind(tree_vlog(proc->where)) == V_FINAL;
 }
 
+static bool is_comb_proc(rt_proc_t *proc)
+{
+   if (tree_kind(proc->where) != T_VERILOG)
+      return false;
+
+   vlog_node_t v = tree_vlog(proc->where);
+   if (vlog_kind(v) != V_ALWAYS)
+      return false;
+
+   const vlog_always_kind_t kind = vlog_subkind(v);
+   return kind == V_ALWAYS_COMB || kind == V_ALWAYS_LATCH;
+}
+
 static void reset_process(rt_model_t *m, rt_proc_t *proc)
 {
    TRACE("reset process %s", istr(proc->name));
@@ -1038,7 +1053,9 @@ static void reset_process(rt_model_t *m, rt_proc_t *proc)
 
    // Schedule the process to run immediately
    deferq_t *dq = &m->procq;
-   if (proc->wakeable.reschedule)
+   if (is_comb_proc(proc))
+      dq = &m->combq;   // After the other procedures have started
+   else if (proc->wakeable.reschedule)
       dq = &m->reschedq;
    else if (proc->wakeable.reactive)
       dq = &m->reactiveq;
@@ -2539,13 +2556,33 @@ static bool is_driven_vlog_net(rt_nexus_t *n)
    return false;
 }
 
+static bool is_driven_vlog_var(rt_nexus_t *n)
+{
+   // True for a variable with a continuous assignment which gives it a
+   // value other than its default
+   if (n->n_sources == 0 || n->signal->resolution != NULL)
+      return false;
+   else if (!(n->flags & NET_F_HAS_INITIAL))
+      return false;   // Default value is not preserved
+   else if (tree_kind(n->signal->where) != T_VERILOG)
+      return false;
+
+   return memcmp(nexus_initial(n), nexus_effective(n),
+                 n->width * n->size) != 0;
+}
+
 static void async_zero_event(rt_model_t *m, void *arg)
 {
    rt_nexus_t *n = arg;
 
    // The continuous assignments that drive the net ran before the
-   // procedures waiting for a change of the net: this is not an edge
-   memcpy(nexus_last_value(n), nexus_effective(n), n->width);
+   // procedures waiting for a change of the net: a net was Z before
+   // them and a variable had its default value
+   if (n->signal->resolution != NULL)
+      memset(nexus_last_value(n), LOGIC_Z, n->width);
+   else if (n->flags & NET_F_HAS_INITIAL)
+      memcpy(nexus_last_value(n), nexus_initial(n), n->width * n->size);
+
    notify_event(m, n);
 }
 
@@ -2622,7 +2659,7 @@ void model_reset(rt_model_t *m)
    m->reschedq.count = 0;
 
    for (rt_nexus_t *n = m->nexuses; n != NULL; n = n->chain) {
-      if (is_driven_vlog_net(n))
+      if (is_driven_vlog_net(n) || is_driven_vlog_var(n))
          deferq_do(&m->zeroq, async_zero_event, n);
    }
 
@@ -3844,6 +3881,10 @@ static void model_cycle(rt_model_t *m)
    // Verilog nets given a value during initialisation change from Z
    // at time zero once the initial and always procedures have started
    deferq_run(m, &m->zeroq);
+
+   // An always_comb procedure runs once at time zero after the initial
+   // and always procedures, see 1800-2023 section 9.2.2.2.1
+   deferq_run(m, &m->combq);
 
    run_callbacks(m, END_OF_PROCESSES);
 

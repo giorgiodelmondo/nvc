@@ -1826,3 +1826,4 @@ unit1           shell
 gate3           verilog
 udp5            verilog
 specparam1      verilog
+zeroedge1       verilog

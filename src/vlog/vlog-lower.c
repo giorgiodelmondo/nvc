@@ -132,6 +132,7 @@ typedef enum {
    NOEDGE = 0x0,
    POSEDGE = 0x1,
    NEGEDGE = 0x2,
+   ANYEDGE = 0x3,
 } vlog_edge_t;
 
 #define PUSH_DEBUG_INFO(mu, v)                                          \
@@ -5319,8 +5320,11 @@ static void vlog_lower_edge_fn(mir_unit_t *mu, vlog_edge_t edge)
    mir_value_t ptr = mir_build_table_ref(mu, address, stride, args, 2);
    mir_value_t entry = mir_build_load(mu, ptr);
 
-   mir_value_t edge_val = mir_const(mu, t_uint8, edge);
-   mir_value_t cmp = mir_build_cmp(mu, MIR_CMP_EQ, entry, edge_val);
+   mir_value_t edge_val =
+      mir_const(mu, t_uint8, edge == ANYEDGE ? NOEDGE : edge);
+   mir_value_t cmp =
+      mir_build_cmp(mu, edge == ANYEDGE ? MIR_CMP_NEQ : MIR_CMP_EQ,
+                    entry, edge_val);
    mir_value_t count = mir_const(mu, t_offset, 1);
    mir_value_t event = mir_build_event_flag(mu, nets, count);
    mir_value_t and = mir_build_and(mu, cmp, event);
@@ -5338,6 +5342,11 @@ static void vlog_lower_posedge_fn(mir_unit_t *mu, object_t *obj)
 static void vlog_lower_negedge_fn(mir_unit_t *mu, object_t *obj)
 {
    vlog_lower_edge_fn(mu, NEGEDGE);
+}
+
+static void vlog_lower_anyedge_fn(mir_unit_t *mu, object_t *obj)
+{
+   vlog_lower_edge_fn(mu, ANYEDGE);
 }
 
 static bool is_select(vlog_node_t v)
@@ -5360,9 +5369,6 @@ static bool vlog_is_computed_event(vlog_node_t v)
    assert(vlog_kind(v) == V_EVENT);
 
    vlog_node_t value = vlog_value(v);
-   if (vlog_subkind(v) == V_EVENT_EDGE && !vlog_is_array(value))
-      return true;   // Not every change is an edge
-
    switch (vlog_kind(value)) {
    case V_BIT_SELECT:
    case V_PART_SELECT:
@@ -5503,8 +5509,8 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
    case V_EVENT:
       {
          const v_event_kind_t kind = vlog_subkind(v);
-         if (kind == V_EVENT_LEVEL || kind == V_EVENT_EDGE
-             || vlog_is_computed_event(v))
+         if (kind == V_EVENT_LEVEL || vlog_is_computed_event(v)
+             || (kind == V_EVENT_EDGE && vlog_is_array(vlog_value(v))))
             return vlog_lower_trigger(g, vlog_value(v));
          else {
             vlog_select_t lvalue = vlog_lower_select(g, vlog_value(v));
@@ -5541,6 +5547,11 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
                func = ident_new("@negedge");
                mir_defer(mir_get_context(g->mu), func, NULL, MIR_UNIT_FUNCTION,
                          vlog_lower_negedge_fn, NULL);
+               break;
+            case V_EVENT_EDGE:
+               func = ident_new("@edge");
+               mir_defer(mir_get_context(g->mu), func, NULL, MIR_UNIT_FUNCTION,
+                         vlog_lower_anyedge_fn, NULL);
                break;
             default:
                should_not_reach_here();
