@@ -2056,6 +2056,49 @@ static void vlog_check_assert(vlog_node_t v)
    }
 }
 
+static void vlog_check_property(vlog_node_t v)
+{
+   if (vlog_subkind(v) == V_PROP_BOOL) {
+      vlog_check_expr(vlog_value(v));
+      return;
+   }
+
+   if (vlog_has_left(v))
+      vlog_check_expr(vlog_left(v));
+
+   if (vlog_has_value(v) && vlog_kind(vlog_value(v)) != V_EMPTY)
+      vlog_check_expr(vlog_value(v));
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++)
+      vlog_check_property(vlog_param(v, i));
+}
+
+static void vlog_check_concurrent(vlog_node_t v)
+{
+   if (vlog_subkind(v) == V_CHECK_DISABLE) {
+      vlog_check_expr(vlog_value(v));
+      return;
+   }
+
+   vlog_check_property(vlog_value(v));
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++)
+      vlog_check_stmts(vlog_cond(v, i));
+}
+
+static void vlog_check_sample(vlog_node_t v)
+{
+   vlog_check_expr(vlog_value(v));
+
+   if (vlog_kind(vlog_param(v, 0)) != V_EMPTY)
+      vlog_check_expr(vlog_param(v, 0));
+
+   if (vlog_kind(vlog_param(v, 1)) != V_EMPTY)
+      vlog_check_expr(vlog_param(v, 1));
+}
+
 static void vlog_check_always(vlog_node_t v)
 {
    vlog_check_stmts(v);
@@ -3111,7 +3154,7 @@ static void vlog_check_sys_tcall(vlog_node_t v)
 {
    if (vlog_subkind(v) == V_SYSTF_CAST)
       vlog_check_cast_call(v);
-   else {
+   else if (vlog_subkind(v) != V_SYSTF_ASSERT_CONTROL) {
       vlog_check_known_systf(v);
       vlog_check_params(v);
    }
@@ -4118,6 +4161,12 @@ void vlog_check(vlog_node_t v)
       break;
    case V_DEFPARAM:
       vlog_check_defparam(v);
+      break;
+   case V_CHECK:
+      vlog_check_concurrent(v);
+      break;
+   case V_SAMPLE:
+      vlog_check_sample(v);
       break;
    default:
       CANNOT_HANDLE(v);

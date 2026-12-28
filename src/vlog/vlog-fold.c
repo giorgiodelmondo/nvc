@@ -1717,6 +1717,37 @@ static void vlog_fold_pre_cb(vlog_node_t v, void *context)
    }
 }
 
+static vlog_node_t fold_property(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // Bounds of a delay or repetition
+
+   if (!vlog_has_left(v))
+      return v;
+
+   vlog_node_t left = fold_const_expr(vlog_left(v), ctx);
+   if (left != NULL)
+      vlog_set_left(v, left);
+
+   if (vlog_has_value(v) && vlog_kind(vlog_value(v)) != V_EMPTY) {
+      vlog_node_t value = fold_const_expr(vlog_value(v), ctx);
+      if (value != NULL)
+         vlog_set_value(v, value);
+   }
+
+   return v;
+}
+
+static vlog_node_t fold_sample(vlog_node_t v, fold_ctx_t *ctx)
+{
+   if (vlog_kind(vlog_param(v, 0)) != V_EMPTY) {
+      vlog_node_t depth = fold_const_expr(vlog_param(v, 0), ctx);
+      if (depth != NULL)
+         vlog_set_param(v, 0, depth);
+   }
+
+   return v;
+}
+
 static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
 {
    switch (vlog_kind(v)) {
@@ -1753,6 +1784,10 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_func_decl(v, context);
    case V_REF:
       return fold_ref(v, context);
+   case V_PROPERTY:
+      return fold_property(v, context);
+   case V_SAMPLE:
+      return fold_sample(v, context);
    default:
       return v;
    }

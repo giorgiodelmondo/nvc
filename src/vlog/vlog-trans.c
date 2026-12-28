@@ -19,6 +19,7 @@
 #include "common.h"
 #include "diag.h"
 #include "hash.h"
+#include "option.h"
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-defs.h"
@@ -352,8 +353,11 @@ void vlog_trans(vlog_node_t mod, tree_t out)
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(mod, i);
       switch (vlog_kind(s)) {
-      case V_INITIAL:
       case V_ALWAYS:
+         if (opt_get_int(OPT_NO_ASSERTIONS) && vlog_is_check(s))
+            break;
+         // Fall-through
+      case V_INITIAL:
       case V_FINAL:
       case V_ASSIGN:
       case V_GATE_INST:

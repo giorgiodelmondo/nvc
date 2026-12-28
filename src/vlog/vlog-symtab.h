@@ -44,6 +44,9 @@ vlog_node_t vlog_symtab_query(vlog_symtab_t *st, ident_t name);
 vlog_node_t vlog_symtab_query_unit(vlog_symtab_t *st, ident_t name);
 vlog_node_t vlog_symtab_query_package(vlog_symtab_t *st, vlog_node_t pack,
                                       ident_t name);
+vlog_node_t vlog_symtab_query_scope(vlog_symtab_t *st, vlog_node_t scope,
+                                    ident_t name);
+bool vlog_symtab_imported(vlog_symtab_t *st, vlog_node_t pack);
 bool vlog_symtab_in_package(vlog_symtab_t *st);
 
 vlog_node_t vlog_symtab_subr(vlog_symtab_t *st);

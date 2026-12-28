@@ -1,4 +1,4 @@
-// Concurrent assertions are parsed but not checked
+// Syntax of concurrent assertions: most are disabled
 package sva1_pack;
   sequence s_pack(a, b);
     a ##1 b;
@@ -174,7 +174,7 @@ module sub #(parameter N = 2) (input logic clk, rst_n, input logic [N-1:0] d);
 endmodule
 
 module checks (input logic x, clk);
-  a_bound: assert property (@(posedge clk) x);
+  a_bound: assert property (@(posedge clk) x !== 0);
 endmodule
 
 bind sub checks u_checks (.x(a), .clk(clk));
@@ -195,7 +195,7 @@ program prog(input logic clk, input int count);
 endprogram
 
 module sva1;
-  logic clk = 0, rst_n = 1;
+  logic clk = 0, rst_n = 0;
   int count = 0;
   sva1_if i(clk);
   sub u1 (clk, rst_n, 2'b11);

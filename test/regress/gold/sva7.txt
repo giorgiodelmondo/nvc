@@ -1,0 +1,26 @@
+5fs+1: assertion r1 failed in instance :sva7
+5 sva7.x pass
+5 sva7.y pass
+off x
+15fs+1: assumption r2 failed in instance :sva7
+15 sva7.y pass
+25 sva7.y pass
+on x, off y.c1, kill y.c2
+35 sva7.x pass
+35 sva7.x pass
+45 sva7.x pass
+all off
+65 sva7.x pass
+all on without pass statements
+a is zero
+95 sva7.x fail
+95 sva7.y fail
+105 sva7.x fail
+105 sva7.x fail
+105 sva7.y fail
+105 sva7.y fail
+without fail statements
+107fs+0: no concurrent assertion which is checked in nothere
+125fs+1: 1 of 2 cover properties matched
+cover property r3
+cover property

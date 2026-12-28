@@ -4706,8 +4706,11 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       vlog_node_t s = vlog_stmt(v, i);
 
       switch (vlog_kind(s)) {
-      case V_INITIAL:
       case V_ALWAYS:
+         if (opt_get_int(OPT_NO_ASSERTIONS) && vlog_is_check(s))
+            break;
+         // Fall-through
+      case V_INITIAL:
       case V_FINAL:
       case V_ASSIGN:
       case V_UDP_TABLE:
@@ -4747,7 +4750,7 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_DEFPARAM:
       case V_BIND:
       case V_NESTED:
-      case V_ASSERT:    // Concurrent assertions are not checked
+      case V_ASSERT:    // Concurrent assertions which are not checked
       case V_ASSUME:
       case V_COVER:
          break;

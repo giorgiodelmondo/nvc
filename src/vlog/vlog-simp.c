@@ -340,6 +340,9 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          }
       }
       break;
+   case V_CHECK:   // Only for a disable condition
+      build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+      break;
    case V_NUMBER:
    case V_REAL:
    case V_STRING:

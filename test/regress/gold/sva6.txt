@@ -1,0 +1,17 @@
+0 neg xx 00
+bad
+9 d=03 p1=xx p3=xx pg=xx r0 f1 s0 c1 rises=0 q=0
+10 neg xx 03
+19 d=06 p1=00 p3=xx pg=00 r1 f0 s0 c1 rises=1 q=0
+20 neg 03 06
+29 d=09 p1=03 p3=xx pg=00 r0 f1 s0 c1 rises=1 q=3
+30 neg 06 09
+39 d=0c p1=06 p3=00 pg=00 r1 f0 s0 c1 rises=2 q=9
+40 neg 09 0c
+49 d=0f p1=09 p3=03 pg=09 r0 f1 s0 c1 rises=2 q=18
+50 neg 0c 0f
+59 d=12 p1=0c p3=06 pg=09 r1 f0 s0 c1 rises=3 q=30
+60 neg 0f 12
+69 d=15 p1=0f p3=09 pg=09 r0 f1 s0 c1 rises=3 q=45
+70 neg 12 15
+79 d=18 p1=12 p3=0c pg=12 r1 f0 s0 c1 rises=4 q=63

@@ -82,6 +82,8 @@ bool vlog_is_queue_method(vlog_node_t v);
 bool vlog_is_blocking_method(vlog_node_t v);
 vlog_node_t vlog_method_target(vlog_node_t v);
 bool vlog_may_suspend(vlog_node_t v);
+bool vlog_is_check(vlog_node_t v);
+bool vlog_has_samples(vlog_node_t d);
 unsigned vlog_static_locals(vlog_node_t tf, vlog_node_t **list);
 bool vlog_is_element(vlog_node_t v);
 bool vlog_is_ref_port(vlog_node_t v);

@@ -732,6 +732,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          meta.no_tchecks = meta.no_specify = true;
          break;
       case 'A':
+         opt_set_int(OPT_NO_ASSERTIONS, 1);
          meta.no_assertions = true;
          break;
       case 'U':
@@ -2892,7 +2893,7 @@ static void usage(void)
            { "-j, --jit", "Enable just-in-time compilation during simulation" },
            { "-O0, -O1, -O2, -O3", "Set optimisation level (default is -O2)" },
            { "--no-assertions",
-             "Do not warn about concurrent assertions which are not checked" },
+             "Do not check Verilog concurrent assertions" },
            { "--no-collapse", "Do not collapse multiple signals into one" },
            { "--no-save", "Do not save the elaborated design to disk" },
            { "--no-specify",

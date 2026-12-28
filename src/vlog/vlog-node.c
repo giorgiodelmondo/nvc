@@ -401,6 +401,15 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_DPI_CALL
    (I_IDENT | I_REF | I_IVAL),
+
+   // V_PROPERTY
+   (I_SUBKIND | I_VALUE | I_PARAMS | I_LEFT),
+
+   // V_CHECK
+   (I_IDENT | I_SUBKIND | I_VALUE | I_CONDS),
+
+   // V_SAMPLE
+   (I_TARGET | I_VALUE | I_PARAMS),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -436,6 +445,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_STREAM",        "V_INTERFACE_PORT", "V_MODPORT",       "V_BIND",
    "V_NESTED",        "V_PATH_DECL",    "V_PATH_DELAY",    "V_ARRAY_METHOD",
    "V_DPI_CALL",
+   "V_PROPERTY",      "V_CHECK",        "V_SAMPLE",
 };
 
 static const change_allowed_t change_allowed[] = {

@@ -1438,6 +1438,128 @@ static void vlog_dump_modport(vlog_node_t v)
    print_syntax(");\n");
 }
 
+static void vlog_dump_bounds(vlog_node_t v)
+{
+   vlog_dump(vlog_left(v), 0);
+
+   if (vlog_has_value(v)) {
+      print_syntax(":");
+      if (vlog_kind(vlog_value(v)) == V_EMPTY)
+         print_syntax("$");
+      else
+         vlog_dump(vlog_value(v), 0);
+   }
+}
+
+static void vlog_dump_property(vlog_node_t v, int indent)
+{
+   static const char *const operators[] = {
+      [V_PROP_SEQ_AND] = "#and",
+      [V_PROP_SEQ_OR]  = "#or",
+      [V_PROP_AND]     = "#and",
+      [V_PROP_OR]      = "#or",
+      [V_PROP_OVERLAP] = "|->",
+      [V_PROP_NEXT]    = "|=>",
+   };
+
+   const vlog_property_kind_t kind = vlog_subkind(v);
+   switch (kind) {
+   case V_PROP_BOOL:
+      vlog_dump(vlog_value(v), 0);
+      return;
+   case V_PROP_SEQUENCE:
+      vlog_dump(vlog_param(v, 0), 0);
+      return;
+   default:
+      break;
+   }
+
+   print_syntax("(");
+
+   switch (kind) {
+   case V_PROP_DELAY:
+      vlog_dump(vlog_param(v, 0), 0);
+      print_syntax(" ");
+      // Fall-through
+   case V_PROP_START_DELAY:
+      print_syntax("##[");
+      vlog_dump_bounds(v);
+      print_syntax("] ");
+      vlog_dump(vlog_param(v, vlog_params(v) - 1), 0);
+      break;
+   case V_PROP_REPEAT:
+      vlog_dump(vlog_param(v, 0), 0);
+      print_syntax("[*");
+      vlog_dump_bounds(v);
+      print_syntax("]");
+      break;
+   case V_PROP_NOT:
+      print_syntax("#not ");
+      vlog_dump(vlog_param(v, 0), 0);
+      break;
+   default:
+      vlog_dump(vlog_param(v, 0), 0);
+      print_syntax(" %s ", operators[kind]);
+      vlog_dump(vlog_param(v, 1), 0);
+      break;
+   }
+
+   print_syntax(")");
+}
+
+static void vlog_dump_action_block(vlog_node_t v, int indent)
+{
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (i == 1) {
+         tab(indent);
+         print_syntax("#else\n");
+      }
+
+      if (vlog_stmts(c) > 0)
+         vlog_dump(vlog_stmt(c, 0), indent + 2);
+      else {
+         tab(indent + 2);
+         print_syntax(";\n");
+      }
+   }
+}
+
+static void vlog_dump_check(vlog_node_t v, int indent)
+{
+   static const char *const names[] = {
+      [V_CHECK_ASSERT]  = "#assert",
+      [V_CHECK_ASSUME]  = "#assume",
+      [V_CHECK_COVER]   = "#cover",
+      [V_CHECK_DISABLE] = "#disable",
+   };
+
+   const vlog_check_kind_t kind = vlog_subkind(v);
+
+   tab(indent);
+   print_syntax("%s %s (", names[kind],
+                kind == V_CHECK_DISABLE ? "#iff" : "#property");
+   vlog_dump(vlog_value(v), 0);
+   print_syntax("); // %s\n", istr(vlog_ident(v)));
+
+   vlog_dump_action_block(v, indent);
+}
+
+static void vlog_dump_sample(vlog_node_t v, int indent)
+{
+   tab(indent);
+   vlog_dump(vlog_target(v), 0);
+   const bool is_past = vlog_kind(vlog_param(v, 0)) != V_EMPTY;
+   print_syntax(" = %s(", is_past ? "$past" : "$sampled");
+   vlog_dump(vlog_value(v), 0);
+   if (is_past) {
+      print_syntax(", ");
+      vlog_dump(vlog_param(v, 0), 0);
+   }
+   print_syntax(");\n");
+}
+
 static void vlog_dump_assert(vlog_node_t v, int indent)
 {
    tab(indent);
@@ -1462,26 +1584,7 @@ static void vlog_dump_assert(vlog_node_t v, int indent)
    vlog_dump(vlog_value(v), 0);
    print_syntax(")\n");
 
-   const int nconds = vlog_conds(v);
-   for (int i = 0; i < nconds; i++) {
-      vlog_node_t c = vlog_cond(v, i);
-      if (i == 1) {
-         tab(indent);
-         print_syntax("#else\n");
-      }
-
-      if (vlog_stmts(c) > 0)
-         vlog_dump(vlog_stmt(c, 0), indent + 2);
-      else {
-         tab(indent + 2);
-         print_syntax(";\n");
-      }
-   }
-
-   if (nconds == 0) {
-      tab(indent + 2);
-      print_syntax(";\n");
-   }
+   vlog_dump_action_block(v, indent);
 }
 
 void vlog_dump(vlog_node_t v, int indent)
@@ -1661,6 +1764,15 @@ void vlog_dump(vlog_node_t v, int indent)
    case V_ASSUME:
    case V_COVER:
       vlog_dump_assert(v, indent);
+      break;
+   case V_PROPERTY:
+      vlog_dump_property(v, indent);
+      break;
+   case V_CHECK:
+      vlog_dump_check(v, indent);
+      break;
+   case V_SAMPLE:
+      vlog_dump_sample(v, indent);
       break;
    case V_STRENGTH:
       vlog_dump_strength(v, indent);

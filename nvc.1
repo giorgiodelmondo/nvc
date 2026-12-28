@@ -316,10 +316,10 @@ extension.
 .\" --no-assertions
 .It Fl \-no\-assertions
 Leave the concurrent assertions of System Verilog out of the analysed
-design units.  These assertions are parsed but not checked during
-simulation: without this option there is a warning with the number of
-assertions for each file and each time a design which contains them is
-loaded.
+design units.  Without this option there is a warning with the number of
+assertions which use a construct that is not supported for each file and
+each time a design which contains them is loaded.  These are not checked
+during simulation.
 .\" --no-save
 .It Fl \-no\-save
 Do not save analysed design units to the working library.  This can be
@@ -432,8 +432,9 @@ A
 override takes precedence.
 .\" --no-assertions
 .It Fl \-no\-assertions
-Do not print a warning when the design is loaded if it contains System
-Verilog concurrent assertions, which are not checked during simulation.
+Do not check the System Verilog concurrent assertions in the design during
+simulation and do not print a warning about those which are not supported
+when it is loaded.
 .\" --no-collapse
 .It Fl \-no-collapse
 Do not collapse ports into a single signal.  Normally if a signal at one

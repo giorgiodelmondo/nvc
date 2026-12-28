@@ -4577,6 +4577,52 @@ bool vlog_may_suspend(vlog_node_t v)
    return found;
 }
 
+bool vlog_has_samples(vlog_node_t d)
+{
+   // True if the value of a net or variable from before the current time
+   // step is known so that it can be used in a concurrent assertion
+
+   if (vlog_is_string(d) || vlog_is_dynamic(d) || vlog_has_handles(d)
+       || vlog_is_handle_object(d) || vlog_is_real(d))
+      return false;
+
+   vlog_node_t dt = vlog_has_type(d) ? vlog_type(d) : NULL;
+   if (dt == NULL)
+      return false;
+   else if (vlog_kind(dt) != V_DATA_TYPE)
+      return true;
+
+   switch (vlog_subkind(dt)) {
+   case DT_EVENT:
+   case DT_MAILBOX:
+   case DT_SEMAPHORE:
+      return false;
+   default:
+      return true;
+   }
+}
+
+bool vlog_is_check(vlog_node_t v)
+{
+   // True for the processes made from a concurrent assertion
+
+   if (vlog_kind(v) != V_ALWAYS)
+      return false;
+
+   vlog_node_t s0 = vlog_stmt(v, 0);
+   if (vlog_kind(s0) == V_TIMING && vlog_stmts(s0) > 0) {
+      s0 = vlog_stmt(s0, 0);
+
+      const int nstmts = vlog_kind(s0) == V_SEQ_BLOCK ? vlog_stmts(s0) : 0;
+      if (nstmts > 0)
+         s0 = vlog_stmt(s0, nstmts - 1);
+   }
+   else if (vlog_kind(s0) == V_SEQ_BLOCK && vlog_stmts(s0) > 0)
+      s0 = vlog_stmt(s0, 0);   // Added for the implicit event control
+
+   return vlog_kind(s0) == V_CHECK;
+}
+
 static bool vlog_may_overlap(vlog_node_t tf)
 {
    // True if a second call may start before the first one returns

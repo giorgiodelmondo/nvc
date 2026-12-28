@@ -29,6 +29,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 
 #include <inttypes.h>
@@ -2193,21 +2194,92 @@ START_TEST(test_prop3)
    input_from_file(TESTDIR "/vlog/prop3.sv");
 
    const error_t expect[] = {
-      {  4, "sorry, sampled value function '$past' can only be used in a "
-         "concurrent assertion" },
       {  5, "sorry, sampled value function '$rose' can only be used in a "
-         "concurrent assertion" },
+         "concurrent assertion or in a procedure with a clock" },
       {  6, "sorry, sampled value function '$stable' can only be used in a "
-         "concurrent assertion" },
+         "concurrent assertion or in a procedure with a clock" },
       {  7, "sorry, sampled value function '$sampled' can only be used in a "
-         "concurrent assertion" },
-      {  3, "sorry, 1 concurrent assertion in this file is not checked" },
+         "concurrent assertion or in a procedure with a clock" },
       { -1, NULL }
    };
    expect_errors(expect);
 
    vlog_node_t m = vlog_parse();
    fail_if(m == NULL);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_prop4)
+{
+   input_from_file(TESTDIR "/vlog/prop4.sv");
+
+   const error_t expect[] = {
+      {  8, "sorry, 2 concurrent assertions in this file are not checked, "
+         "the first one: until is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_check(V_MODULE);
+
+   // Two assertions with a process for each disable condition and two that
+   // are only counted
+   fail_unless(vlog_stmts(m) == 6);
+
+   vlog_node_t p1 = NULL;
+   int ndisable = 0, nskipped = 0;
+   for (int i = 0; i < 6; i++) {
+      vlog_node_t s = vlog_stmt(m, i);
+      if (vlog_kind(s) == V_ASSERT) {
+         nskipped++;
+         continue;
+      }
+
+      fail_unless(vlog_kind(s) == V_ALWAYS);
+      fail_unless(vlog_is_check(s));
+
+      if (icmp(vlog_ident(s), "p1"))
+         p1 = s;
+      else if (vlog_subkind(s) == V_ALWAYS_COMB)
+         ndisable++;
+   }
+
+   fail_unless(ndisable == 2);
+   fail_unless(nskipped == 2);
+
+   fail_if(p1 == NULL);
+   vlog_node_t t = vlog_stmt(p1, 0);
+   fail_unless(vlog_kind(t) == V_TIMING);
+
+   vlog_node_t b = vlog_stmt(t, 0);
+   fail_unless(vlog_kind(b) == V_SEQ_BLOCK);
+
+   vlog_node_t c = vlog_stmt(b, vlog_stmts(b) - 1);
+   fail_unless(vlog_kind(c) == V_CHECK);
+   fail_unless(vlog_subkind(c) == V_CHECK_ASSERT);
+   fail_unless(vlog_conds(c) == 2);
+
+   vlog_node_t p = vlog_value(c);
+   fail_unless(vlog_kind(p) == V_PROPERTY);
+   fail_unless(vlog_subkind(p) == V_PROP_NEXT);
+   fail_unless(vlog_subkind(vlog_param(p, 0)) == V_PROP_BOOL);
+
+   vlog_node_t q = vlog_param(p, 1);
+   fail_unless(vlog_subkind(q) == V_PROP_SEQUENCE);
+
+   vlog_node_t d = vlog_param(q, 0);
+   fail_unless(vlog_subkind(d) == V_PROP_DELAY);
+   fail_unless(vlog_params(d) == 2);
+
+   int64_t bound;
+   fail_unless(vlog_get_const(vlog_left(d), &bound));
+   ck_assert_int_eq(bound, 1);
+   fail_unless(vlog_get_const(vlog_value(d), &bound));
+   ck_assert_int_eq(bound, 3);
 
    fail_unless(vlog_parse() == NULL);
 
@@ -3905,6 +3977,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_dpi2);
    tcase_add_test(tc, test_assoc1);
    tcase_add_test(tc, test_assoc2);
+   tcase_add_test(tc, test_prop4);
    suite_add_tcase(s, tc);
 
    return s;

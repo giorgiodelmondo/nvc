@@ -1925,3 +1925,8 @@ assoc8          verilog,gold
 assoc9          shell,tcl
 queue9          verilog,gold
 constfn1        verilog
+sva4            verilog
+sva5            verilog,gold
+sva6            verilog,gold
+sva7            verilog,gold,fail
+sva8            shell

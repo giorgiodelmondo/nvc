@@ -828,6 +828,39 @@ vlog_node_t vlog_symtab_query_unit(vlog_symtab_t *st, ident_t name)
    return v;
 }
 
+vlog_node_t vlog_symtab_query_scope(vlog_symtab_t *st, vlog_node_t scope,
+                                    ident_t name)
+{
+   // Meaning of the name in this scope which encloses the current one
+
+   vlog_scope_t *save = st->top;
+   while (st->top->parent != NULL && st->top->container != scope)
+      st->top = st->top->parent;
+
+   vlog_node_t v = vlog_symtab_query(st, name);
+
+   st->top = save;
+   return v;
+}
+
+bool vlog_symtab_imported(vlog_symtab_t *st, vlog_node_t pack)
+{
+   // True if there is a wildcard import of the package
+
+   const vlog_scope_t *ps = hash_get(st->scopes, pack);
+   if (ps == NULL)
+      return false;
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      for (int i = 0; i < s->imports.count; i++) {
+         if (s->imports.items[i] == ps)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 void vlog_symtab_suppress(vlog_symtab_t *st)
 {
    st->top->suppress = true;

@@ -141,6 +141,14 @@ typedef struct {
    A(block_info_t *) targets;  // Blocks which are left from inside it
 } fork_info_t;
 
+typedef struct {
+   vlog_node_t node;
+   unsigned    depth;   // Number of clock ticks
+   mir_value_t ring;    // Values at the last ticks
+   mir_value_t pos;     // Index of the oldest one
+   mir_value_t last;    // Time of the last tick if this must be tested
+} sample_info_t;
+
 struct _vlog_gen {
    mir_unit_t    *mu;
    mir_context_t *mir;
@@ -161,6 +169,8 @@ struct _vlog_gen {
    mir_value_t    owner;        // Array which has the selected element
    bool           quiet;        // Element is read before it is assigned
    bool           no_alloc;     // Do not add an element to select it
+   bool           sampled;      // Use values before this time step
+   A(sample_info_t) samples;
 };
 
 typedef struct {
@@ -177,6 +187,15 @@ typedef struct {
    bool         in_func;
    bool         reject;
 } find_inputs_t;
+
+typedef struct {
+   vlog_gen_t  *g;
+   hset_t      *seen;      // Declarations of the signals
+   node_list_t  samples;
+   node_list_t  checks;
+   node_list_t  exprs;
+   vlog_node_t  bad;       // Reference which cannot be sampled
+} find_checks_t;
 
 #define MAX_CAPTURE 50   // Limited by the number of arguments
 
@@ -6589,6 +6608,10 @@ static mir_value_t vlog_lower_dynamic_query(vlog_gen_t *g, vlog_node_t v)
 
 static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
 {
+   if (vlog_subkind(v) == V_SYSTF_ASSERT_CONTROL)
+      return vlog_string_op(g, SVA_CONTROL, mir_offset_type(g->mu), 1,
+                            mir_build_debug_locus(g->mu, vlog_to_object(v)));
+
    const int nparams = vlog_params(v);
    mir_value_t *args LOCAL =
       xmalloc_array((nparams + 1) * 3 + VPI_ARG_FIRST, sizeof(mir_value_t));
@@ -6873,6 +6896,16 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static mir_value_t vlog_sampled_data(vlog_gen_t *g, const vlog_select_t *select,
+                                     mir_value_t data)
+{
+   if (!g->sampled || !mir_is_signal(g->mu, select->obj))
+      return data;
+
+   return vlog_string_op(g, SVA_SAMPLE, mir_get_type(g->mu, data), 3,
+                         select->obj, data, select->count);
+}
+
 static mir_value_t vlog_lower_full_select(vlog_gen_t *g,
                                           const vlog_select_t *select)
 {
@@ -6883,6 +6916,7 @@ static mir_value_t vlog_lower_full_select(vlog_gen_t *g,
          data = mir_build_resolved(g->mu, select->obj);
 
       mir_value_t ptr = mir_build_array_ref(g->mu, data, select->dst_offset);
+      ptr = vlog_sampled_data(g, select, ptr);
 
       switch (mir_get_class(g->mu, select->type)) {
       case MIR_TYPE_VEC2:
@@ -6929,6 +6963,7 @@ static mir_value_t vlog_lower_partial_select(vlog_gen_t *g,
          data = mir_build_resolved(g->mu, select->obj);
 
       src = mir_build_array_ref(g->mu, data, select->dst_offset);
+      src = vlog_sampled_data(g, select, src);
       t_elem = mir_get_elem(g->mu, mir_get_type(g->mu, src));
    }
    else {
@@ -11100,6 +11135,574 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Concurrent assertions
+
+#define SVA_MAX_BOUND (INT32_MAX / 2)
+
+static bool vlog_property_bounds(vlog_node_t v, int64_t *min, int64_t *max)
+{
+   // Returns false if the bounds of a delay or repetition cannot be used
+
+   *min = *max = 0;
+
+   if (!vlog_has_left(v))
+      return true;
+   else if (!vlog_get_const(vlog_left(v), min))
+      return false;
+   else if (!vlog_has_value(v))
+      *max = *min;
+   else if (vlog_kind(vlog_value(v)) == V_EMPTY)
+      *max = SVA_UNBOUNDED;
+   else if (!vlog_get_const(vlog_value(v), max) || *max < *min)
+      return false;
+
+   return *min >= 0 && *min <= SVA_MAX_BOUND && *max <= SVA_MAX_BOUND;
+}
+
+static void vlog_check_bounds_cb(vlog_node_t v, void *context)
+{
+   vlog_node_t *bad = context;
+
+   int64_t min, max;
+   if (!vlog_property_bounds(v, &min, &max))
+      *bad = v;
+}
+
+static void vlog_sva_op(vlog_gen_t *g, sva_op_t op, mir_value_t check,
+                        int64_t arg0, int64_t arg1)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   vlog_string_op(g, op, t_offset, 3, check, mir_const(g->mu, t_offset, arg0),
+                  mir_const(g->mu, t_offset, arg1));
+}
+
+static mir_value_t vlog_sva_test(vlog_gen_t *g, sva_op_t op, mir_value_t check)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t result = vlog_string_op(g, op, t_offset, 1, check);
+   return mir_build_cmp(g->mu, MIR_CMP_NEQ, result,
+                        mir_const(g->mu, t_offset, 0));
+}
+
+static mir_value_t vlog_lower_sampled(vlog_gen_t *g, vlog_node_t v)
+{
+   // Use the values of the signals before the current time step
+
+   assert(!g->sampled);
+
+   g->sampled = true;
+   mir_value_t value = vlog_lower_rvalue(g, v);
+   g->sampled = false;
+
+   return value;
+}
+
+static void vlog_find_checks_cb(vlog_node_t v, void *context)
+{
+   find_checks_t *fc = context;
+
+   switch (vlog_kind(v)) {
+   case V_SAMPLE:
+      APUSH(fc->samples, v);
+      break;
+   case V_CHECK:
+      APUSH(fc->checks, v);
+      break;
+   case V_PROPERTY:
+      if (vlog_subkind(v) == V_PROP_BOOL)
+         APUSH(fc->exprs, vlog_value(v));
+      break;
+   default:
+      break;
+   }
+}
+
+static void vlog_check_disable_cb(vlog_node_t v, void *context)
+{
+   // The condition is only evaluated when one of its signals changes
+
+   if (vlog_kind(v) == V_HIER_REF && vlog_has_ref(v)) {
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_PORT_DECL:
+      case V_NET_DECL:
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+         if (vlog_kind(vlog_ref(v)) == V_LOCAL_DECL
+             || !vlog_has_samples(vlog_ref(v)))
+            fatal_at(vlog_loc(v), "sorry, this name cannot be used in a "
+                     "disable condition");
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void vlog_find_sampled_cb(vlog_node_t v, void *context)
+{
+   find_checks_t *fc = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+      break;
+   default:
+      return;
+   }
+
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_PORT_DECL:
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      break;
+   case V_LOCAL_DECL:
+      if (vlog_kind(v) == V_HIER_REF)
+         fc->bad = v;
+      return;
+   default:
+      return;
+   }
+
+   // The type of an object with a hierarchical name was not known when the
+   // assertion was parsed
+   if (vlog_kind(v) == V_HIER_REF && !vlog_has_samples(d)) {
+      fc->bad = v;
+      return;
+   }
+
+   // The same declaration may be in several instances
+   if (vlog_kind(v) == V_REF) {
+      if (hset_contains(fc->seen, d))
+         return;
+
+      hset_insert(fc->seen, d);
+   }
+
+   vlog_gen_t *g = fc->g;
+   vlog_select_t select = vlog_lower_select(g, v);
+   if (!mir_is_signal(g->mu, select.obj)) {
+      fc->bad = v;
+      return;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   vlog_string_op(g, SVA_WATCH, t_offset, 2, select.obj,
+                  mir_const(g->mu, t_offset, vlog_is_net(v)));
+}
+
+static void vlog_lower_sample_vars(vlog_gen_t *g, vlog_node_t v)
+{
+   // Storage for the previous values of an expression
+
+   sample_info_t info = {
+      .node = v,
+      .last = MIR_NULL_VALUE,
+      .ring = MIR_NULL_VALUE,
+      .pos  = MIR_NULL_VALUE,
+   };
+
+   vlog_node_t d = vlog_ref(vlog_target(v));
+   const type_info_t *ti = vlog_decl_info(g, d);
+   vlog_lower_static_local(g, d, ti, 1);
+
+   int64_t depth = 0;
+   vlog_node_t nticks = vlog_param(v, 0);
+   if (vlog_kind(nticks) != V_EMPTY
+       && (!vlog_get_const(nticks, &depth) || depth < 1 || depth > INT16_MAX))
+      fatal_at(vlog_loc(nticks), "the number of clock ticks must be a "
+               "constant between 1 and %d", INT16_MAX);
+
+   info.depth = depth;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   if (vlog_params(v) > 2) {
+      info.last = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                              ident_uniq("last_tick"), 0);
+      mir_build_store(g->mu, info.last, mir_const(g->mu, t_offset, -1));
+   }
+
+   // Before the first tick this is the value of the expression with the
+   // default sampled values, see 1800-2023 section 16.9.3
+   g->sampled = true;
+   mir_value_t init = vlog_lower_as_object(g, vlog_value(v), ti);
+   g->sampled = false;
+
+   if (depth == 0)   // Also used by the functions for the last value
+      mir_build_store(g->mu, vlog_get_local(g, d), init);
+   else {
+      mir_type_t type = ti->type;
+      if (depth > 1)
+         type = mir_carray_type(g->mu, depth, ti->type);
+
+      info.ring = mir_add_var(g->mu, type, ti->stamp, ident_uniq("past"), 0);
+
+      if (depth == 1)
+         mir_build_store(g->mu, info.ring, init);
+      else {
+         vlog_loop_t loop;
+         mir_value_t i = vlog_loop_start(g, &loop, 0);
+         mir_build_store(g->mu, mir_build_array_ref(g->mu, info.ring, i), init);
+         vlog_loop_end(g, &loop, depth);
+
+         info.pos = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                ident_uniq("pos"), 0);
+         mir_build_store(g->mu, info.pos, mir_const(g->mu, t_offset, 0));
+      }
+   }
+
+   APUSH(g->samples, info);
+}
+
+static void vlog_lower_sva_node(vlog_gen_t *g, mir_value_t check, vlog_node_t v,
+                                unsigned *nexprs)
+{
+   static const sva_node_t map[] = {
+      [V_PROP_BOOL]        = SVA_BOOL,
+      [V_PROP_DELAY]       = SVA_DELAY,
+      [V_PROP_START_DELAY] = SVA_START_DELAY,
+      [V_PROP_REPEAT]      = SVA_REPEAT,
+      [V_PROP_SEQ_AND]     = SVA_SEQ_AND,
+      [V_PROP_SEQ_OR]      = SVA_SEQ_OR,
+      [V_PROP_SEQUENCE]    = SVA_SEQUENCE,
+      [V_PROP_NOT]         = SVA_NOT,
+      [V_PROP_AND]         = SVA_AND,
+      [V_PROP_OR]          = SVA_OR,
+      [V_PROP_OVERLAP]     = SVA_OVERLAP,
+      [V_PROP_NEXT]        = SVA_NEXT_TICK,
+   };
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++)
+      vlog_lower_sva_node(g, check, vlog_param(v, i), nexprs);
+
+   const vlog_property_kind_t kind = vlog_subkind(v);
+   assert(kind < ARRAY_LEN(map));
+
+   int64_t min, max;
+   if (kind == V_PROP_BOOL)
+      min = (*nexprs)++, max = 0;
+   else if (!vlog_property_bounds(v, &min, &max))
+      should_not_reach_here();
+
+   vlog_sva_op(g, SVA_RANGE, check, min, max);
+   vlog_sva_op(g, SVA_PUSH, check, map[kind], 0);
+}
+
+static void vlog_lower_new_check(vlog_gen_t *g, vlog_node_t v)
+{
+   vlog_node_t bad = NULL;
+   vlog_visit_only(vlog_value(v), vlog_check_bounds_cb, &bad, V_PROPERTY);
+
+   if (bad != NULL) {
+      warn_at(vlog_loc(bad), "sorry, the assertion is not checked as the "
+              "bounds of a delay or repetition are not valid");
+      return;
+   }
+
+   sva_kind_t kind = SVA_ASSERT;
+   switch (vlog_subkind(v)) {
+   case V_CHECK_ASSUME: kind = SVA_ASSUME; break;
+   case V_CHECK_COVER:  kind = SVA_COVER; break;
+   }
+
+   unsigned flags = kind;
+   const int nconds = vlog_conds(v);
+   if (nconds > 0 && vlog_stmts(vlog_cond(v, 0)) > 0)
+      flags |= SVA_HAS_PASS;
+   if (nconds > 1)
+      flags |= SVA_HAS_FAIL;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_uint8 = mir_int_type(g->mu, 0, UINT8_MAX);
+   mir_type_t t_pointer = mir_pointer_type(g->mu, t_uint8);
+
+   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t check =
+      vlog_string_op(g, SVA_NEW, t_pointer, 2, locus,
+                     mir_const(g->mu, t_offset, flags));
+
+   unsigned nexprs = 0;
+   vlog_lower_sva_node(g, check, vlog_value(v), &nexprs);
+
+   vlog_sva_op(g, SVA_FINISH, check, 0, 0);
+
+   mir_value_t var = mir_add_var(g->mu, t_pointer, MIR_NULL_STAMP,
+                                 vlog_ident(v), 0);
+   mir_build_store(g->mu, var, check);
+
+   mir_put_object(g->mu, v, var);
+}
+
+static void vlog_lower_new_checks(vlog_gen_t *g, vlog_node_t v)
+{
+   // Called for a process when it is reset
+
+   find_checks_t fc = { .g = g };
+   vlog_visit(v, vlog_find_checks_cb, &fc);
+
+   if (fc.samples.count > 0 || fc.checks.count > 0) {
+      fc.seen = hset_new(16);
+
+      for (int i = 0; i < fc.samples.count; i++) {
+         vlog_node_t s = fc.samples.items[i];
+         hset_insert(fc.seen, vlog_ref(vlog_target(s)));
+      }
+
+      for (int i = 0; i < fc.samples.count; i++) {
+         vlog_node_t s = fc.samples.items[i];
+         vlog_visit(vlog_value(s), vlog_find_sampled_cb, &fc);
+
+         const int nparams = vlog_params(s);
+         for (int j = 1; j < nparams; j++)
+            vlog_visit(vlog_param(s, j), vlog_find_sampled_cb, &fc);
+      }
+
+      for (int i = 0; i < fc.exprs.count; i++)
+         vlog_visit(fc.exprs.items[i], vlog_find_sampled_cb, &fc);
+
+      hset_free(fc.seen);
+
+      if (fc.bad != NULL && fc.checks.count == 0)
+         fatal_at(vlog_loc(fc.bad), "sorry, this name cannot be used in an "
+                  "expression with sampled values");
+      else if (fc.bad != NULL) {
+         warn_at(vlog_loc(fc.bad), "sorry, the assertion is not checked as "
+                 "this name cannot be used in an expression with sampled "
+                 "values");
+         ARESIZE(fc.checks, 0);
+      }
+
+      for (int i = 0; i < fc.samples.count; i++)
+         vlog_lower_sample_vars(g, fc.samples.items[i]);
+
+      for (int i = 0; i < fc.checks.count; i++) {
+         if (vlog_subkind(fc.checks.items[i]) != V_CHECK_DISABLE)
+            vlog_lower_new_check(g, fc.checks.items[i]);
+      }
+   }
+
+   ACLEAR(fc.samples);
+   ACLEAR(fc.checks);
+   ACLEAR(fc.exprs);
+}
+
+static void vlog_lower_sample(vlog_gen_t *g, vlog_node_t v)
+{
+   // Move to the next tick of the clock
+
+   const sample_info_t *info = NULL;
+   for (int i = 0; i < g->samples.count && info == NULL; i++) {
+      if (g->samples.items[i].node == v)
+         info = &(g->samples.items[i]);
+   }
+
+   assert(info != NULL);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_block_t exit_bb = MIR_NULL_BLOCK;
+
+   if (!mir_is_null(info->last)) {
+      // There are also other events that execute the procedure
+      vlog_node_t e = vlog_param(v, 2);
+      mir_value_t old = vlog_lower_sampled(g, vlog_value(e));
+      mir_value_t new = vlog_lower_rvalue(g, vlog_value(e));
+      mir_value_t change = vlog_lower_event_test(g, e, old, new);
+
+      mir_value_t now = vlog_string_op(g, SVA_NOW, t_offset, 0);
+      mir_value_t last = mir_build_load(g->mu, info->last);
+      mir_value_t first = mir_build_cmp(g->mu, MIR_CMP_NEQ, now, last);
+
+      mir_block_t tick_bb = mir_add_block(g->mu);
+      exit_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_and(g->mu, change, first), tick_bb,
+                     exit_bb);
+
+      mir_set_cursor(g->mu, tick_bb, MIR_APPEND);
+      mir_build_store(g->mu, info->last, now);
+   }
+
+   vlog_node_t d = vlog_ref(vlog_target(v));
+   const type_info_t *ti = vlog_decl_info(g, d);
+   mir_value_t dst = vlog_get_local(g, d);
+
+   g->sampled = true;
+   mir_value_t value = vlog_lower_as_object(g, vlog_value(v), ti);
+   g->sampled = false;
+
+   if (info->depth == 0)
+      mir_build_store(g->mu, dst, value);
+   else {
+      mir_value_t ptr = info->ring, pos = MIR_NULL_VALUE;
+      if (!mir_is_null(info->pos)) {
+         pos = mir_build_load(g->mu, info->pos);
+         ptr = mir_build_array_ref(g->mu, info->ring, pos);
+      }
+
+      mir_build_store(g->mu, dst, mir_build_load(g->mu, ptr));
+
+      mir_block_t skip_bb = MIR_NULL_BLOCK;
+      vlog_node_t gate = vlog_param(v, 1);
+      if (vlog_kind(gate) != V_EMPTY) {
+         mir_value_t test = vlog_lower_test(g, vlog_lower_sampled(g, gate));
+
+         mir_block_t store_bb = mir_add_block(g->mu);
+         skip_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, test, store_bb, skip_bb);
+
+         mir_set_cursor(g->mu, store_bb, MIR_APPEND);
+      }
+
+      mir_build_store(g->mu, ptr, value);
+
+      if (!mir_is_null(pos)) {
+         mir_value_t zero = mir_const(g->mu, t_offset, 0);
+         mir_value_t one = mir_const(g->mu, t_offset, 1);
+         mir_value_t next = mir_build_add(g->mu, t_offset, pos, one);
+         mir_value_t wrap =
+            mir_build_cmp(g->mu, MIR_CMP_EQ, next,
+                          mir_const(g->mu, t_offset, info->depth));
+         mir_build_store(g->mu, info->pos,
+                         mir_build_select(g->mu, t_offset, wrap, zero, next));
+      }
+
+      if (!mir_is_null(skip_bb)) {
+         mir_build_jump(g->mu, skip_bb);
+         mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+      }
+   }
+
+   if (!mir_is_null(exit_bb)) {
+      mir_build_jump(g->mu, exit_bb);
+      mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+   }
+}
+
+static void vlog_property_exprs(vlog_node_t v, find_checks_t *fc)
+{
+   if (vlog_subkind(v) == V_PROP_BOOL)
+      APUSH(fc->exprs, vlog_value(v));
+   else {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         vlog_property_exprs(vlog_param(v, i), fc);
+   }
+}
+
+static void vlog_lower_atoms(vlog_gen_t *g, mir_value_t var, vlog_node_t v)
+{
+   // Evaluate the expressions in the same order as vlog_lower_sva_node
+
+   find_checks_t fc = { .g = g };
+   vlog_property_exprs(v, &fc);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   for (int i = 0; i < fc.exprs.count; i += SVA_WORD_BITS) {
+      mir_value_t bits = zero;
+      for (int j = i; j < MIN(i + SVA_WORD_BITS, fc.exprs.count); j++) {
+         mir_value_t value = vlog_lower_sampled(g, fc.exprs.items[j]);
+         mir_value_t test = vlog_lower_test(g, value);
+         mir_value_t bit = mir_const(g->mu, t_offset, INT64_C(1) << (j - i));
+         mir_value_t select =
+            mir_build_select(g->mu, t_offset, test, bit, zero);
+         bits = mir_build_add(g->mu, t_offset, bits, select);
+      }
+
+      vlog_string_op(g, SVA_VALUES, t_offset, 3, mir_build_load(g->mu, var),
+                     mir_const(g->mu, t_offset, i / SVA_WORD_BITS), bits);
+   }
+
+   ACLEAR(fc.exprs);
+}
+
+static void vlog_lower_check(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   if (vlog_subkind(v) == V_CHECK_DISABLE) {
+      vlog_visit(vlog_value(v), vlog_check_disable_cb, NULL);
+
+      mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
+      mir_value_t test = vlog_lower_test(g, value);
+      mir_value_t arg =
+         mir_build_select(g->mu, t_offset, test, mir_const(g->mu, t_offset, 1),
+                          mir_const(g->mu, t_offset, 0));
+      mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+      vlog_string_op(g, SVA_DISABLE, t_offset, 2, locus, arg);
+      return;
+   }
+
+   int hops;
+   mir_value_t var = mir_search_object(g->mu, v, &hops);
+   if (mir_is_null(var))
+      return;   // There was a warning
+
+   assert(hops == 0);
+
+   vlog_lower_atoms(g, var, vlog_value(v));
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_block_t resume_bb = mir_add_block(g->mu);
+   mir_block_t exit_bb = mir_add_block(g->mu);
+
+   mir_value_t step = vlog_sva_test(g, SVA_STEP, mir_build_load(g->mu, var));
+   mir_build_cond(g->mu, step, wait_bb, exit_bb);
+
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   mir_build_wait(g->mu, resume_bb);
+
+   mir_set_cursor(g->mu, resume_bb, MIR_APPEND);
+
+   mir_value_t more = vlog_sva_test(g, SVA_WAIT, mir_build_load(g->mu, var));
+
+   const int nconds = vlog_conds(v);
+   if (nconds == 0)
+      mir_build_jump(g->mu, exit_bb);
+   else {
+      // Execute the action block once for each attempt which ended
+      mir_block_t action_bb = mir_add_block(g->mu);
+      mir_block_t loop_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, more, action_bb, exit_bb);
+
+      mir_set_cursor(g->mu, action_bb, MIR_APPEND);
+      mir_build_wait(g->mu, loop_bb);
+
+      mir_set_cursor(g->mu, loop_bb, MIR_APPEND);
+
+      mir_value_t next = vlog_string_op(g, SVA_NEXT, t_offset, 1,
+                                        mir_build_load(g->mu, var));
+
+      for (int i = 0; i < nconds; i++) {
+         mir_value_t code =
+            mir_const(g->mu, t_offset, i == 0 ? SVA_PASS : SVA_FAIL);
+         mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, next, code);
+
+         mir_block_t stmt_bb = mir_add_block(g->mu);
+         mir_block_t skip_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, cmp, stmt_bb, skip_bb);
+
+         mir_set_cursor(g->mu, stmt_bb, MIR_APPEND);
+         vlog_lower_stmts(g, vlog_cond(v, i), gs);
+
+         if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+            mir_build_jump(g->mu, loop_bb);
+
+         mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+      }
+
+      mir_build_jump(g->mu, exit_bb);
+   }
+
+   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+}
+
 static bool vlog_case_constant(vlog_node_t v, number_t *result)
 {
    switch (vlog_kind(v)) {
@@ -12223,6 +12826,12 @@ static void vlog_lower_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
    case V_DPI_CALL:
       vlog_lower_dpi_call(g, s);
       break;
+   case V_SAMPLE:
+      vlog_lower_sample(g, s);
+      break;
+   case V_CHECK:
+      vlog_lower_check(g, s, gs);
+      break;
    default:
       CANNOT_HANDLE(s);
    }
@@ -12485,6 +13094,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
+
+   vlog_lower_new_checks(g, v);
 
    vlog_node_t s0 = vlog_stmt(v, 0);
 
@@ -14392,6 +15003,7 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
       hash_free(g->statics);
 
    ACLEAR(g->saved);
+   ACLEAR(g->samples);
 }
 
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)

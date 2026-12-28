@@ -24,6 +24,7 @@
 #include "option.h"
 #include "parse.h"
 #include "scan.h"
+#include "rt/defs.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-symtab.h"
@@ -72,6 +73,86 @@ static uint64_t         time_precision;
 static bool             have_timescale;
 static unsigned         skipped_count;
 static loc_t            skipped_loc;
+static char            *skipped_reason;
+
+typedef A(tokenq_t) token_list_t;
+
+typedef enum {
+   CHECK_ITEM_PROPERTY,
+   CHECK_ITEM_SEQUENCE,
+   CHECK_ITEM_CLOCKING,
+   CHECK_ITEM_DEFAULT_CLOCK,
+   CHECK_ITEM_DEFAULT_DISABLE,
+} check_item_kind_t;
+
+// Declaration which can be used in a concurrent assertion
+typedef struct {
+   check_item_kind_t  kind;
+   ident_t            name;
+   vlog_node_t        scope;
+   ident_t            package;        // Only for items in a package
+   ident_t            package_name;
+   const char        *reason;         // Set if this is not supported
+   token_list_t       ports;
+   token_list_t       body;
+} check_item_t;
+
+typedef struct {
+   ident_t      name;
+   unsigned     type_first;           // Positions in the list of ports
+   unsigned     type_last;
+   unsigned     value_first;
+   unsigned     value_last;
+   token_list_t actual;
+} formal_t;
+
+typedef A(formal_t) formal_list_t;
+
+// Concurrent assertion which is parsed again at the end of its scope
+typedef struct {
+   vlog_node_t   node;
+   vlog_node_t   parent;
+   const char   *reason;
+   token_list_t  tokens;
+   token_list_t  action;
+} pending_check_t;
+
+typedef struct {
+   vlog_node_t node;
+   vlog_node_t parent;
+} open_check_t;
+
+// Assertion or procedure which can contain sampled value functions
+typedef struct {
+   vlog_node_t    clock;
+   vlog_node_t    disable;
+   bool           started;
+   A(vlog_node_t) samples;
+   A(vlog_node_t) events;
+} clocked_t;
+
+typedef struct {
+   hset_t *locals;
+   bool    reject;
+} sampled_func_t;
+
+#define MAX_EXPAND_DEPTH  16
+#define MAX_EXPAND_TOKENS 20000
+
+static token_list_t       *recording;
+static token_list_t       *replay;
+static unsigned            replay_pos;
+static loc_t               replay_loc;
+static char               *check_reason;   // Why it cannot be checked
+static vlog_node_t         default_clock;
+static clocked_t          *clocked;
+static bool                in_clocking;
+static A(check_item_t)     check_items;
+static A(check_item_t)     package_items;
+static A(pending_check_t)  pending_checks;
+static A(pending_check_t)  ready_checks;
+static A(open_check_t)     open_checks;    // No disable condition
+static A(ident_t)          check_names;
 
 static const struct {
    const char *name;
@@ -146,6 +227,8 @@ static void p_dpi_export(void);
 static vlog_node_t p_package_scoped_identifier(void);
 static vlog_node_t p_type_identifier(void);
 static ident_t p_identifier(void);
+static vlog_node_t p_sampled_value_function(vlog_node_t error, ident_t id);
+static vlog_node_t p_check_spec(bool allow_disable);
 
 typedef struct {
    ident_t   name;
@@ -3268,6 +3351,340 @@ static bool scan_type_argument(void)
    }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Assertions which are checked during simulation
+//
+// The tokens of each concurrent assertion are stored while its end is
+// searched and are parsed again at the end of the module or generate block
+// when all names are known.  Instances of named properties and sequences are
+// replaced by their tokens first.  An assertion which contains anything that
+// is not supported is only counted and does not cause an error.
+
+static tokenq_t copy_token(const tokenq_t *t)
+{
+   tokenq_t new = *t;
+   switch (t->token) {
+   case tUNSNUM:
+   case tNUMBER:
+   case tTIMELIT:
+      new.lval.str = xstrdup(t->lval.str);
+      break;
+   case tSTRING:
+      new.lval.text = tb_new();
+      tb_catn(new.lval.text, tb_get(t->lval.text), tb_len(t->lval.text));
+      break;
+   default:
+      break;
+   }
+
+   return new;
+}
+
+static void free_tokens(token_list_t *list, unsigned first)
+{
+   for (unsigned i = first; i < list->count; i++) {
+      tokenq_t *t = AREF(*list, i);
+      switch (t->token) {
+      case tUNSNUM:
+      case tNUMBER:
+      case tTIMELIT:
+         free(t->lval.str);
+         break;
+      case tSTRING:
+         tb_free(t->lval.text);
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (first == 0)
+      ACLEAR(*list);
+   else
+      ATRIM(*list, first);
+}
+
+static token_t recording_yylex(void)
+{
+   extern yylval_t yylval;
+
+   tokenq_t new = { .token = processed_yylex() };
+   new.lval = yylval;
+   new.loc  = yylloc;
+
+   APUSH(*recording, copy_token(&new));
+   return new.token;
+}
+
+static unsigned queued_tokens(void)
+{
+   return (state.tokenq_head - state.tokenq_tail) & (TOKENQ_SIZE - 1);
+}
+
+static void start_recording(token_list_t *list)
+{
+   // Copy the following tokens to the list
+
+   assert(recording == NULL);
+   recording = list;
+
+   const unsigned count = queued_tokens();
+   for (unsigned i = 0; i < count; i++) {
+      const int pos = (state.tokenq_tail + i) & (TOKENQ_SIZE - 1);
+      APUSH(*list, copy_token(&(state.tokenq[pos])));
+   }
+
+   state.lex_fn = recording_yylex;
+}
+
+static void stop_recording(void)
+{
+   const unsigned count = queued_tokens();
+   if (recording->count > 0) {
+      assert(count <= recording->count);
+      const unsigned keep = recording->count - count;
+      free_tokens(recording, keep);
+   }
+
+   recording = NULL;
+   state.lex_fn = processed_yylex;
+}
+
+static token_t replay_yylex(void)
+{
+   extern yylval_t yylval;
+
+   const unsigned pos = replay_pos++;
+   if (pos >= replay->count) {
+      yylloc = replay_loc;
+      return tEOF;
+   }
+
+   tokenq_t t = copy_token(AREF(*replay, pos));
+
+   yylval = t.lval;
+   yylloc = replay_loc = t.loc;
+   return t.token;
+}
+
+__attribute__((format(printf, 1, 2)))
+static void not_checked(const char *fmt, ...)
+{
+   // Remember why the assertion cannot be checked
+
+   if (check_reason != NULL)
+      return;
+
+   va_list ap;
+   va_start(ap, fmt);
+   check_reason = xvasprintf(fmt, ap);
+   va_end(ap);
+}
+
+static void replay_diag_cb(diag_t *d, void *context)
+{
+   const bool is_error = diag_get_level(d) >= DIAG_ERROR;
+   diag_suppress(d, true);
+
+   if (!is_error)
+      return;
+
+   // Remove the usual prefix
+   const char *text = diag_get_text(d);
+   if (strncmp(text, "sorry, ", 7) == 0)
+      text += 7;
+
+   // The list of the tokens which are possible is not useful here
+   const char *end = strstr(text, " while parsing ");
+   if (end != NULL)
+      not_checked("%.*s", (int)(end - text), text);
+   else
+      not_checked("%s", text);
+}
+
+static bool replay_tokens(token_list_t *list, void (*fn)(void *), void *arg)
+{
+   // Call a function of the parser with the tokens in the list.  Returns
+   // false if there was an error.
+
+   if (check_reason != NULL)
+      return false;
+
+   parse_state_t *save_state LOCAL = xmalloc(sizeof(parse_state_t));
+   *save_state = state;
+   token_list_t *save_replay = replay;
+   const unsigned save_pos = replay_pos;
+   const loc_t save_loc = yylloc, save_replay_loc = replay_loc;
+
+   state.lex_fn      = replay_yylex;
+   state.error_fn    = NULL;
+   state.n_correct   = RECOVER_THRESH;
+   state.tokenq_head = state.tokenq_tail = 0;
+   state.nopt_hist   = 0;
+
+   replay     = list;
+   replay_pos = 0;
+
+   if (list->count > 0)
+      state.start_loc = state.last_loc = replay_loc = AGET(*list, 0).loc;
+
+   (*fn)(arg);
+
+   while (queued_tokens() > 0)
+      skip_token();
+
+   state       = *save_state;
+   replay      = save_replay;
+   replay_pos  = save_pos;
+   replay_loc  = save_replay_loc;
+   yylloc      = save_loc;
+
+   return check_reason == NULL;
+}
+
+static void add_check_item(check_item_t new)
+{
+   new.scope = vlog_symtab_static_scope(symtab);
+
+   if (new.scope != NULL && vlog_kind(new.scope) == V_PACKAGE) {
+      new.package = vlog_ident(new.scope);
+      new.package_name = vlog_ident2(new.scope);
+   }
+
+   if (new.package != NULL) {
+      // The package may have been analysed before
+      for (int i = 0; i < package_items.count; i++) {
+         check_item_t *it = AREF(package_items, i);
+         if (it->package == new.package && it->name == new.name) {
+            free_tokens(&(it->ports), 0);
+            free_tokens(&(it->body), 0);
+            *it = new;
+            return;
+         }
+      }
+
+      APUSH(package_items, new);
+   }
+   else
+      APUSH(check_items, new);
+}
+
+static const check_item_t *find_default_item(check_item_kind_t kind)
+{
+   // The innermost declaration: this also applies to nested modules and to
+   // generate blocks, see 1800-2023 section 14.12
+
+   for (int i = check_items.count - 1; i >= 0; i--) {
+      const check_item_t *it = AREF(check_items, i);
+      if (it->kind == kind)
+         return it;
+   }
+
+   return NULL;
+}
+
+static const check_item_t *find_check_item(const check_item_t *owner,
+                                           ident_t package, ident_t name)
+{
+   // The name is used in the declaration of the owner if there is one
+
+   if (package == NULL && owner != NULL && owner->package != NULL)
+      package = owner->package_name;
+
+   if (package == NULL) {
+      bool visible = owner == NULL;
+      for (int i = check_items.count - 1; i >= 0; i--) {
+         const check_item_t *it = AREF(check_items, i);
+         visible = visible || it == owner || it->scope == owner->scope;
+         if (visible && it->name == name && it->kind <= CHECK_ITEM_CLOCKING)
+            return it;
+      }
+   }
+
+   for (int i = 0; i < package_items.count; i++) {
+      const check_item_t *it = AREF(package_items, i);
+      if (it->name != name)
+         continue;
+
+      vlog_node_t pack = find_package(it->package_name);
+      if (pack == NULL || vlog_ident(pack) != it->package)
+         continue;
+      else if (package == NULL ? vlog_symtab_imported(symtab, pack)
+               : package == it->package_name)
+         return it;
+   }
+
+   return NULL;
+}
+
+static unsigned skip_brackets(const token_list_t *list, unsigned pos)
+{
+   // Position after the bracket which matches the one at this position or
+   // the end of the list if there is none
+
+   int depth = 0;
+   for (; pos < list->count; pos++) {
+      switch (AGET(*list, pos).token) {
+      case tLPAREN:
+      case tLSQUARE:
+      case tLBRACE:
+         depth++;
+         break;
+      case tRPAREN:
+      case tRSQUARE:
+      case tRBRACE:
+         if (--depth == 0)
+            return pos + 1;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return pos;
+}
+
+static unsigned find_comma(const token_list_t *list, unsigned pos, unsigned end)
+{
+   while (pos < end) {
+      switch (AGET(*list, pos).token) {
+      case tCOMMA:
+         return pos;
+      case tLPAREN:
+      case tLSQUARE:
+      case tLBRACE:
+         pos = skip_brackets(list, pos);
+         break;
+      default:
+         pos++;
+         break;
+      }
+   }
+
+   return end;
+}
+
+static void copy_tokens(token_list_t *out, const token_list_t *in,
+                        unsigned first, unsigned last)
+{
+   for (unsigned i = first; i < last; i++)
+      APUSH(*out, copy_token(AREF(*in, i)));
+}
+
+static vlog_node_t make_number(int value, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_NUMBER);
+   vlog_set_number(v, number_from_int(value));
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static void put_token(token_list_t *out, token_t tok, const loc_t *loc)
+{
+   tokenq_t new = { .token = tok, .loc = *loc };
+   APUSH(*out, new);
+}
+
 static bool is_sampled_value_function(ident_t name)
 {
    // See 1800-2023 section 16.9
@@ -3287,6 +3704,14 @@ static bool is_sampled_value_function(ident_t name)
    return false;
 }
 
+static bool is_global_clock(ident_t name)
+{
+   // Sampled value functions which use the global clocking event
+   const char *str = istr(name);
+   const size_t len = strlen(str);
+   return len > 5 && strcmp(str + len - 5, "_gclk") == 0;
+}
+
 static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 {
    // system_tf_identifier [ ( list_of_arguments ) ]
@@ -3296,14 +3721,23 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    ident_t id = p_system_tf_identifier();
 
    if (is_sampled_value_function(id)) {
+      vlog_node_t v = vlog_new(kind);
+      vlog_set_ident(v, id);
+
+      if (clocked != NULL && kind == V_SYS_FCALL && !is_global_clock(id))
+         return p_sampled_value_function(v, id);
+
       if (peek() == tLPAREN)
          p_property_list_of_arguments();   // Can contain a clocking event
 
-      parse_error(CURRENT_LOC, "sorry, sampled value function %pQ can only be "
-                  "used in a concurrent assertion", id);
+      if (is_global_clock(id))
+         parse_error(CURRENT_LOC, "sorry, sampled value function %pQ is not "
+                     "supported", id);
+      else
+         parse_error(CURRENT_LOC, "sorry, sampled value function %pQ can only "
+                     "be used in a concurrent assertion or in a procedure "
+                     "with a clock", id);
 
-      vlog_node_t v = vlog_new(kind);
-      vlog_set_ident(v, id);
       vlog_set_loc(v, CURRENT_LOC);
       return v;
    }
@@ -8010,12 +8444,30 @@ static void p_property_declaration(void)
    ident_t id = p_identifier();
    vlog_symtab_put_skipped(symtab, id, is_sequence ? "sequence" : "property");
 
-   if (peek() == tLPAREN)
+   check_item_t item = {
+      .kind = is_sequence ? CHECK_ITEM_SEQUENCE : CHECK_ITEM_PROPERTY,
+      .name = id,
+   };
+
+   if (peek() == tLPAREN) {
+      start_recording(&item.ports);
       p_property_port_list();
+      stop_recording();
+
+      // Without the parentheses
+      if (item.ports.count >= 2) {
+         free_tokens(&item.ports, item.ports.count - 1);
+         memmove(item.ports.items, item.ports.items + 1,
+                 (item.ports.count - 1) * sizeof(tokenq_t));
+         item.ports.count--;
+      }
+   }
 
    consume(tSEMI);
 
    while (scan_assertion_variable()) {
+      item.reason = "local variables are not supported";
+
       do {
          p_property_port_item();
       } while (optional(tCOMMA));
@@ -8023,10 +8475,21 @@ static void p_property_declaration(void)
       consume(tSEMI);
    }
 
+   start_recording(&item.body);
+
    if (is_sequence)
       p_property_expr();
    else
       p_property_spec();
+
+   stop_recording();
+
+   if (in_clocking) {
+      free_tokens(&item.ports, 0);
+      free_tokens(&item.body, 0);
+   }
+   else
+      add_check_item(item);
 
    optional(tSEMI);
 
@@ -8448,21 +8911,35 @@ static void p_skipped_statement(void)
    }
 }
 
-static void add_skipped_assertion(vlog_node_t parent, vlog_node_t v)
+static bool is_before(const loc_t *a, const loc_t *b)
+{
+   return a->file_ref == b->file_ref
+      && (a->first_line < b->first_line
+          || (a->first_line == b->first_line
+              && a->first_column < b->first_column));
+}
+
+static void add_skipped_assertion(vlog_node_t parent, vlog_node_t v,
+                                  const char *reason)
 {
    // The node is only used to report the assertions which are not checked
 
    if (opt_get_int(OPT_NO_ASSERTIONS))
       return;
 
-   if (skipped_count++ == 0)
+   if (skipped_count++ == 0 || is_before(vlog_loc(v), &skipped_loc)) {
       skipped_loc = *vlog_loc(v);
+
+      free(skipped_reason);
+      skipped_reason = reason != NULL ? xstrdup(reason) : NULL;
+   }
 
    if (parent != NULL)
       vlog_add_stmt(parent, v);
 }
 
-static void p_concurrent_assertion_statement(ident_t label, vlog_node_t parent)
+static void p_concurrent_assertion_statement(ident_t label, vlog_node_t parent,
+                                             const char *reason)
 {
    // assert_property_statement | assume_property_statement
    //   | cover_property_statement | cover_sequence_statement
@@ -8488,16 +8965,25 @@ static void p_concurrent_assertion_statement(ident_t label, vlog_node_t parent)
 
    vlog_set_ident(v, label ?: default_label("assert"));
 
+   bool is_sequence = false;
    if (kind == tCOVER)
-      one_of(tPROPERTY, tSEQUENCE);
+      is_sequence = one_of(tPROPERTY, tSEQUENCE) == tSEQUENCE;
    else
       consume(tPROPERTY);
 
+   pending_check_t pc = { .node = v, .parent = parent, .reason = reason };
+   if (is_sequence)
+      pc.reason = "cover sequence is not supported";
+
    consume(tLPAREN);
 
+   start_recording(&pc.tokens);
    p_property_spec();
+   stop_recording();
 
    if (peek() != tRPAREN) {
+      free_tokens(&pc.tokens, 0);
+
       const bool at_end = peek() == tSEMI;
       consume(tRPAREN);   // Also drops the unexpected token
       if (!at_end)
@@ -8509,10 +8995,12 @@ static void p_concurrent_assertion_statement(ident_t label, vlog_node_t parent)
 
    vlog_set_loc(v, CURRENT_LOC);
 
+   start_recording(&pc.action);
+
    switch (kind) {
    case tRESTRICT:
       consume(tSEMI);
-      return;   // Not checked in simulation, see 1800-2023 section 16.14.4
+      break;
    case tCOVER:
       p_skipped_statement();
       break;
@@ -8521,7 +9009,21 @@ static void p_concurrent_assertion_statement(ident_t label, vlog_node_t parent)
       break;
    }
 
-   add_skipped_assertion(parent, v);
+   stop_recording();
+
+   if (kind == tRESTRICT || opt_get_int(OPT_NO_ASSERTIONS)) {
+      // The first is never checked in simulation, see 1800-2023 section
+      // 16.14.4
+      free_tokens(&pc.tokens, 0);
+      free_tokens(&pc.action, 0);
+   }
+   else if (parent == NULL) {
+      free_tokens(&pc.tokens, 0);
+      free_tokens(&pc.action, 0);
+      add_skipped_assertion(parent, v, reason);
+   }
+   else
+      APUSH(pending_checks, pc);
 }
 
 static void p_expect_property_statement(vlog_node_t parent)
@@ -8557,7 +9059,7 @@ static void p_expect_property_statement(vlog_node_t parent)
 
    p_skipped_action_block();
 
-   add_skipped_assertion(parent, v);
+   add_skipped_assertion(parent, v, "expect is not supported");
 }
 
 static bool scan_clocking_declaration(void)
@@ -8590,16 +9092,54 @@ static void p_clocking_declaration(void)
 
    consume(tCLOCKING);
 
-   if (peek() == tID) {
-      ident_t id = p_identifier();
-      if (is_default && optional(tSEMI))
-         return;
+   check_item_t item = { .kind = CHECK_ITEM_CLOCKING };
 
-      vlog_symtab_put_skipped(symtab, id, "clocking block");
+   if (peek() == tID) {
+      item.name = p_identifier();
+      if (is_default && peek() == tSEMI) {
+         // The event of a clocking block which is declared somewhere else
+         tokenq_t ref = {
+            .token = tID,
+            .lval  = { .ident = item.name },
+            .loc   = state.last_loc
+         };
+         consume(tSEMI);
+
+         item.kind = CHECK_ITEM_DEFAULT_CLOCK;
+         item.name = NULL;
+         APUSH(item.body, ref);
+         add_check_item(item);
+         return;
+      }
+
+      vlog_symtab_put_skipped(symtab, item.name, "clocking block");
    }
 
+   start_recording(&item.body);
    p_clocking_event();
+   stop_recording();
+
+   // Without the @ token
+   if (item.body.count > 1) {
+      item.body.count--;
+      memmove(item.body.items, item.body.items + 1,
+              item.body.count * sizeof(tokenq_t));
+   }
+
+   if (is_default) {
+      check_item_t copy = { .kind = CHECK_ITEM_DEFAULT_CLOCK };
+      copy_tokens(&copy.body, &item.body, 0, item.body.count);
+      add_check_item(copy);
+   }
+
+   if (item.name != NULL)
+      add_check_item(item);
+   else
+      free_tokens(&item.body, 0);
+
    consume(tSEMI);
+
+   in_clocking = true;
 
    while (not_at_token(tENDCLOCKING, tENDMODULE, tENDINTERFACE,
                        tENDPROGRAM)) {
@@ -8626,6 +9166,8 @@ static void p_clocking_declaration(void)
       }
    }
 
+   in_clocking = false;
+
    consume(tENDCLOCKING);
 
    if (optional(tCOLON))
@@ -8642,25 +9184,32 @@ static void p_default_disable(void)
    consume(tDISABLE);
    consume(tIFF);
 
+   check_item_t item = { .kind = CHECK_ITEM_DEFAULT_DISABLE };
+
+   start_recording(&item.body);
    p_property_expr();
+   stop_recording();
+
+   add_check_item(item);
 
    consume(tSEMI);
 }
 
 static const struct {
    const char *name;
+   int         op;
    bool        immediate;   // Would disable immediate assertions
 } assertion_controls[] = {
-   { "$assertcontrol", true },
-   { "$asserton", false },
-   { "$assertoff", true },
-   { "$assertkill", true },
-   { "$assertpasson", false },
-   { "$assertpassoff", true },
-   { "$assertfailon", false },
-   { "$assertfailoff", true },
-   { "$assertnonvacuouson", false },
-   { "$assertvacuousoff", false },
+   { "$assertcontrol", -1, true },
+   { "$asserton", SVA_CONTROL_ON, false },
+   { "$assertoff", SVA_CONTROL_OFF, true },
+   { "$assertkill", SVA_CONTROL_KILL, true },
+   { "$assertpasson", SVA_CONTROL_PASS_ON, false },
+   { "$assertpassoff", SVA_CONTROL_PASS_OFF, true },
+   { "$assertfailon", SVA_CONTROL_FAIL_ON, false },
+   { "$assertfailoff", SVA_CONTROL_FAIL_OFF, true },
+   { "$assertnonvacuouson", -1, false },
+   { "$assertvacuousoff", -1, false },
 };
 
 static bool scan_assertion_control(void)
@@ -8676,33 +9225,95 @@ static bool scan_assertion_control(void)
    return false;
 }
 
-static void p_assertion_control(void)
+static vlog_node_t empty_statement(void)
+{
+   vlog_node_t v = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(v, &state.last_loc);
+   return v;
+}
+
+static vlog_node_t p_assertion_control(void)
 {
    // assert_control_task
 
-   // The arguments may be the names of assertions
+   // assert_task [ ( levels [ , list_of_scopes_or_assertions ] ) ] ;
 
    BEGIN("assertion control task");
 
    ident_t id = p_system_tf_identifier();
 
+   int op = -1;
    for (int i = 0; i < ARRAY_LEN(assertion_controls); i++) {
-      if (assertion_controls[i].immediate
-          && icmp(id, assertion_controls[i].name))
+      if (!icmp(id, assertion_controls[i].name))
+         continue;
+
+      op = assertion_controls[i].op;
+      if (assertion_controls[i].immediate)
          warn_at(&state.last_loc, "sorry, %s has no effect on immediate "
                  "assertions", istr(id));
    }
 
-   if (peek() == tLPAREN)
+   vlog_node_t v = vlog_new(V_SYS_TCALL);
+   vlog_set_ident(v, id);
+   vlog_set_subkind(v, V_SYSTF_ASSERT_CONTROL);
+
+   token_list_t args = AINIT;
+   if (peek() == tLPAREN) {
+      start_recording(&args);
       p_property_list_of_arguments();
+      stop_recording();
+   }
 
+   vlog_set_loc(v, CURRENT_LOC);
    consume(tSEMI);
-}
 
-static vlog_node_t empty_statement(void)
-{
-   vlog_node_t v = vlog_new(V_SEQ_BLOCK);
-   vlog_set_loc(v, &state.last_loc);
+   const unsigned end = args.count > 0 ? args.count - 1 : 0;
+   int64_t levels = 0;
+   unsigned pos = 1;
+   if (pos < end && AGET(args, pos).token != tCOMMA) {
+      const tokenq_t *t = AREF(args, pos);
+      if (t->token == tUNSNUM && find_comma(&args, pos, end) == pos + 1)
+         levels = strtoll(t->lval.str, NULL, 10);
+      else
+         op = -1;
+   }
+
+   if (op >= 0)
+      vlog_add_param(v, make_number(op | (MIN(levels, 0x7fff) << 8),
+                                    vlog_loc(v)));
+
+   for (pos = find_comma(&args, pos, end) + 1; op >= 0 && pos < end; ) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      const unsigned comma = find_comma(&args, pos, end);
+      for (; pos < comma; pos++) {
+         const tokenq_t *t = AREF(args, pos);
+         switch (t->token) {
+         case tID:      tb_istr(tb, t->lval.ident); break;
+         case tDOT:     tb_append(tb, '.'); break;
+         case tLSQUARE: tb_append(tb, '['); break;
+         case tRSQUARE: tb_append(tb, ']'); break;
+         case tUNSNUM:  tb_cat(tb, t->lval.str); break;
+         default:       op = -1; break;
+         }
+      }
+
+      if (tb_len(tb) > 0) {
+         vlog_node_t s = vlog_new(V_STRING);
+         vlog_set_number(s, number_from_string(tb_get(tb), tb_len(tb)));
+         vlog_set_loc(s, vlog_loc(v));
+         vlog_add_param(v, s);
+      }
+
+      pos = comma + 1;
+   }
+
+   free_tokens(&args, 0);
+
+   if (op < 0) {
+      warn_at(vlog_loc(v), "sorry, this use of %s has no effect", istr(id));
+      return empty_statement();
+   }
+
    return v;
 }
 
@@ -8716,7 +9327,9 @@ static vlog_node_t p_procedural_assertion_statement(ident_t id)
    switch (peek_nth(2)) {
    case tPROPERTY:
    case tSEQUENCE:
-      p_concurrent_assertion_statement(id, vlog_symtab_static_scope(symtab));
+      p_concurrent_assertion_statement(id, vlog_symtab_static_scope(symtab),
+                                       "assertions in procedures are not "
+                                       "supported");
       return empty_statement();
    default:
       return p_immediate_assertion_statement();
@@ -8873,10 +9486,8 @@ static vlog_node_t p_statement_item(ident_t id)
    case tFORK:
       return p_par_block(id);
    case tSYSTASK:
-      if (scan_assertion_control()) {
-         p_assertion_control();
-         return empty_statement();
-      }
+      if (scan_assertion_control())
+         return p_assertion_control();
       // Fall-through
    case tVOID:
       return p_subroutine_call_statement();
@@ -8978,6 +9589,1711 @@ static void check_program_item(const char *what)
       parse_error(&state.last_loc, "a program cannot contain %s", what);
 }
 
+static bool is_free_name(const token_list_t *list, unsigned pos)
+{
+   // True for an identifier that is not a member or in a package
+
+   if (AGET(*list, pos).token != tID)
+      return false;
+   else if (pos == 0)
+      return true;
+
+   switch (AGET(*list, pos - 1).token) {
+   case tDOT:
+   case tSCOPE:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool is_scoped_name(const token_list_t *list, unsigned pos)
+{
+   return pos + 2 < list->count && AGET(*list, pos + 1).token == tSCOPE
+      && AGET(*list, pos + 2).token == tID;
+}
+
+static bool is_assertion_word(ident_t id)
+{
+   static const char *const words[] = {
+      "throughout", "within", "intersect", "until", "s_until", "until_with",
+      "s_until_with", "implies", "nexttime", "s_nexttime", "s_always",
+      "eventually", "s_eventually", "accept_on", "reject_on",
+      "sync_accept_on", "sync_reject_on", "first_match", "strong", "weak",
+      "dist", "untyped",
+   };
+
+   for (int i = 0; i < ARRAY_LEN(words); i++) {
+      if (icmp(id, words[i]))
+         return vlog_symtab_query(symtab, id) == NULL;
+   }
+
+   return false;
+}
+
+static void check_item_names(const check_item_t *it, const token_list_t *list,
+                             const formal_list_t *formals)
+{
+   // The tokens of a property or sequence can only be used in another scope
+   // if all names have the same meaning there
+
+   vlog_node_t pack = NULL;
+   if (it->package != NULL
+       && ((pack = find_package(it->package_name)) == NULL
+           || vlog_ident(pack) != it->package)) {
+      not_checked("package of %s not found", istr(it->name));
+      return;
+   }
+
+   for (unsigned i = 0; i < list->count; i++) {
+      if (!is_free_name(list, i) || is_scoped_name(list, i))
+         continue;
+
+      ident_t id = AGET(*list, i).lval.ident;
+
+      bool found = false;
+      for (int j = 0; !found && formals != NULL && j < formals->count; j++)
+         found = AGET(*formals, j).name == id;
+
+      if (found)
+         continue;
+
+      vlog_node_t here = vlog_symtab_query(symtab, id), there;
+      if (pack != NULL)
+         there = vlog_symtab_query_package(symtab, pack, id);
+      else if (it->scope == NULL)
+         there = vlog_symtab_query_unit(symtab, id);
+      else
+         there = vlog_symtab_query_scope(symtab, it->scope, id);
+
+      if (here != there) {
+         not_checked("name %s in the declaration of %s is not visible where "
+                     "this is used", istr(id), istr(it->name));
+         return;
+      }
+   }
+}
+
+static bool find_formals(const check_item_t *it, formal_list_t *formals)
+{
+   // Find the names, types and default values of the formal arguments
+
+   unsigned type_first = 0, type_last = 0;
+   for (unsigned pos = 0; pos < it->ports.count; ) {
+      const unsigned end = find_comma(&(it->ports), pos, it->ports.count);
+
+      unsigned eq = pos;
+      while (eq < end && AGET(it->ports, eq).token != tEQ) {
+         switch (AGET(it->ports, eq).token) {
+         case tLSQUARE:
+         case tLPAREN:
+         case tLBRACE:
+            eq = skip_brackets(&(it->ports), eq);
+            break;
+         default:
+            eq++;
+            break;
+         }
+      }
+
+      if (eq == pos || AGET(it->ports, eq - 1).token != tID) {
+         not_checked("formal arguments of %s are not supported",
+                     istr(it->name));
+         return false;
+      }
+
+      if (eq - pos > 1) {   // Otherwise the same type as the last one
+         type_first = pos;
+         type_last = eq - 1;
+      }
+
+      formal_t new = {
+         .name        = AGET(it->ports, eq - 1).lval.ident,
+         .type_first  = type_first,
+         .type_last   = type_last,
+         .value_first = MIN(eq + 1, end),
+         .value_last  = end,
+      };
+      APUSH(*formals, new);
+
+      pos = end + 1;
+   }
+
+   return true;
+}
+
+static void put_actual(token_list_t *out, const check_item_t *it,
+                       const formal_t *f, const loc_t *loc)
+{
+   // Replace the name of a formal argument
+
+   const token_list_t *ports = &(it->ports);
+
+   bool is_event = false;
+   if (out->count > 0) {
+      switch (ATOP(*out).token) {
+      case tAT:
+      case tPOSEDGE:
+      case tNEGEDGE:
+      case tEDGE:
+         is_event = true;
+         break;
+      case tLPAREN:
+         is_event = out->count > 1
+            && AGET(*out, out->count - 2).token == tAT;
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (is_event || f->type_first == f->type_last) {
+      if (f->actual.count == 1)
+         copy_tokens(out, &(f->actual), 0, 1);
+      else {
+         put_token(out, tLPAREN, loc);
+         copy_tokens(out, &(f->actual), 0, f->actual.count);
+         put_token(out, tRPAREN, loc);
+      }
+      return;
+   }
+
+   // The actual is converted to the type of the formal, see 1800-2023
+   // section 16.8.1
+
+   const token_t type = AGET(*ports, f->type_first).token;
+   const unsigned ntype = f->type_last - f->type_first;
+
+   switch (type) {
+   case tPROPERTY:
+   case tSEQUENCE:
+   case tEVENT:
+      if (ntype != 1)
+         break;
+
+      put_token(out, tLPAREN, loc);
+      copy_tokens(out, &(f->actual), 0, f->actual.count);
+      put_token(out, tRPAREN, loc);
+      return;
+   case tID:
+      if (ntype == 1
+          && icmp(AGET(*ports, f->type_first).lval.ident, "untyped")) {
+         put_token(out, tLPAREN, loc);
+         copy_tokens(out, &(f->actual), 0, f->actual.count);
+         put_token(out, tRPAREN, loc);
+         return;
+      }
+      break;
+   case tREG:
+   case tLOGIC:
+   case tBIT:
+   case tBYTE:
+   case tSHORTINT:
+   case tSVINT:
+   case tLONGINT:
+   case tINTEGER:
+      if (ntype == 1) {
+         put_token(out, tLPAREN, loc);
+         put_token(out, type, loc);
+         put_token(out, tTICK, loc);
+         put_token(out, tLPAREN, loc);
+         copy_tokens(out, &(f->actual), 0, f->actual.count);
+         put_token(out, tRPAREN, loc);
+         put_token(out, tRPAREN, loc);
+         return;
+      }
+      else if (type == tLOGIC || type == tREG) {
+         // One packed dimension
+         unsigned first = f->type_first + 1;
+         token_t sign = tUNSIGNED;
+         if (AGET(*ports, first).token == tSIGNED
+             || AGET(*ports, first).token == tUNSIGNED)
+            sign = AGET(*ports, first++).token;
+
+         unsigned colon = first;
+         while (colon < f->type_last && AGET(*ports, colon).token != tCOLON)
+            colon++;
+
+         if (first == f->type_last || colon == f->type_last
+             || AGET(*ports, first).token != tLSQUARE
+             || skip_brackets(ports, first) != f->type_last)
+            break;
+
+         // sign ' ( ( ( left ) - ( right ) + 1 ) ' ( actual ) )
+         put_token(out, tLPAREN, loc);
+         put_token(out, sign, loc);
+         put_token(out, tTICK, loc);
+         put_token(out, tLPAREN, loc);
+         put_token(out, tLPAREN, loc);
+         put_token(out, tLPAREN, loc);
+         copy_tokens(out, ports, first + 1, colon);
+         put_token(out, tRPAREN, loc);
+         put_token(out, tMINUS, loc);
+         put_token(out, tLPAREN, loc);
+         copy_tokens(out, ports, colon + 1, f->type_last - 1);
+         put_token(out, tRPAREN, loc);
+         put_token(out, tPLUS, loc);
+
+         tokenq_t one = {
+            .token = tUNSNUM, .lval = { .str = xstrdup("1") }, .loc = *loc
+         };
+         APUSH(*out, one);
+
+         put_token(out, tRPAREN, loc);
+         put_token(out, tTICK, loc);
+         put_token(out, tLPAREN, loc);
+         copy_tokens(out, &(f->actual), 0, f->actual.count);
+         put_token(out, tRPAREN, loc);
+         put_token(out, tRPAREN, loc);
+         put_token(out, tRPAREN, loc);
+         return;
+      }
+      break;
+   default:
+      break;
+   }
+
+   not_checked("type of argument %s of %s is not supported", istr(f->name),
+               istr(it->name));
+}
+
+static void expand_tokens(const token_list_t *in, unsigned first, unsigned last,
+                          const check_item_t *owner,
+                          const formal_list_t *formals, int depth,
+                          token_list_t *out);
+
+static unsigned expand_instance(const token_list_t *in, unsigned pos,
+                                const check_item_t *it,
+                                const check_item_t *owner,
+                                const formal_list_t *outer, int depth,
+                                token_list_t *out)
+{
+   // Copy the body of a property or sequence with the actual arguments.
+   // Returns the position after the instance.
+
+   const loc_t *loc = &(AREF(*in, pos)->loc);
+   if (is_scoped_name(in, pos))
+      pos += 2;
+   pos++;
+
+   if (it->reason != NULL)
+      not_checked("%s in %s", it->reason, istr(it->name));
+
+   if (depth > MAX_EXPAND_DEPTH || out->count > MAX_EXPAND_TOKENS) {
+      not_checked("property or sequence %s is too large or recursive",
+                  istr(it->name));
+      return pos;
+   }
+
+   formal_list_t formals = AINIT;
+   if (!find_formals(it, &formals))
+      goto out;
+
+   if (pos < in->count && AGET(*in, pos).token == tLPAREN) {
+      const unsigned end = skip_brackets(in, pos) - 1;
+      unsigned nth = 0;
+      for (pos++; pos < end; nth++) {
+         const unsigned comma = find_comma(in, pos, end);
+
+         formal_t *f = NULL;
+         unsigned first = pos, last = comma;
+         if (AGET(*in, pos).token == tDOT) {
+            for (int i = 0; f == NULL && i < formals.count; i++) {
+               if (AGET(formals, i).name == AGET(*in, pos + 1).lval.ident)
+                  f = AREF(formals, i);
+            }
+
+            first = pos + 3;
+            last = comma - 1;
+         }
+         else if (nth < formals.count)
+            f = AREF(formals, nth);
+
+         if (f == NULL) {
+            not_checked("wrong arguments for %s", istr(it->name));
+            goto out;
+         }
+
+         if (first < last)
+            expand_tokens(in, first, last, owner, outer, depth, &(f->actual));
+
+         pos = comma + 1;
+      }
+
+      pos = end + 1;
+   }
+
+   for (int i = 0; i < formals.count; i++) {
+      formal_t *f = AREF(formals, i);
+      if (f->actual.count > 0)
+         continue;
+      else if (f->value_first == f->value_last) {
+         not_checked("argument %s of %s is missing", istr(f->name),
+                     istr(it->name));
+         goto out;
+      }
+
+      expand_tokens(&(it->ports), f->value_first, f->value_last, it, NULL,
+                    depth + 1, &(f->actual));
+   }
+
+   if (pos < in->count && AGET(*in, pos).token == tDOT) {
+      not_checked("methods of sequences are not supported");
+      goto out;
+   }
+
+   check_item_names(it, &(it->body), &formals);
+
+   put_token(out, tLPAREN, loc);
+   expand_tokens(&(it->body), 0, it->body.count, it, &formals, depth + 1, out);
+   put_token(out, tRPAREN, loc);
+
+ out:
+   for (int i = 0; i < formals.count; i++)
+      free_tokens(&(AREF(formals, i)->actual), 0);
+   ACLEAR(formals);
+
+   return pos;
+}
+
+static void expand_tokens(const token_list_t *in, unsigned first, unsigned last,
+                          const check_item_t *owner,
+                          const formal_list_t *formals, int depth,
+                          token_list_t *out)
+{
+   for (unsigned i = first; i < last && check_reason == NULL; ) {
+      const tokenq_t *t = AREF(*in, i);
+
+      if (i == first ? t->token != tID : !is_free_name(in, i)) {
+         APUSH(*out, copy_token(t));
+         i++;
+         continue;
+      }
+
+      const bool scoped = is_scoped_name(in, i);
+
+      const formal_t *f = NULL;
+      for (int j = 0; !scoped && f == NULL && formals != NULL
+              && j < formals->count; j++) {
+         if (AGET(*formals, j).name == t->lval.ident)
+            f = AREF(*formals, j);
+      }
+
+      if (f != NULL) {
+         put_actual(out, owner, f, &(t->loc));
+         i++;
+         continue;
+      }
+
+      ident_t name = scoped ? AGET(*in, i + 2).lval.ident : t->lval.ident;
+      ident_t package = scoped ? t->lval.ident : NULL;
+      const check_item_t *it = NULL;
+      if (scoped || vlog_symtab_query(symtab, name) == NULL)
+         it = find_check_item(owner, package, name);
+
+      if (it == NULL) {
+         APUSH(*out, copy_token(t));
+         i++;
+      }
+      else if (it->kind != CHECK_ITEM_CLOCKING)
+         i = expand_instance(in, i, it, owner, formals, depth, out);
+      else {
+         // The event of a clocking block
+         const token_t last_tok = out->count > 0 ? ATOP(*out).token : tEOF;
+         if (last_tok != tAT
+             && (last_tok != tLPAREN || out->count < 2
+                 || AGET(*out, out->count - 2).token != tAT)) {
+            not_checked("signals of clocking block %s are not supported",
+                        istr(name));
+            return;
+         }
+
+         check_item_names(it, &(it->body), NULL);
+         put_token(out, tLPAREN, &(t->loc));
+         copy_tokens(out, &(it->body), 0, it->body.count);
+         put_token(out, tRPAREN, &(t->loc));
+         i += scoped ? 3 : 1;
+      }
+   }
+}
+
+static void check_token_names(const token_list_t *list)
+{
+   // Look for names which are not declared and for operators which are only
+   // names for the scanner
+
+   for (unsigned i = 0; i < list->count && check_reason == NULL; i++) {
+      if (AGET(*list, i).token == tLSQUARE && i + 1 < list->count) {
+         switch (AGET(*list, i + 1).token) {
+         case tEQ:
+         case tIFIMPL:
+            not_checked("repetition with [= or [-> is not supported");
+            break;
+         default:
+            break;
+         }
+      }
+
+      if (!is_free_name(list, i))
+         continue;
+
+      ident_t id = AGET(*list, i).lval.ident;
+      if (is_scoped_name(list, i)) {
+         if (!is_unit_prefix(id) && find_package(id) == NULL)
+            not_checked("package %s not found", istr(id));
+      }
+      else if (is_assertion_word(id))
+         not_checked("%s is not supported", istr(id));
+      else if (vlog_symtab_query(symtab, id) == NULL)
+         not_checked("no visible declaration for %s", istr(id));
+   }
+}
+
+static vlog_node_t event_of_clock(vlog_node_t ctrl)
+{
+   return vlog_params(ctrl) == 1 ? vlog_param(ctrl, 0) : NULL;
+}
+
+static bool same_clock(vlog_node_t a, vlog_node_t b)
+{
+   if (a == NULL || b == NULL)
+      return false;
+   else if (vlog_subkind(a) != vlog_subkind(b))
+      return false;
+
+   const int nparams = vlog_params(a);
+   if (vlog_params(b) != nparams)
+      return false;
+
+   for (int i = 0; i < nparams; i++) {
+      if (!vlog_equal_node(vlog_param(a, i), vlog_param(b, i)))
+         return false;
+   }
+
+   return vlog_equal_node(vlog_value(a), vlog_value(b));
+}
+
+static void find_locals_cb(vlog_node_t v, void *context)
+{
+   hset_t *set = context;
+   switch (vlog_kind(v)) {
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_LOCALPARAM:
+   case V_FUNC_DECL:
+      hset_insert(set, v);
+      break;
+   default:
+      break;
+   }
+}
+
+static void check_function_cb(vlog_node_t v, void *context)
+{
+   // The function must only depend on the arguments: the other variables
+   // would not have the sampled values
+
+   sampled_func_t *sf = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         sf->reject = true;
+      else {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_LOCAL_DECL:
+            if (!hset_contains(sf->locals, d))
+               sf->reject = true;
+            break;
+         default:
+            break;
+         }
+      }
+      break;
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v) || vlog_has_value(v)
+          || vlog_kind(vlog_ref(v)) != V_FUNC_DECL)
+         sf->reject = true;
+      else if (!hset_contains(sf->locals, vlog_ref(v))) {
+         vlog_node_t d = vlog_ref(v);
+         hset_insert(sf->locals, d);
+         vlog_visit(d, find_locals_cb, sf->locals);
+         vlog_visit(d, check_function_cb, sf);
+      }
+      break;
+   case V_HIER_REF:
+   case V_USER_TCALL:
+   case V_SYS_TCALL:
+   case V_METHOD_CALL:
+   case V_FORK:
+   case V_TIMING:
+      sf->reject = true;
+      break;
+   case V_TF_PORT_DECL:
+      if (vlog_subkind(v) != V_PORT_INPUT)
+         sf->reject = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static bool is_sample_var(vlog_node_t d)
+{
+   if (clocked == NULL)
+      return false;
+
+   for (int i = 0; i < clocked->samples.count; i++) {
+      if (vlog_ref(vlog_target(AGET(clocked->samples, i))) == d)
+         return true;
+   }
+
+   return false;
+}
+
+static void check_sampled_cb(vlog_node_t v, void *context)
+{
+   // Find the parts of an expression which cannot be evaluated with the
+   // sampled values
+
+   const char **reason = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         *reason = "a name which is declared later";
+      else {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+            if (is_sample_var(d))
+               break;
+            else if (!vlog_is_package_var(d)
+                     && vlog_symtab_declaring_scope(symtab, d) == NULL)
+               *reason = "a variable declared in a procedure";
+            else if (!vlog_has_samples(d))
+               *reason = "a variable of this type";
+            break;
+         case V_PORT_DECL:
+         case V_NET_DECL:
+            if (!vlog_has_samples(d))
+               *reason = "a net of this type";
+            break;
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+         case V_SPECPARAM:
+         case V_GENVAR_DECL:
+         case V_ENUM_NAME:
+         case V_TYPE_DECL:
+         case V_FUNC_DECL:
+            break;
+         case V_LOCAL_DECL:
+         case V_TF_PORT_DECL:
+            *reason = "a variable declared in a procedure";
+            break;
+         default:
+            *reason = "a name of this kind";
+            break;
+         }
+      }
+      break;
+   case V_USER_FCALL:
+      {
+         sampled_func_t sf = { .locals = hset_new(16) };
+         check_function_cb(v, &sf);
+         hset_free(sf.locals);
+
+         if (sf.reject)
+            *reason = "a function which uses more than its arguments";
+      }
+      break;
+   case V_SYS_FCALL:
+      switch (vlog_subkind(v)) {
+      case V_SYSTF_NONE:
+         if (!icmp(vlog_ident(v), "$time") && !icmp(vlog_ident(v), "$stime"))
+            *reason = "this system function";
+         break;
+      case V_SYSTF_CAST:
+         *reason = "this system function";
+         break;
+      default:
+         break;
+      }
+      break;
+   case V_HIER_REF:
+   case V_MOD_REF:
+   case V_NUMBER:
+   case V_REAL:
+   case V_STRING:
+   case V_UNARY:
+   case V_BINARY:
+   case V_COND_EXPR:
+   case V_MIN_TYP_MAX:
+   case V_CONCAT:
+   case V_CAST:
+   case V_INSIDE:
+   case V_VALUE_RANGE:
+   case V_PART_SELECT:
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+   case V_PATTERN_EXPR:
+   case V_PATTERN_ITEM:
+   case V_DATA_TYPE:
+   case V_DIMENSION:
+   case V_EMPTY:
+      break;
+   default:
+      *reason = "an expression of this kind";
+      break;
+   }
+}
+
+static bool check_sampled_expr(vlog_node_t v)
+{
+   const char *reason = NULL;
+   vlog_visit(v, check_sampled_cb, &reason);
+
+   if (reason == NULL)
+      return true;
+
+   parse_error(vlog_loc(v), "sorry, %s cannot be used in an expression with "
+               "sampled values", reason);
+   return false;
+}
+
+static void copy_nodes_cb(vlog_node_t v, void *context)
+{
+   hset_insert(context, v);
+}
+
+static bool copy_nodes_pred(vlog_node_t v, void *context)
+{
+   return hset_contains(context, v);
+}
+
+static void find_variable_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         *found = true;
+      else {
+         switch (vlog_kind(vlog_ref(v))) {
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+         case V_GENVAR_DECL:
+         case V_ENUM_NAME:
+            break;
+         default:
+            *found = true;
+            break;
+         }
+      }
+      break;
+   case V_SYS_FCALL:
+      *found |= vlog_subkind(v) == V_SYSTF_NONE;
+      break;
+   case V_NUMBER:
+   case V_UNARY:
+   case V_BINARY:
+   case V_COND_EXPR:
+   case V_CONCAT:
+   case V_CAST:
+   case V_DATA_TYPE:
+   case V_DIMENSION:
+   case V_USER_FCALL:
+      break;
+   default:
+      *found = true;
+      break;
+   }
+}
+
+static bool is_constant_count(vlog_node_t v)
+{
+   // The value of parameters is not known before elaboration
+
+   bool found = false;
+   vlog_visit(v, find_variable_cb, &found);
+   return !found;
+}
+
+static vlog_node_t copy_expression(vlog_node_t v)
+{
+   hset_t *set = hset_new(16);
+   vlog_visit(v, copy_nodes_cb, set);
+   vlog_node_t copy = vlog_copy(v, copy_nodes_pred, set);
+   hset_free(set);
+   return copy;
+}
+
+static vlog_node_t add_sample(vlog_node_t value, vlog_node_t depth,
+                              vlog_node_t gate, const loc_t *loc)
+{
+   // Variable with the value of the expression some clock ticks ago or at
+   // the current tick if there is no number
+
+   vlog_node_t d = vlog_new(V_VAR_DECL);
+   vlog_set_ident(d, ident_sprintf("past#%d", clocked->samples.count));
+   vlog_set_type(d, vlog_type_of(copy_expression(value)));
+   vlog_set_loc(d, loc);
+
+   vlog_node_t target = vlog_new(V_REF);
+   vlog_set_ident(target, vlog_ident(d));
+   vlog_set_ref(target, d);
+   vlog_set_loc(target, loc);
+
+   vlog_node_t s = vlog_new(V_SAMPLE);
+   vlog_set_target(s, target);
+   vlog_set_value(s, value);
+   vlog_add_param(s, depth ?: vlog_new(V_EMPTY));
+   vlog_add_param(s, gate ?: vlog_new(V_EMPTY));
+   vlog_set_loc(s, loc);
+
+   APUSH(clocked->samples, s);
+
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_ident(v, vlog_ident(d));
+   vlog_set_ref(v, d);
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static vlog_node_t make_binary(vlog_binary_t op, vlog_node_t left,
+                               vlog_node_t right, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_BINARY);
+   vlog_set_subkind(v, op);
+   vlog_set_left(v, left);
+   vlog_set_right(v, right);
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static vlog_node_t make_bit(bool value, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_NUMBER);
+   vlog_set_number(v, number_from_bool(value));
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static vlog_node_t p_sampled_value_function(vlog_node_t error, ident_t id)
+{
+   // $sampled ( expression )
+   //   | $rose ( expression [ , [ clocking_event ] ] )
+   //   | $fell ( expression [ , [ clocking_event ] ] )
+   //   | $stable ( expression [ , [ clocking_event ] ] )
+   //   | $changed ( expression [ , [ clocking_event ] ] )
+   //   | $past ( expression1 [ , [ number_of_ticks ]
+   //       [ , [ expression2 ] [ , [ clocking_event ] ] ] ] )
+
+   // The first tokens were already consumed
+
+   EXTEND("sampled value function");
+
+   if (!consume(tLPAREN))
+      return error;
+
+   vlog_node_t value = p_expression(), depth = NULL, gate = NULL;
+
+   const bool is_past = icmp(id, "$past");
+   for (int nth = 0; optional(tCOMMA); nth++) {
+      if (peek() == tCOMMA || peek() == tRPAREN)
+         continue;
+      else if (peek() == tAT)
+         APUSH(clocked->events, p_event_control());
+      else if (is_past && nth == 0)
+         depth = p_expression();
+      else if (is_past && nth == 1)
+         gate = p_expression();
+      else {
+         parse_error(CURRENT_LOC, "too many arguments for %pQ", id);
+         break;
+      }
+   }
+
+   consume(tRPAREN);
+
+   if (state.n_correct == 0 || !check_sampled_expr(value)
+       || (gate != NULL && !check_sampled_expr(gate)))
+      return error;
+
+   vlog_set_loc(error, CURRENT_LOC);
+
+   const loc_t *loc = vlog_loc(error);
+
+   if (vlog_is_array(value) || vlog_is_real(value) || vlog_is_string(value)) {
+      parse_error(loc, "sorry, %pQ is not supported for this type", id);
+      return error;
+   }
+
+   if (is_past) {
+      if (depth == NULL)
+         depth = make_number(1, loc);
+      else {
+         int64_t n;
+         if (vlog_kind(depth) == V_NUMBER && vlog_get_const(depth, &n)
+             && n < 1) {
+            parse_error(vlog_loc(depth), "number of clock ticks must be at "
+                        "least one");
+            return error;
+         }
+         else if (!is_constant_count(depth)) {
+            parse_error(vlog_loc(depth), "number of clock ticks must be "
+                        "constant");
+            return error;
+         }
+      }
+
+      return add_sample(value, depth, gate, loc);
+   }
+
+   const bool rose = icmp(id, "$rose"), fell = icmp(id, "$fell");
+   if (rose || fell) {
+      // Only the least significant bit
+      vlog_node_t cast = vlog_new(V_CAST);
+      vlog_set_subkind(cast, V_CAST_WIDTH);
+      vlog_set_left(cast, make_number(1, loc));
+      vlog_set_value(cast, value);
+      vlog_set_loc(cast, loc);
+      value = cast;
+   }
+
+   vlog_node_t now = add_sample(value, NULL, NULL, loc);
+   if (icmp(id, "$sampled"))
+      return now;
+
+   vlog_node_t last = add_sample(copy_expression(now), make_number(1, loc),
+                                 NULL, loc);
+
+   if (rose || fell) {
+      vlog_node_t left = make_binary(V_BINARY_CASE_EQ, now,
+                                     make_bit(rose, loc), loc);
+      vlog_node_t right = make_binary(V_BINARY_CASE_NEQ, last,
+                                      make_bit(rose, loc), loc);
+      return make_binary(V_BINARY_LOG_AND, left, right, loc);
+   }
+   else
+      return make_binary(icmp(id, "$stable") ? V_BINARY_CASE_EQ
+                         : V_BINARY_CASE_NEQ, now, last, loc);
+}
+
+static vlog_node_t new_property(vlog_property_kind_t kind, vlog_node_t left,
+                                vlog_node_t right)
+{
+   vlog_node_t v = vlog_new(V_PROPERTY);
+   vlog_set_subkind(v, kind);
+   if (left != NULL)
+      vlog_add_param(v, left);
+   if (right != NULL)
+      vlog_add_param(v, right);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static bool is_sequence(vlog_node_t v)
+{
+   return vlog_subkind(v) < V_PROP_SEQUENCE;
+}
+
+static vlog_node_t as_property(vlog_node_t v)
+{
+   return is_sequence(v) ? new_property(V_PROP_SEQUENCE, v, NULL) : v;
+}
+
+static vlog_node_t as_sequence(vlog_node_t v)
+{
+   if (!is_sequence(v))
+      parse_error(vlog_loc(v), "a property cannot be used as a sequence");
+
+   return v;
+}
+
+static void set_check_clock(vlog_node_t ctrl)
+{
+   vlog_node_t event = event_of_clock(ctrl);
+   if (event == NULL)
+      parse_error(vlog_loc(ctrl), "sorry, a clock with more than one event is "
+                  "not supported");
+   else if (clocked->clock == NULL)
+      clocked->clock = event;
+   else if (!same_clock(event, clocked->clock))
+      parse_error(vlog_loc(ctrl), "sorry, more than one clock is not "
+                  "supported");
+}
+
+static void set_default_clock(void)
+{
+   // Called for the first part of the property that needs a clock tick
+
+   clocked->started = true;
+
+   if (clocked->clock == NULL && (clocked->clock = default_clock) == NULL)
+      parse_error(CURRENT_LOC, "the property does not have a clock");
+}
+
+static bool scan_property_parens(void)
+{
+   // True if there is a sequence or property inside the parentheses rather
+   // than an expression
+
+   assert(peek() == tLPAREN);
+
+   int depth = 0;
+   for (unsigned i = replay_pos - queued_tokens(); i < replay->count; i++) {
+      switch (AGET(*replay, i).token) {
+      case tLPAREN:
+         depth++;
+         break;
+      case tRPAREN:
+         if (--depth == 0)
+            return false;
+         break;
+      case tDOT:
+         i++;   // Name of a method
+         break;
+      case tLSQUARE:
+         switch (i + 1 < replay->count ? AGET(*replay, i + 1).token : tEOF) {
+         case tTIMES:
+         case tEQ:
+         case tIFIMPL:
+            return true;
+         case tPLUS:
+            if (i + 2 < replay->count
+                && AGET(*replay, i + 2).token == tRSQUARE)
+               return true;
+            break;
+         default:
+            break;
+         }
+         break;
+      case tCYCLEDLY:
+      case tSUFFIXOVR:
+      case tSUFFIXNON:
+      case tAND:
+      case tOR:
+      case tNOT:
+      case tAT:
+      case tDISABLE:
+         return true;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+static void p_check_range(vlog_node_t v, bool in_brackets)
+{
+   // constant_expression [ : constant_expression | : $ ]
+
+   vlog_set_left(v, p_expression());
+
+   if (in_brackets && optional(tCOLON)) {
+      if (peek() == tDOLLAR && peek_nth(2) == tRSQUARE) {
+         consume(tDOLLAR);
+         vlog_set_value(v, vlog_new(V_EMPTY));
+      }
+      else if (peek() == tLPAREN && peek_nth(2) == tDOLLAR
+               && peek_nth(3) == tRPAREN) {
+         // Actual argument
+         consume(tLPAREN);
+         consume(tDOLLAR);
+         consume(tRPAREN);
+         vlog_set_value(v, vlog_new(V_EMPTY));
+      }
+      else
+         vlog_set_value(v, p_expression());
+   }
+
+   if (!is_constant_count(vlog_left(v))
+       || (vlog_has_value(v) && vlog_kind(vlog_value(v)) != V_EMPTY
+           && !is_constant_count(vlog_value(v))))
+      parse_error(CURRENT_LOC, "bounds of a delay or repetition must be "
+                  "constant");
+}
+
+static vlog_node_t p_check_delay(vlog_node_t left)
+{
+   // cycle_delay_range sequence_expr
+
+   BEGIN("cycle delay range");
+
+   if (left == NULL)
+      set_default_clock();
+
+   vlog_node_t v = vlog_new(V_PROPERTY);
+   vlog_set_subkind(v, left ? V_PROP_DELAY : V_PROP_START_DELAY);
+   if (left != NULL)
+      vlog_add_param(v, left);
+
+   consume(tCYCLEDLY);
+
+   if (optional(tLSQUARE)) {
+      if (scan(tTIMES, tPLUS) && peek_nth(2) == tRSQUARE) {
+         // ##[*] is ##[0:$] and ##[+] is ##[1:$]
+         const bool plus = one_of(tTIMES, tPLUS) == tPLUS;
+         vlog_set_left(v, make_number(plus, &state.last_loc));
+         vlog_set_value(v, vlog_new(V_EMPTY));
+      }
+      else
+         p_check_range(v, true);
+
+      consume(tRSQUARE);
+   }
+   else if (optional(tLPAREN)) {
+      p_check_range(v, false);
+      consume(tRPAREN);
+   }
+   else if (peek() == tUNSNUM || peek() == tNUMBER)
+      vlog_set_left(v, p_primary_literal());
+   else {
+      vlog_node_t d = NULL, ref = vlog_new(V_REF);
+      if (peek_scope())
+         d = p_package_scoped_identifier();
+      vlog_set_ident(ref, d != NULL ? vlog_ident(d) : p_identifier());
+      vlog_set_loc(ref, &state.last_loc);
+
+      if (d != NULL)
+         vlog_set_ref(ref, d);
+      else
+         vlog_symtab_lookup(symtab, ref);
+
+      vlog_set_left(v, ref);
+
+      if (state.n_correct > 0 && !is_constant_count(ref))
+         parse_error(CURRENT_LOC, "delay must be constant");
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t p_check_primary(void)
+{
+   // expression | ( property_spec )
+
+   BEGIN("property expression");
+
+   vlog_node_t v;
+   if (peek() == tLPAREN && scan_property_parens()) {
+      const unsigned pos = replay_pos - queued_tokens();
+      unsigned end = skip_brackets(replay, pos);
+      while (end < replay->count && AGET(*replay, end).token == tRPAREN)
+         end++;
+
+      consume(tLPAREN);
+      v = p_check_spec(!clocked->started && end == replay->count);
+      consume(tRPAREN);
+   }
+   else {
+      set_default_clock();
+
+      vlog_node_t value = p_expression();
+      if (state.n_correct > 0)
+         check_sampled_expr(value);
+
+      v = new_property(V_PROP_BOOL, NULL, NULL);
+      vlog_set_value(v, value);
+   }
+
+   while (peek() == tLSQUARE && state.n_correct > 0) {
+      if (!scan_boolean_abbrev() || peek_nth(2) == tEQ
+          || peek_nth(2) == tIFIMPL) {
+         parse_error(CURRENT_LOC, "sorry, this repetition is not supported");
+         break;
+      }
+
+      vlog_node_t r = new_property(V_PROP_REPEAT, as_sequence(v), NULL);
+
+      consume(tLSQUARE);
+
+      const bool plus = one_of(tTIMES, tPLUS) == tPLUS;
+      if (plus || peek() == tRSQUARE) {
+         // [*] is [*0:$] and [+] is [*1:$]
+         vlog_set_left(r, make_number(plus, &state.last_loc));
+         vlog_set_value(r, vlog_new(V_EMPTY));
+      }
+      else
+         p_check_range(r, true);
+
+      consume(tRSQUARE);
+      v = r;
+   }
+
+   return v;
+}
+
+static vlog_node_t p_check_sequence(void)
+{
+   // [ cycle_delay_range ] primary { cycle_delay_range primary }
+
+   vlog_node_t v = NULL;
+   do {
+      if (peek() == tCYCLEDLY) {
+         vlog_node_t delay = p_check_delay(v ? as_sequence(v) : NULL);
+         vlog_add_param(delay, as_sequence(p_check_primary()));
+         v = delay;
+      }
+      else
+         v = p_check_primary();
+   } while (peek() == tCYCLEDLY && state.n_correct > 0);
+
+   return v;
+}
+
+static vlog_node_t p_check_not(void)
+{
+   if (optional(tNOT)) {
+      vlog_node_t v = p_check_not();
+      return new_property(V_PROP_NOT, as_property(v), NULL);
+   }
+   else
+      return p_check_sequence();
+}
+
+static vlog_node_t p_check_and(void)
+{
+   vlog_node_t v = p_check_not();
+   while (optional(tAND)) {
+      vlog_node_t right = p_check_not();
+      if (is_sequence(v) && is_sequence(right))
+         v = new_property(V_PROP_SEQ_AND, v, right);
+      else
+         v = new_property(V_PROP_AND, as_property(v), as_property(right));
+   }
+
+   return v;
+}
+
+static vlog_node_t p_check_or(void)
+{
+   vlog_node_t v = p_check_and();
+   while (optional(tOR)) {
+      vlog_node_t right = p_check_and();
+      if (is_sequence(v) && is_sequence(right))
+         v = new_property(V_PROP_SEQ_OR, v, right);
+      else
+         v = new_property(V_PROP_OR, as_property(v), as_property(right));
+   }
+
+   return v;
+}
+
+static vlog_node_t p_check_property(void)
+{
+   // Uses the same precedence as 1800-2023 section 16.12
+
+   vlog_node_t v = p_check_or();
+
+   if (scan(tSUFFIXOVR, tSUFFIXNON)) {
+      const bool overlap = one_of(tSUFFIXOVR, tSUFFIXNON) == tSUFFIXOVR;
+      vlog_node_t right = as_property(p_check_spec(false));
+      v = new_property(overlap ? V_PROP_OVERLAP : V_PROP_NEXT, as_sequence(v),
+                       right);
+   }
+
+   return v;
+}
+
+static vlog_node_t p_check_spec(bool allow_disable)
+{
+   // [ clocking_event ] [ disable iff ( expression ) ] property_expr
+
+   BEGIN("property spec");
+
+   while (peek() == tAT && state.n_correct > 0)
+      set_check_clock(p_event_control());
+
+   if (optional(tDISABLE)) {
+      if (!allow_disable || clocked->disable != NULL)
+         parse_error(&state.last_loc, "sorry, disable iff is not supported "
+                     "here");
+
+      consume(tIFF);
+      consume(tLPAREN);
+
+      // The value is not sampled
+      clocked_t *save = clocked;
+      clocked = NULL;
+      save->disable = p_expression();
+      clocked = save;
+
+      consume(tRPAREN);
+
+      while (peek() == tAT && state.n_correct > 0)
+         set_check_clock(p_event_control());
+   }
+
+   return p_check_property();
+}
+
+static void replay_property(void *arg)
+{
+   vlog_node_t v = arg;
+   vlog_set_value(v, as_property(p_check_spec(true)));
+
+   if (state.n_correct > 0 && peek() != tEOF)
+      not_checked("%s is not supported here", token_str(peek()));
+}
+
+static void replay_event(void *arg)
+{
+   vlog_node_t *result = arg;
+
+   BEGIN("clocking event");
+
+   vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
+   p_event_expression(ctrl);
+   *result = event_of_clock(ctrl);
+
+   if (peek() != tEOF)
+      parse_error(CURRENT_LOC, "invalid clocking event");
+}
+
+static void replay_disable(void *arg)
+{
+   vlog_node_t *result = arg;
+   *result = p_expression();
+
+   if (state.n_correct > 0 && peek() != tEOF)
+      parse_error(CURRENT_LOC, "invalid disable condition");
+}
+
+static void replay_action(void *arg)
+{
+   vlog_node_t v = arg;
+
+   if (vlog_subkind(v) == V_CHECK_COVER) {
+      vlog_node_t s = p_statement_or_null();
+      if (s != NULL && !(vlog_kind(s) == V_SEQ_BLOCK && vlog_stmts(s) == 0)) {
+         vlog_node_t c0 = vlog_new(V_COND);
+         vlog_add_stmt(c0, s);
+         vlog_add_cond(v, c0);
+      }
+   }
+   else
+      p_action_block(v);
+
+   if (state.n_correct > 0 && peek() != tEOF)
+      parse_error(CURRENT_LOC, "invalid action block");
+}
+
+static void replay_check(void *arg)
+{
+   vlog_check(arg);
+}
+
+static void find_references_cb(vlog_node_t v, void *context)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
+      hset_insert(context, vlog_ref(v));
+}
+
+static void check_disable_cb(vlog_node_t v, void *context)
+{
+   // The condition is only evaluated when one of its signals changes
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+            if (!vlog_has_samples(d))
+               not_checked("a variable of this type is not supported in a "
+                           "disable condition");
+            break;
+         default:
+            break;
+         }
+      }
+      break;
+   case V_SYS_FCALL:
+      if (vlog_subkind(v) == V_SYSTF_NONE)
+         not_checked("%s is not supported in a disable condition",
+                     istr(vlog_ident(v)));
+      break;
+   case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
+      not_checked("a method is not supported in a disable condition");
+      break;
+   default:
+      break;
+   }
+}
+
+static vlog_node_t make_check_process(ident_t name, vlog_always_kind_t kind,
+                                      vlog_node_t stmt, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_ALWAYS);
+   vlog_set_subkind(v, kind);
+   vlog_set_ident(v, name);
+   vlog_add_stmt(v, stmt);
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static void add_disable_process(vlog_node_t parent, vlog_node_t check,
+                                vlog_node_t value)
+{
+   // The disable condition can also become true between two ticks of the
+   // clock
+
+   vlog_visit(value, check_disable_cb, NULL);
+
+   vlog_node_t v = vlog_new(V_CHECK);
+   vlog_set_subkind(v, V_CHECK_DISABLE);
+   vlog_set_ident(v, vlog_ident(check));
+   vlog_set_value(v, value);
+   vlog_set_loc(v, vlog_loc(value));
+
+   ident_t name = ident_sprintf("%s#disable", istr(vlog_ident(check)));
+   vlog_node_t p = make_check_process(name, V_ALWAYS_COMB, v, vlog_loc(value));
+
+   token_list_t empty = AINIT;
+   if (replay_tokens(&empty, replay_check, p))
+      vlog_add_stmt(parent, p);
+}
+
+static vlog_node_t parse_default_disable(const check_item_t *it)
+{
+   if (it == NULL || check_reason != NULL)
+      return NULL;
+
+   check_item_names(it, &(it->body), NULL);
+   check_token_names(&(it->body));
+
+   vlog_node_t value = NULL;
+   token_list_t copy = it->body;
+   if (!replay_tokens(&copy, replay_disable, &value))
+      return NULL;
+
+   return value;
+}
+
+static vlog_node_t block_with_samples(clocked_t *cl, vlog_node_t clock)
+{
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+
+   for (int i = 0; i < cl->samples.count; i++) {
+      vlog_node_t s = AGET(cl->samples, i);
+      if (clock != NULL)
+         vlog_add_param(s, clock);
+
+      vlog_add_decl(b, vlog_ref(vlog_target(s)));
+      vlog_add_stmt(b, s);
+   }
+
+   return b;
+}
+
+static bool make_checked_assertion(pending_check_t *pc)
+{
+   // Returns false if the assertion cannot be checked
+
+   static const vlog_check_kind_t kinds[] = {
+      V_CHECK_ASSERT, V_CHECK_ASSUME, V_CHECK_COVER
+   };
+
+   const loc_t *loc = vlog_loc(pc->node);
+
+   ident_t name = vlog_ident(pc->node);
+   for (int i = 0; i < check_names.count; i++) {
+      // Assertions from the same macro can have the same name
+      if (AGET(check_names, i) == name) {
+         name = ident_sprintf("%s#%d", istr(name), check_names.count);
+         break;
+      }
+   }
+   APUSH(check_names, name);
+
+   vlog_node_t v = vlog_new(V_CHECK);
+   vlog_set_ident(v, name);
+   vlog_set_loc(v, loc);
+   vlog_set_subkind(v, kinds[vlog_kind(pc->node) - V_ASSERT]);
+
+   if (pc->reason != NULL) {
+      not_checked("%s", pc->reason);
+      return false;
+   }
+
+   default_clock = NULL;
+   const check_item_t *dc = find_default_item(CHECK_ITEM_DEFAULT_CLOCK);
+   if (dc != NULL) {
+      if (dc->body.count == 1) {
+         // May be the name of a clocking block
+         ident_t name = AGET(dc->body, 0).lval.ident;
+         const check_item_t *cb = find_check_item(dc, NULL, name);
+         if (cb != NULL && cb->kind == CHECK_ITEM_CLOCKING)
+            dc = cb;
+      }
+
+      check_item_names(dc, &(dc->body), NULL);
+      check_token_names(&(dc->body));
+
+      token_list_t copy = dc->body;
+      if (!replay_tokens(&copy, replay_event, &default_clock)) {
+         // Only a problem if the property does not have a clock
+         free(check_reason);
+         check_reason = NULL;
+      }
+   }
+
+   clocked_t *save = clocked, cl = {};
+   clocked = &cl;
+
+   // Contains the labels of the action block
+   vlog_node_t scope = vlog_new(V_SEQ_BLOCK);
+   vlog_symtab_push(symtab, scope);
+
+   token_list_t tokens = AINIT;
+   expand_tokens(&(pc->tokens), 0, pc->tokens.count, NULL, NULL, 0, &tokens);
+   check_token_names(&tokens);
+
+   replay_tokens(&tokens, replay_property, v);
+   free_tokens(&tokens, 0);
+
+   replay_tokens(&(pc->action), replay_action, v);
+
+   if (check_reason == NULL && cl.clock == NULL)
+      not_checked("the property does not have a clock");
+
+   for (int i = 0; i < cl.events.count; i++) {
+      if (!same_clock(event_of_clock(AGET(cl.events, i)), cl.clock))
+         not_checked("more than one clock is not supported");
+   }
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      if (vlog_may_suspend(vlog_cond(v, i)))
+         not_checked("the action block may wait");
+   }
+
+   vlog_node_t process = NULL;
+   if (check_reason == NULL) {
+      vlog_node_t b = block_with_samples(&cl, NULL);
+      vlog_add_stmt(b, v);
+      vlog_set_loc(b, loc);
+
+      vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
+      vlog_add_param(ctrl, copy_expression(cl.clock));
+      vlog_set_loc(ctrl, vlog_loc(cl.clock));
+
+      vlog_node_t timing = vlog_new(V_TIMING);
+      vlog_set_value(timing, ctrl);
+      vlog_add_stmt(timing, b);
+      vlog_set_loc(timing, loc);
+
+      process = make_check_process(vlog_ident(v), V_ALWAYS_PLAIN, timing, loc);
+
+      token_list_t empty = AINIT;
+      replay_tokens(&empty, replay_check, process);
+   }
+
+   vlog_symtab_pop(symtab);
+
+   clocked = save;
+   ACLEAR(cl.samples);
+   ACLEAR(cl.events);
+
+   vlog_node_t disable = cl.disable;
+   if (disable == NULL)
+      disable = parse_default_disable(
+         find_default_item(CHECK_ITEM_DEFAULT_DISABLE));
+
+   if (check_reason == NULL && disable != NULL)
+      add_disable_process(pc->parent, v, disable);
+
+   if (check_reason != NULL)
+      return false;
+
+   vlog_add_stmt(pc->parent, process);
+
+   if (disable == NULL) {
+      // There may be a default in an enclosing scope later
+      open_check_t new = { .parent = pc->parent, .node = v };
+      APUSH(open_checks, new);
+   }
+
+   return true;
+}
+
+static void process_checks(unsigned first_item)
+{
+   // Called at the end of a module or generate block
+
+   vlog_node_t scope = vlog_symtab_static_scope(symtab);
+
+   void *old_context;
+   diag_consumer_t old_fn = diag_get_consumer(&old_context);
+
+   while (pending_checks.count > 0
+          && ATOP(pending_checks).parent == scope)
+      APUSH(ready_checks, APOP(pending_checks));
+
+   while (ready_checks.count > 0) {
+      pending_check_t pc = APOP(ready_checks);
+
+      diag_set_consumer(replay_diag_cb, NULL);
+      const bool checked = make_checked_assertion(&pc);
+      diag_set_consumer(old_fn, old_context);
+
+      if (!checked)
+         add_skipped_assertion(pc.parent, pc.node, check_reason);
+
+      free(check_reason);
+      check_reason = NULL;
+
+      free_tokens(&(pc.tokens), 0);
+      free_tokens(&(pc.action), 0);
+   }
+
+   // A default condition also applies to the generate blocks before it
+   const check_item_t *dd = find_default_item(CHECK_ITEM_DEFAULT_DISABLE);
+   if (dd != NULL && dd->scope == scope) {
+      for (int i = 0; i < open_checks.count; i++) {
+         open_check_t *oc = AREF(open_checks, i);
+         if (oc->parent == scope)
+            continue;
+
+         diag_set_consumer(replay_diag_cb, NULL);
+
+         vlog_node_t value = parse_default_disable(dd);
+         if (value != NULL)
+            add_disable_process(oc->parent, oc->node, value);
+
+         diag_set_consumer(old_fn, old_context);
+
+         if (check_reason != NULL) {
+            error_at(vlog_loc(oc->node), "sorry, the default disable "
+                     "condition cannot be used for this assertion: %s",
+                     check_reason);
+            free(check_reason);
+            check_reason = NULL;
+         }
+      }
+
+      ACLEAR(open_checks);
+   }
+
+   while (check_items.count > first_item) {
+      check_item_t it = APOP(check_items);
+      free_tokens(&(it.ports), 0);
+      free_tokens(&(it.body), 0);
+   }
+
+   ACLEAR(check_names);
+
+   if (vlog_kind(scope) != V_GEN_BLOCK)
+      ACLEAR(open_checks);
+}
+
+static void reset_checks(void)
+{
+   for (int i = 0; i < pending_checks.count; i++) {
+      pending_check_t *pc = AREF(pending_checks, i);
+      free_tokens(&(pc->tokens), 0);
+      free_tokens(&(pc->action), 0);
+   }
+
+   for (int i = 0; i < check_items.count; i++) {
+      check_item_t *it = AREF(check_items, i);
+      free_tokens(&(it->ports), 0);
+      free_tokens(&(it->body), 0);
+   }
+
+   ACLEAR(check_names);
+   ACLEAR(pending_checks);
+   ACLEAR(check_items);
+   ACLEAR(open_checks);
+}
+
+static vlog_node_t find_procedure_clock(vlog_node_t timing)
+{
+   // The clock of the sampled value functions in a procedure: when there is
+   // more than one event this is the only one that is not used in the
+   // statements, see 1800-2023 section 16.14.6
+
+   if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) == 0)
+      return NULL;
+
+   vlog_node_t ctrl = vlog_value(timing);
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL)
+      return NULL;
+
+   vlog_node_t s0 = vlog_stmt(timing, 0);
+   const int nevents = vlog_params(ctrl);
+   if (nevents == 0 || vlog_may_suspend(s0))
+      return NULL;
+   else if (nevents == 1)
+      return vlog_param(ctrl, 0);
+
+   hset_t *used = hset_new(64);
+   vlog_visit(s0, find_references_cb, used);
+
+   vlog_node_t clock = NULL;
+   int count = 0;
+   for (int i = 0; i < nevents; i++) {
+      vlog_node_t e = vlog_param(ctrl, i), value = vlog_value(e);
+      if (vlog_params(e) > 0 || vlog_kind(value) != V_REF
+          || !vlog_has_ref(value))
+         count = nevents;   // Not supported
+      else if (!hset_contains(used, vlog_ref(value))) {
+         clock = e;
+         count++;
+      }
+   }
+
+   hset_free(used);
+   return count == 1 ? clock : NULL;
+}
+
+static vlog_node_t add_samples(vlog_node_t stmt, clocked_t *cl)
+{
+   // Update the variables for the sampled value functions at the start of
+   // the procedure
+
+   vlog_node_t clock = find_procedure_clock(stmt);
+   const loc_t *loc = vlog_loc(AGET(cl->samples, 0));
+
+   if (clock == NULL) {
+      parse_error(loc, "sorry, sampled value functions can only be used in "
+                  "a procedure with one clock that does not wait");
+      return stmt;
+   }
+
+   for (int i = 0; i < cl->events.count; i++) {
+      if (!same_clock(event_of_clock(AGET(cl->events, i)), clock)) {
+         parse_error(loc, "sorry, the clock of a sampled value function must "
+                     "be the clock of the procedure");
+         return stmt;
+      }
+   }
+
+   vlog_node_t ctrl = vlog_value(stmt);
+   vlog_node_t b = block_with_samples(cl, vlog_params(ctrl) > 1 ? clock : NULL);
+   vlog_add_stmt(b, vlog_stmt(stmt, 0));
+   vlog_set_loc(b, vlog_loc(vlog_stmt(stmt, 0)));
+
+   vlog_node_t v = vlog_new(V_TIMING);
+   vlog_set_value(v, ctrl);
+   vlog_add_stmt(v, b);
+   vlog_set_loc(v, vlog_loc(stmt));
+   return v;
+}
+
 static vlog_node_t p_always_construct(void)
 {
    // always_keyword statement
@@ -8996,7 +11312,22 @@ static vlog_node_t p_always_construct(void)
    check_program_item("an always procedure");
 
    vlog_set_ident(v, default_label("always"));
-   vlog_add_stmt(v, p_statement());
+
+   clocked_t cl = {};
+   if (vlog_subkind(v) == V_ALWAYS_PLAIN || vlog_subkind(v) == V_ALWAYS_FF)
+      clocked = &cl;
+
+   vlog_node_t s = p_statement();
+
+   clocked = NULL;
+
+   if (cl.samples.count > 0)
+      s = add_samples(s, &cl);
+
+   ACLEAR(cl.samples);
+   ACLEAR(cl.events);
+
+   vlog_add_stmt(v, s);
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -11236,9 +13567,12 @@ static vlog_node_t p_generate_block(bool conditional)
 
       vlog_symtab_push(symtab, b);
 
+      const unsigned first_item = check_items.count;
+
       while (not_at_token(tEND))
          p_generate_item(b);
 
+      process_checks(first_item);
       vlog_symtab_pop(symtab);
 
       genblk_name = save_name;
@@ -11261,7 +13595,11 @@ static vlog_node_t p_generate_block(bool conditional)
       genblk_count = 0;
 
       vlog_symtab_push(symtab, b);
+
+      const unsigned first_item = check_items.count;
       p_generate_item(b);
+      process_checks(first_item);
+
       vlog_symtab_pop(symtab);
 
       genblk_name = save_name;
@@ -11612,7 +13950,7 @@ static void p_concurrent_assertion_item(vlog_node_t mod)
       vlog_add_stmt(mod, v);
    }
    else
-      p_concurrent_assertion_statement(label, mod);
+      p_concurrent_assertion_statement(label, mod, NULL);
 }
 
 static void p_assertion_item(vlog_node_t mod)
@@ -15044,6 +17382,8 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
 
    vlog_symtab_push(symtab, mod);
 
+   const unsigned first_item = check_items.count;
+
    const unsigned save_count = genblk_count;
    genblk_count = 0;
 
@@ -15092,6 +17432,8 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
             add_default_port_net(mod, d);
       }
    }
+
+   process_checks(first_item);
 
    time_scale = save_scale;
    time_precision = save_prec;
@@ -16158,9 +18500,14 @@ static vlog_node_t empty_bind_unit(void)
 static vlog_node_t end_of_file(void)
 {
    if (skipped_count > 0) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      if (skipped_reason != NULL)
+         tb_printf(tb, "%s: %s", skipped_count > 1 ? ", the first one" : "",
+                   skipped_reason);
+
       warn_at(&skipped_loc, "sorry, %u concurrent assertion%s in this file "
-              "%s not checked", skipped_count, skipped_count > 1 ? "s" : "",
-              skipped_count > 1 ? "are" : "is");
+              "%s not checked%s", skipped_count, skipped_count > 1 ? "s" : "",
+              skipped_count > 1 ? "are" : "is", tb_get(tb));
       skipped_count = 0;
    }
 
@@ -16255,6 +18602,9 @@ void reset_verilog_parser(void)
    last_attr = NULL;
    loop_depth = 0;
    fork_depth = 0;
+   clocked = NULL;
+   recording = NULL;
+   in_clocking = false;
    next_namespace = 1;
    next_bind = 1;
    skipped_count = 0;
@@ -16263,6 +18613,8 @@ void reset_verilog_parser(void)
 
    if (unit_open)
       return;   // This file is part of the same compilation unit
+
+   reset_checks();
 
    implicit_kind = V_NET_WIRE;
    ACLEAR(namespaces);

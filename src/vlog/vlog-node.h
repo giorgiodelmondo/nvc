@@ -230,6 +230,9 @@ typedef enum {
    V_PATH_DELAY,
    V_ARRAY_METHOD,
    V_DPI_CALL,
+   V_PROPERTY,
+   V_CHECK,
+   V_SAMPLE,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -403,6 +406,7 @@ typedef enum {
    V_SYSTF_TYPE_MATCH,   // Comparison of types
    V_SYSTF_TYPENAME,
    V_SYSTF_CAST,
+   V_SYSTF_ASSERT_CONTROL,
 } vlog_systf_t;
 
 typedef enum {
@@ -495,6 +499,29 @@ typedef enum {
    V_CAST_CONST,
    V_CAST_PATTERN,   // String for the %p format specifier
 } vlog_cast_t;
+
+// Operators of a property or sequence in a concurrent assertion
+typedef enum {
+   V_PROP_BOOL,
+   V_PROP_DELAY,
+   V_PROP_START_DELAY,   // Delay without a sequence before it
+   V_PROP_REPEAT,
+   V_PROP_SEQ_AND,
+   V_PROP_SEQ_OR,
+   V_PROP_SEQUENCE,      // Sequence which is used as a property
+   V_PROP_NOT,
+   V_PROP_AND,
+   V_PROP_OR,
+   V_PROP_OVERLAP,
+   V_PROP_NEXT,
+} vlog_property_kind_t;
+
+typedef enum {
+   V_CHECK_ASSERT,
+   V_CHECK_ASSUME,
+   V_CHECK_COVER,
+   V_CHECK_DISABLE,      // Expression after disable iff
+} vlog_check_kind_t;
 
 typedef enum {
    V_DPI_CONTEXT = (1 << 0),   // May use the scope and access objects
