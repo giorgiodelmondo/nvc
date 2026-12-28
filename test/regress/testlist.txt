@@ -1875,3 +1875,4 @@ wavelog2        shell,tcl
 wavelog3        shell,tcl
 idle1           verilog
 idle2           shell
+libsave1        shell

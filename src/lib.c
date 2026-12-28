@@ -353,14 +353,26 @@ static lib_unit_t *lib_put_aux(lib_t lib, object_t *object, bool dirty,
 
    assert(ident_until(name, '.') == lib->name);
 
-   bool fresh = false;
+   bool append = false;
    lib_unit_t *where = ghash_get(lib->lookup, name);
    if (where == NULL) {
       where = xcalloc(sizeof(lib_unit_t));
-      fresh = true;
+      append = true;
    }
-   else
+   else {
       lib_mark_obsolete(lib, where, object);
+
+      if (where->object != object) {
+         // Units are saved in the order of this list so the new object
+         // must follow any units it depends on
+         lib_unit_t **it;
+         for (it = &(lib->units); *it != where; it = &(*it)->next)
+            ;
+         *it = where->next;
+         where->next = NULL;
+         append = true;
+      }
+   }
 
    where->object = object;
    where->name   = name;
@@ -372,7 +384,7 @@ static lib_unit_t *lib_put_aux(lib_t lib, object_t *object, bool dirty,
    if (meta != NULL)
       where->meta = *meta;
 
-   if (fresh) {
+   if (append) {
       lib_unit_t **it;
       for (it = &(lib->units); *it; it = &(*it)->next) {
          assert((*it)->object != object);
