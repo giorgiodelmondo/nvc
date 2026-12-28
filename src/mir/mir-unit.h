@@ -50,6 +50,9 @@ mir_unit_t *mir_get_unit(mir_context_t *mc, ident_t name);
 mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name);
 void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
                mir_unit_kind_t kind, mir_lower_fn_t fn, object_t *object);
+ident_t mir_private_name(mir_context_t *mc, object_t *object,
+                         const char *base, bool *fresh);
+void mir_forget_names(mir_context_t *mc);
 
 unsigned mir_count_linkage(mir_unit_t *mu);
 ident_t mir_get_linkage(mir_unit_t *mu, unsigned nth);

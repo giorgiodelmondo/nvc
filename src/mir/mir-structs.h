@@ -267,6 +267,7 @@ typedef struct _mir_context {
    type_tab_t *typetab;
    type_tab_t *resizing;
    chash_t    *map;
+   hash_t     *names;     // Private names of units by object
    mem_pool_t *pool;
    nvc_lock_t  pool_mtx;
 } mir_context_t;

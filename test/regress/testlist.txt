@@ -1924,3 +1924,4 @@ assoc7          verilog,H=1m
 assoc8          verilog,gold
 assoc9          shell,tcl
 queue9          verilog,gold
+constfn1        verilog

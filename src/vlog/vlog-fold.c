@@ -1551,16 +1551,66 @@ static void fold_func_types_cb(vlog_node_t v, void *context)
    }
 }
 
+typedef struct {
+   fold_ctx_t *fold;
+   hset_t     *seen;
+} fold_callees_t;
+
+static void fold_callee_cb(vlog_node_t v, void *context)
+{
+   fold_callees_t *cc = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      (void)get_fold_state(v, cc->fold);
+      break;
+   default:
+      fold_func_types_cb(v, cc->fold);
+      break;
+   }
+}
+
+static void fold_call_cb(vlog_node_t v, void *context)
+{
+   // A function cannot be evaluated before all those which it calls
+
+   fold_callees_t *cc = context;
+
+   if (vlog_kind(v) != V_USER_FCALL || vlog_has_value(v) || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) != V_FUNC_DECL || hset_contains(cc->seen, d)
+       || (vlog_flags(d) & VLOG_F_FOLDED))
+      return;
+
+   hset_insert(cc->seen, d);
+   hset_insert(cc->fold->funcdeps, d);
+
+   vlog_visit(d, fold_callee_cb, cc);
+   vlog_visit(d, fold_call_cb, cc);
+}
+
 static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (ctx->func != v)
       return v;   // Method of a class used by another function
 
-   ctx->func = NULL;
-
    // The types may also depend on parameters which do not have a value yet
    if (ctx->later == 0)
       vlog_visit(v, fold_func_types_cb, ctx);
+
+   if (ctx->later == 0) {
+      fold_callees_t cc = {
+         .fold = ctx,
+         .seen = hset_new(4),
+      };
+      hset_insert(cc.seen, v);
+      vlog_visit(v, fold_call_cb, &cc);
+      hset_free(cc.seen);
+   }
+
+   ctx->func = NULL;
 
    if (ctx->later == 0) {
       vlog_set_flags(v, VLOG_F_FOLDED);
@@ -1718,7 +1768,8 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
    if (vlog_has_type_params(mod))
       return;   // Values may depend on the types
 
-   vlog_lower_const_funcs(mc, mod);
+   // The functions may have changed since they were last evaluated
+   mir_forget_names(mc);
 
    const int base_errors = error_count();
    do {

@@ -102,7 +102,35 @@ void mir_context_free(mir_context_t *mc)
    mir_free_types(mc->typetab);
    pool_free(mc->pool);
    chash_free(mc->map);
+   if (mc->names != NULL)
+      hash_free(mc->names);
    free(mc);
+}
+
+ident_t mir_private_name(mir_context_t *mc, object_t *object,
+                         const char *base, bool *fresh)
+{
+   // Name for a unit generated from this object which is different from
+   // that of all other objects declared with the same name
+
+   if (mc->names == NULL)
+      mc->names = hash_new(16);
+
+   ident_t name = hash_get(mc->names, object);
+   if ((*fresh = (name == NULL))) {
+      name = ident_uniq("%s", base);
+      hash_put(mc->names, object, name);
+   }
+
+   return name;
+}
+
+void mir_forget_names(mir_context_t *mc)
+{
+   if (mc->names != NULL)
+      hash_free(mc->names);
+
+   mc->names = NULL;
 }
 
 mir_unit_t *mir_unit_new(mir_context_t *mc, ident_t name, object_t *object,

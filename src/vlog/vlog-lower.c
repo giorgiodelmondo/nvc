@@ -7908,8 +7908,21 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
    // Functions in packages do not reference any object in an instance
    const bool package = vlog_flags(decl) & VLOG_F_PACKAGE;
 
-   if (mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc)
+   if (mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc) {
       func = ident_sprintf("%s@const", istr(func));
+
+      if (!package) {
+         // The copies of a function in different instances may not have the
+         // same types and parameters
+         mir_context_t *mc = mir_get_context(g->mu);
+         object_t *obj = vlog_to_object(decl);
+         bool fresh;
+         func = mir_private_name(mc, obj, istr(func), &fresh);
+         if (fresh)
+            mir_defer(mc, func, NULL, MIR_UNIT_FUNCTION, vlog_lower_func_decl,
+                      obj);
+      }
+   }
 
    ident_t variant = func;
    if (refs != NULL)
@@ -16039,18 +16052,4 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)
 
    vlog_lower_cleanup(&g);
    return mu;
-}
-
-void vlog_lower_const_funcs(mir_context_t *mc, vlog_node_t inst)
-{
-   const int ndecls = vlog_decls(inst);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(inst, i);
-      if (vlog_kind(d) == V_FUNC_DECL && (vlog_flags(d) & VLOG_F_CONST)) {
-         ident_t qual = ident_sprintf("%s.%s@const", istr(vlog_ident2(d)),
-                                      istr(vlog_ident(d)));
-         mir_defer(mc, qual, NULL, MIR_UNIT_FUNCTION, vlog_lower_func_decl,
-                   vlog_to_object(d));
-      }
-   }
 }
