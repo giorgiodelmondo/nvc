@@ -175,6 +175,7 @@ static bool diff_llvm = false;
 static bool reheat = false;
 
 #ifdef __MINGW32__
+#ifndef HAVE_STRNDUP
 static char *strndup(const char *s, size_t n)
 {
    size_t len = strlen(s);
@@ -184,6 +185,7 @@ static char *strndup(const char *s, size_t n)
    result[len] = '\0';
    return memcpy(result, s, len);
 }
+#endif
 
 static void win32_error(const char *msg)
 {
