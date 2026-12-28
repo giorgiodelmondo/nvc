@@ -526,8 +526,14 @@ static LLVMTargetMachineRef llvm_target_machine(LLVMRelocMode reloc,
    if (LLVMGetTargetFromTriple(def_triple, &target_ref, &error))
       fatal("failed to get LLVM target for %s: %s", def_triple, error);
 
+   const char *features = "";
+#if defined __x86_64__ && defined __GNUC__
+   if (__builtin_cpu_supports("ssse3"))
+      features = "+ssse3";    // Shuffles in cgen_inline_pack
+#endif
+
    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(target_ref, def_triple,
-                                                     "", "",
+                                                     "", features,
                                                      LLVMCodeGenLevelDefault,
                                                      reloc, model);
    LLVMDisposeMessage(def_triple);
@@ -2303,6 +2309,277 @@ static void cgen_macro_putpriv(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    llvm_call_fn(obj, LLVM_PUTPRIV, args, ARRAY_LEN(args));
 }
 
+#if defined LLVM_HAS_OPAQUE_POINTERS \
+   && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define LLVM_INLINE_PACK 1
+#endif
+
+#ifdef LLVM_INLINE_PACK
+static LLVMValueRef cgen_byte_ptr(llvm_obj_t *obj, LLVMValueRef base, int nth)
+{
+   if (nth == 0)
+      return base;
+
+   LLVMValueRef indexes[] = { llvm_intptr(obj, nth) };
+   return LLVMBuildInBoundsGEP2(obj->builder, obj->types[LLVM_INT8], base,
+                                indexes, ARRAY_LEN(indexes), "");
+}
+
+static LLVMValueRef cgen_splat16(llvm_obj_t *obj, int value)
+{
+   LLVMValueRef elts[16];
+   for (int i = 0; i < 16; i++)
+      elts[i] = llvm_int8(obj, value);
+
+   return LLVMConstVector(elts, 16);
+}
+
+static LLVMValueRef cgen_pack_bit(llvm_obj_t *obj, LLVMValueRef bytes,
+                                  int nbits, int bit)
+{
+   // The result is bit number "bit" from each byte
+
+   LLVMTypeRef int64_type = obj->types[LLVM_INT64];
+
+   if (nbits == 16) {
+      LLVMValueRef test =
+         LLVMBuildAnd(obj->builder, bytes, cgen_splat16(obj, 1 << bit), "");
+      LLVMValueRef cmp = LLVMBuildICmp(obj->builder, LLVMIntNE, test,
+                                       cgen_splat16(obj, 0), "");
+      LLVMValueRef mask =
+         LLVMBuildBitCast(obj->builder, cmp, obj->types[LLVM_INT16], "");
+      return LLVMBuildZExt(obj->builder, mask, int64_type, "");
+   }
+
+   if (bit > 0)
+      bytes = LLVMBuildLShr(obj->builder, bytes, llvm_int64(obj, bit), "");
+
+   if (nbits == 1)
+      return LLVMBuildAnd(obj->builder, bytes, llvm_int64(obj, 1), "");
+
+   // The multiplication moves the low bit of each byte into the top byte
+   LLVMValueRef low =
+      LLVMBuildAnd(obj->builder, bytes,
+                   llvm_int64(obj, UINT64_C(0x0101010101010101)), "");
+   LLVMValueRef gather =
+      LLVMBuildMul(obj->builder, low,
+                   llvm_int64(obj, UINT64_C(0x8040201008040201)), "");
+   return LLVMBuildLShr(obj->builder, gather, llvm_int64(obj, 56), "");
+}
+
+static void cgen_inline_pack(llvm_obj_t *obj, LLVMValueRef src, int size,
+                             LLVMValueRef *abits, LLVMValueRef *bbits)
+{
+   LLVMTypeRef int8_type = obj->types[LLVM_INT8];
+   LLVMTypeRef int64_type = obj->types[LLVM_INT64];
+
+   *abits = *bbits = NULL;
+
+   // The last element is the least significant bit
+   for (int pos = 0, nbits; pos < size; pos += nbits) {
+      const int remain = size - pos;
+      nbits = remain >= 16 ? 16 : MIN(remain, 8);
+
+      LLVMValueRef ptr = cgen_byte_ptr(obj, src, remain - nbits);
+
+      LLVMValueRef bytes;
+      if (nbits == 16) {
+         LLVMTypeRef vec_type = LLVMVectorType(int8_type, 16);
+         LLVMValueRef load =
+            LLVMBuildLoad2(obj->builder, vec_type, ptr, "");
+         LLVMSetAlignment(load, 1);
+
+         LLVMValueRef reverse[16];
+         for (int i = 0; i < 16; i++)
+            reverse[i] = llvm_int32(obj, 15 - i);
+
+         bytes = LLVMBuildShuffleVector(obj->builder, load,
+                                        LLVMGetUndef(vec_type),
+                                        LLVMConstVector(reverse, 16), "");
+      }
+      else {
+         LLVMTypeRef type = LLVMIntTypeInContext(obj->context, nbits * 8);
+         LLVMValueRef load = LLVMBuildLoad2(obj->builder, type, ptr, "");
+         LLVMSetAlignment(load, 1);
+
+         bytes = load;
+         if (nbits < 8) {
+            bytes = LLVMBuildZExt(obj->builder, load, int64_type, "");
+
+            if (nbits > 1)
+               bytes = LLVMBuildShl(obj->builder, bytes,
+                                    llvm_int64(obj, 64 - nbits * 8), "");
+         }
+      }
+
+      LLVMValueRef parts[2];
+      for (int i = 0; i < 2; i++) {
+         parts[i] = cgen_pack_bit(obj, bytes, nbits, i);
+
+         if (pos > 0)
+            parts[i] = LLVMBuildShl(obj->builder, parts[i],
+                                    llvm_int64(obj, pos), "");
+      }
+
+      if (pos == 0) {
+         *abits = parts[0];
+         *bbits = parts[1];
+      }
+      else {
+         *abits = LLVMBuildOr(obj->builder, *abits, parts[0], "");
+         *bbits = LLVMBuildOr(obj->builder, *bbits, parts[1], "");
+      }
+   }
+}
+
+static LLVMValueRef cgen_unpack_bits(llvm_obj_t *obj, LLVMValueRef bits,
+                                     int pos, int nbits, int bit)
+{
+   // The result has one bit of the input in bit number "bit" of each byte
+
+   if (pos > 0)
+      bits = LLVMBuildLShr(obj->builder, bits, llvm_int64(obj, pos), "");
+
+   if (nbits == 16) {
+      LLVMTypeRef vec_type = LLVMVectorType(obj->types[LLVM_INT8], 16);
+      LLVMTypeRef half_type = LLVMVectorType(obj->types[LLVM_INT16], 8);
+
+      LLVMValueRef half =
+         LLVMBuildTrunc(obj->builder, bits, obj->types[LLVM_INT16], "");
+      LLVMValueRef insert =
+         LLVMBuildInsertElement(obj->builder, LLVMGetUndef(half_type), half,
+                                llvm_int32(obj, 0), "");
+      LLVMValueRef cast =
+         LLVMBuildBitCast(obj->builder, insert, vec_type, "");
+
+      LLVMValueRef select[16], mask[16];
+      for (int i = 0; i < 16; i++) {
+         select[i] = llvm_int32(obj, i < 8 ? 1 : 0);
+         mask[i] = llvm_int8(obj, 0x80 >> (i % 8));
+      }
+
+      LLVMValueRef bytes =
+         LLVMBuildShuffleVector(obj->builder, cast, LLVMGetUndef(vec_type),
+                                LLVMConstVector(select, 16), "");
+
+      LLVMValueRef masks = LLVMConstVector(mask, 16);
+      LLVMValueRef cmp =
+         LLVMBuildICmp(obj->builder, LLVMIntEQ,
+                       LLVMBuildAnd(obj->builder, bytes, masks, ""),
+                       masks, "");
+      return LLVMBuildAnd(obj->builder,
+                          LLVMBuildSExt(obj->builder, cmp, vec_type, ""),
+                          cgen_splat16(obj, 1 << bit), "");
+   }
+
+   LLVMValueRef spread;
+   if (nbits == 1)
+      spread = LLVMBuildAnd(obj->builder, bits, llvm_int64(obj, 1), "");
+   else {
+      LLVMValueRef low = llvm_int64(obj, UINT64_C(0x0101010101010101));
+      LLVMValueRef scatter = llvm_int64(obj, UINT64_C(0x0102040810204080));
+      LLVMValueRef carry = llvm_int64(obj, UINT64_C(0x7f7f7f7f7f7f7f7f));
+
+      // Select a different bit in each byte then make it the low bit
+      LLVMValueRef byte =
+         LLVMBuildAnd(obj->builder, bits, llvm_int64(obj, 0xff), "");
+      LLVMValueRef copies = LLVMBuildMul(obj->builder, byte, low, "");
+      LLVMValueRef sel = LLVMBuildAnd(obj->builder, copies, scatter, "");
+      LLVMValueRef sum = LLVMBuildAdd(obj->builder, sel, carry, "");
+      LLVMValueRef top =
+         LLVMBuildLShr(obj->builder, sum, llvm_int64(obj, 7), "");
+      spread = LLVMBuildAnd(obj->builder, top, low, "");
+
+      if (nbits < 8)
+         spread = LLVMBuildLShr(obj->builder, spread,
+                                llvm_int64(obj, 64 - nbits * 8), "");
+   }
+
+   if (bit > 0)
+      spread = LLVMBuildShl(obj->builder, spread, llvm_int64(obj, bit), "");
+
+   return spread;
+}
+
+static void cgen_inline_unpack(llvm_obj_t *obj, LLVMValueRef dest, int size,
+                               LLVMValueRef abits, LLVMValueRef bbits,
+                               uint8_t strength)
+{
+   for (int pos = 0, nbits; pos < size; pos += nbits) {
+      const int remain = size - pos;
+      nbits = remain >= 16 ? 16 : MIN(remain, 8);
+
+      LLVMValueRef a = cgen_unpack_bits(obj, abits, pos, nbits, 0);
+      LLVMValueRef b = cgen_unpack_bits(obj, bbits, pos, nbits, 1);
+      LLVMValueRef bytes = LLVMBuildOr(obj->builder, a, b, "");
+
+      if (nbits == 16)
+         bytes = LLVMBuildOr(obj->builder, bytes,
+                             cgen_splat16(obj, strength), "");
+      else {
+         LLVMTypeRef type = LLVMIntTypeInContext(obj->context, nbits * 8);
+         const uint64_t fill = strength * UINT64_C(0x0101010101010101);
+
+         bytes = LLVMBuildOr(obj->builder, bytes, llvm_int64(obj, fill), "");
+
+         if (nbits < 8)
+            bytes = LLVMBuildTrunc(obj->builder, bytes, type, "");
+      }
+
+      LLVMValueRef ptr = cgen_byte_ptr(obj, dest, remain - nbits);
+      LLVMValueRef store = LLVMBuildStore(obj->builder, bytes, ptr);
+      LLVMSetAlignment(store, 1);
+   }
+}
+
+static int cgen_fuse_pack(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
+{
+   assert(ir->op == MACRO_PACK);
+
+   if (ir->arg2.kind != JIT_VALUE_INT64)
+      return 0;
+
+   const int size = ir->arg2.int64;
+   if (size < 1 || size > 64)
+      return 0;
+
+   jit_ir_t *last = cgb->func->source->irbuf + cgb->source->last;
+   if (ir == last || ir[1].op != J_RECV || ir[1].arg1.int64 != 0)
+      return 0;
+
+   LLVMValueRef bits[2];
+   cgen_inline_pack(obj, cgen_coerce_value(obj, cgb, ir->arg1, LLVM_PTR),
+                    size, &bits[0], &bits[1]);
+
+   cgb->outregs[ir[1].result] = bits[0];
+
+   if (ir + 1 == last || ir[2].op != J_RECV || ir[2].arg1.int64 != 1)
+      return 1;
+
+   cgb->outregs[ir[2].result] = bits[1];
+   return 2;
+}
+
+static bool cgen_fuse_unpack(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
+{
+   assert(ir[3].op == MACRO_UNPACK);
+
+   if (ir[1].arg2.kind != JIT_VALUE_INT64 || ir[2].arg2.kind != JIT_VALUE_INT64)
+      return false;
+
+   const int size = ir[1].arg2.int64;
+   if (size < 1 || size > 64)
+      return false;
+
+   LLVMValueRef dest = cgen_coerce_value(obj, cgb, ir[0].arg2, LLVM_PTR);
+   LLVMValueRef abits = cgen_coerce_value(obj, cgb, ir[3].arg1, LLVM_INT64);
+   LLVMValueRef bbits = cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64);
+
+   cgen_inline_unpack(obj, dest, size, abits, bbits, ir[2].arg2.int64);
+   return true;
+}
+#endif  // LLVM_INLINE_PACK
+
 static void cgen_macro_pack(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    LLVMValueRef args[] = {
@@ -2610,6 +2887,11 @@ static void cgen_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 
 static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
+#ifdef LLVM_INLINE_PACK
+   if (ir->op == MACRO_PACK)
+      return cgen_fuse_pack(obj, cgb, ir);
+#endif
+
    if (ir->op != J_SEND)
       return 0;
 
@@ -2619,6 +2901,11 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
       if (exit->arg1.int64 != nsend)
          return 0;   // Arguments out of order
    }
+
+#ifdef LLVM_INLINE_PACK
+   if (exit->op == MACRO_UNPACK && nsend == 3)
+      return cgen_fuse_unpack(obj, cgb, ir) ? nsend : 0;
+#endif
 
    if (exit->op != MACRO_EXIT)
       return 0;
