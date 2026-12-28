@@ -344,6 +344,22 @@ static bool only_string(type_mask_t mask)
    return (mask & TM_STRING) && !(mask & TM_INTEGRAL);
 }
 
+static bool vlog_is_unbound(vlog_node_t v)
+{
+   // True if the type of an object in another instance is only known after
+   // elaboration
+
+   switch (vlog_kind(v)) {
+   case V_HIER_REF:
+      return !vlog_has_ref(v);
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+      return vlog_is_unbound(vlog_value(v));
+   default:
+      return false;
+   }
+}
+
 static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
 {
    // A dynamic array or a queue can be used where the other one is and with
@@ -354,7 +370,9 @@ static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
       vlog_is_dynamic(right) || vlog_is_array(right),
    };
 
-   if (vlog_kind(right) == V_STREAM || vlog_kind(left) == V_STREAM) {
+   if (vlog_is_unbound(left) || vlog_is_unbound(right))
+      return;
+   else if (vlog_kind(right) == V_STREAM || vlog_kind(left) == V_STREAM) {
       error_at(vlog_loc(right), "sorry, streaming concatenations are not "
                "supported with dynamic arrays");
       return;

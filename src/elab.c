@@ -5951,6 +5951,31 @@ static vlog_node_t elab_find_member(vlog_node_t v)
    }
 }
 
+static vlog_node_t elab_array_size(vlog_node_t v)
+{
+   // The name A.B.size is the number of elements if A.B is a dynamic array
+
+   vlog_node_t value = vlog_value(v);
+   const vlog_shape_t shape = vlog_shape_of(value);
+   if (!vlog_shape_dynamic(shape))
+      return NULL;
+
+   ident_t id = vlog_ident(v);
+   if (id != ident_new("size")
+       && !(id == ident_new("num") && vlog_assoc_dim(value) != NULL)) {
+      error_at(vlog_loc(v), "sorry, method %pQ of an array in another instance "
+               "is not supported", id);
+      return NULL;
+   }
+
+   vlog_node_t size = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(size, ident_new("$size"));
+   vlog_set_subkind(size, V_SYSTF_SIZE);
+   vlog_add_param(size, value);
+   vlog_set_loc(size, vlog_loc(v));
+   return size;
+}
+
 static vlog_node_t elab_modport_name_cb(vlog_node_t v, void *arg)
 {
    // Names in the expression of a modport are relative to the interface
@@ -6159,7 +6184,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    switch (vlog_kind(v)) {
    case V_USER_FCALL:
    case V_USER_TCALL:
-      if (!early && vlog_has_value(v) && !vlog_has_ref(v)) {
+      if (vlog_kind(v) == V_USER_FCALL && vlog_has_value(v)
+          && vlog_kind(vlog_value(v)) == V_SYS_FCALL && vlog_params(v) == 0)
+         return vlog_value(v);   // Method of an array
+      else if (!early && vlog_has_value(v) && !vlog_has_ref(v)) {
          elab_bind_hier_call(v);
          vlog_bind_patterns(v);
       }
@@ -6243,6 +6271,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
                vlog_set_ref(m, d);
                return m;
             }
+
+            vlog_node_t size = elab_array_size(m);
+            if (size != NULL)
+               return size;
          }
       }
 

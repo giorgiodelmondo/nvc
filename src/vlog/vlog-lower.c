@@ -237,6 +237,7 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
 static void vlog_save_indexes(vlog_gen_t *g, vlog_node_t v);
 static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v);
 static bool vlog_has_mixed_members(vlog_gen_t *g, vlog_node_t v);
+static bool vlog_holds_arrays(vlog_node_t v);
 static bool vlog_has_side_effects(vlog_node_t v);
 static bool vlog_is_twostate(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_known_bits(vlog_gen_t *g, mir_value_t value);
@@ -2421,32 +2422,42 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             fatal_at(vlog_loc(v), "unbound hierarchical reference");
 
          vlog_node_t decl = vlog_ref(v);
-         if (vlog_is_handle_object(decl))
-            fatal_at(vlog_loc(v), "sorry, a dynamic array or queue cannot be "
+         const type_info_t *ti = vlog_decl_info(g, decl);
+         const unsigned nelems = vlog_total_elements(decl);
+
+         const bool is_handle = vlog_is_handle_object(decl);
+         if (is_handle && !vlog_has_dynamic_dims(decl)
+             && !vlog_holds_arrays(decl))
+            fatal_at(vlog_loc(v), "sorry, an object of a class cannot be "
                      "accessed with a hierarchical name");
 
-         const type_info_t *ti = vlog_decl_info(g, decl);
+         mir_type_t type = ti->signal;
+         if (is_handle) {
+            // The variable is not a signal
+            type = ti->type;
+            if (nelems > 1)
+               type = mir_carray_type(g->mu, nelems, type);
+         }
 
          mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
          ident_t scope = mir_get_parent(g->mu);
 
          mir_value_t ptr = mir_build_bind_external(g->mu, locus, scope,
-                                                   ti->signal, ti->stamp,
-                                                   NULL, 0);
+                                                   type, ti->stamp, NULL, 0);
 
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
 
-         const unsigned nelems = vlog_total_elements(decl);
          const unsigned size = ti->size * nelems;
 
          vlog_select_t result = {
-            .obj        = mir_build_load(g->mu, ptr),
+            .obj        = is_handle ? ptr : mir_build_load(g->mu, ptr),
             .type       = vlog_object_type(g, ti, nelems),
             .dst_offset = zero,
             .count      = mir_const(g->mu, t_offset, size),
             .src_offset = zero,
             .size       = size,
+            .nelems     = is_handle ? nelems : 0,
          };
          return result;
       }
@@ -5405,7 +5416,8 @@ static mir_value_t vlog_lower_array_equal(vlog_gen_t *g, vlog_node_t v)
       op = V_BINARY_CASE_EQ;
       break;
    default:
-      CANNOT_HANDLE(v);
+      fatal_at(vlog_loc(v), "sorry, a dynamic array cannot be used as a whole "
+               "here");
    }
 
    const array_type_t type =
@@ -7048,6 +7060,11 @@ static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
    if (vlog_is_string_char(v))
       fatal_at(vlog_loc(v), "sorry, selecting a character of a string with a "
                "hierarchical name is not supported");
+
+   // This is only known here for an object in another instance
+   if (vlog_is_dynamic(v))
+      fatal_at(vlog_loc(v), "sorry, a dynamic array cannot be used as a whole "
+               "here");
 
    vlog_select_t select = vlog_lower_select(g, v);
 
@@ -9317,6 +9334,13 @@ static mir_value_t vlog_watched_event(vlog_gen_t *g, vlog_node_t decl)
    return mir_build_load(g->mu, mir_build_var_upref(g->mu, hops, var.id));
 }
 
+static void vlog_check_watch(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_HIER_REF && vlog_is_handle_object(vlog_ref(v)))
+      fatal_at(vlog_loc(v), "sorry, a process cannot wait for a change of a "
+               "dynamic array in another instance");
+}
+
 static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -9342,6 +9366,8 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          case V_TF_PORT_DECL:
             {
                mir_type_t t_offset = mir_offset_type(g->mu);
+
+               vlog_check_watch(v);
 
                if (vlog_is_watched(vlog_ref(v))) {
                   mir_value_t event = vlog_watched_event(g, vlog_ref(v));
@@ -12556,6 +12582,8 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          case V_VAR_DECL:
             {
                mir_type_t t_offset = mir_offset_type(g->mu);
+
+               vlog_check_watch(v);
 
                if (vlog_is_watched(vlog_ref(v))) {
                   mir_value_t event = vlog_watched_event(g, vlog_ref(v));

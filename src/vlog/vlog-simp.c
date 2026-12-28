@@ -416,6 +416,13 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       break;
    case V_USER_FCALL:
    case V_USER_TCALL:
+      if (vlog_kind(v) == V_USER_FCALL && vlog_has_value(v)
+          && !vlog_has_ref(vlog_value(v)) && vlog_params(v) == 0
+          && (vlog_ident(v) == ident_new("size")
+              || vlog_ident(v) == ident_new("num")))
+         error_at(vlog_loc(v), "sorry, a process cannot wait for a change of "
+                  "a dynamic array in another instance");
+
       if (is_comb && vlog_has_ref(v))
          build_sensitivity(ctrl, vlog_ref(v), set, is_comb);
       // Fall-through
