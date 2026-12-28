@@ -115,6 +115,22 @@
   vhpi_scan;
   vhpi_vprintf;
 
+  # Exported by VPI
+  vpi_chk_error;
+  vpi_flush;
+  vpi_get;
+  vpi_get_value;
+  vpi_handle;
+  vpi_handle_by_index;
+  vpi_handle_by_name;
+  vpi_iterate;
+  vpi_printf;
+  vpi_put_value;
+  vpi_register_systf;
+  vpi_release_handle;
+  vpi_scan;
+  vpi_vprintf;
+
   # Unit test
   global_func;
 };

@@ -19,6 +19,7 @@
 #include "debug.h"
 #include "diag.h"
 #include "option.h"
+#include "printf.h"
 #include "vlog/vlog-number.h"
 #include "vpi/vpi-priv.h"
 
@@ -511,10 +512,37 @@ bool vpi_parse_real(const s_vpi_value *val, double *real)
    }
 }
 
+DLLEXPORT
 PLI_INT32 vpi_chk_error(p_vpi_error_info error_info_p)
 {
    if (error_info_p != NULL)
       *error_info_p = last_error;
 
    return last_error.level;
+}
+
+DLLEXPORT
+PLI_INT32 vpi_vprintf(PLI_BYTE8 *format, va_list ap)
+{
+   char *buf LOCAL = xvasprintf(format, ap);
+   const size_t len = strlen(buf);
+   ostream_write(nvc_stdout(), buf, len);
+   return len;
+}
+
+DLLEXPORT
+PLI_INT32 vpi_printf(PLI_BYTE8 *format, ...)
+{
+   va_list ap;
+   va_start(ap, format);
+   const PLI_INT32 nchars = vpi_vprintf(format, ap);
+   va_end(ap);
+   return nchars;
+}
+
+DLLEXPORT
+PLI_INT32 vpi_flush(void)
+{
+   fflush(stdout);
+   return 0;
 }

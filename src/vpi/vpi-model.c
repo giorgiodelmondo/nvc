@@ -987,7 +987,12 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle)
 DLLEXPORT
 vpiHandle vpi_handle_by_name(PLI_BYTE8 *name, vpiHandle scope)
 {
-   VPI_MISSING;
+   vpi_clear_error();
+
+   VPI_TRACE("name=%s scope=%s", name, handle_pp(scope));
+
+   vpi_error(vpiError, NULL, "sorry, objects cannot be found by name");
+   return NULL;
 }
 
 DLLEXPORT
@@ -2275,6 +2280,15 @@ static rt_scope_t *scope_for_context(rt_scope_t *s, void *context)
    return NULL;
 }
 
+rt_scope_t *vpi_context_scope(rt_model_t *m, void *context)
+{
+   rt_scope_t *active = get_active_scope(m);
+   if (active != NULL && *mptr_get(active->privdata) == context)
+      return active;
+
+   return scope_for_context(root_scope(m), context) ?: active;
+}
+
 rt_scope_t *vpi_calling_scope(void)
 {
    // A task may be called from another instance than its own
@@ -2285,12 +2299,7 @@ rt_scope_t *vpi_calling_scope(void)
    if (c->inputs == NULL)
       return NULL;
 
-   void *context = c->inputs[1].pointer;
-   rt_scope_t *active = get_active_scope(m);
-   if (active != NULL && *mptr_get(active->privdata) == context)
-      return active;
-
-   return scope_for_context(root_scope(m), context) ?: active;
+   return vpi_context_scope(m, c->inputs[1].pointer);
 }
 
 static void scope_name(rt_scope_t *s, text_buf_t *tb)
