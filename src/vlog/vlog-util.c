@@ -30,6 +30,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define HANDLE_SIZE 64   // Address of a dynamic array
+
+static vlog_node_t make_shape_type(vlog_shape_t s, const loc_t *loc,
+                                   bool queue);
+static vlog_node_t type_dimension(vlog_node_t v, int nth, vlog_node_t *base);
+static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type);
+static bool is_unpacked_dim(vlog_node_t dim);
+
 bool vlog_is_net(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
@@ -160,8 +168,13 @@ unsigned vlog_size(vlog_node_t v)
          unsigned size = 1;
 
          const int nranges = vlog_ranges(v);
-         for (int i = 0; i < nranges; i++)
-            size *= vlog_size(vlog_range(v, i));
+         for (int i = 0; i < nranges; i++) {
+            vlog_node_t r = vlog_range(v, i);
+            if (vlog_is_dynamic_dim(r))   // Address of the array
+               return vlog_kind(v) == V_DATA_TYPE ? size * HANDLE_SIZE : size;
+
+            size *= vlog_size(r);
+         }
 
          if (vlog_kind(v) == V_DATA_TYPE && vlog_has_type(v))
             size *= vlog_size(vlog_type(v));   // Packed array of structures
@@ -192,7 +205,7 @@ unsigned vlog_size(vlog_node_t v)
    case V_DIMENSION:
       {
          int64_t left, right;
-         if (vlog_subkind(v) == V_DIM_UNSIZED)
+         if (vlog_kind(v) == V_DIMENSION && vlog_is_dynamic_dim(v))
             return 0;   // Unknown
          else if (vlog_kind(v) == V_DIMENSION
                   && vlog_subkind(v) == V_DIM_SIZE) {
@@ -212,6 +225,11 @@ unsigned vlog_size(vlog_node_t v)
             return left - right + 1;
       }
    case V_TYPE_DECL:
+      if (vlog_has_dynamic_dims(v)) {
+         const vlog_shape_t s = { v };
+         return vlog_shape_width(s);
+      }
+      // Fall-through
    case V_ENUM_DECL:
       return vlog_size(vlog_type(v));
    case V_UNION_DECL:
@@ -231,9 +249,11 @@ unsigned vlog_size(vlog_node_t v)
          // An unpacked structure is stored in the same way
          unsigned width = 0;
 
+         const unsigned align = vlog_has_handles(v) ? HANDLE_SIZE : 1;
+
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
-            width += vlog_size(vlog_type(vlog_decl(v, i)));
+            width += ALIGN_UP(vlog_size(vlog_type(vlog_decl(v, i))), align);
 
          return width;
       }
@@ -255,7 +275,7 @@ unsigned vlog_total_elements(vlog_node_t decl)
    case V_LOCAL_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
-      return vlog_is_unsized(decl) ? 1 : vlog_size(decl);
+      return vlog_size(decl);
    default:
       return 1;
    }
@@ -296,6 +316,8 @@ unsigned vlog_width(vlog_node_t v)
    case V_ENUM_NAME:
    case V_ENUM_DECL:
    case V_LOCAL_DECL:
+      if (vlog_kind(v) != V_ENUM_DECL && vlog_has_dynamic_dims(v))
+         return HANDLE_SIZE * MAX(1, vlog_size(vlog_type(v)) / HANDLE_SIZE);
       return vlog_size(vlog_type(v));   // Of one element of an array
    case V_HIER_REF:
       if (vlog_has_ref(v)) {
@@ -307,6 +329,10 @@ unsigned vlog_width(vlog_node_t v)
    case V_BIT_SELECT:
       {
          vlog_node_t value = vlog_value(v);
+         const vlog_shape_t s = vlog_shape_of(v);
+         if (s.decl != NULL && vlog_has_dynamic_dims(s.decl))
+            return vlog_shape_width(s);
+
          unsigned width = vlog_width(value);
 
          const int nparams = vlog_params(v);
@@ -323,9 +349,12 @@ unsigned vlog_width(vlog_node_t v)
    case V_PART_SELECT:
       {
          // Each element of a packed array may have more than one bit
+         vlog_node_t value = vlog_value(v);
+         if (vlog_is_dynamic(v))
+            return HANDLE_SIZE;
+
          const unsigned nelems = vlog_size(v);
 
-         vlog_node_t value = vlog_value(v);
          if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
             return nelems;
 
@@ -464,9 +493,14 @@ unsigned vlog_width(vlog_node_t v)
       default:
          return vpi_func_size(vlog_ident(v));
       }
+   case V_ARRAY_METHOD:
+      if (vlog_has_type(v))
+         return vlog_size(vlog_type(v));
+      else
+         return vlog_has_left(v) ? vlog_width(vlog_left(v)) : 0;
    case V_CAST:
       {
-         if (vlog_subkind(v) == V_CAST_TYPE)
+         if (vlog_has_type(v))
             return vlog_size(vlog_type(v));
 
          int64_t width;
@@ -507,6 +541,9 @@ int64_t vlog_bits(vlog_node_t v)
       return vlog_bits(vlog_type(v));
    case V_TYPE_DECL:
       {
+         if (vlog_has_dynamic_dims(v))
+            return 0;
+
          int64_t bits = vlog_bits(vlog_type(v));
 
          const int nranges = vlog_ranges(v);
@@ -539,6 +576,9 @@ int64_t vlog_bits(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
       {
+         if (vlog_has_dynamic_dims(v))
+            return 0;
+
          // The unpacked dimensions of the type were added to the object
          vlog_node_t dt = vlog_type(v);
          while (vlog_kind(dt) == V_TYPE_DECL)
@@ -558,6 +598,14 @@ int64_t vlog_bits(vlog_node_t v)
       return vlog_has_ref(v) ? vlog_bits(vlog_ref(v)) : 0;
    case V_BIT_SELECT:
       {
+         const vlog_shape_t s = vlog_shape_of(v);
+         if (s.decl != NULL && vlog_has_dynamic_dims(s.decl)) {
+            vlog_node_t leaf = vlog_shape_leaf(s);
+            return vlog_shape_dynamic(s) ? 0
+               : (vlog_shape_unpacked(s) == 0 && vlog_is_element(v))
+               ? vlog_bits(leaf) : vlog_shape_width(s);
+         }
+
          vlog_node_t value = vlog_value(v);
          int64_t bits = vlog_bits(value);
 
@@ -615,7 +663,7 @@ static void query_range(vlog_node_t v, query_dims_t *q)
 {
    if (q->total++ == q->nth) {
       // The bounds of a dynamic array are only known at runtime
-      q->found = vlog_subkind(v) != V_DIM_UNSIZED
+      q->found = !vlog_is_dynamic_dim(v)
          && vlog_bounds(v, &(q->left), &(q->right));
    }
 }
@@ -690,8 +738,10 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
 
          // The unpacked dimensions of the type were added to the object
          vlog_node_t dt = vlog_type(v);
-         while (vlog_kind(v) != V_TYPE_DECL && vlog_kind(dt) == V_TYPE_DECL)
-            dt = vlog_type(dt);
+         if (!vlog_has_dynamic_dims(dt)) {
+            while (vlog_kind(v) != V_TYPE_DECL && vlog_kind(dt) == V_TYPE_DECL)
+               dt = vlog_type(dt);
+         }
 
          return query_dims(dt, q);
       }
@@ -908,8 +958,11 @@ bool vlog_is_signed(vlog_node_t v)
    case V_POSTFIX:
    case V_OP_ASSIGN:
       return vlog_is_signed(vlog_target(v));
+   case V_ARRAY_METHOD:
+      return vlog_has_type(v) ? vlog_is_signed(vlog_type(v))
+         : vlog_has_left(v) && vlog_is_signed(vlog_left(v));
    case V_CAST:
-      if (vlog_subkind(v) == V_CAST_TYPE)
+      if (vlog_has_type(v))
          return vlog_is_signed(vlog_type(v));
       // Fall-through
    case V_MIN_TYP_MAX:
@@ -964,6 +1017,9 @@ bool vlog_is_real(vlog_node_t v)
       return vlog_has_ref(v) && vlog_is_real(vlog_ref(v));
    case V_CAST:
       return vlog_subkind(v) == V_CAST_TYPE && vlog_is_real(vlog_type(v));
+   case V_ARRAY_METHOD:
+      return vlog_has_type(v) ? vlog_is_real(vlog_type(v))
+         : vlog_has_left(v) && vlog_is_real(vlog_left(v));
    case V_METHOD_CALL:
       return vlog_subkind(v) == V_METHOD_STRING_ATOREAL;
    case V_PREFIX:
@@ -1008,6 +1064,15 @@ bool vlog_is_real(vlog_node_t v)
    default:
       return false;
    }
+}
+
+static int all_unpacked_dims(vlog_node_t v)
+{
+   const vlog_shape_t s = vlog_shape_of(v);
+   if (s.decl != NULL && vlog_has_dynamic_dims(s.decl))
+      return vlog_shape_unpacked(s);
+   else
+      return vlog_unpacked_dims(v);
 }
 
 static bool has_string_elements(vlog_node_t v)
@@ -1080,7 +1145,7 @@ bool vlog_is_string(vlog_node_t v)
          case V_MEMBER_REF:
          case V_HIER_REF:
             return has_string_elements(value)
-               && vlog_params(v) == vlog_unpacked_dims(value);
+               && vlog_params(v) == all_unpacked_dims(value);
          default:
             return false;
          }
@@ -1102,7 +1167,10 @@ bool vlog_is_string(vlog_node_t v)
    case V_MIN_TYP_MAX:
       return vlog_is_string(vlog_value(v));
    case V_CAST:
-      return vlog_subkind(v) == V_CAST_TYPE && vlog_is_string(vlog_type(v));
+      return vlog_subkind(v) == V_CAST_PATTERN
+         || (vlog_subkind(v) == V_CAST_TYPE && vlog_is_string(vlog_type(v)));
+   case V_ARRAY_METHOD:
+      return vlog_has_type(v) && vlog_is_string(vlog_type(v));
    case V_SYS_FCALL:
       return icmp(vlog_ident(v), "$sformatf")
          || vlog_subkind(v) == V_SYSTF_TYPENAME;
@@ -1134,7 +1202,7 @@ bool vlog_is_string_char(vlog_node_t v)
    case V_MEMBER_REF:
    case V_HIER_REF:
       return has_string_elements(value)
-         && vlog_params(v) == vlog_unpacked_dims(value) + 1;
+         && vlog_params(v) == all_unpacked_dims(value) + 1;
    default:
       return false;
    }
@@ -1182,6 +1250,10 @@ bool vlog_is_element(vlog_node_t v)
    case V_TF_PORT_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
+      if (vlog_has_dynamic_dims(decl))
+         return all_unpacked_dims(value) == vlog_params(v);
+      else if (vlog_kind(decl) == V_TF_PORT_DECL)
+         return false;
       return vlog_ranges(decl) == vlog_params(v);
    default:
       return false;
@@ -1193,6 +1265,8 @@ static bool is_unpacked_dim(vlog_node_t dim)
    switch (vlog_subkind(dim)) {
    case V_DIM_UNPACKED:
    case V_DIM_SIZE:
+   case V_DIM_UNSIZED:
+   case V_DIM_QUEUE:
       return true;
    default:
       return false;
@@ -1217,7 +1291,12 @@ static int type_unpacked_dims(vlog_node_t dt)
 int vlog_unpacked_dims(vlog_node_t v)
 {
    // The number of unpacked dimensions of the value of an expression or
-   // object with the given type
+   // object with the given type.  This is zero for a dynamic array or
+   // queue which does not have a fixed size.
+
+   const vlog_shape_t s = vlog_shape_of(v);
+   if (s.decl != NULL && vlog_has_dynamic_dims(s.decl))
+      return vlog_shape_dynamic(s) ? 0 : vlog_shape_unpacked(s);
 
    switch (vlog_kind(v)) {
    case V_VAR_DECL:
@@ -1227,7 +1306,7 @@ int vlog_unpacked_dims(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
       if (vlog_ranges(v) > 0)
-         return vlog_is_unsized(v) ? 0 : vlog_ranges(v);
+         return vlog_ranges(v);
       // Fall-through
    case V_TF_PORT_DECL:
    case V_FUNC_DECL:
@@ -1297,6 +1376,11 @@ int vlog_max_selects(vlog_node_t v)
       break;
    }
 
+   if (vlog_has_dynamic_dims(decl)) {
+      const vlog_shape_t s = { decl };
+      nunpacked = vlog_shape_unpacked(s);
+   }
+
    vlog_node_t dt = vlog_type(decl);
    while (vlog_kind(dt) == V_TYPE_DECL || vlog_kind(dt) == V_ENUM_DECL)
       dt = vlog_type(dt);
@@ -1311,54 +1395,358 @@ int vlog_max_selects(vlog_node_t v)
       return nunpacked + vlog_ranges(dt) + vlog_has_type(dt);
 }
 
-bool vlog_is_unsized(vlog_node_t v)
+bool vlog_is_dynamic_dim(vlog_node_t dim)
 {
-   const int nranges = vlog_ranges(v);
-   for (int i = 0; i < nranges; i++) {
-      if (vlog_subkind(vlog_range(v, i)) == V_DIM_UNSIZED)
-         return true;
+   // True for the dimension of a dynamic array or a queue
+
+   switch (vlog_subkind(dim)) {
+   case V_DIM_UNSIZED:
+   case V_DIM_QUEUE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_array_update(vlog_node_t v)
+{
+   // True for a method which changes the array
+
+   assert(vlog_kind(v) == V_ARRAY_METHOD);
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ARRAY_PUSH_BACK:
+   case V_METHOD_ARRAY_PUSH_FRONT:
+   case V_METHOD_ARRAY_POP_BACK:
+   case V_METHOD_ARRAY_POP_FRONT:
+   case V_METHOD_ARRAY_INSERT:
+   case V_METHOD_ARRAY_REMOVE:
+   case V_METHOD_ARRAY_DELETE:
+   case V_METHOD_ARRAY_REVERSE:
+   case V_METHOD_ARRAY_SORT:
+   case V_METHOD_ARRAY_RSORT:
+   case V_METHOD_ARRAY_SHUFFLE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool vlog_has_dynamic_dims(vlog_node_t v)
+{
+   // True for the declaration of an object or a data type which is a
+   // dynamic array or a fixed size array of these.  The members of a
+   // structure are not included.
+
+   for (; v != NULL; v = vlog_has_type(v) ? vlog_type(v) : NULL) {
+      switch (vlog_kind(v)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TYPE_DECL:
+      case V_DATA_TYPE:
+         {
+            const int nranges = vlog_ranges(v);
+            for (int i = 0; i < nranges; i++) {
+               if (vlog_is_dynamic_dim(vlog_range(v, i)))
+                  return true;
+            }
+
+            if (vlog_kind(v) == V_DATA_TYPE && nranges > 0
+                && !is_unpacked_dim(vlog_range(v, nranges - 1)))
+               return false;   // Elements are packed
+         }
+         break;
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+      case V_DYNAMIC_NEW:
+         break;
+      default:
+         return false;
+      }
    }
 
    return false;
 }
 
-bool vlog_is_dynamic(vlog_node_t v)
+bool vlog_has_handles(vlog_node_t v)
 {
-   // True if the expression is the name of a dynamic array
+   // True if the value contains the address of a dynamic array
 
-   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
-      return false;
+   if (vlog_has_dynamic_dims(v))
+      return true;
 
-   vlog_node_t d = vlog_ref(v);
-   switch (vlog_kind(d)) {
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TYPE_DECL:
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+      case V_DATA_TYPE:
+         if (!vlog_has_type(v))
+            return false;
+         v = vlog_type(v);
+         break;
+      case V_STRUCT_DECL:
+         {
+            if (vlog_flags(v) & VLOG_F_PACKED)
+               return false;
+
+            const int ndecls = vlog_decls(v);
+            for (int i = 0; i < ndecls; i++) {
+               if (vlog_has_handles(vlog_decl(v, i)))
+                  return true;
+            }
+         }
+         return false;
+      default:
+         return false;
+      }
+   }
+}
+
+bool vlog_is_handle_object(vlog_node_t v)
+{
+   // True for the declaration of a variable which contains dynamic arrays
+   // and is never stored in a signal
+
+   switch (vlog_kind(v)) {
    case V_VAR_DECL:
    case V_LOCAL_DECL:
-      return vlog_is_unsized(d);
+      return vlog_has_handles(v);
    default:
       return false;
    }
 }
 
-vlog_node_t vlog_dynamic_type(vlog_node_t v)
+unsigned vlog_member_offset(vlog_node_t type, vlog_node_t member)
 {
-   // Return the type of the elements if the declaration or the value of
-   // the expression is a dynamic array
+   // Position of a member counted from the leftmost bit of a structure.
+   // The addresses of dynamic arrays are always aligned in memory for the
+   // garbage collector.
+
+   if (vlog_kind(type) == V_UNION_DECL)
+      return 0;
+
+   const unsigned align = vlog_has_handles(type) ? HANDLE_SIZE : 1;
+   unsigned offset = 0;
+
+   const int ndecls = vlog_decls(type);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(type, i);
+      const unsigned size = vlog_size(vlog_type(d));
+      const unsigned slot = ALIGN_UP(size, align);
+
+      if (d == member)
+         return offset + slot - size;
+
+      offset += slot;
+   }
+
+   should_not_reach_here();
+}
+
+vlog_shape_t vlog_shape_of(vlog_node_t v)
+{
+   vlog_shape_t s = {};
 
    switch (vlog_kind(v)) {
    case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
    case V_LOCAL_DECL:
-      return vlog_is_unsized(v) ? vlog_type(v) : NULL;
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+   case V_TYPE_DECL:
+   case V_DATA_TYPE:
+      s.decl = v;
+      break;
    case V_REF:
-      return vlog_is_dynamic(v) ? vlog_type(vlog_ref(v)) : NULL;
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_USER_FCALL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         return vlog_shape_of(d);
+      }
+      break;
+   case V_BIT_SELECT:
+      s = vlog_shape_of(vlog_value(v));
+      s.skip += vlog_params(v);
+      s.slice = false;
+      break;
+   case V_PART_SELECT:
+      s = vlog_shape_of(vlog_value(v));
+      if (s.decl != NULL && vlog_has_dynamic_dims(s.decl)) {
+         vlog_node_t dim = vlog_shape_dim(s, 0);
+         if (dim != NULL && is_unpacked_dim(dim))
+            s.slice = true;
+         else
+            s.decl = NULL;
+      }
+      else
+         s.decl = NULL;
+      break;
    case V_DYNAMIC_NEW:
-      return vlog_has_type(v) ? vlog_type(v) : NULL;
+   case V_PATTERN_EXPR:
+   case V_ARRAY_METHOD:
+      if (vlog_has_type(v))
+         return vlog_shape_of(vlog_type(v));
+      break;
+   case V_CAST:
+      if (vlog_subkind(v) == V_CAST_TYPE)
+         return vlog_shape_of(vlog_type(v));
+      break;
    case V_COND_EXPR:
-      if (vlog_dynamic_type(vlog_right(v)) == NULL)
-         return NULL;
-      return vlog_dynamic_type(vlog_left(v));
+      s = vlog_shape_of(vlog_left(v));
+      if (s.decl == NULL || !vlog_shape_dynamic(s))
+         s = vlog_shape_of(vlog_right(v));
+      if (s.decl != NULL && !vlog_shape_dynamic(s))
+         s.decl = NULL;
+      break;
+   case V_OP_ASSIGN:
+      return vlog_shape_of(vlog_target(v));
    default:
-      return NULL;
+      break;
    }
+
+   return s;
+}
+
+vlog_shape_t vlog_shape_elem(vlog_shape_t s)
+{
+   s.skip++;
+   s.slice = false;
+   return s;
+}
+
+static vlog_node_t shape_iter(vlog_shape_t s, int nth, vlog_node_t *base)
+{
+   nth += s.skip;
+
+   vlog_node_t r = type_dimension(s.decl, nth, base);
+   if (r != NULL)
+      return r;
+
+   while (*base != NULL && vlog_kind(*base) == V_ENUM_DECL) {
+      // Continue with the dimensions of the base type
+      vlog_node_t tmp;
+      for (int i = 0; type_dimension(s.decl, i, &tmp) != NULL; i++)
+         nth--;
+
+      s.decl = vlog_type(*base);
+      if ((r = type_dimension(s.decl, nth, base)) != NULL)
+         return r;
+   }
+
+   return NULL;
+}
+
+vlog_node_t vlog_shape_dim(vlog_shape_t s, int nth)
+{
+   // Like vlog_get_dim
+
+   vlog_node_t base = NULL;
+   return shape_iter(s, nth, &base);
+}
+
+int vlog_shape_unpacked(vlog_shape_t s)
+{
+   int count = 0;
+   for (vlog_node_t r; (r = vlog_shape_dim(s, count)) != NULL; count++) {
+      if (!is_unpacked_dim(r))
+         break;
+   }
+
+   return count;
+}
+
+bool vlog_shape_dynamic(vlog_shape_t s)
+{
+   // True if the value is a dynamic array or queue
+
+   if (s.decl == NULL || !vlog_has_dynamic_dims(s.decl))
+      return false;
+   else if (s.slice)
+      return true;
+
+   vlog_node_t dim = vlog_shape_dim(s, 0);
+   return dim != NULL && vlog_is_dynamic_dim(dim);
+}
+
+vlog_node_t vlog_shape_leaf(vlog_shape_t s)
+{
+   // Type of the elements after all the unpacked dimensions of an object
+   // which has a dynamic dimension
+
+   vlog_node_t type = s.decl;
+   for (;;) {
+      switch (vlog_kind(type)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+         type = vlog_type(type);
+         break;
+      case V_TYPE_DECL:
+         if (!vlog_has_unpacked_dims(type))
+            return type;
+         type = vlog_type(type);
+         break;
+      default:
+         return type;
+      }
+   }
+}
+
+unsigned vlog_shape_width(vlog_shape_t s)
+{
+   // Number of bits in memory
+
+   unsigned width = 1;
+   vlog_node_t base = NULL, r;
+   for (int i = 0; (r = shape_iter(s, i, &base)) != NULL; i++) {
+      if (vlog_is_dynamic_dim(r))
+         return width * HANDLE_SIZE;
+
+      width *= vlog_size(r);
+   }
+
+   vlog_node_t tmp;
+   int total = 0;
+   for (vlog_shape_t t = { s.decl }; shape_iter(t, total, &tmp); total++);
+
+   const bool part = s.skip > total;   // Bit or character
+
+   if (base == NULL)
+      return width;
+
+   switch (vlog_kind(base)) {
+   case V_DATA_TYPE:
+      if (vlog_subkind(base) == DT_STRING)
+         return part ? 8 : width * 32;
+      else if (vlog_is_queue(base))
+         return width * 64;
+      else
+         return width;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      return part ? 1 : width * vlog_size(base);
+   default:
+      return 0;
+   }
+}
+
+bool vlog_is_dynamic(vlog_node_t v)
+{
+   // True if the value of the expression or the object is a dynamic array
+   // or a queue
+
+   return vlog_shape_dynamic(vlog_shape_of(v));
 }
 
 bool is_top_level(vlog_node_t v)
@@ -1529,6 +1917,12 @@ vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth)
       return NULL;
 
    switch (vlog_kind(dt)) {
+   case V_TYPE_DECL:
+      if (vlog_has_dynamic_dims(dt)) {
+         const vlog_shape_t s = { .decl = dt, .skip = 1 };
+         return make_shape_type(s, vlog_loc(dt), false);
+      }
+      return NULL;
    case V_STRUCT_DECL:
       return nth < vlog_decls(dt) ? vlog_decl(dt, nth) : NULL;
    case V_DATA_TYPE:
@@ -1541,7 +1935,8 @@ vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth)
          vlog_node_t sub = vlog_new(V_DATA_TYPE);
          vlog_set_loc(sub, vlog_loc(dt));
          vlog_set_subkind(sub, vlog_subkind(dt));
-         vlog_set_flags(sub, vlog_flags(dt));
+         vlog_set_flags(sub, vlog_flags(dt)
+                        | (vlog_flags(vlog_range(dt, 0)) & VLOG_F_SIGNED));
 
          const int nranges = vlog_ranges(dt);
          for (int i = 1; i < nranges; i++)
@@ -1557,6 +1952,23 @@ vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth)
    default:
       return NULL;
    }
+}
+
+vlog_node_t vlog_array_elem_type(vlog_node_t v)
+{
+   // Type of the elements of the value of an expression
+
+   vlog_node_t dt = vlog_value_type(v), elem = vlog_element_type(dt, 0);
+   if (elem != NULL || dt == NULL || vlog_kind(dt) != V_DATA_TYPE
+       || vlog_ranges(dt) != 1 || !is_unpacked_dim(vlog_range(dt, 0)))
+      return elem;
+
+   elem = vlog_new(V_DATA_TYPE);
+   vlog_set_loc(elem, vlog_loc(dt));
+   vlog_set_subkind(elem, vlog_subkind(dt));
+   vlog_set_flags(elem, vlog_flags(dt)
+                  | (vlog_flags(vlog_range(dt, 0)) & VLOG_F_SIGNED));
+   return elem;
 }
 
 bool vlog_make_packed_array(vlog_node_t v, vlog_node_t elem)
@@ -1649,8 +2061,11 @@ static void add_array_dimension(vlog_node_t type, vlog_node_t dim)
    vlog_node_t r = vlog_new(V_DIMENSION);
    vlog_set_loc(r, vlog_loc(dim));
    vlog_set_subkind(r, vlog_subkind(dim));
-   vlog_set_left(r, vlog_left(dim));
-   vlog_set_right(r, vlog_right(dim));
+
+   if (vlog_has_left(dim)) {
+      vlog_set_left(r, vlog_left(dim));
+      vlog_set_right(r, vlog_right(dim));
+   }
 
    vlog_add_range(type, r);
 }
@@ -1670,6 +2085,135 @@ static vlog_node_t make_array_type(vlog_node_t v, vlog_node_t type)
 
    (void)vlog_make_packed_array(v, type);
    return v;
+}
+
+static int total_unpacked_dims(vlog_node_t v)
+{
+   const vlog_shape_t s = vlog_shape_of(v);
+   if (s.decl != NULL && vlog_has_dynamic_dims(s.decl))
+      return vlog_shape_unpacked(s);
+   else
+      return vlog_unpacked_dims(v);
+}
+
+bool vlog_is_spread(vlog_node_t type, vlog_node_t v)
+{
+   // True if the operand of an array concatenation is an array whose
+   // elements are inserted
+
+   if (vlog_kind(v) == V_PATTERN_EXPR && vlog_params(v) == 0)
+      return true;
+
+   const int ndims = total_unpacked_dims(v);
+   return ndims > 0 && ndims == total_unpacked_dims(type);
+}
+
+void vlog_expand_dimensions(vlog_node_t v)
+{
+   // The unpacked dimensions of a variable are always in its declaration
+
+   vlog_node_t type = vlog_type(v);
+   if (vlog_has_dynamic_dims(type)) {
+      const vlog_shape_t s = vlog_shape_of(type);
+      const int ndims = vlog_shape_unpacked(s);
+      for (int i = 0; i < ndims; i++)
+         vlog_add_range(v, vlog_shape_dim(s, i));
+
+      vlog_set_type(v, vlog_shape_leaf(s));
+   }
+   else if (vlog_kind(type) == V_DATA_TYPE && vlog_is_array(type)) {
+      // Split the type of an array into the type of its elements
+      const int nranges = vlog_ranges(type);
+      int ndims = 0;
+      for (; ndims < nranges; ndims++) {
+         if (!is_unpacked_dim(vlog_range(type, ndims)))
+            break;
+
+         vlog_add_range(v, vlog_range(type, ndims));
+      }
+
+      if (vlog_has_type(type) && ndims == nranges)
+         vlog_set_type(v, vlog_type(type));
+      else {
+         vlog_node_t elem = vlog_new(V_DATA_TYPE);
+         vlog_set_loc(elem, vlog_loc(type));
+         vlog_set_subkind(elem, vlog_subkind(type));
+         vlog_set_flags(elem, vlog_flags(type)
+                        | (vlog_flags(vlog_range(type, ndims - 1))
+                           & VLOG_F_SIGNED));
+
+         for (int i = ndims; i < nranges; i++)
+            vlog_add_range(elem, vlog_range(type, i));
+
+         if (vlog_has_type(type))
+            vlog_set_type(elem, vlog_type(type));
+
+         vlog_set_type(v, elem);
+      }
+   }
+}
+
+static vlog_node_t make_shape_type(vlog_shape_t s, const loc_t *loc,
+                                   bool queue)
+{
+   // Type of the value of an object with a dynamic dimension after some
+   // selects.  Dynamic dimensions are always kept in a type declaration.
+
+   vlog_node_t leaf = vlog_shape_leaf(s);
+   const int ndims = vlog_shape_unpacked(s);
+   if (ndims == 0 && !queue)
+      return vlog_get_type(leaf);
+
+   vlog_node_t v = vlog_new(V_TYPE_DECL);
+   vlog_set_loc(v, loc);
+   vlog_set_ident(v, ident_new("type"));
+
+   bool dynamic = queue;
+   if (queue) {
+      vlog_node_t r = vlog_new(V_DIMENSION);
+      vlog_set_subkind(r, V_DIM_QUEUE);
+      vlog_set_loc(r, loc);
+      vlog_add_range(v, r);
+   }
+
+   for (int i = 0; i < ndims; i++) {
+      vlog_node_t r = vlog_shape_dim(s, i);
+      dynamic |= vlog_is_dynamic_dim(r);
+      add_array_dimension(v, r);
+   }
+
+   if (dynamic) {
+      vlog_set_type(v, leaf);
+      return v;
+   }
+
+   vlog_node_t type = vlog_new(V_DATA_TYPE);
+   vlog_set_loc(type, loc);
+
+   for (int i = 0; i < ndims; i++)
+      add_array_dimension(type, vlog_range(v, i));
+
+   return make_array_type(type, leaf);
+}
+
+vlog_node_t vlog_queue_type(vlog_shape_t s, const loc_t *loc)
+{
+   // Type of a queue where the elements have the given type
+
+   if (!vlog_has_dynamic_dims(s.decl)) {
+      vlog_node_t v = vlog_new(V_TYPE_DECL);
+      vlog_set_loc(v, loc);
+      vlog_set_ident(v, ident_new("type"));
+      vlog_set_type(v, s.decl);
+
+      vlog_node_t r = vlog_new(V_DIMENSION);
+      vlog_set_subkind(r, V_DIM_QUEUE);
+      vlog_set_loc(r, loc);
+      vlog_add_range(v, r);
+      return v;
+   }
+
+   return make_shape_type(s, loc, true);
 }
 
 static vlog_node_t select_array_type(vlog_node_t type, int nselects,
@@ -1729,6 +2273,16 @@ vlog_node_t vlog_value_type(vlog_node_t v)
 {
    // Like vlog_get_type but the type of an unpacked array has all the
    // dimensions of the object
+
+   const vlog_shape_t s = vlog_shape_of(v);
+   if (s.decl != NULL && vlog_has_dynamic_dims(s.decl)
+       && (vlog_kind(v) != V_BIT_SELECT || vlog_is_element(v)
+           || vlog_shape_unpacked(s) > 0)) {
+      if (s.slice)
+         return vlog_queue_type(vlog_shape_elem(s), vlog_loc(v));
+      else
+         return make_shape_type(s, vlog_loc(v), false);
+   }
 
    switch (vlog_kind(v)) {
    case V_VAR_DECL:
@@ -1803,6 +2357,7 @@ vlog_node_t vlog_value_type(vlog_node_t v)
    case V_CLASS_NEW:
    case V_DYNAMIC_NEW:
    case V_CAST:
+   case V_ARRAY_METHOD:
    case V_METHOD_CALL:
    case V_NULL:
    case V_PATTERN_EXPR:
@@ -1817,13 +2372,34 @@ void vlog_add_type_dimensions(vlog_node_t v, vlog_node_t dims)
    // Replace the type of an object by an array type where DIMS has the
    // dimensions which follow the name
 
-   if (vlog_ranges(dims) == 0 && !vlog_has_unpacked_dims(vlog_type(v)))
+   const int nranges = vlog_ranges(dims);
+   if (nranges == 0 && !vlog_has_unpacked_dims(vlog_type(v)))
       return;
+
+   bool dynamic = vlog_has_dynamic_dims(vlog_type(v));
+   if (dynamic && nranges == 0)
+      return;   // Named type
+
+   for (int i = 0; i < nranges; i++)
+      dynamic |= vlog_is_dynamic_dim(vlog_range(dims, i));
+
+   if (dynamic) {
+
+      vlog_node_t type = vlog_new(V_TYPE_DECL);
+      vlog_set_loc(type, vlog_loc(dims));
+      vlog_set_ident(type, ident_new("type"));
+      vlog_set_type(type, vlog_type(v));
+
+      for (int i = 0; i < nranges; i++)
+         add_array_dimension(type, vlog_range(dims, i));
+
+      vlog_set_type(v, type);
+      return;
+   }
 
    vlog_node_t type = vlog_new(V_DATA_TYPE);
    vlog_set_loc(type, vlog_loc(dims));
 
-   const int nranges = vlog_ranges(dims);
    for (int i = 0; i < nranges; i++)
       add_array_dimension(type, vlog_range(dims, i));
 
@@ -1936,6 +2512,8 @@ vlog_node_t vlog_longest_static_prefix(vlog_node_t v)
 
          if (prefix != value)
             return prefix;
+         else if (vlog_is_dynamic(value))
+            return prefix;   // Elements may be moved
 
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
@@ -1951,6 +2529,8 @@ vlog_node_t vlog_longest_static_prefix(vlog_node_t v)
          vlog_node_t prefix = vlog_longest_static_prefix(value);
 
          if (prefix != value)
+            return prefix;
+         else if (vlog_is_dynamic(value))
             return prefix;
 
          if (!is_static_index(vlog_left(v)))
@@ -1973,6 +2553,28 @@ vlog_node_t vlog_longest_static_prefix(vlog_node_t v)
    default:
       fatal_at(vlog_loc(v), "cannot calculate longest static prefix");
    }
+}
+
+bool vlog_watch_array(vlog_node_t v)
+{
+   // Called for a reference to an object which is not stored in a signal
+   // and is used in an event control.  Returns false if processes cannot
+   // wait for a change of the value.
+
+   assert(vlog_kind(v) == V_REF);
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) != V_VAR_DECL || !vlog_is_dynamic(v))
+      return false;
+
+   const vlog_flags_t flags = vlog_flags(d);
+   if (flags & (VLOG_F_PACKAGE | VLOG_F_MEMBER))
+      return false;
+
+   if (!(flags & VLOG_F_WATCHED))
+      vlog_set_flags(d, flags | VLOG_F_WATCHED);
+
+   return true;
 }
 
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b)
@@ -2150,6 +2752,8 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_FUNC_DECL:
    case V_CAST:
       return vlog_get_type(vlog_type(v));
+   case V_ARRAY_METHOD:
+      return vlog_has_type(v) ? vlog_get_type(vlog_type(v)) : NULL;
    case V_MEMBER_REF:
       if (!vlog_has_ref(v)) {
          vlog_node_t prefix = vlog_get_type(vlog_value(v));
@@ -2230,6 +2834,9 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
    case V_HIER_REF:
       {
          vlog_node_t decl = vlog_ref(v), dt = vlog_type(decl);
+
+         if (vlog_has_dynamic_dims(decl))
+            return vlog_shape_dim(vlog_shape_of(v), n);
 
          while (vlog_kind(dt) == V_TYPE_DECL || vlog_kind(dt) == V_ENUM_DECL)
             dt = vlog_type(dt);
@@ -2730,7 +3337,7 @@ static bool is_twostate_expr(vlog_node_t v)
    case V_PART_SELECT:
       return is_twostate_expr(vlog_value(v));
    case V_CAST:
-      return vlog_subkind(v) == V_CAST_TYPE
+      return vlog_has_type(v)
          ? is_twostate_type(vlog_type(v)) : is_twostate_expr(vlog_value(v));
    case V_UNARY:
    case V_MIN_TYP_MAX:
@@ -2829,22 +3436,10 @@ vlog_node_t vlog_type_of(vlog_node_t v)
 {
    // The self-determined type of an expression, see 1800-2023 section 6.23
 
-   if (vlog_is_dynamic(v)) {
-      vlog_node_t decl = vlog_ref(v), dt = vlog_type(decl);
-      while (vlog_has_unpacked_dims(dt))
-         dt = vlog_type(dt);   // Dimensions were added to the object
-
-      vlog_node_t d = vlog_new(V_TYPE_DECL);
-      vlog_set_loc(d, vlog_loc(v));
-      vlog_set_ident(d, ident_new("type"));
-      vlog_set_type(d, dt);
-
-      const int nranges = vlog_ranges(decl);
-      for (int i = 0; i < nranges; i++)
-         vlog_add_range(d, vlog_range(decl, i));
-
-      return d;
-   }
+   const vlog_shape_t s = vlog_shape_of(v);
+   if (s.decl != NULL && vlog_has_dynamic_dims(s.decl)
+       && vlog_shape_unpacked(s) > 0)
+      return vlog_value_type(v);
 
    vlog_node_t type = declared_type(v);
    if (type != NULL) {
@@ -2926,6 +3521,10 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
    a = vlog_value_type(a);
    b = vlog_value_type(b);
 
+   if (a != NULL && b != NULL
+       && (vlog_has_dynamic_dims(a) || vlog_has_dynamic_dims(b)))
+      return type_part_match(a, 0, b);
+
    if (a == b)
       return true;
    else if (a == NULL || b == NULL || vlog_kind(a) != vlog_kind(b)
@@ -2970,7 +3569,7 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
       if (vlog_subkind(ar) != vlog_subkind(br)
           || ((vlog_flags(ar) ^ vlog_flags(br)) & VLOG_F_SIGNED))
          return false;
-      else if (vlog_subkind(ar) == V_DIM_UNSIZED)
+      else if (vlog_is_dynamic_dim(ar))
          continue;
 
       int64_t aleft, aright, bleft, bright;
@@ -3009,6 +3608,8 @@ static vlog_node_t next_type(vlog_node_t v)
       }
    case V_TYPE_DECL:
       return vlog_type(v);
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
    case V_DATA_TYPE:
       return vlog_has_type(v) ? vlog_type(v) : NULL;
    default:
@@ -3091,8 +3692,7 @@ static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type)
       else if (ar == NULL || br == NULL
                || is_unpacked_dim(ar) != is_unpacked_dim(br))
          return false;
-      else if (vlog_subkind(ar) == V_DIM_UNSIZED
-               || vlog_subkind(br) == V_DIM_UNSIZED) {
+      else if (vlog_is_dynamic_dim(ar) || vlog_is_dynamic_dim(br)) {
          if (vlog_subkind(ar) != vlog_subkind(br))
             return false;
 
@@ -3168,6 +3768,10 @@ static void format_type_range(vlog_node_t r, text_buf_t *tb)
    int64_t left, right;
    if (vlog_subkind(r) == V_DIM_UNSIZED)
       tb_cat(tb, "[]");
+   else if (vlog_subkind(r) == V_DIM_QUEUE && !vlog_has_left(r))
+      tb_cat(tb, "[$]");
+   else if (vlog_subkind(r) == V_DIM_QUEUE && vlog_get_const(vlog_left(r), &left))
+      tb_printf(tb, "[$:%"PRIi64"]", left);
    else if (vlog_bounds(r, &left, &right))
       tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
    else
@@ -3382,6 +3986,9 @@ bool vlog_is_blocking_method(vlog_node_t v)
 vlog_node_t vlog_method_target(vlog_node_t v)
 {
    // Returns the argument which is assigned by the method or NULL
+
+   if (vlog_kind(v) == V_ARRAY_METHOD)
+      return vlog_is_array_update(v) ? vlog_value(v) : NULL;
 
    if (!vlog_is_queue_method(v) || vlog_params(v) == 0)
       return NULL;

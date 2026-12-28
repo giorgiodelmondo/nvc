@@ -6435,6 +6435,7 @@ static void elab_modport_target_cb(vlog_node_t v, void *arg)
          elab_check_modport_target(vlog_param(v, 0), arg);
       break;
    case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
       if (vlog_method_target(v) != NULL)
          elab_check_modport_target(vlog_method_target(v), arg);
       break;

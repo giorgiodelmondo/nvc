@@ -210,7 +210,14 @@ static void vlog_dump_dimensions(vlog_node_t v, int indent)
    for (; dim < ndims; dim++) {
       vlog_node_t d = vlog_range(v, dim);
       print_syntax(" [");
-      if (vlog_subkind(d) != V_DIM_UNSIZED) {
+      if (vlog_subkind(d) == V_DIM_QUEUE) {
+         print_syntax("$");
+         if (vlog_has_left(d)) {
+            print_syntax(":");
+            vlog_dump(vlog_left(d), indent);
+         }
+      }
+      else if (vlog_subkind(d) != V_DIM_UNSIZED) {
          vlog_dump(vlog_left(d), indent);
          print_syntax(":");
          vlog_dump(vlog_right(d), indent);
@@ -459,7 +466,11 @@ static void vlog_dump_sys_fcall(vlog_node_t v)
 
 static void vlog_dump_cast(vlog_node_t v)
 {
-   if (vlog_subkind(v) == V_CAST_WIDTH)
+   if (vlog_subkind(v) == V_CAST_PATTERN) {
+      vlog_dump(vlog_value(v), 0);
+      return;
+   }
+   else if (vlog_subkind(v) == V_CAST_WIDTH)
       vlog_dump_paren(vlog_left(v), 0);
    else {
       vlog_node_t dt = vlog_type(v);
@@ -1588,6 +1599,26 @@ void vlog_dump(vlog_node_t v, int indent)
             if (i > 0) print_syntax(", ");
             vlog_dump(vlog_param(v, i), 0);
          }
+         print_syntax(")");
+      }
+      break;
+   case V_ARRAY_METHOD:
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(".%s", istr(vlog_ident(v)));
+      if (vlog_params(v) > 0) {
+         print_syntax("(");
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (i > 0) print_syntax(", ");
+            vlog_dump(vlog_param(v, i), 0);
+         }
+         print_syntax(")");
+      }
+      else if (vlog_has_left(v))
+         print_syntax("(%s)", istr(vlog_ident(vlog_decl(v, 0))));
+      if (vlog_has_left(v)) {
+         print_syntax(" with (");
+         vlog_dump(vlog_left(v), 0);
          print_syntax(")");
       }
       break;

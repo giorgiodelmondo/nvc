@@ -305,6 +305,9 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
             break;
 
          hset_insert(set, d);
+
+         if (vlog_is_handle_object(d) && !vlog_watch_array(v))
+            break;
       }
       // Fall-through
    case V_BIT_SELECT:
@@ -432,6 +435,25 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          }
       }
       break;
+   case V_ARRAY_METHOD:
+      {
+         build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+
+         if (vlog_has_left(v)) {
+            build_decl_sensitivity(ctrl, v, set, is_comb);
+            build_sensitivity(ctrl, vlog_left(v), set, is_comb);
+         }
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
+      }
+      break;
+   case V_DYNAMIC_NEW:
+      build_sensitivity(ctrl, vlog_left(v), set, is_comb);
+      if (vlog_has_value(v))
+         build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+      break;
    case V_METHOD_CALL:
       {
          build_sensitivity(ctrl, vlog_value(v), set, is_comb);
@@ -443,8 +465,12 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
       break;
    case V_SYS_FCALL:
    case V_SYS_TCALL:
-      if (vlog_is_type_query(vlog_subkind(v)))
-         break;   // Argument is not evaluated
+      if (vlog_is_type_query(vlog_subkind(v))) {
+         // Argument is not evaluated but the size of a dynamic array is
+         if (vlog_params(v) > 0 && vlog_is_dynamic(vlog_param(v, 0)))
+            build_sensitivity(ctrl, vlog_param(v, 0), set, is_comb);
+         break;
+      }
       else if (vlog_subkind(v) == V_SYSTF_CAST && is_comb) {
          build_index_sensitivity(ctrl, vlog_param(v, 0), set, is_comb);
          build_sensitivity(ctrl, vlog_param(v, 1), set, is_comb);

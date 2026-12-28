@@ -61,7 +61,9 @@ static type_mask_t vlog_check_string_method(vlog_node_t v);
 static type_mask_t vlog_check_mod_ref(vlog_node_t v);
 static type_mask_t vlog_check_ref(vlog_node_t v);
 static type_mask_t vlog_check_expr_or_array(vlog_node_t v);
-static void vlog_check_inside_operand(vlog_node_t v, bool is_string);
+static type_mask_t vlog_check_array_method(vlog_node_t v, bool is_stmt);
+static void vlog_check_inside_operand(vlog_node_t v, bool is_string,
+                                      bool is_item);
 static void vlog_check_inside_items(vlog_node_t v, bool is_string);
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
@@ -181,7 +183,7 @@ static bool vlog_is_heap_object(vlog_node_t v)
    case V_LOCAL_DECL:
       {
          vlog_node_t type = vlog_get_type(d);
-         return vlog_is_unsized(d)
+         return vlog_has_handles(d)
             || (type != NULL && vlog_kind(type) == V_CLASS_DECL);
       }
    default:
@@ -191,7 +193,7 @@ static bool vlog_is_heap_object(vlog_node_t v)
 
 static void heap_object_wait_cb(vlog_node_t v, void *context)
 {
-   if (vlog_is_heap_object(v))
+   if (vlog_is_heap_object(v) && !vlog_watch_array(v))
       error_at(vlog_loc(v), "sorry, %s for a change of a dynamic array or an "
                "object of a class is not supported", (const char *)context);
 }
@@ -232,8 +234,15 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
                   "the target of a blocking assignment");
          return;
       }
-      // Fall-through
+      vlog_check_variable_lvalue(vlog_value(v), v);
+      return;
    case V_PART_SELECT:
+      if (vlog_is_dynamic(v)) {
+         error_at(vlog_loc(v), "a slice of a dynamic array or queue cannot be "
+                  "the target of an assignment");
+         return;
+      }
+      // Fall-through
    case V_MEMBER_REF:
       vlog_check_variable_lvalue(vlog_value(v), v);
       return;
@@ -334,18 +343,58 @@ static bool only_string(type_mask_t mask)
 
 static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
 {
-   // The types of the elements are checked when the sizes are known
+   // A dynamic array or a queue can be used where the other one is and with
+   // an array of fixed size if the elements have equivalent types
 
-   if (vlog_dynamic_type(left) != NULL && vlog_dynamic_type(right) != NULL)
+   const bool is_array[2] = {
+      vlog_is_dynamic(left) || vlog_is_array(left),
+      vlog_is_dynamic(right) || vlog_is_array(right),
+   };
+
+   if (vlog_kind(right) == V_STREAM || vlog_kind(left) == V_STREAM) {
+      error_at(vlog_loc(right), "sorry, streaming concatenations are not "
+               "supported with dynamic arrays");
       return;
-   else if (vlog_is_array(left) || vlog_is_array(right)
-            || vlog_kind(right) == V_CONCAT || vlog_kind(right) == V_STREAM
-            || vlog_kind(right) == V_PATTERN_EXPR)
-      error_at(vlog_loc(right), "sorry, only another dynamic array or new "
-               "can be assigned to or compared with a dynamic array");
-   else
+   }
+   else if (!is_array[0] || !is_array[1]) {
       error_at(vlog_loc(right), "a dynamic array is not compatible with a "
                "value which is not an array");
+      return;
+   }
+
+   vlog_node_t lelem = vlog_element_type(vlog_value_type(left), 0);
+   vlog_node_t relem = vlog_element_type(vlog_value_type(right), 0);
+
+   if (lelem == NULL || relem == NULL || is_dependent_type(lelem)
+       || is_dependent_type(relem))
+      return;
+
+   if (vlog_has_dynamic_dims(lelem) || vlog_has_dynamic_dims(relem)) {
+      if (!vlog_is_dynamic(lelem) || !vlog_is_dynamic(relem)
+          || vlog_subkind(vlog_shape_dim(vlog_shape_of(lelem), 0))
+             != vlog_subkind(vlog_shape_dim(vlog_shape_of(relem), 0)))
+         error_at(vlog_loc(right), "the elements of the arrays have "
+                  "different types");
+      else
+         vlog_check_dynamic_types(lelem, relem);
+      return;
+   }
+   else if (vlog_is_array(lelem) || vlog_is_array(relem)) {
+      vlog_check_array_types(lelem, relem, vlog_loc(right));
+      return;
+   }
+
+   const type_mask_t lmask = get_type_mask(lelem);
+   const type_mask_t rmask = get_type_mask(relem);
+
+   if (((lmask | rmask) & TM_STRICT) || only_string(lmask)
+       || only_string(rmask) || ((lmask | rmask) & TM_REAL)) {
+      if (lmask != rmask
+          || ((lmask & TM_STRICT)
+              && vlog_get_type(lelem) != vlog_get_type(relem)))
+         error_at(vlog_loc(right), "the elements of the arrays have "
+                  "different types");
+   }
 }
 
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
@@ -353,7 +402,7 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
 {
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
-   else if (vlog_dynamic_type(left) != NULL || vlog_dynamic_type(right) != NULL)
+   else if (vlog_is_dynamic(left) || vlog_is_dynamic(right))
       vlog_check_dynamic_types(left, right);
    else if (vlog_kind(left) == V_STREAM || vlog_kind(right) == V_STREAM)
       return;   // Only the number of bits must match
@@ -437,11 +486,7 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
    const int ldims = vlog_unpacked_dims(left);
    const int rdims = vlog_unpacked_dims(right);
 
-   if (ldims > 0 && vlog_kind(right) == V_CONCAT) {
-      error_at(loc, "sorry, unpacked array concatenations are not supported");
-      return;
-   }
-   else if (ldims == 0 || rdims == 0) {
+   if (ldims == 0 || rdims == 0) {
       error_at(loc, "an unpacked array is not compatible with a value which "
                "is not an array");
       return;
@@ -560,8 +605,9 @@ static void vlog_check_nbassign_ref(vlog_node_t v)
                   "cannot be the target of a non-blocking assignment",
                   vlog_ident(v));
       else if (vlog_is_heap_object(v))
-         error_at(vlog_loc(v), "sorry, a dynamic array or an object of a "
-                  "class cannot be the target of a non-blocking assignment");
+         error_at(vlog_loc(v), "a dynamic array, one of its elements or an "
+                  "object of a class cannot be the target of a non-blocking "
+                  "assignment");
       break;
    default:
       break;
@@ -751,7 +797,7 @@ static void vlog_check_initial_value(vlog_node_t v)
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
    if (vlog_is_array(v) || vlog_is_array(value)
-       || vlog_dynamic_type(v) != NULL || vlog_dynamic_type(value) != NULL
+       || vlog_is_dynamic(v) || vlog_is_dynamic(value)
        || (get_type_mask(vlog_type(v)) & (TM_STRUCT | TM_QUEUE | TM_CLASS))
        || (rmask != TM_ERROR && (rmask & (TM_STRUCT | TM_QUEUE | TM_CLASS))))
       vlog_check_same_type(v, get_type_mask(vlog_type(v)), value, rmask);
@@ -817,12 +863,6 @@ static void vlog_check_var_decl(vlog_node_t v)
 {
    vlog_check_type(v);
    vlog_check_ranges(v);
-
-   if (vlog_ranges(v) > 1 && vlog_is_unsized(v)) {
-      error_at(vlog_loc(v), "sorry, dynamic arrays with more than one "
-               "dimension are not supported");
-      return;
-   }
 
    if (vlog_ranges(v) > 0 && get_type_mask(vlog_type(v)) == TM_CLASS) {
       error_at(vlog_loc(v), "sorry, arrays of objects of a class are not "
@@ -1158,7 +1198,7 @@ static void vlog_check_primitive(vlog_node_t udp)
 
 static void vlog_check_dimension(vlog_node_t v)
 {
-   if (vlog_subkind(v) == V_DIM_UNSIZED)
+   if (vlog_is_dynamic_dim(v) && !vlog_has_left(v))
       return;
 
    vlog_node_t left = vlog_left(v);
@@ -1196,7 +1236,7 @@ static void vlog_check_case(vlog_node_t v)
    type_mask_t mask = TM_ERROR;
 
    if (is_inside)
-      vlog_check_inside_operand(value, is_string);
+      vlog_check_inside_operand(value, is_string, false);
    else
       mask = vlog_check_expr(value);
 
@@ -1269,8 +1309,24 @@ static void vlog_check_while(vlog_node_t v)
 static void vlog_check_foreach(vlog_node_t v)
 {
    vlog_node_t value = vlog_value(v);
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+      break;
+   case V_BIT_SELECT:
+      value = vlog_value(value);
+      break;
+   default:
+      error_at(vlog_loc(value), "a foreach loop must have the name of an "
+               "array");
+      return;
+   }
+
    if (!vlog_has_ref(value))
       return;   // Was earlier error
+
+   vlog_check_expr_or_array(vlog_value(v));
 
    vlog_node_t decl = vlog_ref(value);
    switch (vlog_kind(decl)) {
@@ -1283,7 +1339,7 @@ static void vlog_check_foreach(vlog_node_t v)
    case V_LOCALPARAM:
       break;
    case V_FUNC_DECL:
-      if (vlog_is_array(decl))
+      if (vlog_is_array(decl) || vlog_is_dynamic(decl))
          break;   // Result of the enclosing function
       // Fall-through
    default:
@@ -1298,12 +1354,15 @@ static void vlog_check_foreach(vlog_node_t v)
       dt == NULL || vlog_kind(dt) != V_DATA_TYPE ? 1 : vlog_ranges(dt);
    const int nvars = vlog_decls(v);
 
-   if (nunpacked > 0 && vlog_is_unsized(decl))
-      error_at(vlog_loc(value), "sorry, foreach loops over dynamic arrays "
-               "are not supported");
+   if (vlog_has_dynamic_dims(decl)) {
+      const int ndims = vlog_shape_unpacked(vlog_shape_of(vlog_value(v)));
+      if (nvars > ndims)
+         error_at(vlog_loc(value), "foreach loop has %d variables but %pQ "
+                  "only has %d unpacked dimensions", nvars, vlog_ident(value),
+                  ndims);
+   }
    else if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
-            && vlog_subkind(dt) == DT_STRING)
-{
+            && vlog_subkind(dt) == DT_STRING) {
       if (nunpacked > 0 && nvars > nunpacked)
          error_at(vlog_loc(value), "sorry, foreach loops over the characters "
                   "of an array of strings are not supported");
@@ -1311,6 +1370,9 @@ static void vlog_check_foreach(vlog_node_t v)
          error_at(vlog_loc(value), "foreach loop over a string must have one "
                   "variable");
    }
+   else if (vlog_kind(vlog_value(v)) == V_BIT_SELECT)
+      error_at(vlog_loc(value), "sorry, a foreach loop over part of an array "
+               "of fixed size is not supported");
    else if (nvars > nunpacked + npacked)
       error_at(vlog_loc(value), "foreach loop has %d variables but %pQ only "
                "has %d dimensions", nvars, vlog_ident(value),
@@ -1400,7 +1462,7 @@ static void vlog_check_argument(vlog_node_t port, vlog_node_t arg,
 
    type_mask_t pmask = get_type_mask(port);
    if (vlog_is_array(port) || vlog_is_array(arg)
-       || vlog_dynamic_type(arg) != NULL
+       || vlog_is_dynamic(port) || vlog_is_dynamic(arg)
        || (pmask & (TM_STRUCT | TM_QUEUE | TM_CLASS))
        || (mask != TM_ERROR && (mask & (TM_STRUCT | TM_QUEUE | TM_CLASS)))
        || only_string(pmask) || only_string(mask))
@@ -1433,8 +1495,10 @@ static bool vlog_can_pass_by_ref(vlog_node_t v)
       {
          // Only elements of unpacked arrays
          vlog_node_t value = vlog_value(v);
-         return vlog_params(v) <= vlog_unpacked_dims(value)
-            && vlog_can_pass_by_ref(value);
+         const vlog_shape_t s = vlog_shape_of(value);
+         const int ndims = s.decl != NULL && vlog_has_dynamic_dims(s.decl)
+            ? vlog_shape_unpacked(s) : vlog_unpacked_dims(value);
+         return vlog_params(v) <= ndims && vlog_can_pass_by_ref(value);
       }
    case V_MEMBER_REF:
       {
@@ -1618,12 +1682,33 @@ static void implicit_event_cb(vlog_node_t v, void *context)
    bool *found = context;
 
    if (*found || !vlog_is_heap_object(v)
-       || vlog_kind(vlog_ref(v)) != V_VAR_DECL)
+       || vlog_kind(vlog_ref(v)) != V_VAR_DECL || vlog_watch_array(v))
       return;
 
    warn_at(vlog_loc(v), "the procedure is not resumed by a change of %pQ as "
            "it is a dynamic array or an object of a class", vlog_ident(v));
    *found = true;
+}
+
+static void implicit_call_cb(vlog_node_t v, void *context)
+{
+   // The procedure also waits for the variables read by a function
+
+   hset_t *seen = context;
+
+   if (!vlog_has_ref(v) || hset_contains(seen, vlog_ref(v)))
+      return;
+
+   vlog_node_t func = vlog_ref(v);
+   hset_insert(seen, func);
+
+   bool found = false;
+   const int nstmts = vlog_stmts(func);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(func, i);
+      vlog_visit_only(s, implicit_event_cb, &found, V_REF);
+      vlog_visit_only(s, implicit_call_cb, seen, V_USER_FCALL);
+   }
 }
 
 static void vlog_check_timing(vlog_node_t v)
@@ -1886,6 +1971,10 @@ static void vlog_check_always(vlog_node_t v)
 
          bool found = false;
          vlog_visit_only(v, implicit_event_cb, &found, V_REF);
+
+         hset_t *seen = hset_new(16);
+         vlog_visit_only(v, implicit_call_cb, seen, V_USER_FCALL);
+         hset_free(seen);
       }
       break;
    default:
@@ -2135,13 +2224,6 @@ static type_mask_t vlog_check_member_ref(vlog_node_t v)
    if (!vlog_has_ref(v))
       return TM_ERROR;   // Member of a type parameter
 
-   vlog_node_t d = vlog_ref(v);
-   if (vlog_kind(d) == V_VAR_DECL && vlog_is_unsized(d)) {
-      error_at(vlog_loc(v), "sorry, members which are dynamic arrays are not "
-               "supported");
-      return TM_ERROR;
-   }
-
    return get_type_mask(vlog_ref(v));
 }
 
@@ -2233,7 +2315,7 @@ static bool vlog_check_scalar_index(vlog_node_t v)
       return true;
    }
 
-   if (vlog_ranges(decl) > 0)
+   if (vlog_ranges(decl) > 0 || vlog_has_dynamic_dims(decl))
       return true;
 
    vlog_node_t dt = vlog_get_type(vlog_type(decl));
@@ -2266,6 +2348,8 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    type_mask_t tmask = vlog_check_expr_or_array(vlog_value(v));
    if (tmask == TM_ERROR)
       return TM_ERROR;
+   else if (vlog_is_dynamic(vlog_value(v)))
+      return tmask;
    else if (!(tmask & TM_INTEGRAL)
             && !((tmask & (TM_STRUCT | TM_STRING | TM_QUEUE | TM_REAL))
                  && vlog_is_array(vlog_value(v)))) {
@@ -2476,7 +2560,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
       return TM_ERROR;
 
    const bool is_dynamic =
-      vlog_dynamic_type(left) != NULL || vlog_dynamic_type(right) != NULL;
+      vlog_is_dynamic(left) || vlog_is_dynamic(right);
 
    if (vlog_is_array(left) || vlog_is_array(right) || is_dynamic) {
       switch (vlog_subkind(v)) {
@@ -2605,29 +2689,14 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    return TM_ERROR;
 }
 
-static void vlog_check_inside_operand(vlog_node_t v, bool is_string)
+static void vlog_check_inside_operand(vlog_node_t v, bool is_string,
+                                      bool is_item)
 {
    if (vlog_kind(v) == V_EMPTY)
       return;   // Bound given as $
 
-   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
-      vlog_node_t decl = vlog_ref(v);
-      switch (vlog_kind(decl)) {
-      case V_VAR_DECL:
-      case V_NET_DECL:
-      case V_LOCAL_DECL:
-         if (vlog_ranges(decl) > 0) {
-            error_at(vlog_loc(v), "sorry, arrays are not supported in the "
-                     "inside operator");
-            return;
-         }
-         break;
-      default:
-         break;
-      }
-   }
-
-   type_mask_t tmask = vlog_check_expr(v);
+   type_mask_t tmask =
+      is_item ? vlog_check_expr_or_array(v) : vlog_check_expr(v);
    if (tmask == TM_ERROR)
       return;
    else if (is_string) {
@@ -2635,9 +2704,9 @@ static void vlog_check_inside_operand(vlog_node_t v, bool is_string)
          error_at(vlog_loc(v), "value of type '%s' cannot be compared with a "
                   "string", type_mask_str(tmask));
    }
-   else if (!(tmask & TM_INTEGRAL))
-      error_at(vlog_loc(v), "sorry, only integral operands are supported in "
-               "the inside operator");
+   else if (!(tmask & (TM_INTEGRAL | TM_REAL)))
+      error_at(vlog_loc(v), "sorry, operands with this type are not supported "
+               "in the inside operator");
 }
 
 static void vlog_check_inside_items(vlog_node_t v, bool is_string)
@@ -2646,18 +2715,18 @@ static void vlog_check_inside_items(vlog_node_t v, bool is_string)
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       if (vlog_kind(p) == V_VALUE_RANGE) {
-         vlog_check_inside_operand(vlog_left(p), is_string);
-         vlog_check_inside_operand(vlog_right(p), is_string);
+         vlog_check_inside_operand(vlog_left(p), is_string, false);
+         vlog_check_inside_operand(vlog_right(p), is_string, false);
       }
       else
-         vlog_check_inside_operand(p, is_string);
+         vlog_check_inside_operand(p, is_string, true);
    }
 }
 
 static type_mask_t vlog_check_inside(vlog_node_t v)
 {
    const bool is_string = vlog_is_string(vlog_value(v));
-   vlog_check_inside_operand(vlog_value(v), is_string);
+   vlog_check_inside_operand(vlog_value(v), is_string, false);
    vlog_check_inside_items(v, is_string);
    return TM(DT_LOGIC);
 }
@@ -2720,8 +2789,7 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
          return TM_ERROR;
    }
    else if (vlog_is_array(v) || ((lmask | rmask) & (TM_STRUCT | TM_CLASS))
-            || vlog_dynamic_type(left) != NULL
-            || vlog_dynamic_type(right) != NULL) {
+            || vlog_is_dynamic(left) || vlog_is_dynamic(right)) {
       vlog_check_same_type(left, lmask, right, rmask);
       return lmask & (rmask | ~TM_CONST) & (vmask | ~TM_CONST);
    }
@@ -2923,7 +2991,8 @@ static type_mask_t vlog_check_dynamic_new(vlog_node_t v)
          vlog_check_dynamic_types(v, value);
    }
 
-   if (!vlog_has_type(v)) {
+   if (!vlog_has_type(v) || !vlog_is_dynamic(v)
+       || vlog_subkind(vlog_shape_dim(vlog_shape_of(v), 0)) == V_DIM_QUEUE) {
       error_at(vlog_loc(v), "a dynamic array can only be created for a "
                "variable which is a dynamic array");
       return TM_ERROR;
@@ -2978,6 +3047,143 @@ static type_mask_t vlog_check_min_typ_max(vlog_node_t v)
    return vlog_check_expr(vlog_value(v));
 }
 
+static type_mask_t vlog_check_dynamic_pattern(vlog_node_t v)
+{
+   // Assignment pattern or concatenation for a dynamic array or a queue
+
+   vlog_node_t dt = vlog_type(v), elem = vlog_element_type(dt, 0);
+   const type_mask_t emask = get_type_mask(elem);
+   type_mask_t cmask = TM_CONST;
+
+   if (vlog_has_value(v))
+      vlog_check_expr(vlog_value(v));   // Number of replications
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      vlog_node_t right = vlog_right(item);
+      type_mask_t rmask = vlog_check_expr_or_array(right);
+      cmask &= rmask;
+
+      if (!vlog_has_left(item) || vlog_kind(vlog_left(item)) != V_EMPTY)
+         error_at(vlog_loc(item), "the elements of a dynamic array or queue "
+                  "can only be given by position");
+      else if (rmask == TM_ERROR)
+         continue;
+      else if (vlog_is_spread(dt, right))
+         vlog_check_dynamic_types(v, right);
+      else
+         vlog_check_argument(elem, right, rmask);
+   }
+
+   return emask == TM_ERROR ? TM_ERROR : emask | cmask;
+}
+
+static type_mask_t vlog_check_array_method(vlog_node_t v, bool is_stmt)
+{
+   // Methods of arrays, see 1800-2023 sections 7.10 and 7.12
+
+   vlog_node_t value = vlog_value(v);
+   const type_mask_t vmask = vlog_check_expr_or_array(value);
+   const vlog_method_t method = vlog_subkind(v);
+
+   if (vmask == TM_ERROR || method == V_METHOD_USER)
+      return TM_ERROR;   // Was an earlier error
+
+   if (vlog_is_array_update(v)) {
+      vlog_check_variable_lvalue(value, value);
+
+      if (!is_stmt && !vlog_has_type(v)) {
+         error_at(vlog_loc(v), "method %pQ does not return a value and cannot "
+                  "be used in an expression", vlog_ident(v));
+         return TM_ERROR;
+      }
+   }
+
+   vlog_node_t elem = vlog_array_elem_type(value);
+   if (elem == NULL)
+      return TM_ERROR;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      const type_mask_t pmask = vlog_check_expr_or_array(p);
+      const bool is_index =
+         method == V_METHOD_ARRAY_REMOVE
+         || (method == V_METHOD_ARRAY_INSERT && i == 0);
+
+      if (pmask == TM_ERROR)
+         continue;
+      else if (!is_index)
+         vlog_check_argument(elem, p, pmask);
+      else if (!(pmask & TM_INTEGRAL) || vlog_is_array(p)
+               || vlog_is_dynamic(p))
+         error_at(vlog_loc(p), "the index for method %pQ must be an integral "
+                  "value", vlog_ident(v));
+   }
+
+   type_mask_t kmask;
+   bool is_simple;
+   if (vlog_has_left(v)) {
+      kmask = vlog_check_expr(vlog_left(v));
+      is_simple = true;
+      vlog_check_no_inc_dec(vlog_left(v));
+   }
+   else {
+      kmask = get_type_mask(elem);
+      is_simple = !vlog_is_array(elem) && !vlog_is_dynamic(elem);
+   }
+
+   type_mask_t allow = TM_ANY;
+   switch (method) {
+   case V_METHOD_ARRAY_AND:
+   case V_METHOD_ARRAY_OR:
+   case V_METHOD_ARRAY_XOR:
+   case V_METHOD_ARRAY_FIND:
+   case V_METHOD_ARRAY_FIND_INDEX:
+   case V_METHOD_ARRAY_FIND_FIRST:
+   case V_METHOD_ARRAY_FIND_FIRST_INDEX:
+   case V_METHOD_ARRAY_FIND_LAST:
+   case V_METHOD_ARRAY_FIND_LAST_INDEX:
+      allow = TM_INTEGRAL;
+      break;
+   case V_METHOD_ARRAY_SUM:
+   case V_METHOD_ARRAY_PRODUCT:
+      allow = TM_INTEGRAL | TM_REAL;
+      break;
+   case V_METHOD_ARRAY_MIN:
+   case V_METHOD_ARRAY_MAX:
+   case V_METHOD_ARRAY_SORT:
+   case V_METHOD_ARRAY_RSORT:
+   case V_METHOD_ARRAY_UNIQUE:
+   case V_METHOD_ARRAY_UNIQUE_INDEX:
+      allow = TM_INTEGRAL | TM_REAL | TM_STRING;
+      break;
+   default:
+      is_simple = true;
+      break;
+   }
+
+   if (kmask == TM_ERROR)
+      return TM_ERROR;
+   else if (!is_simple || !(kmask & allow)
+            || (allow != TM_ANY && !(allow & TM_STRING)
+                && only_string(kmask))) {
+      if (vlog_has_left(v))
+         error_at(vlog_loc(v), "method %pQ cannot be used with an expression "
+                  "of type '%s'", vlog_ident(v), type_mask_str(kmask));
+      else
+         error_at(vlog_loc(v), "method %pQ of an array with elements of this "
+                  "type needs a with clause", vlog_ident(v));
+      return TM_ERROR;
+   }
+
+   if (vlog_has_type(v))
+      return get_type_mask(vlog_type(v));
+   else
+      return kmask & ~TM_CONST;
+}
+
 static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
 {
    if (!vlog_has_type(v))
@@ -2992,11 +3198,18 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
       return TM_ERROR;
    }
 
+   if (vlog_is_dynamic(dt))
+      return vlog_check_dynamic_pattern(v);
+
    switch (vlog_kind(dt)) {
    case V_STRUCT_DECL:
       break;
+   case V_TYPE_DECL:
+      if (vlog_has_dynamic_dims(dt))
+         break;
+      // Fall-through
    case V_DATA_TYPE:
-      if (vlog_ranges(dt) > 0)
+      if (vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) > 0)
          break;
       // Fall-through
    default:
@@ -3010,8 +3223,8 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
    if (vlog_has_value(v))
       vlog_check_expr(vlog_value(v));   // Number of replications
 
-   if (vlog_is_array(v) && !vlog_has_type(dt)
-       && !(TM(vlog_subkind(dt)) & (TM_INTEGRAL | TM_STRING | TM_REAL))) {
+   if (vlog_is_array(v) && !vlog_has_type(dt) && !vlog_is_real(dt)
+       && !(TM(vlog_subkind(dt)) & (TM_INTEGRAL | TM_STRING))) {
       error_at(vlog_loc(v), "sorry, assignment patterns for arrays with "
                "elements of this type are not supported");
       return TM_ERROR;
@@ -3057,6 +3270,14 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
 
 static type_mask_t vlog_check_cast(vlog_node_t v)
 {
+   if (vlog_subkind(v) == V_CAST_PATTERN) {
+      // Any type can be the argument of the %p format specifier
+      if (vlog_check_expr_or_array(vlog_value(v)) == TM_ERROR)
+         return TM_ERROR;
+
+      return TM_STRING;
+   }
+
    type_mask_t vmask = vlog_check_expr(vlog_value(v));
 
    type_mask_t tmask = TM(DT_LOGIC);
@@ -3090,7 +3311,7 @@ static type_mask_t vlog_check_expr(vlog_node_t v)
                "whole here");
       return TM_ERROR;
    }
-   else if (tmask != TM_ERROR && vlog_dynamic_type(v) != NULL) {
+   else if (tmask != TM_ERROR && vlog_is_dynamic(v)) {
       error_at(vlog_loc(v), "sorry, a dynamic array cannot be used as a "
                "whole here");
       return TM_ERROR;
@@ -3168,8 +3389,12 @@ static bool vlog_check_message(vlog_node_t v, type_mask_t mask)
 {
    if (mask == TM_ERROR)
       return false;
-   else if (vlog_is_array(v) || !(mask & (TM_INTEGRAL | TM_REAL | TM_STRING
-                                          | TM_STRUCT | TM_QUEUE))) {
+
+   vlog_node_t type = (mask & TM_STRUCT) ? vlog_value_type(v) : NULL;
+
+   if (vlog_is_array(v) || vlog_is_dynamic(v)
+       || (type != NULL && vlog_has_handles(type))
+       || !(mask & (TM_INTEGRAL | TM_REAL | TM_STRING | TM_STRUCT | TM_QUEUE))) {
       error_at(vlog_loc(v), "sorry, messages with this type are not "
                "supported");
       return false;
@@ -3304,6 +3529,8 @@ static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
    switch (vlog_kind(v)) {
    case V_METHOD_CALL:
       return vlog_check_method_call(v);
+   case V_ARRAY_METHOD:
+      return vlog_check_array_method(v, false);
    case V_BINARY:
       return vlog_check_binary(v);
    case V_UNARY:
@@ -3609,6 +3836,8 @@ void vlog_check(vlog_node_t v)
    case V_VOID_CALL:
       if (vlog_is_queue_method(vlog_value(v)))
          vlog_check_queue_method(vlog_value(v), true);
+      else if (vlog_kind(vlog_value(v)) == V_ARRAY_METHOD)
+         vlog_check_array_method(vlog_value(v), true);
       else
          vlog_check_expr(vlog_value(v));
       break;

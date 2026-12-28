@@ -1,0 +1,40 @@
+module queue5;
+  int fa[3]= '{-1,2,-3};
+  int q[$];
+  byte b[2][3];
+  logic [3:0] n[2];
+  integer it[3];
+  shortint unsigned su[2];
+  time tt[2];
+  bit bb[3];
+  logic signed [3:0] ls[3];
+  string s[2];
+  typedef enum {A,B} en;
+  en ee[2];
+  initial begin
+    q = fa.find with (item < 0);
+    $display("%p", q);
+    b[0] = '{-1,3,-2};
+    q = b[0].find_index with (item < 0);
+    $display("%p", q);
+    n = '{4'hf, 4'h3};
+    $display("%p %0d", n.sum with (item), n.sum with (int'(item)));
+    it = '{-4, 5, 'x};
+    q = it.find_index with (item < 0);
+    $display("%p", q);
+    su = '{65535, 1};
+    $display("%0d", su.sum with (int'(item)));
+    tt = '{64'hffffffff0, 3};
+    $display("%0d", tt.sum with (item));
+    bb = '{1,1,1};
+    $display("%0d", bb.sum with (int'(item)));
+    ls = '{-1,-2,3};
+    $display("%0d", ls.sum with (int'(item)));
+    s = '{"ab","c"};
+    $display("%0d", s.sum with (item.len()));
+    ee = '{A,B};
+    q = ee.find_index with (item == B);
+    $display("%p", q);
+    $display("%p", b.sum with (item.sum with (int'(item))));
+  end
+endmodule

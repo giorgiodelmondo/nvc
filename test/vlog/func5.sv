@@ -1,6 +1,6 @@
 module func5;
   typedef int arr_t [4];
-  function int f1(int x []);    // Error
+  function int f1(int x []);    // OK
     return 0;
   endfunction
   task t1(input arr_t x);       // OK

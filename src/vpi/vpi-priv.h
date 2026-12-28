@@ -81,6 +81,7 @@ void vpi_format_strength(uint8_t value, s_vpi_value *val);
 bool vpi_is_real(vpiHandle handle);
 bool vpi_is_string(vpiHandle handle);
 bool vpi_is_formatted(vpiHandle handle);
+bool vpi_is_pattern(vpiHandle handle);
 rt_scope_t *vpi_calling_scope(void);
 vlog_node_t vpi_scope_body(rt_scope_t *s);
 void vpi_scope_timescale(rt_scope_t *s, int64_t *unit, int64_t *precision);

@@ -13,7 +13,6 @@ module vunsup1b;
 
   initial begin
     d = new[4];
-    d[2] = 9;
-    $display("%0d", d[2]);
+    $display("%0d", d);
   end
 endmodule

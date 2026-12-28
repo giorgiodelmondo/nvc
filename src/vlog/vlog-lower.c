@@ -102,6 +102,31 @@ typedef struct {
 
 typedef A(saved_value_t) saved_list_t;
 
+typedef A(unsigned) pos_list_t;
+
+typedef struct {
+   vlog_shape_t       elem;     // Type of an element
+   vlog_node_t        leaf;     // Type of the scalars or NULL for arrays
+   const type_info_t *ti;
+   unsigned           nelems;   // Number of scalars in an element
+   int64_t            layout;   // See ARRAY_LAYOUT
+   bool               part;     // Leaf is an array of the scalars
+} array_info_t;
+
+typedef struct {
+   vlog_shape_t shape;     // Has no declaration if this is not an array
+   vlog_shape_t elem;
+   vlog_node_t  dim;       // Dimension of a dynamic array or queue
+   unsigned     size;      // Number of elements of other arrays
+   bool         dynamic;
+} array_type_t;
+
+typedef struct {
+   mir_value_t data;    // Pointer to the first scalar
+   mir_value_t count;
+   mir_value_t limit;   // Number of elements which can be written
+} open_array_t;
+
 typedef struct _vlog_gen vlog_gen_t;
 
 typedef struct {
@@ -125,6 +150,10 @@ struct _vlog_gen {
    vlog_node_t    armed;        // Event control enabled once on reset
    hash_t        *statics;      // Variables of a subroutine in a package
    const type_info_t *real_bits[2];   // See vlog_real_bits_info
+   type_info_t   *handle;       // Address of a dynamic array
+   bool           write;        // Select is the target of an assignment
+   bool           want_owner;
+   mir_value_t    owner;        // Array which has the selected element
 };
 
 typedef struct {
@@ -181,7 +210,28 @@ static mir_value_t vlog_lower_default_value(vlog_gen_t *g,
 static mir_value_t vlog_lower_type_default(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_dynamic(vlog_gen_t *g, vlog_node_t v,
-                                      const type_info_t *ti);
+                                      bool borrow);
+static mir_value_t vlog_lower_to_array(vlog_gen_t *g, const array_type_t *to,
+                                       vlog_node_t v, bool borrow);
+static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_lower_func_call(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g,
+                                                  vlog_node_t v);
+static mir_value_t vlog_compare_arrays(vlog_gen_t *g, vlog_node_t where,
+                                       vlog_binary_t op, vlog_shape_t elem,
+                                       mir_value_t left, mir_value_t right);
+static mir_value_t vlog_compare_elements(vlog_gen_t *g, vlog_node_t where,
+                                         vlog_binary_t op,
+                                         const array_info_t *info,
+                                         mir_value_t left, mir_value_t right);
+static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
+                                        mir_value_t value, vlog_node_t rhs);
+static void vlog_save_indexes(vlog_gen_t *g, vlog_node_t v);
+static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v);
+static bool vlog_has_mixed_members(vlog_gen_t *g, vlog_node_t v);
+static bool vlog_has_side_effects(vlog_node_t v);
+static bool vlog_is_twostate(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_lower_known_bits(vlog_gen_t *g, mir_value_t value);
 static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
                                             mir_value_t left, mir_value_t right,
                                             mir_type_t context);
@@ -266,7 +316,8 @@ static bool vlog_is_vector_type(vlog_node_t v)
 static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
-   if (kind == V_TYPE_DECL || kind == V_ENUM_DECL)
+   const bool dynamic = kind == V_TYPE_DECL && vlog_has_dynamic_dims(v);
+   if (!dynamic && (kind == V_TYPE_DECL || kind == V_ENUM_DECL))
       return vlog_type_info(g, vlog_type(v));
 
    type_info_t *ti = mir_get_priv(g->mu, v);
@@ -287,6 +338,12 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    switch (kind) {
    case V_DATA_TYPE:
       break;
+   case V_TYPE_DECL:
+      // Addresses of one or more dynamic arrays
+      ti->size     = vlog_size(v);
+      ti->type     = vlog_twostate_type(g, ti->size, false);
+      ti->twostate = true;
+      return ti;
    case V_STRUCT_DECL:
    case V_UNION_DECL:
       {
@@ -402,6 +459,26 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    return ti;
 }
 
+static const type_info_t *vlog_handle_info(vlog_gen_t *g)
+{
+   // A variable for a dynamic array has the address of the object
+
+   if (g->handle == NULL) {
+      type_info_t *ti = mir_malloc(g->mu, sizeof(type_info_t));
+      ti->stamp    = MIR_NULL_STAMP;
+      ti->type     = mir_vec2_type(g->mu, 64, false);
+      ti->signal   = MIR_NULL_TYPE;
+      ti->unpacked = MIR_NULL_TYPE;
+      ti->size     = 64;
+      ti->elemsz   = 0;
+      ti->twostate = true;
+
+      g->handle = ti;
+   }
+
+   return g->handle;
+}
+
 static const type_info_t *vlog_real_bits_info(vlog_gen_t *g, bool is_short)
 {
    // Storage for a real number in a structure or array: these are parts of
@@ -450,12 +527,15 @@ static const type_info_t *vlog_decl_info(vlog_gen_t *g, vlog_node_t d)
 
    switch (vlog_kind(d)) {
    case V_VAR_DECL:
+   case V_LOCAL_DECL:
+      if (vlog_has_dynamic_dims(d))
+         return vlog_handle_info(g);
+      // Fall-through
    case V_NET_DECL:
    case V_PORT_DECL:
-   case V_LOCAL_DECL:
    case V_PARAM_DECL:
    case V_LOCALPARAM:
-      if (vlog_ranges(d) > 0 && !vlog_is_unsized(d))
+      if (vlog_ranges(d) > 0)
          return vlog_element_info(g, vlog_type(d));
       // Fall-through
    default:
@@ -468,25 +548,6 @@ static bool vlog_is_real_element(vlog_node_t v)
    // True for a single real number, possibly inside an array or structure
 
    return vlog_is_real(v) && !vlog_is_array(v);
-}
-
-static unsigned vlog_packed_offset(vlog_node_t type, vlog_node_t member)
-{
-   if (vlog_kind(type) == V_UNION_DECL)
-      return 0;
-
-   unsigned offset = 0;
-
-   const int ndecls = vlog_decls(type);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(type, i);
-      if (d == member)
-         return offset;
-
-      offset += vlog_size(vlog_type(d));
-   }
-
-   should_not_reach_here();
 }
 
 static mir_value_t vlog_new_shared(vlog_gen_t *g, mir_value_t var,
@@ -507,28 +568,6 @@ static bool vlog_is_shared(vlog_gen_t *g, vlog_node_t d)
    return g->shared != NULL && hset_contains(g->shared, d);
 }
 
-static bool vlog_is_dynamic_decl(vlog_node_t d)
-{
-   switch (vlog_kind(d)) {
-   case V_VAR_DECL:
-   case V_LOCAL_DECL:
-      return vlog_is_unsized(d);
-   default:
-      return false;
-   }
-}
-
-static mir_type_t vlog_storage_type(vlog_gen_t *g, vlog_node_t d,
-                                    const type_info_t *ti)
-{
-   // Type of a variable which is not a signal
-
-   if (vlog_is_dynamic_decl(d))
-      return mir_uarray_type(g->mu, 1, ti->type);
-   else
-      return ti->type;
-}
-
 static mir_value_t vlog_add_local(vlog_gen_t *g, vlog_node_t d,
                                   const type_info_t *ti, unsigned nelems,
                                   mir_var_flags_t flags)
@@ -539,7 +578,7 @@ static mir_value_t vlog_add_local(vlog_gen_t *g, vlog_node_t d,
    // several copies of an automatic variable at the same time.
 
    ident_t name = vlog_ident(d);
-   mir_type_t type = vlog_storage_type(g, d, ti);
+   mir_type_t type = ti->type;
 
    if (vlog_is_shared(g, d)) {
       mir_type_t t_pointer = mir_pointer_type(g->mu, type);
@@ -595,7 +634,7 @@ static mir_value_t vlog_link_package_local(vlog_gen_t *g, vlog_node_t d)
    const type_info_t *ti = vlog_decl_info(g, d);
    const int nelems = vlog_kind(d) == V_LOCAL_DECL ? vlog_size(d) : 1;
 
-   mir_type_t type = vlog_storage_type(g, d, ti);
+   mir_type_t type = ti->type;
    if (nelems > 1)
       type = mir_carray_type(g->mu, nelems, ti->type);
 
@@ -1138,7 +1177,7 @@ static mir_value_t vlog_lower_array_off(vlog_gen_t *g, vlog_node_t r,
 
    assert(vlog_kind(r) == V_DIMENSION);
 
-   if (vlog_subkind(r) == V_DIM_UNSIZED)
+   if (vlog_is_dynamic_dim(r))
       return cast;  // Dynamic arrays are always zero based
    else {
       int64_t lconst, rconst;
@@ -1245,6 +1284,705 @@ static bool vlog_is_class_member(vlog_node_t v)
    return type != NULL && vlog_kind(type) == V_CLASS_DECL;
 }
 
+static mir_type_t vlog_handle_type(vlog_gen_t *g)
+{
+   return mir_vec2_type(g->mu, 64, false);
+}
+
+static mir_value_t vlog_empty_array(vlog_gen_t *g)
+{
+   return mir_const_vec(g->mu, vlog_handle_type(g), 0, 0);
+}
+
+static void vlog_get_array_info(vlog_gen_t *g, vlog_shape_t elem,
+                                array_info_t *info)
+{
+   // Find how the elements of a dynamic array with the given type are
+   // stored.  Dimensions of fixed size before the next dynamic one are
+   // part of the element.
+
+   info->elem   = elem;
+   info->leaf   = NULL;
+   info->nelems = 1;
+   info->part   = false;
+
+   const int ndims = vlog_shape_unpacked(elem);
+   for (int i = 0; i < ndims; i++) {
+      vlog_node_t dim = vlog_shape_dim(elem, i);
+      if (vlog_is_dynamic_dim(dim)) {
+         info->ti     = vlog_handle_info(g);
+         info->layout = ARRAY_LAYOUT(info->nelems, ARRAY_HANDLES);
+         return;
+      }
+
+      info->nelems *= vlog_size(dim);
+   }
+
+   vlog_node_t leaf = vlog_shape_leaf(elem);
+
+   while (vlog_kind(leaf) == V_TYPE_DECL
+          || (vlog_kind(leaf) == V_DATA_TYPE && vlog_has_type(leaf)
+              && vlog_ranges(leaf) == vlog_unpacked_dims(leaf)))
+      leaf = vlog_type(leaf);
+
+   info->leaf = leaf;
+   info->ti   = info->nelems > 1
+      ? vlog_element_info(g, leaf) : vlog_type_info(g, leaf);
+
+   if (vlog_kind(leaf) == V_DATA_TYPE && vlog_is_array(leaf)
+       && vlog_is_real(leaf)) {
+      const type_info_t *bits =
+         vlog_real_bits_info(g, vlog_is_short_type(leaf));
+
+      if (info->nelems == 1) {
+         type_info_t *ti = mir_malloc(g->mu, sizeof(type_info_t));
+         *ti = *bits;
+         ti->type = bits->real;
+         ti->real = MIR_NULL_TYPE;
+
+         info->ti = ti;
+      }
+      else
+         info->ti = bits;
+
+      info->part = true;
+   }
+   else if (vlog_kind(leaf) == V_DATA_TYPE && vlog_is_array(leaf)) {
+      // The type of the elements does not have a node in the syntax tree
+      unsigned count = 1;
+      const int nunpacked = vlog_unpacked_dims(leaf);
+      for (int i = 0; i < nunpacked; i++)
+         count *= vlog_size(vlog_range(leaf, i));
+
+      vlog_node_t last = vlog_range(leaf, nunpacked - 1);
+      const bool is_signed = vlog_flags(last) & VLOG_F_SIGNED;
+
+      type_info_t *ti = mir_malloc(g->mu, sizeof(type_info_t));
+      *ti = *info->ti;
+
+      ti->size /= count;
+
+      if (vlog_subkind(leaf) == DT_STRING)
+         ti->type = mir_vstring_type(g->mu);
+      else
+         ti->type = vlog_slice_type(g, ti->type, ti->size, is_signed);
+
+      info->ti   = ti;
+      info->part = true;
+   }
+
+   int flags = 0;
+   if (mir_get_class(g->mu, info->ti->type) == MIR_TYPE_VEC4)
+      flags |= ARRAY_FOUR_STATE;
+
+   if (vlog_has_handles(leaf))
+      flags |= info->ti->size == 64 ? ARRAY_HANDLES : ARRAY_EMBEDDED;
+
+   info->layout = ARRAY_LAYOUT(info->nelems, flags);
+}
+
+static void vlog_find_handles(vlog_node_t type, unsigned offset,
+                              pos_list_t *list)
+{
+   // Positions of the dynamic arrays inside a value from the left
+
+   if (vlog_has_dynamic_dims(type)) {
+      const unsigned size = vlog_size(type);
+      for (unsigned i = 0; i < size; i += 64)
+         APUSH(*list, offset + i);
+
+      return;
+   }
+
+   switch (vlog_kind(type)) {
+   case V_TYPE_DECL:
+      vlog_find_handles(vlog_type(type), offset, list);
+      break;
+   case V_DATA_TYPE:
+      if (vlog_has_type(type) && vlog_has_handles(type)) {
+         const unsigned size = vlog_size(type);
+         const unsigned stride = vlog_size(vlog_type(type));
+         for (unsigned i = 0; i < size; i += stride)
+            vlog_find_handles(vlog_type(type), offset + i, list);
+      }
+      break;
+   case V_STRUCT_DECL:
+      {
+         const int ndecls = vlog_decls(type);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(type, i);
+            if (vlog_has_handles(d))
+               vlog_find_handles(vlog_type(d),
+                                 offset + vlog_member_offset(type, d), list);
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static mir_value_t vlog_handle_table(vlog_gen_t *g, vlog_shape_t shape,
+                                     unsigned size)
+{
+   // Numbers of the words in a vector which are the address of an array
+
+   pos_list_t list = AINIT;
+
+   array_info_t info;
+   vlog_get_array_info(g, shape, &info);
+
+   for (unsigned i = 0; i < info.nelems; i++) {
+      if (info.leaf == NULL)
+         APUSH(list, i * 64);
+      else
+         vlog_find_handles(info.leaf, i * info.ti->size, &list);
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_table = mir_carray_type(g->mu, list.count + 2, t_offset);
+
+   mir_value_t *words LOCAL =
+      xmalloc_array(list.count + 2, sizeof(mir_value_t));
+   words[0] = mir_const(g->mu, t_offset, size / 64);
+   words[1] = mir_const(g->mu, t_offset, list.count);
+   for (int i = 0; i < list.count; i++)
+      words[i + 2] =
+         mir_const(g->mu, t_offset, (size - list.items[i] - 64) / 64);
+
+   mir_value_t table =
+      mir_const_array(g->mu, t_table, words, list.count + 2);
+
+   ACLEAR(list);
+   return mir_build_address_of(g->mu, table);
+}
+
+static void vlog_use_real_bits(vlog_gen_t *g, array_info_t *info)
+{
+   // The elements of a dynamic array of real numbers have the same size in
+   // memory as those of an array of fixed size but not the same type
+
+   if (mir_get_class(g->mu, info->ti->type) == MIR_TYPE_REAL)
+      info->ti =
+         vlog_real_bits_info(g, vlog_is_shortreal(g, info->ti->type));
+}
+
+static unsigned vlog_scalar_size(vlog_gen_t *g, const array_info_t *info)
+{
+   // Number of bits in each scalar of an element
+
+   if (mir_get_class(g->mu, info->ti->type) == MIR_TYPE_REAL)
+      return 64;
+   else
+      return info->ti->size;
+}
+
+static mir_value_t vlog_new_array(vlog_gen_t *g, const array_info_t *info,
+                                  mir_value_t count)
+{
+   // All the bits of the elements are zero
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   mir_value_t table = mir_const(g->mu, t_offset, 0);
+   if (info->layout & ARRAY_EMBEDDED)
+      {
+      const vlog_shape_t leaf = { .decl = info->leaf };
+      table = vlog_handle_table(g, leaf, info->ti->size);
+   }
+
+   return vlog_string_op(g, ARRAY_NEW, vlog_handle_type(g), 3, count,
+                         mir_const(g->mu, t_offset, info->layout), table);
+}
+
+static mir_value_t vlog_ensure_array(vlog_gen_t *g, const array_info_t *info,
+                                     mir_value_t handle)
+{
+   // Make an object for an empty queue before inserting elements
+
+   mir_value_t var = mir_add_var(g->mu, vlog_handle_type(g), MIR_NULL_STAMP,
+                                 ident_uniq("array"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, var, handle);
+
+   mir_block_t new_bb = mir_add_block(g->mu);
+   mir_block_t merge_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_test(g->mu, handle), merge_bb, new_bb);
+
+   mir_set_cursor(g->mu, new_bb, MIR_APPEND);
+   mir_value_t zero = mir_const(g->mu, mir_offset_type(g->mu), 0);
+   mir_build_store(g->mu, var, vlog_new_array(g, info, zero));
+   mir_build_jump(g->mu, merge_bb);
+
+   mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
+   return mir_build_load(g->mu, var);
+}
+
+static bool vlog_is_zero_default(vlog_gen_t *g, const array_info_t *info)
+{
+   // True if new elements do not need to be initialised
+
+   if (info->leaf == NULL
+       || mir_get_class(g->mu, info->ti->type) == MIR_TYPE_REAL)
+      return true;
+   else
+      return mir_get_class(g->mu, info->ti->type) == MIR_TYPE_VEC2
+         && !vlog_has_mixed_members(g, info->leaf);
+}
+
+static mir_value_t vlog_add_element(vlog_gen_t *g, const array_info_t *info)
+{
+   // Temporary for one element, returns a pointer to the first scalar
+
+   mir_type_t type = info->ti->type;
+   if (info->nelems > 1)
+      type = mir_carray_type(g->mu, info->nelems, type);
+
+   return mir_add_var(g->mu, type, MIR_NULL_STAMP, ident_uniq("elem"),
+                      MIR_VAR_TEMP);
+}
+
+static mir_value_t vlog_lower_default_element(vlog_gen_t *g,
+                                              const array_info_t *info)
+{
+   // Pointer to a new element with the default value
+
+   mir_value_t ptr = vlog_add_element(g, info);
+
+   mir_value_t def;
+   if (info->leaf == NULL)
+      def = vlog_empty_array(g);
+   else if (info->part || !mir_is_null(info->ti->real))
+      def = vlog_lower_default_value(g, info->ti);
+   else
+      def = vlog_lower_type_default(g, info->leaf);
+
+   mir_build_store(g->mu, ptr, def);
+
+   if (info->nelems > 1) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+
+      vlog_loop_t loop;
+      mir_value_t i = vlog_loop_start(g, &loop, 1);
+      mir_build_store(g->mu, mir_build_array_ref(g->mu, ptr, i), def);
+      vlog_loop_end(g, &loop, info->nelems);
+
+      return mir_build_array_ref(g->mu, ptr, mir_const(g->mu, t_offset, 0));
+   }
+
+   return ptr;
+}
+
+static void vlog_open_array(vlog_gen_t *g, const array_info_t *info,
+                            mir_value_t handle, open_array_t *array)
+{
+   // Read the fields of the object which are used to access the elements.
+   // The address of an empty array may be zero.
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_fields = mir_carray_type(g->mu, 3, t_offset);
+   mir_type_t t_object = mir_pointer_type(g->mu, t_offset);
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   const mir_value_t fields[3] = { zero, zero, zero };
+   mir_value_t empty =
+      mir_build_address_of(g->mu, mir_const_array(g->mu, t_fields, fields, 3));
+
+   mir_value_t object =
+      mir_build_select(g->mu, t_object, mir_build_test(g->mu, handle),
+                       mir_build_cast(g->mu, t_object, handle), empty);
+
+   array->count =
+      mir_build_load(g->mu, mir_build_array_ref(g->mu, object,
+                                                mir_const(g->mu, t_offset, 1)));
+
+   if (info == NULL)
+      return;   // Only the size is needed
+
+   array->limit =
+      mir_build_load(g->mu, mir_build_array_ref(g->mu, object,
+                                                mir_const(g->mu, t_offset, 2)));
+   array->data = mir_build_cast(g->mu, mir_pointer_type(g->mu, info->ti->type),
+                                mir_build_load(g->mu, object));
+}
+
+static bool vlog_is_watched(vlog_node_t decl)
+{
+   // True if there is an event which is triggered by each change of the
+   // dynamic array
+
+   return vlog_kind(decl) == V_VAR_DECL
+      && (vlog_flags(decl) & VLOG_F_WATCHED);
+}
+
+static mir_value_t vlog_array_count(vlog_gen_t *g, mir_value_t handle)
+{
+   open_array_t array;
+   vlog_open_array(g, NULL, handle, &array);
+   return array.count;
+}
+
+static mir_value_t vlog_array_element(vlog_gen_t *g, const array_info_t *info,
+                                      const open_array_t *array,
+                                      mir_value_t nth)
+{
+   return mir_build_array_ref(g->mu, array->data,
+                              vlog_scaled_index(g, nth, info->nelems));
+}
+
+static mir_value_t vlog_select_valid(vlog_gen_t *g, const vlog_select_t *select)
+{
+   // Returns null if the select is never outside the bounds
+
+   int64_t count;
+   if (mir_get_const(g->mu, select->count, &count) && count > 0)
+      return MIR_NULL_VALUE;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   return mir_build_cmp(g->mu, MIR_CMP_NEQ, select->count,
+                        mir_const(g->mu, t_offset, 0));
+}
+
+static mir_value_t vlog_handle_offset(vlog_gen_t *g,
+                                      const vlog_select_t *select)
+{
+   mir_value_t valid = vlog_select_valid(g, select);
+   if (mir_is_null(valid))
+      return select->dst_offset;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   return mir_build_select(g->mu, t_offset, valid, select->dst_offset,
+                           mir_const(g->mu, t_offset, 0));
+}
+
+static mir_value_t vlog_load_handle(vlog_gen_t *g, const vlog_select_t *select)
+{
+   // Load the address of a dynamic array
+
+   assert(select->nelems <= 1);
+
+   mir_value_t value = select->obj;
+   if (mir_is(g->mu, value, MIR_TYPE_POINTER))
+      value = mir_build_load(g->mu, value);
+
+   mir_type_t t_handle = vlog_handle_type(g);
+   mir_type_t type = mir_get_type(g->mu, value);
+   if (mir_get_size(g->mu, type) > 64) {
+      mir_type_t t_part = vlog_slice_type(g, type, 64, false);
+      value = mir_build_extract(g->mu, t_part, value,
+                                vlog_handle_offset(g, select));
+   }
+
+   return mir_build_cast(g->mu, t_handle, value);
+}
+
+static mir_value_t vlog_valid_handle(vlog_gen_t *g, const vlog_select_t *select,
+                                     mir_value_t handle)
+{
+   // An element outside the bounds of an array is an empty array
+
+   mir_value_t valid = vlog_select_valid(g, select);
+   if (mir_is_null(valid))
+      return handle;
+
+   return mir_build_select(g->mu, vlog_handle_type(g), valid, handle,
+                           vlog_empty_array(g));
+}
+
+static void vlog_store_handle(vlog_gen_t *g, const vlog_select_t *select,
+                              mir_value_t old, mir_value_t handle)
+{
+   // Change the address in the variable.  OLD is the value which was read
+   // from it: this is written again if the select is outside the bounds.
+
+   assert(mir_is(g->mu, select->obj, MIR_TYPE_POINTER));
+
+   mir_value_t valid = vlog_select_valid(g, select);
+   if (!mir_is_null(valid))
+      handle = mir_build_select(g->mu, vlog_handle_type(g), valid,
+                                handle, old);
+
+   mir_type_t type = mir_get_elem(g->mu, mir_get_type(g->mu, select->obj));
+   if (mir_get_size(g->mu, type) > 64) {
+      mir_value_t cur = mir_build_load(g->mu, select->obj);
+      mir_type_t t_part = vlog_slice_type(g, type, 64, false);
+      mir_value_t part = mir_build_cast(g->mu, t_part, handle);
+      handle = mir_build_insert(g->mu, part, cur,
+                                vlog_handle_offset(g, select));
+   }
+
+   mir_build_store(g->mu, select->obj,
+                   mir_build_cast(g->mu, type, handle));
+}
+
+static mir_value_t vlog_replace_array(vlog_gen_t *g, mir_value_t old,
+                                      mir_value_t new)
+{
+   // Returns the value to store in a variable instead of the old one.  The
+   // object is not replaced if processes wait for a change of it.
+
+   return vlog_string_op(g, ARRAY_ASSIGN, vlog_handle_type(g), 2, old, new);
+}
+
+static mir_value_t vlog_array_in_range(vlog_gen_t *g, mir_value_t index,
+                                       mir_value_t count)
+{
+   mir_value_t zero = mir_const(g->mu, mir_offset_type(g->mu), 0);
+   mir_value_t low = mir_build_cmp(g->mu, MIR_CMP_GEQ, index, zero);
+   mir_value_t high = mir_build_cmp(g->mu, MIR_CMP_LT, index, count);
+   return mir_build_and(g->mu, low, high);
+}
+
+static mir_value_t vlog_array_index(vlog_gen_t *g, mir_value_t index)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t unknown = mir_const(g->mu, t_offset, ARRAY_UNKNOWN);
+
+   if (mir_get_size(g->mu, mir_get_type(g->mu, index)) > 64) {
+      // Assume the other bits are zero
+      mir_type_t t_vec4 = mir_vec4_type(g->mu, 64, false);
+      index = mir_build_cast(g->mu, t_vec4, index);
+   }
+
+   mir_value_t defined = mir_build_defined(g->mu, index);
+
+   int64_t known;
+   if (mir_get_const(g->mu, defined, &known) && !known)
+      return unknown;
+
+   return mir_build_select(g->mu, t_offset, defined,
+                           vlog_lower_cast(g, t_offset, index), unknown);
+}
+
+static void vlog_select_element(vlog_gen_t *g, const array_info_t *info,
+                                vlog_node_t dim, mir_value_t index,
+                                vlog_select_t *select)
+{
+   // Replace the select of a dynamic array by that of one of its elements.
+   // If the index is outside the bounds the result is a temporary with the
+   // default value and a store to this has no effect.
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_pointer = mir_pointer_type(g->mu, info->ti->type);
+   mir_type_t t_handle = vlog_handle_type(g);
+
+   mir_value_t var = mir_add_var(g->mu, t_pointer, MIR_NULL_STAMP,
+                                 ident_uniq("ptr"), MIR_VAR_TEMP);
+
+   mir_block_t inside_bb = mir_add_block(g->mu);
+   mir_block_t outside_bb = mir_add_block(g->mu);
+   mir_block_t merge_bb = mir_add_block(g->mu);
+
+   mir_value_t old = vlog_load_handle(g, select);
+   mir_value_t handle = vlog_valid_handle(g, select, old);
+   mir_value_t pos = vlog_array_index(g, index);
+
+   open_array_t array;
+   vlog_open_array(g, info, handle, &array);
+
+   mir_value_t limit = g->write ? array.limit : array.count;
+   mir_build_cond(g->mu, vlog_array_in_range(g, pos, limit),
+                  inside_bb, outside_bb);
+
+   mir_value_t owner = MIR_NULL_VALUE;
+   if (g->write && g->want_owner) {
+      owner = mir_add_var(g->mu, t_handle, MIR_NULL_STAMP,
+                          ident_uniq("owner"), MIR_VAR_TEMP);
+   }
+
+   mir_set_cursor(g->mu, inside_bb, MIR_APPEND);
+   mir_build_store(g->mu, var, vlog_array_element(g, info, &array, pos));
+   if (!mir_is_null(owner))
+      mir_build_store(g->mu, owner, handle);
+   mir_build_jump(g->mu, merge_bb);
+
+   mir_set_cursor(g->mu, outside_bb, MIR_APPEND);
+
+   if (g->write) {
+      // The array may be shared with another variable
+      mir_value_t def = mir_const(g->mu, t_offset, 0);
+      if (vlog_subkind(dim) == V_DIM_QUEUE) {
+         handle = vlog_ensure_array(g, info, handle);
+         def = vlog_lower_default_element(g, info);
+
+         if (vlog_has_left(dim)) {
+            const int64_t last = vlog_must_be_const(vlog_left(dim));
+            mir_value_t fits =
+               mir_build_cmp(g->mu, MIR_CMP_LEQ, pos,
+                             mir_const(g->mu, t_offset, last));
+            def = mir_build_select(g->mu, t_pointer, fits, def,
+                                   mir_build_null(g->mu, t_pointer));
+         }
+      }
+
+      handle = vlog_string_op(g, ARRAY_OWN, t_handle, 3, handle, pos, def);
+      vlog_store_handle(g, select, old, handle);
+
+      if (!mir_is_null(owner))
+         mir_build_store(g->mu, owner, handle);
+
+      vlog_open_array(g, info, handle, &array);
+
+      mir_block_t owned_bb = mir_add_block(g->mu);
+      outside_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, vlog_array_in_range(g, pos, array.count),
+                     owned_bb, outside_bb);
+
+      mir_set_cursor(g->mu, owned_bb, MIR_APPEND);
+      mir_build_store(g->mu, var, vlog_array_element(g, info, &array, pos));
+      mir_build_jump(g->mu, merge_bb);
+
+      mir_set_cursor(g->mu, outside_bb, MIR_APPEND);
+   }
+
+   if (!mir_is_null(owner))
+      mir_build_store(g->mu, owner, vlog_empty_array(g));
+
+   mir_build_store(g->mu, var, vlog_lower_default_element(g, info));
+   mir_build_jump(g->mu, merge_bb);
+
+   mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
+
+   if (!mir_is_null(owner))
+      g->owner = mir_build_load(g->mu, owner);
+
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   select->obj        = mir_build_load(g->mu, var);
+   select->dst_offset = zero;
+   select->src_offset = zero;
+   select->nelems     = info->nelems;
+   select->size       = info->ti->size * info->nelems;
+   select->count      = mir_const(g->mu, t_offset, select->size);
+   select->type       = vlog_object_type(g, info->ti, info->nelems);
+}
+
+static void vlog_select_elements(vlog_gen_t *g, vlog_node_t value,
+                                 const mir_value_t *indexes, int count,
+                                 vlog_select_t *select)
+{
+   // Apply indexes to an object which has at least one dynamic dimension
+
+   const vlog_shape_t shape = vlog_shape_of(value);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   const int nunpacked = vlog_shape_unpacked(shape);
+
+   for (int i = 0; i < count; i++) {
+      vlog_node_t dim = vlog_shape_dim(shape, i);
+      if (dim != NULL && vlog_is_dynamic_dim(dim)) {
+         const vlog_shape_t elem = {
+            .decl = shape.decl,
+            .skip = shape.skip + i + 1
+         };
+
+         array_info_t info;
+         vlog_get_array_info(g, elem, &info);
+         vlog_select_element(g, &info, dim, indexes[i], select);
+         continue;
+      }
+
+      const unsigned scale = MAX(1, select->nelems);
+      const unsigned dim_size =
+         dim == NULL ? select->size / scale : vlog_size(dim);
+
+      mir_value_t valid = vlog_select_valid(g, select);
+      mir_value_t known = mir_build_defined(g->mu, indexes[i]);
+      mir_value_t off = vlog_lower_array_off(g, dim, dim_size, indexes[i]);
+      mir_value_t limit = mir_const(g->mu, t_offset, dim_size);
+      mir_value_t in_range =
+         mir_build_and(g->mu, known, vlog_array_in_range(g, off, limit));
+
+      if (!mir_is_null(valid))
+         in_range = mir_build_and(g->mu, valid, in_range);
+
+      // Must not read outside the array
+      off = mir_build_select(g->mu, t_offset, in_range, off, zero);
+
+      assert(select->size % dim_size == 0);
+      select->size /= dim_size;
+
+      if (i < nunpacked && select->nelems > 1) {
+         assert(select->nelems % dim_size == 0);
+         select->nelems /= dim_size;
+         select->obj =
+            mir_build_array_ref(g->mu, select->obj,
+                                vlog_scaled_index(g, off, select->nelems));
+      }
+      else {
+         off = vlog_scaled_index(g, off, select->size);
+         select->dst_offset =
+            mir_build_add(g->mu, t_offset, select->dst_offset, off);
+      }
+
+      select->count = mir_build_select(g->mu, t_offset, in_range,
+                                       mir_const(g->mu, t_offset, select->size),
+                                       zero);
+   }
+
+   // Type of the part which was selected
+
+   array_info_t info;
+   const vlog_shape_t rest = {
+      .decl = shape.decl,
+      .skip = shape.skip + MIN(count, nunpacked)
+   };
+   vlog_get_array_info(g, rest, &info);
+
+   if (!mir_points_to(g->mu, select->obj, MIR_TYPE_REAL))
+      vlog_use_real_bits(g, &info);
+
+   if (info.leaf == NULL)
+      select->type = vlog_object_type(g, vlog_handle_info(g),
+                                      select->size / 64);
+   else if (select->size == info.ti->size)
+      select->type = info.ti->type;
+   else if (select->size > info.ti->size)
+      select->type = vlog_object_type(g, info.ti,
+                                      select->size / info.ti->size);
+   else
+      select->type = vlog_slice_type(g, info.ti->type, select->size, false);
+}
+
+static vlog_select_t vlog_lower_dynamic_select(vlog_gen_t *g, vlog_node_t v)
+{
+   vlog_node_t value = vlog_value(v);
+
+   vlog_select_t select;
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_BIT_SELECT:
+      select = vlog_lower_select(g, value);
+      break;
+   default:
+      {
+         // Result of a method or function
+         mir_type_t t_offset = mir_offset_type(g->mu);
+         mir_value_t zero = mir_const(g->mu, t_offset, 0);
+         mir_value_t handle = vlog_lower_dynamic(g, value, true);
+
+         select.obj        = handle;
+         select.dst_offset = zero;
+         select.src_offset = zero;
+         select.size       = 64;
+         select.nelems     = 1;
+         select.count      = mir_const(g->mu, t_offset, 64);
+         select.type       = mir_get_type(g->mu, handle);
+      }
+      break;
+   }
+
+   const int nparams = vlog_params(v);
+   mir_value_t *indexes LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
+   for (int i = 0; i < nparams; i++)
+      indexes[i] = vlog_lower_rvalue(g, vlog_param(v, i));
+
+   vlog_select_elements(g, value, indexes, nparams, &select);
+   return select;
+}
+
 static vlog_select_t vlog_lower_property(vlog_gen_t *g, vlog_node_t decl,
                                          mir_value_t ptr)
 {
@@ -1284,9 +2022,14 @@ static mir_value_t vlog_lower_package_var(vlog_gen_t *g, vlog_node_t decl)
    const type_info_t *ti = vlog_decl_info(g, decl);
 
    mir_type_t type = ti->signal;
-   if (mir_get_class(g->mu, ti->type) == MIR_TYPE_CONTEXT
-       || vlog_is_unsized(decl))
-      type = vlog_storage_type(g, decl, ti);
+   if (mir_get_class(g->mu, ti->type) == MIR_TYPE_CONTEXT)
+      type = ti->type;
+   else if (vlog_is_handle_object(decl)) {
+      const int nelems = vlog_size(decl);
+      type = ti->type;
+      if (nelems > 1)
+         type = mir_carray_type(g->mu, nelems, type);
+   }
 
    return vlog_link_package_var(g, decl, vlog_ident(decl), type);
 }
@@ -1384,6 +2127,10 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             fatal_at(vlog_loc(v), "unbound hierarchical reference");
 
          vlog_node_t decl = vlog_ref(v);
+         if (vlog_is_handle_object(decl))
+            fatal_at(vlog_loc(v), "sorry, a dynamic array or queue cannot be "
+                     "accessed with a hierarchical name");
+
          const type_info_t *ti = vlog_decl_info(g, decl);
 
          mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
@@ -1412,18 +2159,17 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
    case V_BIT_SELECT:
       {
          vlog_node_t value = vlog_value(v);
+
+         const vlog_shape_t shape = vlog_shape_of(value);
+         if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl))
+            return vlog_lower_dynamic_select(g, v);
+
          assert(vlog_kind(value) == V_REF || vlog_kind(value) == V_MEMBER_REF
                 || vlog_kind(value) == V_HIER_REF);
 
          vlog_select_t prefix = vlog_lower_select(g, value);
 
          vlog_node_t decl = vlog_ref(value);
-         const bool is_var =
-            vlog_kind(decl) == V_VAR_DECL || vlog_kind(decl) == V_LOCAL_DECL;
-         if (is_var && vlog_is_unsized(decl))
-            fatal_at(vlog_loc(v), "sorry, selecting an element of a dynamic "
-                     "array is not supported");
-
          const bool in_class = vlog_is_class_member(value);
          const int nunpacked = vlog_kind(decl) == V_LOCAL_DECL || in_class
             ? vlog_ranges(decl) : 0;
@@ -1638,7 +2384,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t offset =
-            mir_const(g->mu, t_offset, vlog_packed_offset(type, decl));
+            mir_const(g->mu, t_offset, vlog_member_offset(type, decl));
          mir_value_t dst_offset =
             mir_build_add(g->mu, t_offset, prefix.dst_offset, offset);
 
@@ -1804,6 +2550,91 @@ static mir_value_t vlog_lower_known_bits(vlog_gen_t *g, mir_value_t value)
    return mir_build_load(g->mu, var);
 }
 
+static void vlog_check_condition(vlog_gen_t *g, mir_value_t value)
+{
+   // The result of the conditional operator with dynamic arrays inside a
+   // structure or another array cannot be merged
+
+   if (!mir_is(g->mu, value, MIR_TYPE_VEC4))
+      return;
+
+   mir_block_t known_bb = mir_add_block(g->mu);
+   mir_block_t unknown_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_defined(g->mu, value), known_bb,
+                  unknown_bb);
+
+   mir_set_cursor(g->mu, unknown_bb, MIR_APPEND);
+   vlog_string_op(g, ARRAY_CHECK, vlog_handle_type(g), 2, vlog_empty_array(g),
+                  mir_const(g->mu, mir_offset_type(g->mu), -1));
+   mir_build_jump(g->mu, known_bb);
+
+   mir_set_cursor(g->mu, known_bb, MIR_APPEND);
+}
+
+static array_type_t vlog_shape_array(vlog_shape_t shape)
+{
+   array_type_t result = { .shape = shape };
+
+   vlog_node_t dim = NULL;
+   if (shape.decl != NULL && vlog_shape_unpacked(shape) > 0)
+      dim = vlog_shape_dim(shape, 0);
+   else if (!shape.slice)
+      result.shape.decl = NULL;
+
+   if (dim != NULL) {
+      result.elem    = vlog_shape_elem(shape);
+      result.dynamic = shape.slice || vlog_is_dynamic_dim(dim);
+
+      if (result.dynamic)
+         result.dim = dim;
+      else
+         result.size = vlog_size(dim);
+   }
+
+   return result;
+}
+
+static array_type_t vlog_queue_of(vlog_shape_t elem)
+{
+   // Type of a temporary queue
+
+   const array_type_t result = {
+      .shape   = elem,
+      .elem    = elem,
+      .dynamic = true,
+   };
+   return result;
+}
+
+static array_type_t vlog_array_type(vlog_node_t v)
+{
+   // Type of an expression, object or data type which may be an array
+
+   switch (vlog_kind(v)) {
+   case V_COND_EXPR:
+      if (!vlog_is_dynamic(v))
+         return vlog_array_type(vlog_is_array(vlog_left(v)) ? vlog_left(v)
+                                : vlog_right(v));
+      break;
+   case V_PART_SELECT:
+      if (!vlog_is_dynamic(v) && vlog_is_array(v)) {
+         array_type_t result = vlog_array_type(vlog_value(v));
+         result.size = vlog_size(v);
+         return result;
+      }
+      break;
+   default:
+      break;
+   }
+
+   return vlog_shape_array(vlog_shape_of(v));
+}
+
+static bool vlog_is_array_copy(vlog_node_t to, vlog_node_t v)
+{
+   return vlog_is_dynamic(to) || vlog_is_dynamic(v);
+}
+
 static mir_value_t vlog_lower_as_object(vlog_gen_t *g, vlog_node_t v,
                                         const type_info_t *ti)
 {
@@ -1820,12 +2651,18 @@ static mir_value_t vlog_lower_as_object(vlog_gen_t *g, vlog_node_t v,
       return value;
 }
 
+static mir_value_t vlog_lower_as_decl(vlog_gen_t *g, vlog_node_t decl,
+                                      vlog_node_t v, const type_info_t *ti);
+
 static mir_value_t vlog_lower_initial_value(vlog_gen_t *g, vlog_node_t decl,
                                             vlog_node_t value,
                                             const type_info_t *ti)
 {
    // Value assigned to a whole variable, net or port when it is declared
    // or connected
+
+   if (vlog_is_array_copy(decl, value))
+      return vlog_lower_as_decl(g, decl, value, ti);
 
    const unsigned nelems = vlog_total_elements(decl);
    if (nelems == 1)
@@ -1844,10 +2681,17 @@ static mir_value_t vlog_lower_initial_value(vlog_gen_t *g, vlog_node_t decl,
 
 static bool vlog_is_twostate(vlog_gen_t *g, vlog_node_t v)
 {
+   const vlog_shape_t shape = vlog_shape_of(v);
+   if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl)) {
+      array_info_t info;
+      vlog_get_array_info(g, shape, &info);
+      return info.ti->twostate;
+   }
+
    switch (vlog_kind(v)) {
    case V_REF:
    case V_MEMBER_REF:
-      return vlog_type_info(g, vlog_type(vlog_ref(v)))->twostate;
+      return vlog_decl_info(g, vlog_ref(v))->twostate;
    case V_BIT_SELECT:
    case V_PART_SELECT:
       return vlog_is_twostate(g, vlog_value(v));
@@ -1953,186 +2797,347 @@ static void vlog_lower_partial_store(vlog_gen_t *g, const vlog_select_t *lvalue,
    vlog_store_object(g, lvalue->obj, lvalue->nelems, new);
 }
 
-static mir_value_t vlog_wrap_dynamic(vlog_gen_t *g, mir_value_t data,
-                                     mir_value_t count)
+static void vlog_check_array_type(vlog_node_t where, const array_type_t *type)
 {
-   mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_type_t t_bool = mir_bool_type(g->mu);
+   if (type->shape.decl == NULL)
+      fatal_at(vlog_loc(where), "sorry, this expression cannot be used as a "
+               "dynamic array");
+}
 
-   mir_dim_t dims[1] = {
-      {
-         .left  = mir_const(g->mu, t_offset, 0),
-         .right = mir_build_sub(g->mu, t_offset, count,
-                                mir_const(g->mu, t_offset, 1)),
-         .dir   = mir_const(g->mu, t_bool, RANGE_TO)
+static bool vlog_holds_arrays(vlog_node_t v)
+{
+   // True if the value of an expression is a structure or an array of
+   // fixed size with dynamic arrays inside
+
+   const vlog_shape_t shape = vlog_shape_of(v);
+   if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl)) {
+      const int nunpacked = vlog_shape_unpacked(shape);
+      for (int i = 0; i < nunpacked; i++) {
+         if (vlog_is_dynamic_dim(vlog_shape_dim(shape, i)))
+            return i > 0;
       }
-   };
-   return mir_build_wrap(g->mu, data, dims, 1);
+
+      if (nunpacked > 0)
+         ;
+      else if (vlog_kind(v) == V_BIT_SELECT && !vlog_is_element(v))
+         return false;   // Bit or character
+
+      return vlog_has_handles(vlog_shape_leaf(shape));
+   }
+
+   vlog_node_t type;
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+      return vlog_has_ref(v) && vlog_holds_arrays(vlog_ref(v));
+   case V_BIT_SELECT:
+   case V_USER_FCALL:
+   case V_OP_ASSIGN:
+   case V_PATTERN_EXPR:
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+   case V_FUNC_DECL:
+      type = vlog_get_type(v);
+      break;
+   case V_PART_SELECT:   // Must be a slice of an array
+      return vlog_is_array(v) && vlog_holds_arrays(vlog_value(v));
+   case V_COND_EXPR:
+      return vlog_holds_arrays(vlog_left(v))
+         || vlog_holds_arrays(vlog_right(v));
+   case V_CAST:
+      type = vlog_subkind(v) == V_CAST_TYPE ? vlog_type(v) : NULL;
+      break;
+   default:
+      return false;
+   }
+
+   return type != NULL && vlog_has_handles(type);
 }
 
-static mir_value_t vlog_empty_dynamic(vlog_gen_t *g, const type_info_t *ti)
+static mir_value_t vlog_share_value(vlog_gen_t *g, vlog_shape_t shape,
+                                    mir_value_t value)
 {
-   mir_type_t t_pointer = mir_pointer_type(g->mu, ti->type);
-   mir_value_t null = mir_build_null(g->mu, t_pointer);
-   return vlog_wrap_dynamic(g, null, mir_const(g->mu, mir_offset_type(g->mu), 0));
+   // Called when the value of a structure or array which has dynamic arrays
+   // inside is copied
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   const unsigned size = mir_get_size(g->mu, type);
+
+   if (size == 64) {
+      mir_type_t t_handle = vlog_handle_type(g);
+      value = mir_build_cast(g->mu, t_handle, value);
+      value = vlog_string_op(g, ARRAY_SHARE, t_handle, 1, value);
+      return mir_build_cast(g->mu, type, value);
+   }
+
+   mir_value_t table = vlog_handle_table(g, shape, size);
+   return vlog_string_op(g, ARRAY_SHARE_VALUE, type, 2, value, table);
 }
 
-static mir_value_t vlog_new_elements(vlog_gen_t *g, const type_info_t *ti,
-                                     mir_value_t count)
+static mir_value_t vlog_lower_element(vlog_gen_t *g, const array_info_t *info,
+                                      vlog_node_t v)
 {
-   // The array may be used after the process is suspended so must be
-   // allocated on the heap
+   // Evaluate an expression which is assigned to an element
 
-   mir_value_t new = mir_build_new(g->mu, ti->type, MIR_NULL_STAMP, count);
-   return mir_build_all(g->mu, new);
+   const vlog_shape_t elem = info->elem;
+   if (vlog_shape_dynamic(elem) || vlog_is_dynamic(v)) {
+      const array_type_t type = vlog_shape_array(elem);
+      return vlog_lower_to_array(g, &type, v, false);
+   }
+   else if (info->nelems == 1)
+      return vlog_lower_as_object(g, v, info->ti);
+
+   mir_type_t type = vlog_object_type(g, info->ti, info->nelems);
+   mir_value_t value = vlog_lower_as_type(g, v, type);
+
+   if (info->ti->twostate && mir_get_size(g->mu, type) > 64
+       && info->leaf != NULL)
+      return vlog_lower_known_bits(g, value);
+   else
+      return value;
 }
 
-static mir_value_t vlog_copy_dynamic(vlog_gen_t *g, const type_info_t *ti,
-                                     mir_value_t array)
+static mir_value_t vlog_element_value(vlog_gen_t *g, const array_info_t *info,
+                                      mir_value_t ptr)
 {
-   mir_value_t count = mir_build_uarray_len(g->mu, array, 0);
-   mir_value_t data = vlog_new_elements(g, ti, count);
-   mir_build_copy(g->mu, data, mir_build_unwrap(g->mu, array), count);
-   return vlog_wrap_dynamic(g, data, count);
+   const vlog_select_t select = { .obj = ptr, .nelems = info->nelems };
+   return vlog_load_object(g, &select);
+}
+
+static mir_value_t vlog_element_pointer(vlog_gen_t *g, const array_info_t *info,
+                                        mir_value_t value)
+{
+   // Copy the value of an element to memory
+
+   mir_value_t ptr = vlog_add_element(g, info);
+   vlog_store_object(g, ptr, info->nelems, value);
+   return ptr;
+}
+
+static mir_value_t vlog_trim_queue(vlog_gen_t *g, const array_type_t *type,
+                                   mir_value_t handle)
+{
+   // The elements after the largest index of a bounded queue are discarded,
+   // see 1800-2023 section 7.10.5
+
+   vlog_node_t dim = type->dim;
+   if (dim == NULL || vlog_subkind(dim) != V_DIM_QUEUE || !vlog_has_left(dim))
+      return handle;
+
+   const int64_t largest = vlog_must_be_const(vlog_left(dim));
+   if (largest < 0)
+      fatal_at(vlog_loc(dim), "the largest index of a queue cannot be "
+               "negative");
+
+   mir_value_t last = mir_const(g->mu, mir_offset_type(g->mu), largest);
+   return vlog_string_op(g, ARRAY_TRIM, vlog_handle_type(g), 2, handle, last);
+}
+
+static mir_value_t vlog_convert_array(vlog_gen_t *g, vlog_node_t where,
+                                      const array_type_t *to,
+                                      const array_type_t *from,
+                                      mir_value_t value)
+{
+   // Convert between dynamic arrays and arrays of fixed size
+
+   if (!to->dynamic && !from->dynamic)
+      return value;
+
+   vlog_check_array_type(where, to);
+   vlog_check_array_type(where, from);
+
+   array_info_t to_info, from_info;
+   vlog_get_array_info(g, to->elem, &to_info);
+   vlog_get_array_info(g, from->elem, &from_info);
+
+   vlog_use_real_bits(g, &to_info);
+   vlog_use_real_bits(g, &from_info);
+
+   mir_type_t to_type = to_info.ti->type, from_type = from_info.ti->type;
+   if (to_info.layout != from_info.layout
+       || to_info.ti->size != from_info.ti->size
+       || mir_get_class(g->mu, to_type) != mir_get_class(g->mu, from_type)
+       || mir_is_null(to_info.ti->real) != mir_is_null(from_info.ti->real)
+       || mir_is_string(g->mu, to_type) != mir_is_string(g->mu, from_type))
+      fatal_at(vlog_loc(where), "the elements of the arrays have different "
+               "types");
+
+   if (to->dynamic && from->dynamic)
+      return vlog_trim_queue(g, to, value);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const unsigned count = to->dynamic ? from->size : to->size;
+   const unsigned nscalars = count * to_info.nelems;
+   mir_value_t nelems = mir_const(g->mu, t_offset, count);
+
+   open_array_t array;
+   if (to->dynamic) {
+      mir_value_t handle = vlog_new_array(g, &to_info, nelems);
+      vlog_open_array(g, &to_info, handle, &array);
+
+      if (nscalars == 1)
+         value = vlog_lower_cast(g, to_type, value);
+
+      vlog_store_object(g, array.data, nscalars, value);
+      return vlog_trim_queue(g, to, handle);
+   }
+
+   vlog_string_op(g, ARRAY_CHECK, vlog_handle_type(g), 2, value, nelems);
+   vlog_open_array(g, &from_info, value, &array);
+
+   const vlog_select_t select = { .obj = array.data, .nelems = nscalars };
+   return vlog_load_object(g, &select);
+}
+
+static mir_value_t vlog_lower_to_array(vlog_gen_t *g, const array_type_t *to,
+                                       vlog_node_t v, bool borrow)
+{
+   // Evaluate an expression which is assigned to an object with the given
+   // type where at least one of them is a dynamic array.  The result with
+   // BORROW must only be read and not stored in a variable.
+
+   const array_type_t from = vlog_array_type(v);
+
+   mir_value_t value;
+   if (from.dynamic)
+      value = vlog_lower_dynamic(g, v, borrow || !to->dynamic);
+   else
+      value = vlog_lower_rvalue(g, v);
+
+   array_type_t type = *to;
+   if (borrow)
+      type.dim = NULL;   // The size is only limited in an assignment
+
+   value = vlog_convert_array(g, v, &type, &from, value);
+
+   if (from.dynamic && !borrow && !to->dynamic) {
+      // The elements may be arrays
+      array_info_t info;
+      vlog_get_array_info(g, from.elem, &info);
+
+      if (info.layout & (ARRAY_HANDLES | ARRAY_EMBEDDED))
+         value = vlog_share_value(g, to->shape, value);
+   }
+
+   return value;
+}
+
+static mir_value_t vlog_lower_as_decl(vlog_gen_t *g, vlog_node_t decl,
+                                      vlog_node_t v, const type_info_t *ti)
+{
+   // Value of an argument, the result of a function or a member
+
+   if (!vlog_is_array_copy(decl, v))
+      return vlog_lower_as_object(g, v, ti);
+
+   const array_type_t type = vlog_array_type(decl);
+   return vlog_lower_to_array(g, &type, v, false);
+}
+
+static mir_value_t vlog_lower_as_array(vlog_gen_t *g, vlog_node_t v,
+                                       array_info_t *info)
+{
+   // Evaluate an array of any kind which is only read
+
+   const array_type_t type = vlog_array_type(v);
+   vlog_check_array_type(v, &type);
+   vlog_get_array_info(g, type.elem, info);
+
+   if (type.dynamic)
+      return vlog_lower_dynamic(g, v, true);
+
+   const array_type_t queue = vlog_queue_of(type.elem);
+   return vlog_lower_to_array(g, &queue, v, true);
 }
 
 static mir_value_t vlog_lower_dynamic_new(vlog_gen_t *g, vlog_node_t v)
 {
    // See 1800-2023 section 7.5.1
 
-   vlog_node_t dt = vlog_type(v);
-   const type_info_t *ti = vlog_type_info(g, dt);
+   const array_type_t type = vlog_array_type(v);
    mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = vlog_handle_type(g);
 
-   mir_value_t count =
-      vlog_lower_cast(g, t_offset, vlog_lower_rvalue(g, vlog_left(v)));
+   array_info_t info;
+   vlog_get_array_info(g, type.elem, &info);
 
-   int64_t cconst;
-   if (!mir_get_const(g->mu, count, &cconst) || cconst < 0)
-      count = vlog_string_op(g, VSTRING_CHECK_SIZE, t_offset, 1, count);
+   mir_value_t size = vlog_lower_rvalue(g, vlog_left(v));
+   mir_value_t count = vlog_array_index(g, size);
 
    mir_value_t init = MIR_NULL_VALUE;
    if (vlog_has_value(v))
-      init = vlog_lower_dynamic(g, vlog_value(v), ti);
+      init = vlog_lower_to_array(g, &type, vlog_value(v), true);
 
-   mir_value_t data = vlog_new_elements(g, ti, count);
+   mir_value_t handle = vlog_new_array(g, &info, count);
 
-   vlog_each_t each;
-   mir_value_t def = vlog_lower_type_default(g, dt);
-   mir_value_t i = vlog_each_start(g, &each, count);
-   mir_build_store(g->mu, mir_build_array_ref(g->mu, data, i), def);
-   vlog_each_end(g, &each);
+   if (!vlog_is_zero_default(g, &info))
+      vlog_string_op(g, ARRAY_FILL, t_handle, 3, handle,
+                     vlog_lower_default_element(g, &info),
+                     mir_const(g->mu, t_offset, 0));
 
-   if (!mir_is_null(init)) {
-      mir_value_t have = mir_build_uarray_len(g->mu, init, 0);
-      mir_build_copy(g->mu, data, mir_build_unwrap(g->mu, init),
-                     vlog_lower_offset_min(g, count, have));
-   }
+   if (!mir_is_null(init))
+      vlog_string_op(g, ARRAY_COPY, t_handle, 2, handle, init);
 
-   return vlog_wrap_dynamic(g, data, count);
+   return handle;
 }
 
-static mir_value_t vlog_lower_dynamic_compare(vlog_gen_t *g, vlog_binary_t op,
-                                              mir_value_t left,
-                                              mir_value_t right)
-{
-   // Arrays with different sizes are never equal, otherwise the result is
-   // the same as for arrays with a fixed size
-
-   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
-   mir_value_t var = mir_add_var(g->mu, t_logic, MIR_NULL_STAMP,
-                                 ident_uniq("equal"), MIR_VAR_TEMP);
-
-   mir_value_t llen = mir_build_uarray_len(g->mu, left, 0);
-   mir_value_t rlen = mir_build_uarray_len(g->mu, right, 0);
-   mir_value_t same = mir_build_cmp(g->mu, MIR_CMP_EQ, llen, rlen);
-   mir_build_store(g->mu, var, mir_build_cast(g->mu, t_logic, same));
-
-   mir_block_t same_bb = mir_add_block(g->mu);
-   mir_block_t exit_bb = mir_add_block(g->mu);
-   mir_build_cond(g->mu, same, same_bb, exit_bb);
-
-   mir_set_cursor(g->mu, same_bb, MIR_APPEND);
-
-   mir_value_t ldata = mir_build_unwrap(g->mu, left);
-   mir_value_t rdata = mir_build_unwrap(g->mu, right);
-
-   vlog_each_t each;
-   mir_value_t i = vlog_each_start(g, &each, llen);
-   mir_value_t lelem =
-      mir_build_load(g->mu, mir_build_array_ref(g->mu, ldata, i));
-   mir_value_t relem =
-      mir_build_load(g->mu, mir_build_array_ref(g->mu, rdata, i));
-
-   mir_value_t cmp;
-   if (mir_is_vector(g->mu, lelem))
-      cmp = vlog_lower_vector_binary(g, op, lelem, relem, MIR_NULL_TYPE);
-   else
-      cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, lelem, relem);
-
-   mir_value_t all =
-      mir_build_binary(g->mu, MIR_VEC_LOG_AND, t_logic,
-                       mir_build_load(g->mu, var),
-                       mir_build_cast(g->mu, t_logic, cmp));
-   mir_build_store(g->mu, var, all);
-   vlog_each_end(g, &each);
-
-   mir_build_jump(g->mu, exit_bb);
-
-   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
-   return mir_build_load(g->mu, var);
-}
-
-static mir_value_t vlog_merge_dynamic(vlog_gen_t *g, vlog_node_t dt,
+static mir_value_t vlog_merge_dynamic(vlog_gen_t *g, vlog_node_t where,
+                                      const array_info_t *info,
                                       mir_value_t left, mir_value_t right)
 {
    // Result of the conditional operator if the condition is unknown: see
    // 1800-2023 section 11.4.11
 
-   const type_info_t *ti = vlog_type_info(g, dt);
    mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = vlog_handle_type(g);
 
-   mir_value_t llen = mir_build_uarray_len(g->mu, left, 0);
-   mir_value_t rlen = mir_build_uarray_len(g->mu, right, 0);
-   mir_value_t same = mir_build_cmp(g->mu, MIR_CMP_EQ, llen, rlen);
-   mir_value_t count = mir_build_select(g->mu, t_offset, same, llen,
-                                        mir_const(g->mu, t_offset, 0));
+   open_array_t larray, rarray, merged;
+   vlog_open_array(g, info, left, &larray);
+   vlog_open_array(g, info, right, &rarray);
 
-   mir_value_t data = vlog_new_elements(g, ti, count);
-   mir_value_t ldata = mir_build_unwrap(g->mu, left);
-   mir_value_t rdata = mir_build_unwrap(g->mu, right);
-   mir_value_t def = vlog_lower_type_default(g, dt);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t same =
+      mir_build_cmp(g->mu, MIR_CMP_EQ, larray.count, rarray.count);
+   mir_value_t count =
+      mir_build_select(g->mu, t_offset, same, larray.count, zero);
+
+   mir_value_t handle = vlog_new_array(g, info, count);
+   vlog_string_op(g, ARRAY_FILL, t_handle, 3, handle,
+                  vlog_lower_default_element(g, info), zero);
+   vlog_open_array(g, info, handle, &merged);
 
    vlog_each_t each;
    mir_value_t i = vlog_each_start(g, &each, count);
-   mir_value_t lelem =
-      mir_build_load(g->mu, mir_build_array_ref(g->mu, ldata, i));
-   mir_value_t relem =
-      mir_build_load(g->mu, mir_build_array_ref(g->mu, rdata, i));
+   mir_value_t lelem = vlog_array_element(g, info, &larray, i);
+   mir_value_t relem = vlog_array_element(g, info, &rarray, i);
+   mir_value_t cmp = vlog_compare_elements(g, where, V_BINARY_CASE_EQ, info,
+                                           lelem, relem);
 
-   mir_value_t cmp;
-   if (mir_is_vector(g->mu, lelem)) {
-      mir_value_t eq = vlog_lower_vector_binary(g, V_BINARY_CASE_EQ, lelem,
-                                                relem, MIR_NULL_TYPE);
-      cmp = mir_build_test(g->mu, eq);
-   }
-   else
-      cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, lelem, relem);
+   mir_block_t copy_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, vlog_lower_test(g, cmp), copy_bb, next_bb);
 
-   mir_build_store(g->mu, mir_build_array_ref(g->mu, data, i),
-                   mir_build_select(g->mu, ti->type, cmp, lelem, def));
+   mir_set_cursor(g->mu, copy_bb, MIR_APPEND);
+   mir_value_t value = vlog_element_value(g, info, lelem);
+   vlog_store_object(g, vlog_array_element(g, info, &merged, i),
+                     info->nelems, value);
+   mir_build_jump(g->mu, next_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
    vlog_each_end(g, &each);
 
-   return vlog_wrap_dynamic(g, data, count);
+   return handle;
 }
 
 static mir_value_t vlog_lower_dynamic_cond(vlog_gen_t *g, vlog_node_t v,
-                                           const type_info_t *ti)
+                                           bool borrow)
 {
    vlog_node_t left = vlog_left(v), right = vlog_right(v);
+   const array_type_t type = vlog_array_type(v);
 
-   mir_type_t type = mir_uarray_type(g->mu, 1, ti->type);
-   mir_value_t var = mir_add_var(g->mu, type, MIR_NULL_STAMP,
+   mir_value_t var = mir_add_var(g->mu, vlog_handle_type(g), MIR_NULL_STAMP,
                                  ident_uniq("array"), MIR_VAR_TEMP);
 
    mir_block_t left_bb = mir_add_block(g->mu);
@@ -2152,11 +3157,20 @@ static mir_value_t vlog_lower_dynamic_cond(vlog_gen_t *g, vlog_node_t v,
                      known_bb, merge_bb);
 
       mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
-      mir_value_t larray = vlog_lower_dynamic(g, left, ti);
-      mir_value_t rarray = vlog_lower_dynamic(g, right, ti);
-      mir_value_t merged =
-         vlog_merge_dynamic(g, vlog_dynamic_type(left), larray, rarray);
-      mir_build_store(g->mu, var, merged);
+
+      array_info_t info;
+      vlog_get_array_info(g, type.elem, &info);
+
+      if (info.layout & (ARRAY_HANDLES | ARRAY_EMBEDDED)) {
+         vlog_check_condition(g, value);
+         mir_build_store(g->mu, var, vlog_empty_array(g));
+      }
+      else {
+         mir_value_t larray = vlog_lower_to_array(g, &type, left, true);
+         mir_value_t rarray = vlog_lower_to_array(g, &type, right, true);
+         mir_build_store(g->mu, var,
+                         vlog_merge_dynamic(g, v, &info, larray, rarray));
+      }
       mir_build_jump(g->mu, exit_bb);
 
       mir_set_cursor(g->mu, known_bb, MIR_APPEND);
@@ -2165,53 +3179,955 @@ static mir_value_t vlog_lower_dynamic_cond(vlog_gen_t *g, vlog_node_t v,
    mir_build_cond(g->mu, vlog_lower_test(g, value), left_bb, right_bb);
 
    mir_set_cursor(g->mu, left_bb, MIR_APPEND);
-   mir_build_store(g->mu, var, vlog_lower_dynamic(g, left, ti));
+   mir_build_store(g->mu, var, vlog_lower_to_array(g, &type, left, borrow));
    mir_build_jump(g->mu, exit_bb);
 
    mir_set_cursor(g->mu, right_bb, MIR_APPEND);
-   mir_build_store(g->mu, var, vlog_lower_dynamic(g, right, ti));
+   mir_build_store(g->mu, var, vlog_lower_to_array(g, &type, right, borrow));
    mir_build_jump(g->mu, exit_bb);
 
    mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
    return mir_build_load(g->mu, var);
 }
 
-static mir_value_t vlog_lower_dynamic(vlog_gen_t *g, vlog_node_t v,
-                                      const type_info_t *ti)
+static mir_value_t vlog_push_element(vlog_gen_t *g, const array_info_t *info,
+                                     mir_value_t handle, mir_value_t value,
+                                     bool front)
 {
-   // Evaluate an expression whose value is a dynamic array with elements
-   // of the given type.  The result may share the elements with a
-   // variable.
+   // The array must not be empty or be the result of vlog_ensure_array
 
-   vlog_node_t dt = vlog_dynamic_type(v);
-   if (dt == NULL)
-      fatal_at(vlog_loc(v), "sorry, this expression cannot be used as a "
-               "dynamic array");
-   else if (!mir_equals(vlog_type_info(g, dt)->type, ti->type))
-      fatal_at(vlog_loc(v), "the elements of the arrays have different types");
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   return vlog_string_op(g, ARRAY_PUSH, vlog_handle_type(g), 3, handle,
+                         vlog_element_pointer(g, info, value),
+                         mir_const(g->mu, t_offset, front));
+}
 
+static mir_value_t vlog_lower_dynamic_pattern(vlog_gen_t *g, vlog_node_t v,
+                                              vlog_shape_t elem)
+{
+   // Assignment pattern or unpacked array concatenation, see 1800-2023
+   // sections 10.9.1 and 10.10
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = vlog_handle_type(g);
+
+   array_info_t info;
+   vlog_get_array_info(g, elem, &info);
+
+   const int nparams = vlog_params(v);
+   if (nparams == 0)
+      return vlog_empty_array(g);
+
+   bool spread = false;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t item = vlog_param(v, i);
+      if (!vlog_has_left(item) || vlog_kind(vlog_left(item)) != V_EMPTY)
+         fatal_at(vlog_loc(item), "the elements of a dynamic array or queue "
+                  "can only be given by position");
+
+      spread |= vlog_is_spread(vlog_type(v), vlog_right(item));
+   }
+
+   if (spread) {
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t handle = vlog_new_array(g, &info, zero);
+      const array_type_t queue = vlog_queue_of(elem);
+
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t right = vlog_right(vlog_param(v, i));
+         if (vlog_is_spread(vlog_type(v), right)) {
+            mir_value_t part = vlog_lower_to_array(g, &queue, right, true);
+            handle =
+               vlog_string_op(g, ARRAY_APPEND, t_handle, 2, handle, part);
+         }
+         else {
+            mir_value_t value = vlog_lower_element(g, &info, right);
+            handle = vlog_push_element(g, &info, handle, value, false);
+         }
+      }
+
+      return handle;
+   }
+
+   mir_value_t count = mir_const(g->mu, t_offset, nparams);
+   mir_value_t repeat = MIR_NULL_VALUE;
+   if (vlog_has_value(v)) {
+      const int64_t cval = vlog_must_be_const(vlog_value(v));
+      if (cval <= 0)
+         fatal_at(vlog_loc(vlog_value(v)), "replication count of an "
+                  "assignment pattern must be positive");
+
+      repeat = mir_const(g->mu, t_offset, cval);
+      count = mir_const(g->mu, t_offset, cval * nparams);
+   }
+
+   mir_value_t handle = vlog_new_array(g, &info, count);
+
+   open_array_t array;
+   vlog_open_array(g, &info, handle, &array);
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t right = vlog_right(vlog_param(v, i));
+      mir_value_t value = vlog_lower_element(g, &info, right);
+      mir_value_t first = mir_const(g->mu, t_offset, i);
+
+      if (mir_is_null(repeat)) {
+         mir_value_t ptr = vlog_array_element(g, &info, &array, first);
+         vlog_store_object(g, ptr, info.nelems, value);
+         continue;
+      }
+
+      vlog_each_t each;
+      mir_value_t nth = vlog_each_start(g, &each, repeat);
+      mir_value_t pos =
+         mir_build_add(g->mu, t_offset, first,
+                       vlog_scaled_index(g, nth, nparams));
+      mir_value_t ptr = vlog_array_element(g, &info, &array, pos);
+
+      if (info.layout & (ARRAY_HANDLES | ARRAY_EMBEDDED))
+         value = vlog_share_value(g, elem, value);
+
+      vlog_store_object(g, ptr, info.nelems, value);
+      vlog_each_end(g, &each);
+   }
+
+   return handle;
+}
+
+static mir_value_t vlog_lower_queue_slice(vlog_gen_t *g, vlog_node_t v)
+{
+   // See 1800-2023 sections 7.4.6 and 7.10.1
+
+   vlog_node_t value = vlog_value(v);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = vlog_handle_type(g);
+
+   mir_value_t handle = vlog_lower_dynamic(g, value, true);
+   mir_value_t left = vlog_array_index(g, vlog_lower_rvalue(g, vlog_left(v)));
+
+   mir_value_t first = left, last;
+   if (vlog_subkind(v) == V_RANGE_CONST)
+      last = vlog_array_index(g, vlog_lower_rvalue(g, vlog_right(v)));
+   else {
+      mir_value_t unknown = mir_const(g->mu, t_offset, ARRAY_UNKNOWN);
+      mir_value_t less = mir_const(g->mu, t_offset, vlog_size(v) - 1);
+      mir_value_t known = mir_build_cmp(g->mu, MIR_CMP_NEQ, left, unknown);
+
+      last = left;
+      if (vlog_subkind(v) == V_RANGE_POS)
+         last = mir_build_add(g->mu, t_offset, left, less);
+      else
+         first = mir_build_sub(g->mu, t_offset, left, less);
+
+      first = mir_build_select(g->mu, t_offset, known, first, unknown);
+   }
+
+   mir_value_t result =
+      vlog_string_op(g, ARRAY_SLICE, t_handle, 3, handle, first, last);
+
+   vlog_node_t dim = vlog_shape_dim(vlog_shape_of(value), 0);
+   if (vlog_subkind(dim) != V_DIM_QUEUE) {
+      // The slice of a dynamic array has a fixed size
+      mir_value_t size =
+         mir_build_add(g->mu, t_offset, mir_const(g->mu, t_offset, 1),
+                       mir_build_sub(g->mu, t_offset, last, first));
+      vlog_string_op(g, ARRAY_CHECK, t_handle, 2, result, size);
+   }
+
+   return result;
+}
+
+static mir_value_t vlog_lower_dynamic(vlog_gen_t *g, vlog_node_t v, bool borrow)
+{
+   // Evaluate an expression whose value is a dynamic array or queue.  The
+   // result with BORROW must only be read and not stored in a variable.
+
+   for (int i = 0; i < g->saved.count; i++) {
+      if (g->saved.items[i].node == v)
+         return g->saved.items[i].value;
+   }
+
+   const bool save_write = g->write;
+   g->write = false;
+
+   mir_value_t result;
    switch (vlog_kind(v)) {
    case V_REF:
-      return mir_build_load(g->mu, vlog_lower_select(g, v).obj);
+   case V_HIER_REF:
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+      {
+         const vlog_select_t select = vlog_lower_select(g, v);
+         result = vlog_valid_handle(g, &select, vlog_load_handle(g, &select));
+
+         if (!borrow)
+            result = vlog_string_op(g, ARRAY_SHARE, vlog_handle_type(g), 1,
+                                    result);
+      }
+      break;
+   case V_PART_SELECT:
+      result = vlog_lower_queue_slice(g, v);
+      break;
    case V_DYNAMIC_NEW:
-      return vlog_lower_dynamic_new(g, v);
+      result = vlog_lower_dynamic_new(g, v);
+      break;
    case V_COND_EXPR:
-      return vlog_lower_dynamic_cond(g, v, ti);
+      result = vlog_lower_dynamic_cond(g, v, borrow);
+      break;
+   case V_PATTERN_EXPR:
+      {
+         const array_type_t type = vlog_array_type(v);
+         result = vlog_lower_dynamic_pattern(g, v, type.elem);
+         result = vlog_trim_queue(g, &type, result);
+      }
+      break;
+   case V_ARRAY_METHOD:
+      result = vlog_lower_array_method(g, v);
+      break;
+   case V_USER_FCALL:
+      result = vlog_lower_func_call(g, v);
+      break;
+   case V_CAST:
+      {
+         const array_type_t type = vlog_array_type(v);
+         result = vlog_lower_to_array(g, &type, vlog_value(v), borrow);
+      }
+      break;
+   case V_OP_ASSIGN:
+      vlog_lower_operator_assignment(g, v);
+      result = vlog_lower_dynamic(g, vlog_target(v), borrow);
+      break;
    default:
-      CANNOT_HANDLE(v);
+      fatal_at(vlog_loc(v), "sorry, this expression cannot be used as a "
+               "dynamic array");
+   }
+
+   g->write = save_write;
+   return result;
+}
+
+static vlog_select_t vlog_lower_target(vlog_gen_t *g, vlog_node_t v)
+{
+   // The elements of a dynamic array must not be shared with another
+   // variable when they are changed
+
+   const bool save_write = g->write;
+   g->write = true;
+
+   vlog_select_t result = vlog_lower_select(g, v);
+
+   g->write = save_write;
+   return result;
+}
+
+static bool vlog_has_dynamic_select(vlog_node_t v)
+{
+   // True if the object is an element of a dynamic array or part of one
+
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_CONCAT:
+         {
+            const int nparams = vlog_params(v);
+            for (int i = 0; i < nparams; i++) {
+               if (vlog_has_dynamic_select(vlog_param(v, i)))
+                  return true;
+            }
+
+            return false;
+         }
+      case V_BIT_SELECT:
+         {
+            const vlog_shape_t shape = vlog_shape_of(vlog_value(v));
+            if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl))
+               return true;
+         }
+         // Fall-through
+      case V_PART_SELECT:
+      case V_MEMBER_REF:
+         v = vlog_value(v);
+         break;
+      default:
+         return false;
+      }
    }
 }
 
-static mir_value_t vlog_lower_dynamic_value(vlog_gen_t *g, vlog_node_t v,
-                                            const type_info_t *ti)
+static mir_type_t vlog_element_target_type(vlog_gen_t *g, vlog_node_t v)
 {
-   // Value assigned to a variable: this has its own copy of the elements
+   // Type of an element or part of one without evaluating the indexes
 
-   mir_value_t array = vlog_lower_dynamic(g, v, ti);
-   if (vlog_kind(v) == V_DYNAMIC_NEW)
-      return array;
+   if (vlog_is_string(v))
+      return mir_vstring_type(g->mu);
+   else if (vlog_is_real_element(v))
+      return vlog_is_short_type(v)
+         ? vlog_shortreal_type(g) : mir_double_type(g->mu);
+   else if (vlog_is_twostate(g, v))
+      return vlog_twostate_type(g, vlog_width(v), false);
    else
-      return vlog_copy_dynamic(g, ti, array);
+      return mir_vec4_type(g->mu, vlog_width(v), false);
+}
+
+static void vlog_store_dynamic(vlog_gen_t *g, vlog_node_t target,
+                               mir_value_t handle)
+{
+   const vlog_select_t select = vlog_lower_target(g, target);
+   mir_value_t old = vlog_load_handle(g, &select);
+   vlog_store_handle(g, &select, old, vlog_replace_array(g, old, handle));
+}
+
+static bool vlog_same_variable(vlog_node_t a, vlog_node_t b)
+{
+   if (vlog_kind(a) != vlog_kind(b))
+      return false;
+
+   switch (vlog_kind(a)) {
+   case V_REF:
+      return vlog_has_ref(a) && vlog_has_ref(b) && vlog_ref(a) == vlog_ref(b);
+   case V_MEMBER_REF:
+      return vlog_ref(a) == vlog_ref(b)
+         && vlog_same_variable(vlog_value(a), vlog_value(b));
+   default:
+      return false;
+   }
+}
+
+static bool vlog_lower_append(vlog_gen_t *g, vlog_node_t target,
+                              vlog_node_t rhs)
+{
+   // The assignments "q = {q, x}" and "q = {x, q}" take a constant time
+
+   if (vlog_kind(rhs) != V_PATTERN_EXPR || vlog_has_value(rhs))
+      return false;
+
+   const int nparams = vlog_params(rhs);
+   if (nparams < 2)
+      return false;
+
+   const bool at_front =
+      !vlog_same_variable(target, vlog_right(vlog_param(rhs, 0)));
+   const int nth = at_front ? nparams - 1 : 0;
+   if (!vlog_same_variable(target, vlog_right(vlog_param(rhs, nth))))
+      return false;
+
+   vlog_node_t rhs_type = vlog_type(rhs);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t right = vlog_right(vlog_param(rhs, i));
+      if (i == nth)
+         continue;
+      else if (vlog_is_spread(rhs_type, right) || vlog_has_side_effects(right))
+         return false;
+   }
+
+   const array_type_t type = vlog_array_type(target);
+
+   array_info_t info;
+   vlog_get_array_info(g, type.elem, &info);
+
+   mir_value_t *values LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
+   for (int i = 0; i < nparams; i++) {
+      if (i != nth)
+         values[i] =
+            vlog_lower_element(g, &info, vlog_right(vlog_param(rhs, i)));
+   }
+
+   const vlog_select_t select = vlog_lower_target(g, target);
+   mir_value_t old = vlog_load_handle(g, &select);
+   mir_value_t handle = vlog_ensure_array(g, &info, old);
+
+   for (int i = 0; i < nparams - 1; i++) {
+      mir_value_t value = values[at_front ? nparams - 2 - i : i + 1];
+      handle = vlog_push_element(g, &info, handle, value, at_front);
+   }
+
+   vlog_store_handle(g, &select, old, vlog_trim_queue(g, &type, handle));
+   return true;
+}
+
+static void vlog_copy_out(vlog_gen_t *g, vlog_node_t port, vlog_node_t arg,
+                          mir_value_t value)
+{
+   // Assign the value of an output argument to the actual
+
+   if (vlog_is_array_copy(port, arg)) {
+      const array_type_t to = vlog_array_type(arg);
+      const array_type_t from = vlog_array_type(port);
+      value = vlog_convert_array(g, arg, &to, &from, value);
+   }
+
+   vlog_assign_variable(g, arg, value, NULL);
+}
+
+static mir_value_t vlog_compare_elements(vlog_gen_t *g, vlog_node_t where,
+                                         vlog_binary_t op,
+                                         const array_info_t *info,
+                                         mir_value_t left, mir_value_t right)
+{
+   // Compare two elements in memory, the result is a one bit vector
+
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+
+   if (info->leaf != NULL && vlog_has_handles(info->leaf))
+      fatal_at(vlog_loc(where), "sorry, structures which have a dynamic array "
+               "or a queue as a member cannot be compared");
+
+   if (info->leaf != NULL && mir_is_null(info->ti->real)) {
+      mir_value_t lvalue = vlog_element_value(g, info, left);
+      mir_value_t rvalue = vlog_element_value(g, info, right);
+
+      mir_value_t cmp;
+      if (mir_is_string(g->mu, info->ti->type))
+         cmp = vlog_compare_strings(g, op, lvalue, rvalue);
+      else if (mir_is_vector(g->mu, lvalue))
+         cmp = vlog_lower_vector_binary(g, op, lvalue, rvalue, MIR_NULL_TYPE);
+      else
+         cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, lvalue, rvalue);
+
+      return mir_build_cast(g->mu, t_logic, cmp);
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   vlog_shape_t elem = info->elem;
+   mir_value_t result = MIR_NULL_VALUE;
+
+   if (info->leaf == NULL) {
+      while (!vlog_is_dynamic_dim(vlog_shape_dim(elem, 0)))
+         elem = vlog_shape_elem(elem);
+
+      elem = vlog_shape_elem(elem);
+   }
+
+   for (unsigned i = 0; i < info->nelems; i++) {
+      mir_value_t pos = mir_const(g->mu, t_offset, i);
+      mir_value_t lvalue =
+         mir_build_load(g->mu, mir_build_array_ref(g->mu, left, pos));
+      mir_value_t rvalue =
+         mir_build_load(g->mu, mir_build_array_ref(g->mu, right, pos));
+
+      mir_value_t cmp;
+      if (info->leaf == NULL)
+         cmp = vlog_compare_arrays(g, where, op, elem, lvalue, rvalue);
+      else {
+         lvalue = vlog_bits_to_real(g, lvalue);
+         rvalue = vlog_bits_to_real(g, rvalue);
+         cmp = mir_build_cast(g->mu, t_logic,
+                              mir_build_cmp(g->mu, MIR_CMP_EQ, lvalue, rvalue));
+      }
+
+      if (mir_is_null(result))
+         result = cmp;
+      else
+         result = mir_build_binary(g->mu, MIR_VEC_LOG_AND, t_logic,
+                                   result, cmp);
+   }
+
+   return result;
+}
+
+static mir_value_t vlog_compare_arrays(vlog_gen_t *g, vlog_node_t where,
+                                       vlog_binary_t op, vlog_shape_t elem,
+                                       mir_value_t left, mir_value_t right)
+{
+   // Arrays with different sizes are never equal, otherwise the result is
+   // the same as for arrays with a fixed size
+
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   mir_value_t var = mir_add_var(g->mu, t_logic, MIR_NULL_STAMP,
+                                 ident_uniq("equal"), MIR_VAR_TEMP);
+
+   array_info_t info;
+   vlog_get_array_info(g, elem, &info);
+
+   open_array_t larray, rarray;
+   vlog_open_array(g, &info, left, &larray);
+   vlog_open_array(g, &info, right, &rarray);
+
+   mir_value_t same =
+      mir_build_cmp(g->mu, MIR_CMP_EQ, larray.count, rarray.count);
+   mir_build_store(g->mu, var, mir_build_cast(g->mu, t_logic, same));
+
+   mir_block_t same_bb = mir_add_block(g->mu);
+   mir_block_t exit_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, same, same_bb, exit_bb);
+
+   mir_set_cursor(g->mu, same_bb, MIR_APPEND);
+
+   vlog_each_t each;
+   mir_value_t i = vlog_each_start(g, &each, larray.count);
+   mir_value_t cmp =
+      vlog_compare_elements(g, where, op, &info,
+                            vlog_array_element(g, &info, &larray, i),
+                            vlog_array_element(g, &info, &rarray, i));
+   mir_value_t all =
+      mir_build_binary(g->mu, MIR_VEC_LOG_AND, t_logic,
+                       mir_build_load(g->mu, var), cmp);
+   mir_build_store(g->mu, var, all);
+   vlog_each_end(g, &each);
+
+   mir_build_jump(g->mu, exit_bb);
+
+   mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+   return mir_build_load(g->mu, var);
+}
+
+static mir_value_t vlog_int_value(vlog_gen_t *g, mir_value_t value)
+{
+   mir_type_t t_int = mir_int_type(g->mu, INT32_MIN, INT32_MAX);
+   return mir_build_cast(g->mu, mir_vec2_type(g->mu, 32, true),
+                         mir_build_cast(g->mu, t_int, value));
+}
+
+static void vlog_set_iterators(vlog_gen_t *g, vlog_node_t v,
+                               const array_info_t *info, mir_value_t ptr,
+                               mir_value_t index)
+{
+   // Assign the variables for the element and its index before evaluating
+   // the expression in a with clause
+
+   vlog_node_t item = vlog_decl(v, 0);
+   const type_info_t *ti = vlog_decl_info(g, item);
+   const unsigned nelems = vlog_size(item);
+   mir_value_t var = vlog_add_local(g, item, ti, nelems, 0);
+   vlog_store_object(g, var, nelems, vlog_element_value(g, info, ptr));
+
+   vlog_node_t pos = vlog_decl(v, 1);
+   mir_value_t pos_var = vlog_add_local(g, pos, vlog_decl_info(g, pos), 1, 0);
+   mir_build_store(g->mu, pos_var, vlog_int_value(g, index));
+}
+
+static mir_type_t vlog_method_type(vlog_gen_t *g, vlog_node_t v,
+                                   const array_info_t *info)
+{
+   // Type of the values which are compared or added by a method
+
+   if (!vlog_has_left(v))
+      return info->ti->type;
+
+   vlog_node_t with = vlog_left(v);
+   if (vlog_is_string(with))
+      return mir_vstring_type(g->mu);
+   else if (vlog_is_real(with))
+      return mir_double_type(g->mu);
+   else if (vlog_is_twostate(g, with))
+      return vlog_twostate_type(g, vlog_width(with), vlog_is_signed(with));
+   else
+      return mir_vec4_type(g->mu, vlog_width(with), vlog_is_signed(with));
+}
+
+static mir_value_t vlog_method_value(vlog_gen_t *g, vlog_node_t v,
+                                     const array_info_t *info, mir_type_t type,
+                                     mir_value_t ptr, mir_value_t index)
+{
+   if (!vlog_has_left(v))
+      return vlog_element_value(g, info, ptr);
+
+   vlog_set_iterators(g, v, info, ptr, index);
+   return vlog_lower_as_type(g, vlog_left(v), type);
+}
+
+static mir_value_t vlog_lower_reduction(vlog_gen_t *g, vlog_node_t v)
+{
+   // See 1800-2023 section 7.12.3
+
+   array_info_t info;
+   mir_value_t handle = vlog_lower_as_array(g, vlog_value(v), &info);
+   mir_type_t type = vlog_method_type(g, v, &info);
+
+   mir_value_t var = mir_add_var(g->mu, type, MIR_NULL_STAMP,
+                                 ident_uniq("result"), MIR_VAR_TEMP);
+
+   const vlog_method_t method = vlog_subkind(v);
+   const bool is_real = mir_get_class(g->mu, type) == MIR_TYPE_REAL;
+
+   mir_value_t first;
+   if (is_real)
+      first = mir_const_real(g->mu, type,
+                             method == V_METHOD_ARRAY_PRODUCT ? 1.0 : 0.0);
+   else {
+      mir_type_t t_bit = mir_vec2_type(g->mu, 1, true);
+      switch (method) {
+      case V_METHOD_ARRAY_PRODUCT:
+         t_bit = mir_vec2_type(g->mu, 1, false);
+         // Fall-through
+      case V_METHOD_ARRAY_AND:
+         first = mir_build_cast(g->mu, type,
+                                mir_const_vec(g->mu, t_bit, 1, 0));
+         break;
+      default:
+         first = vlog_lower_zero(g, type);
+         break;
+      }
+   }
+
+   mir_build_store(g->mu, var, first);
+
+   open_array_t array;
+   vlog_open_array(g, &info, handle, &array);
+
+   vlog_each_t each;
+   mir_value_t i = vlog_each_start(g, &each, array.count);
+   mir_value_t ptr = vlog_array_element(g, &info, &array, i);
+   mir_value_t value = vlog_method_value(g, v, &info, type, ptr, i);
+   mir_value_t cur = mir_build_load(g->mu, var), next;
+
+   if (is_real && method == V_METHOD_ARRAY_PRODUCT)
+      next = mir_build_mul(g->mu, type, cur, value);
+   else if (is_real)
+      next = mir_build_add(g->mu, type, cur, value);
+   else {
+      mir_vec_op_t op;
+      switch (method) {
+      case V_METHOD_ARRAY_SUM:     op = MIR_VEC_ADD; break;
+      case V_METHOD_ARRAY_PRODUCT: op = MIR_VEC_MUL; break;
+      case V_METHOD_ARRAY_AND:     op = MIR_VEC_BIT_AND; break;
+      case V_METHOD_ARRAY_OR:      op = MIR_VEC_BIT_OR; break;
+      case V_METHOD_ARRAY_XOR:     op = MIR_VEC_BIT_XOR; break;
+      default:                     CANNOT_HANDLE(v);
+      }
+
+      next = mir_build_binary(g->mu, op, type, cur, value);
+   }
+
+   mir_build_store(g->mu, var, next);
+   vlog_each_end(g, &each);
+
+   return mir_build_load(g->mu, var);
+}
+
+static mir_value_t vlog_lower_method_keys(vlog_gen_t *g, vlog_node_t v,
+                                          const array_info_t *info,
+                                          mir_value_t handle, int64_t *flags)
+{
+   // Array with the values which are compared and how to compare them
+
+   mir_type_t type = vlog_method_type(g, v, info);
+   int kind, width = 0;
+   if (mir_get_class(g->mu, type) == MIR_TYPE_REAL)
+      kind = ARRAY_KEY_REAL;
+   else if (mir_is_string(g->mu, type))
+      kind = ARRAY_KEY_STRING;
+   else {
+      kind = mir_get_signed(g->mu, type) ? ARRAY_KEY_SIGNED
+         : ARRAY_KEY_UNSIGNED;
+      width = mir_get_size(g->mu, type);
+   }
+
+   *flags = ARRAY_ORDER_FLAGS(0, kind, width);
+
+   if (!vlog_has_left(v))
+      return handle;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const bool four_state = mir_get_class(g->mu, type) == MIR_TYPE_VEC4;
+   const int64_t layout =
+      ARRAY_LAYOUT(1, four_state ? ARRAY_FOUR_STATE : 0);
+
+   open_array_t array;
+   vlog_open_array(g, info, handle, &array);
+
+   mir_value_t keys = vlog_string_op(g, ARRAY_NEW, vlog_handle_type(g), 3,
+                                     array.count,
+                                     mir_const(g->mu, t_offset, layout),
+                                     mir_const(g->mu, t_offset, 0));
+
+   const type_info_t kti = { .type = type };
+   const array_info_t kinfo = { .ti = &kti, .nelems = 1 };
+
+   open_array_t karray;
+   vlog_open_array(g, &kinfo, keys, &karray);
+
+   vlog_each_t each;
+   mir_value_t i = vlog_each_start(g, &each, array.count);
+   mir_value_t ptr = vlog_array_element(g, info, &array, i);
+   mir_value_t value = vlog_method_value(g, v, info, type, ptr, i);
+   mir_build_store(g->mu, vlog_array_element(g, &kinfo, &karray, i), value);
+   vlog_each_end(g, &each);
+
+   return keys;
+}
+
+static mir_value_t vlog_lower_find(vlog_gen_t *g, vlog_node_t v,
+                                   const array_info_t *info,
+                                   mir_value_t handle)
+{
+   // Array with the positions of the elements for which the expression in
+   // the with clause is true
+
+   bool only_first = false, reverse = false;
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ARRAY_FIND_LAST:
+   case V_METHOD_ARRAY_FIND_LAST_INDEX:
+      reverse = true;
+      // Fall-through
+   case V_METHOD_ARRAY_FIND_FIRST:
+   case V_METHOD_ARRAY_FIND_FIRST_INDEX:
+      only_first = true;
+      break;
+   default:
+      break;
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = vlog_handle_type(g);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   mir_value_t list =
+      vlog_string_op(g, ARRAY_NEW, t_handle, 3, zero,
+                     mir_const(g->mu, t_offset, ARRAY_LAYOUT(1, 0)), zero);
+
+   open_array_t array;
+   vlog_open_array(g, info, handle, &array);
+
+   mir_value_t tmp = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                 ident_uniq("index"), MIR_VAR_TEMP);
+
+   vlog_each_t each;
+   mir_value_t i = vlog_each_start(g, &each, array.count);
+
+   mir_value_t pos = i;
+   if (reverse) {
+      mir_value_t one = mir_const(g->mu, t_offset, 1);
+      pos = mir_build_sub(g->mu, t_offset, array.count,
+                          mir_build_add(g->mu, t_offset, i, one));
+   }
+
+   vlog_set_iterators(g, v, info, vlog_array_element(g, info, &array, pos),
+                      pos);
+
+   mir_value_t test = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_left(v)));
+
+   mir_block_t match_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, test, match_bb, next_bb);
+
+   mir_set_cursor(g->mu, match_bb, MIR_APPEND);
+   mir_build_store(g->mu, tmp, pos);
+   vlog_string_op(g, ARRAY_PUSH, t_handle, 3, list, tmp, zero);
+   mir_build_jump(g->mu, only_first ? each.exit_bb : next_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+   vlog_each_end(g, &each);
+
+   return list;
+}
+
+static mir_value_t vlog_lower_order(vlog_gen_t *g, vlog_node_t v,
+                                    const array_info_t *info,
+                                    mir_value_t handle)
+{
+   // Array with the positions of the elements in some order
+
+   array_order_t order;
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ARRAY_MIN:          order = ARRAY_MIN; break;
+   case V_METHOD_ARRAY_MAX:          order = ARRAY_MAX; break;
+   case V_METHOD_ARRAY_UNIQUE:
+   case V_METHOD_ARRAY_UNIQUE_INDEX: order = ARRAY_UNIQUE; break;
+   case V_METHOD_ARRAY_REVERSE:      order = ARRAY_REVERSE; break;
+   case V_METHOD_ARRAY_SHUFFLE:      order = ARRAY_SHUFFLE; break;
+   case V_METHOD_ARRAY_SORT:         order = ARRAY_SORT; break;
+   case V_METHOD_ARRAY_RSORT:        order = ARRAY_RSORT; break;
+   default:                          CANNOT_HANDLE(v);
+   }
+
+   int64_t flags = 0;
+   mir_value_t keys = handle;
+   if (order != ARRAY_REVERSE && order != ARRAY_SHUFFLE)
+      keys = vlog_lower_method_keys(g, v, info, handle, &flags);
+
+   return vlog_string_op(g, ARRAY_ORDER, vlog_handle_type(g), 2, keys,
+                         mir_const(g->mu, mir_offset_type(g->mu),
+                                   flags | ARRAY_ORDER_FLAGS(order, 0, 0)));
+}
+
+static void vlog_lower_reorder(vlog_gen_t *g, vlog_node_t v)
+{
+   // Ordering methods, see 1800-2023 section 7.12.2
+
+   vlog_node_t value = vlog_value(v);
+   const int nsaved = g->saved.count;
+   vlog_save_indexes(g, value);
+
+   array_info_t info;
+   mir_value_t handle = vlog_lower_as_array(g, value, &info);
+   mir_value_t order = vlog_lower_order(g, v, &info, handle);
+   mir_value_t result = vlog_string_op(g, ARRAY_PICK, vlog_handle_type(g), 2,
+                                       handle, order);
+
+   if (vlog_is_dynamic(value))
+      vlog_store_dynamic(g, value, result);
+   else {
+      const array_type_t type = vlog_array_type(value);
+      const array_type_t queue = vlog_queue_of(info.elem);
+      result = vlog_convert_array(g, v, &type, &queue, result);
+      vlog_assign_variable(g, value, result, NULL);
+   }
+
+   ATRIM(g->saved, nsaved);
+}
+
+static mir_value_t vlog_lower_array_update(vlog_gen_t *g, vlog_node_t v)
+{
+   // Methods which change the array, see 1800-2023 sections 7.5.3 and
+   // 7.10.2.  Returns the value of a removed element.
+
+   vlog_node_t value = vlog_value(v);
+   const vlog_method_t method = vlog_subkind(v);
+
+   switch (method) {
+   case V_METHOD_ARRAY_REVERSE:
+   case V_METHOD_ARRAY_SHUFFLE:
+   case V_METHOD_ARRAY_SORT:
+   case V_METHOD_ARRAY_RSORT:
+      vlog_lower_reorder(g, v);
+      return MIR_NULL_VALUE;
+   default:
+      break;
+   }
+
+   const array_type_t type = vlog_array_type(value);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_handle = vlog_handle_type(g);
+
+   array_info_t info;
+   vlog_get_array_info(g, type.elem, &info);
+
+   mir_value_t index = MIR_NULL_VALUE;
+   if (method == V_METHOD_ARRAY_INSERT || method == V_METHOD_ARRAY_REMOVE)
+      index = vlog_array_index(g, vlog_lower_rvalue(g, vlog_param(v, 0)));
+
+   mir_value_t elem = MIR_NULL_VALUE;
+   switch (method) {
+   case V_METHOD_ARRAY_PUSH_BACK:
+   case V_METHOD_ARRAY_PUSH_FRONT:
+      elem = vlog_lower_element(g, &info, vlog_param(v, 0));
+      break;
+   case V_METHOD_ARRAY_INSERT:
+      elem = vlog_lower_element(g, &info, vlog_param(v, 1));
+      break;
+   default:
+      break;
+   }
+
+   const vlog_select_t select = vlog_lower_target(g, value);
+   mir_value_t old = vlog_load_handle(g, &select), new;
+   mir_value_t handle = vlog_valid_handle(g, &select, old);
+   mir_value_t result = MIR_NULL_VALUE;
+
+   switch (method) {
+   case V_METHOD_ARRAY_DELETE:
+      new = vlog_replace_array(g, handle, vlog_empty_array(g));
+      break;
+   case V_METHOD_ARRAY_PUSH_BACK:
+   case V_METHOD_ARRAY_PUSH_FRONT:
+      new = vlog_ensure_array(g, &info, handle);
+      new = vlog_push_element(g, &info, new, elem,
+                              method == V_METHOD_ARRAY_PUSH_FRONT);
+      new = vlog_trim_queue(g, &type, new);
+      break;
+   case V_METHOD_ARRAY_INSERT:
+      new = vlog_ensure_array(g, &info, handle);
+      new = vlog_string_op(g, ARRAY_INSERT, t_handle, 3, new, index,
+                           vlog_element_pointer(g, &info, elem));
+      new = vlog_trim_queue(g, &type, new);
+      break;
+   case V_METHOD_ARRAY_REMOVE:
+      new = vlog_string_op(g, ARRAY_REMOVE, t_handle, 2, handle, index);
+      break;
+   case V_METHOD_ARRAY_POP_BACK:
+   case V_METHOD_ARRAY_POP_FRONT:
+      {
+         const bool front = method == V_METHOD_ARRAY_POP_FRONT;
+         mir_value_t ptr = vlog_lower_default_element(g, &info);
+         new = vlog_string_op(g, ARRAY_POP, t_handle, 3, handle, ptr,
+                              mir_const(g->mu, t_offset, front));
+         result = vlog_element_value(g, &info, ptr);
+      }
+      break;
+   default:
+      CANNOT_HANDLE(v);
+   }
+
+   vlog_store_handle(g, &select, old, new);
+   return result;
+}
+
+static mir_value_t vlog_lower_array_method(vlog_gen_t *g, vlog_node_t v)
+{
+   // See 1800-2023 section 7.12
+
+   if (vlog_is_array_update(v))
+      return vlog_lower_array_update(g, v);
+
+   const vlog_method_t method = vlog_subkind(v);
+
+   switch (method) {
+   case V_METHOD_ARRAY_SUM:
+   case V_METHOD_ARRAY_PRODUCT:
+   case V_METHOD_ARRAY_AND:
+   case V_METHOD_ARRAY_OR:
+   case V_METHOD_ARRAY_XOR:
+      return vlog_lower_reduction(g, v);
+   default:
+      break;
+   }
+
+   array_info_t info;
+   mir_value_t handle = vlog_lower_as_array(g, vlog_value(v), &info), list;
+
+   switch (method) {
+   case V_METHOD_ARRAY_FIND_INDEX:
+   case V_METHOD_ARRAY_FIND_FIRST_INDEX:
+   case V_METHOD_ARRAY_FIND_LAST_INDEX:
+      return vlog_lower_find(g, v, &info, handle);
+   case V_METHOD_ARRAY_FIND:
+   case V_METHOD_ARRAY_FIND_FIRST:
+   case V_METHOD_ARRAY_FIND_LAST:
+      list = vlog_lower_find(g, v, &info, handle);
+      break;
+   case V_METHOD_ARRAY_UNIQUE_INDEX:
+      return vlog_lower_order(g, v, &info, handle);
+   default:
+      list = vlog_lower_order(g, v, &info, handle);
+      break;
+   }
+
+   return vlog_string_op(g, ARRAY_PICK, vlog_handle_type(g), 2, handle, list);
+}
+
+static bool vlog_is_whole_store(vlog_gen_t *g, const vlog_select_t *lvalue,
+                                mir_type_t type)
+{
+   // True if all the bits of one element of an array are assigned
+
+   int64_t offset;
+   return lvalue->nelems == 1
+      && mir_get_const(g->mu, lvalue->dst_offset, &offset) && offset == 0
+      && mir_is(g->mu, lvalue->obj, MIR_TYPE_POINTER)
+      && mir_equals(mir_get_elem(g->mu, mir_get_type(g->mu, lvalue->obj)),
+                    type);
+}
+
+static void vlog_assign_parts(vlog_gen_t *g, vlog_node_t target,
+                              mir_value_t value)
+{
+   // Each operand of the concatenation is assigned separately as this may
+   // change the size of a queue
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   value = vlog_lower_cast(g, mir_vec4_type(g->mu, vlog_width(target), false),
+                           value);
+
+   const int nparams = vlog_params(target);
+   for (int i = 0, pos = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(target, i);
+      const unsigned size = vlog_width(p);
+      mir_type_t t_part = mir_vec4_type(g->mu, size, false);
+      mir_value_t part = mir_build_extract(g->mu, t_part, value,
+                                           mir_const(g->mu, t_offset, pos));
+      vlog_assign_variable(g, p, part, NULL);
+      pos += size;
+   }
 }
 
 static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
@@ -2219,11 +4135,31 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
 {
    // Returns the value after conversion to the type of the target
 
-   if (vlog_is_dynamic(target) && rhs != NULL) {
-      const type_info_t *ti = vlog_type_info(g, vlog_dynamic_type(target));
-      value = vlog_lower_dynamic_value(g, rhs, ti);
-      mir_build_store(g->mu, vlog_lower_select(g, target).obj, value);
+   if (mir_is_null(value) && vlog_is_array_copy(target, rhs)) {
+      if (vlog_is_dynamic(target) && vlog_lower_append(g, target, rhs))
+         return MIR_NULL_VALUE;
+
+      const array_type_t type = vlog_array_type(target);
+      value = vlog_lower_to_array(g, &type, rhs, false);
+   }
+
+   if (vlog_is_dynamic(target)) {
+      vlog_store_dynamic(g, target, value);
       return value;
+   }
+   else if (vlog_has_dynamic_select(target)) {
+      if (mir_is_null(value)) {
+         // The expression may change the size of the array
+         vlog_check_array_size(target, rhs);
+         mir_type_t type = vlog_element_target_type(g, target);
+         mir_type_t context = vlog_assign_context(g, type, rhs);
+         value = vlog_lower_with_context(g, rhs, context);
+      }
+
+      if (vlog_kind(target) == V_CONCAT) {
+         vlog_assign_parts(g, target, value);
+         return value;
+      }
    }
 
    unsigned nlvalues = 1, targetsz = 0;
@@ -2245,7 +4181,7 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       type = mir_vec4_type(g->mu, targetsz, false);
    }
    else {
-      lvalue1 = vlog_lower_select(g, target);
+      lvalue1 = vlog_lower_target(g, target);
       node1 = target;
       targetsz = lvalue1.size;
       type = vlog_target_type(g, target, &lvalue1);
@@ -2383,6 +4319,8 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
          if (kind == V_MEMBER_REF
              && vlog_kind(vlog_get_type(vlog_value(nodes[i]))) == V_CLASS_DECL)
             kind = V_REF;   // Object is the class member itself
+         else if (vlog_is_whole_store(g, &lvalues[i], part_type))
+            kind = V_REF;
 
          switch (kind) {
          case V_REF:
@@ -2537,7 +4475,8 @@ static bool vlog_has_side_effects(vlog_node_t v)
          || vlog_has_side_effects(vlog_right(v));
    case V_PART_SELECT:
       return vlog_has_side_effects(vlog_value(v))
-         || vlog_has_side_effects(vlog_left(v));
+         || vlog_has_side_effects(vlog_left(v))
+         || vlog_has_side_effects(vlog_right(v));
    case V_COND_EXPR:
       return vlog_has_side_effects(vlog_value(v))
          || vlog_has_side_effects(vlog_left(v))
@@ -2572,8 +4511,16 @@ static bool vlog_has_side_effects(vlog_node_t v)
    case V_VALUE_RANGE:
       return vlog_has_side_effects(vlog_left(v))
          || vlog_has_side_effects(vlog_right(v));
+   case V_ARRAY_METHOD:
+      return vlog_is_array_update(v)
+         || vlog_has_side_effects(vlog_value(v))
+         || (vlog_has_left(v) && vlog_has_side_effects(vlog_left(v)));
    case V_EMPTY:
       return false;
+   case V_SYS_FCALL:
+      // The argument is only used for its type or size
+      return vlog_subkind(v) != V_SYSTF_SIZE
+         || vlog_has_side_effects(vlog_param(v, 0));
    default:
       return true;
    }
@@ -2849,28 +4796,46 @@ static bool vlog_is_string_compare(vlog_node_t v)
    }
 }
 
-static mir_value_t vlog_lower_dynamic_equal(vlog_gen_t *g, vlog_node_t v)
+static mir_value_t vlog_lower_array_equal(vlog_gen_t *g, vlog_node_t v)
 {
-   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   vlog_node_t left = vlog_left(v), right = vlog_right(v);
 
-   const type_info_t *ti =
-      vlog_type_info(g, vlog_dynamic_type(vlog_left(v)));
-   mir_value_t left = vlog_lower_dynamic(g, vlog_left(v), ti);
-   mir_value_t right = vlog_lower_dynamic(g, vlog_right(v), ti);
-
+   vlog_binary_t op;
+   bool negate = false;
    switch (vlog_subkind(v)) {
-   case V_BINARY_LOG_EQ:
-   case V_BINARY_CASE_EQ:
-      return vlog_lower_dynamic_compare(g, vlog_subkind(v), left, right);
    case V_BINARY_LOG_NEQ:
-      left = vlog_lower_dynamic_compare(g, V_BINARY_LOG_EQ, left, right);
-      return mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic, left);
+      negate = true;
+      // Fall-through
+   case V_BINARY_LOG_EQ:
+      op = V_BINARY_LOG_EQ;
+      break;
    case V_BINARY_CASE_NEQ:
-      left = vlog_lower_dynamic_compare(g, V_BINARY_CASE_EQ, left, right);
-      return mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic, left);
+      negate = true;
+      // Fall-through
+   case V_BINARY_CASE_EQ:
+      op = V_BINARY_CASE_EQ;
+      break;
    default:
       CANNOT_HANDLE(v);
    }
+
+   const array_type_t type =
+      vlog_array_type(vlog_is_dynamic(left) ? left : right);
+   if (!type.dynamic)
+      fatal_at(vlog_loc(v), "sorry, structures and arrays of fixed size which "
+               "have a dynamic array or a queue inside cannot be compared");
+
+   mir_value_t lvalue = vlog_lower_to_array(g, &type, left, true);
+   mir_value_t rvalue = vlog_lower_to_array(g, &type, right, true);
+   mir_value_t result =
+      vlog_compare_arrays(g, v, op, type.elem, lvalue, rvalue);
+
+   if (negate) {
+      mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+      return mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic, result);
+   }
+
+   return result;
 }
 
 static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
@@ -2878,8 +4843,9 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
 {
    if (vlog_is_string_compare(v))
       return vlog_lower_string_compare(g, v, context);
-   else if (vlog_dynamic_type(vlog_left(v)) != NULL)
-      return vlog_widen_vector(g, vlog_lower_dynamic_equal(g, v), context);
+   else if (vlog_is_array_copy(vlog_left(v), vlog_right(v))
+            || vlog_holds_arrays(vlog_left(v)))
+      return vlog_widen_vector(g, vlog_lower_array_equal(g, v), context);
 
    const vlog_binary_t op = vlog_subkind(v);
    const bool propagate_context =
@@ -3084,6 +5050,114 @@ static mir_value_t vlog_compare_strings(vlog_gen_t *g, vlog_binary_t subk,
    return mir_build_binary(g->mu, op, type, left, right);
 }
 
+static mir_value_t vlog_compare_reals(vlog_gen_t *g, vlog_binary_t op,
+                                      mir_value_t left, mir_value_t right)
+{
+   mir_type_t t_double = mir_double_type(g->mu);
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+
+   mir_cmp_t cmp = MIR_CMP_EQ;
+   if (op == V_BINARY_GEQ)
+      cmp = MIR_CMP_GEQ;
+   else if (op == V_BINARY_LEQ)
+      cmp = MIR_CMP_LEQ;
+
+   mir_value_t result = mir_build_cmp(g->mu, cmp,
+                                      vlog_lower_cast(g, t_double, left),
+                                      vlog_lower_cast(g, t_double, right));
+   return mir_build_cast(g->mu, t_logic, result);
+}
+
+static mir_value_t vlog_lower_inside_value(vlog_gen_t *g, vlog_binary_t op,
+                                           vlog_node_t value,
+                                           mir_value_t shared,
+                                           mir_value_t right)
+{
+   // Compare with an element of an array
+
+   if (vlog_is_string(value)) {
+      if (mir_is_null(shared))
+         shared = vlog_lower_string(g, value);
+
+      return vlog_compare_strings(g, V_BINARY_LOG_EQ, shared, right);
+   }
+
+   if (vlog_is_real(value) || mir_is(g->mu, right, MIR_TYPE_REAL)) {
+      if (mir_is_null(shared))
+         shared = vlog_lower_rvalue(g, value);
+
+      return vlog_compare_reals(g, op, shared, right);
+   }
+
+   mir_type_t rtype = mir_get_type(g->mu, right);
+   const int size = MAX(vlog_width(value), mir_get_size(g->mu, rtype));
+   const bool is_signed =
+      vlog_is_signed(value) && mir_get_signed(g->mu, rtype);
+   mir_type_t type = mir_vec4_type(g->mu, size, is_signed);
+
+   mir_value_t left = shared;
+   if (mir_is_null(shared))
+      left = vlog_lower_with_context(g, value, type);
+
+   return vlog_lower_vector_binary(g, op, left, right, type);
+}
+
+static mir_value_t vlog_lower_inside_array(vlog_gen_t *g, vlog_node_t value,
+                                           mir_value_t shared,
+                                           const array_info_t *info,
+                                           mir_value_t handle)
+{
+   // Compare with each element of an array, see 1800-2023 section 11.4.13
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   mir_value_t var = mir_add_var(g->mu, t_logic, MIR_NULL_STAMP,
+                                 ident_uniq("inside"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, var, mir_const_vec(g->mu, t_logic, 0, 0));
+
+   open_array_t array;
+   vlog_open_array(g, info, handle, &array);
+
+   mir_value_t count =
+      mir_build_mul(g->mu, t_offset, array.count,
+                    mir_const(g->mu, t_offset, info->nelems));
+
+   vlog_each_t each;
+   mir_value_t i = vlog_each_start(g, &each, count);
+   mir_value_t elem =
+      mir_build_load(g->mu, mir_build_array_ref(g->mu, array.data, i));
+
+   mir_value_t match;
+   if (info->leaf == NULL) {
+      vlog_shape_t shape = info->elem;
+      while (!vlog_is_dynamic_dim(vlog_shape_dim(shape, 0)))
+         shape = vlog_shape_elem(shape);
+
+      array_info_t inner;
+      vlog_get_array_info(g, vlog_shape_elem(shape), &inner);
+      match = vlog_lower_inside_array(g, value, shared, &inner, elem);
+   }
+   else if (!mir_is_vector(g->mu, elem)
+            && !mir_is(g->mu, elem, MIR_TYPE_REAL))
+      fatal_at(vlog_loc(value), "sorry, the inside operator is not supported "
+               "for arrays with elements of this type");
+   else {
+      if (!mir_is_null(info->ti->real))
+         elem = vlog_bits_to_real(g, elem);
+
+      match = vlog_lower_inside_value(g, V_BINARY_WILD_EQ, value, shared, elem);
+   }
+
+   mir_value_t any =
+      mir_build_binary(g->mu, MIR_VEC_LOG_OR, t_logic,
+                       mir_build_load(g->mu, var),
+                       mir_build_cast(g->mu, t_logic, match));
+   mir_build_store(g->mu, var, any);
+   vlog_each_end(g, &each);
+
+   return mir_build_load(g->mu, var);
+}
+
 static mir_value_t vlog_lower_inside_compare(vlog_gen_t *g, vlog_binary_t op,
                                              vlog_node_t value,
                                              mir_value_t shared,
@@ -3098,6 +5172,14 @@ static mir_value_t vlog_lower_inside_compare(vlog_gen_t *g, vlog_binary_t op,
          op = V_BINARY_LOG_EQ;
 
       return vlog_compare_strings(g, op, left, vlog_lower_string(g, item));
+   }
+
+   if (vlog_is_real(value) || vlog_is_real(item)) {
+      mir_value_t left = shared;
+      if (mir_is_null(shared))
+         left = vlog_lower_rvalue(g, value);
+
+      return vlog_compare_reals(g, op, left, vlog_lower_rvalue(g, item));
    }
 
    // The type of each comparison is determined separately
@@ -3156,6 +5238,11 @@ static mir_value_t vlog_lower_inside(vlog_gen_t *g, vlog_node_t value,
 
          if (mir_is_null(match))
             match = mir_const_vec(g->mu, t_logic, 1, 0);
+      }
+      else if (vlog_is_dynamic(p) || vlog_is_array(p)) {
+         array_info_t info;
+         mir_value_t handle = vlog_lower_as_array(g, p, &info);
+         match = vlog_lower_inside_array(g, value, shared, &info, handle);
       }
       else
          match = vlog_lower_inside_compare(g, V_BINARY_WILD_EQ, value,
@@ -3310,6 +5397,228 @@ static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
    return value;
 }
 
+static void vlog_describe_type(vlog_gen_t *g, vlog_shape_t shape,
+                               vlog_node_t where, text_buf_t *tb)
+{
+   // Write a description of the type for the ARRAY_FORMAT operation
+
+   if (vlog_shape_unpacked(shape) > 0) {
+      const array_type_t type = vlog_shape_array(shape);
+
+      array_info_t info;
+      vlog_get_array_info(g, type.elem, &info);
+
+      if (type.dynamic)
+         tb_printf(tb, "q%u,", vlog_scalar_size(g, &info));
+      else
+         tb_printf(tb, "[%u,%u,", type.size,
+                   info.nelems * vlog_scalar_size(g, &info));
+
+      vlog_describe_type(g, type.elem, where, tb);
+      return;
+   }
+
+   array_info_t info;
+   vlog_get_array_info(g, shape, &info);
+
+   vlog_node_t leaf = info.leaf;
+   while (!info.part && vlog_kind(leaf) == V_DATA_TYPE && vlog_has_type(leaf)
+          && vlog_ranges(leaf) == 0)
+      leaf = vlog_type(leaf);
+
+   switch (vlog_kind(leaf)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         // Only the first member of a union is written
+         const int ndecls =
+            vlog_kind(leaf) == V_UNION_DECL ? 1 : vlog_decls(leaf);
+         tb_append(tb, '{');
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(leaf, i);
+            tb_printf(tb, "%u,%s,", vlog_member_offset(leaf, d),
+                      istr(vlog_ident(d)));
+
+            const vlog_shape_t member = { .decl = vlog_type(d) };
+            vlog_describe_type(g, member, where, tb);
+         }
+         tb_append(tb, '}');
+      }
+      break;
+
+   case V_ENUM_DECL:
+      {
+         const int ndecls = vlog_decls(leaf);
+         tb_printf(tb, "e%u,", info.ti->size);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(leaf, i);
+            number_t n = vlog_number(vlog_value(d));
+            for (int j = info.ti->size - 1; j >= 0; j--)
+               tb_append(tb, "01zx"[number_bit(n, j)]);
+            tb_printf(tb, "%s,", istr(vlog_ident(d)));
+         }
+         tb_printf(tb, ";%c%u,", vlog_is_signed(leaf) ? 'i' : 'u',
+                   info.ti->size);
+      }
+      break;
+
+   case V_DATA_TYPE:
+      switch (vlog_subkind(leaf)) {
+      case DT_STRING:
+         tb_append(tb, 's');
+         return;
+      case DT_REAL:
+      case DT_REALTIME:
+      case DT_SHORTREAL:
+         tb_append(tb, 'r');
+         return;
+      case DT_LOGIC:
+      case DT_IMPLICIT:
+      case DT_INTEGER:
+      case DT_TIME:
+      case DT_BIT:
+      case DT_BYTE:
+      case DT_SHORTINT:
+      case DT_INT:
+      case DT_LONGINT:
+         tb_printf(tb, "%c%u,",
+                   mir_get_signed(g->mu, info.ti->type) ? 'i' : 'u',
+                   info.ti->size);
+         return;
+      default:
+         break;
+      }
+      // Fall-through
+
+   default:
+      fatal_at(vlog_loc(where), "sorry, the format specifier '%%p' is not "
+               "supported for this type");
+   }
+}
+
+static bool vlog_describe_value(vlog_gen_t *g, vlog_node_t v, text_buf_t *tb)
+{
+   // Returns false if the expression does not have a declared type
+
+   vlog_shape_t shape = {};
+
+   switch (vlog_kind(v)) {
+   case V_BIT_SELECT:
+      if (!vlog_is_element(v))
+         return false;
+      // Fall-through
+   case V_REF:
+   case V_HIER_REF:
+   case V_MEMBER_REF:
+   case V_USER_FCALL:
+   case V_CAST:
+   case V_PATTERN_EXPR:
+   case V_ARRAY_METHOD:
+   case V_OP_ASSIGN:
+      shape = vlog_shape_of(v);
+      break;
+   case V_METHOD_CALL:
+      shape.decl = vlog_get_type(v);
+      break;
+   case V_COND_EXPR:
+      return vlog_describe_value(g, vlog_left(v), tb);
+   default:
+      return false;
+   }
+
+   if (shape.decl == NULL || vlog_shape_unpacked(shape) > 0)
+      return false;
+
+   vlog_describe_type(g, shape, v, tb);
+   return true;
+}
+
+static mir_value_t vlog_lower_format_pattern(vlog_gen_t *g, vlog_node_t v)
+{
+   // String with the value of an argument of the %p format specifier
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   array_info_t info = { .nelems = 1 };
+   mir_value_t value;
+
+   if (vlog_is_dynamic(v) || vlog_is_array(v)) {
+      const array_type_t type = vlog_array_type(v);
+      vlog_check_array_type(v, &type);
+      vlog_get_array_info(g, type.elem, &info);
+
+      if (type.dynamic) {
+         tb_printf(tb, "q%u,", vlog_scalar_size(g, &info));
+         value = vlog_lower_dynamic(g, v, true);
+         info.ti = vlog_handle_info(g);
+         info.nelems = 1;
+      }
+      else {
+         vlog_use_real_bits(g, &info);
+         tb_printf(tb, "[%u,%u,", type.size, info.nelems * info.ti->size);
+         value = vlog_lower_rvalue(g, v);
+         info.nelems *= type.size;
+      }
+
+      vlog_describe_type(g, type.elem, v, tb);
+   }
+   else {
+      value = vlog_lower_rvalue(g, v);
+
+      if (vlog_is_string(v) || vlog_kind(v) == V_STRING) {
+         value = vlog_lower_cast(g, mir_vstring_type(g->mu), value);
+         tb_append(tb, 's');
+      }
+      else if (vlog_is_real(v))
+         tb_append(tb, 'r');
+      else if (!vlog_describe_value(g, v, tb))
+         tb_printf(tb, "%c%u,", vlog_is_signed(v) ? 'i' : 'u',
+                   mir_get_size(g->mu, mir_get_type(g->mu, value)));
+
+      info.elem.decl = v;
+   }
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   mir_value_t ptr;
+   unsigned size;
+   if (info.nelems > 1) {
+      size = info.ti->size;
+      ptr = vlog_element_pointer(g, &info, value);
+      type = info.ti->type;
+   }
+   else {
+      size = mir_get_class(g->mu, type) == MIR_TYPE_REAL
+         ? 64 : mir_get_size(g->mu, type);
+      mir_value_t tmp = mir_add_var(g->mu, type, MIR_NULL_STAMP,
+                                    ident_uniq("tmp"), MIR_VAR_TEMP);
+      mir_build_store(g->mu, tmp, value);
+      ptr = tmp;
+   }
+
+   const bool fourstate = mir_get_class(g->mu, type) == MIR_TYPE_VEC4;
+
+   const int nwords = tb_len(tb) / 8 + 1;
+   mir_value_t *words LOCAL = xmalloc_array(nwords, sizeof(mir_value_t));
+   for (int i = 0; i < nwords; i++) {
+      char chars[8] = {};
+      if (tb_len(tb) > i * 8)
+         memcpy(chars, tb_get(tb) + i * 8, MIN(8, tb_len(tb) - i * 8));
+
+      int64_t word;
+      memcpy(&word, chars, sizeof(word));
+      words[i] = mir_const(g->mu, t_offset, word);
+   }
+
+   mir_type_t t_desc = mir_carray_type(g->mu, nwords, t_offset);
+   mir_value_t desc = mir_const_array(g->mu, t_desc, words, nwords);
+
+   return vlog_string_op(g, ARRAY_FORMAT, mir_vstring_type(g->mu), 3, ptr,
+                         mir_const(g->mu, t_offset, size * 2 + fourstate),
+                         mir_build_address_of(g->mu, desc));
+}
+
 static bool vlog_is_systf_object(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -3325,7 +5634,10 @@ static bool vlog_is_systf_object(vlog_gen_t *g, vlog_node_t v)
    switch (vlog_kind(d)) {
    case V_PORT_DECL:
    case V_NET_DECL:
+      break;
    case V_VAR_DECL:
+      if (vlog_is_handle_object(d))
+         return false;
       break;
    default:
       return false;
@@ -3382,6 +5694,10 @@ static bool vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v,
          return true;
       }
    }
+
+   if (vlog_is_dynamic(v) || vlog_holds_arrays(v))
+      fatal_at(vlog_loc(v), "sorry, a dynamic array, a queue or a structure "
+               "which has one as a member cannot be used here");
 
    if (!capture && vlog_kind(v) == V_BIT_SELECT && vlog_is_net(v)) {
       // The value of a net includes the strength
@@ -3578,21 +5894,27 @@ static mir_value_t vlog_lower_dynamic_query(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_int = mir_int_type(g->mu, INT32_MIN, INT32_MAX);
    mir_type_t t_integer = mir_vec4_type(g->mu, 32, true);
 
-   vlog_node_t decl = vlog_ref(vlog_param(v, 0));
-
-   vlog_select_t array = vlog_lower_select(g, vlog_param(v, 0));
-   mir_value_t len =
-      mir_build_uarray_len(g->mu, mir_build_load(g->mu, array.obj), 0);
+   vlog_node_t arg = vlog_param(v, 0);
+   mir_value_t len = vlog_array_count(g, vlog_lower_dynamic(g, arg, true));
 
    mir_value_t result;
    switch (vlog_subkind(v)) {
    case V_SYSTF_BITS:
       {
-         vlog_node_t dt = vlog_type(decl);
-         while (vlog_has_unpacked_dims(dt))
-            dt = vlog_type(dt);
+         array_info_t info;
+         vlog_get_array_info(g, vlog_array_type(arg).elem, &info);
 
-         mir_value_t scale = mir_const(g->mu, t_offset, vlog_bits(dt));
+         if (info.leaf == NULL || vlog_has_handles(info.leaf)
+             || mir_is_string(g->mu, info.ti->type))
+            fatal_at(vlog_loc(arg), "sorry, the number of bits of an array "
+                     "whose elements have different sizes is not supported");
+
+         unsigned size = info.ti->size;
+         if (vlog_is_real(info.leaf))
+            size = vlog_is_short_type(info.leaf) ? 32 : 64;
+
+         mir_value_t scale =
+            mir_const(g->mu, t_offset, (int64_t)info.nelems * size);
          result = mir_build_mul(g->mu, t_offset, len, scale);
       }
       break;
@@ -3819,7 +6141,6 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
                                     mir_const_vec(g->mu, t_integer, 8, 0));
          }
          else if (vlog_is_dynamic(vlog_param(v, 0))
-                  && vlog_ranges(vlog_ref(vlog_param(v, 0))) == 1
                   && (vlog_params(v) == 1
                       || (vlog_get_const(vlog_param(v, 1), &nth)
                           && nth == 1)))
@@ -3831,6 +6152,17 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
                   && !vlog_get_const(vlog_param(v, 1), &nth))
             fatal_at(vlog_loc(vlog_param(v, 1)), "sorry, the dimension must "
                      "be a constant");
+         else if (vlog_params(v) > 1 && nth > 1) {
+            const vlog_shape_t shape = vlog_shape_of(vlog_param(v, 0));
+            vlog_node_t dim = NULL;
+            if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl)
+                && nth <= vlog_shape_unpacked(shape))
+               dim = vlog_shape_dim(shape, nth - 1);
+
+            if (dim != NULL && vlog_is_dynamic_dim(dim))
+               fatal_at(vlog_loc(v), "the size of dimension %"PRIi64" may be "
+                        "different for each element of the array", nth);
+         }
 
          return vlog_lower_x(g, t_integer);   // No such dimension
       }
@@ -4040,6 +6372,44 @@ static mir_value_t vlog_lower_cond_arm(vlog_gen_t *g, vlog_node_t v,
    return mir_build_load(g->mu, var);
 }
 
+static mir_value_t vlog_lower_array_holder(vlog_gen_t *g, vlog_node_t v,
+                                           const vlog_select_t *select)
+{
+   // Value of a structure or an array of fixed size which has dynamic
+   // arrays inside
+
+   if (vlog_kind(v) == V_PART_SELECT)
+      fatal_at(vlog_loc(v), "sorry, a slice of an array of dynamic arrays or "
+               "queues is not supported");
+
+   mir_value_t valid = vlog_select_valid(g, select);
+
+   vlog_select_t part = *select;
+   part.dst_offset = vlog_handle_offset(g, select);
+
+   mir_value_t value = vlog_lower_full_select(g, &part);
+
+   if (!mir_is_null(valid)) {
+      mir_type_t type = mir_get_type(g->mu, value);
+      mir_value_t def;
+
+      array_info_t info;
+      vlog_get_array_info(g, vlog_shape_of(v), &info);
+
+      if (info.leaf == NULL)
+         def = vlog_lower_zero(g, type);
+      else {
+         def = vlog_lower_type_default(g, info.leaf);
+         def = vlog_repeat_vector(g, type, def, info.nelems);
+      }
+
+      value = mir_build_select(g->mu, type, valid, value,
+                               vlog_lower_cast(g, type, def));
+   }
+
+   return vlog_share_value(g, vlog_shape_of(v), value);
+}
+
 static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
 {
    if (vlog_is_string_char(v))
@@ -4047,6 +6417,9 @@ static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
                "hierarchical name is not supported");
 
    vlog_select_t select = vlog_lower_select(g, v);
+
+   if (vlog_holds_arrays(v))
+      return vlog_lower_array_holder(g, v, &select);
 
    int64_t dst_count_const;
    if (mir_get_const(g->mu, select.count, &dst_count_const)) {
@@ -4060,7 +6433,7 @@ static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
             return value;
 
          // A two-state member of a four-state struct is converted
-         const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(v)));
+         const type_info_t *ti = vlog_decl_info(g, vlog_ref(v));
          return vlog_lower_cast(g, ti->type, value);
       }
       else if (dst_count_const == 0 && vlog_is_real_element(v))
@@ -4205,6 +6578,19 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
 
    vlog_node_t item = vlog_find_type_key(pattern, dt, skip);
 
+   if (vlog_has_dynamic_dims(dt)) {
+      vlog_node_t value = item != NULL ? vlog_right(item) : def;
+      const vlog_shape_t shape = { .decl = dt, .skip = skip };
+      if (value == NULL || !vlog_shape_dynamic(shape)
+          || !(vlog_is_dynamic(value) || vlog_is_array(value)))
+         fatal_at(vlog_loc(pattern), "sorry, a dynamic array or queue which "
+                  "is a member or an element must have a value in this "
+                  "assignment pattern");
+
+      const array_type_t to = vlog_shape_array(shape);
+      return vlog_lower_to_array(g, &to, value, false);
+   }
+
    dt = vlog_get_type(dt);
 
    if (item != NULL)
@@ -4250,10 +6636,12 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
    const int width = mir_get_size(g->mu, type);
    mir_value_t result = vlog_lower_x(g, type);
 
-   for (int i = 0, offset = 0; i < nelems; i++) {
+   for (int i = 0; i < nelems; i++) {
       vlog_node_t elem = is_struct ? vlog_decl(dt, i) : dt;
       const int size = is_struct
          ? vlog_element_info(g, vlog_type(elem))->size : width / nelems;
+      const int offset =
+         is_struct ? vlog_member_offset(dt, elem) : i * size;
 
       mir_type_t t_part = vlog_slice_type(g, type, size, false);
       mir_value_t part =
@@ -4261,7 +6649,6 @@ static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
                                  t_part, pattern, def);
       result = mir_build_insert(g->mu, part, result,
                                 mir_const(g->mu, t_offset, offset));
-      offset += size;
    }
 
    return result;
@@ -4367,11 +6754,34 @@ static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
                          mir_build_array_ref(g->mu, bits, zero));
 }
 
+static mir_value_t vlog_lower_joined_pattern(vlog_gen_t *g, vlog_node_t v)
+{
+   // The size of the concatenation is only checked when it is evaluated
+
+   const array_type_t type = vlog_array_type(v);
+   const array_type_t queue = vlog_queue_of(type.elem);
+
+   mir_value_t handle = vlog_lower_dynamic_pattern(g, v, type.elem);
+   return vlog_convert_array(g, v, &type, &queue, handle);
+}
+
 static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
    vlog_node_t dt = vlog_type(v);
    const type_info_t *ti = vlog_type_info(g, dt);
+
+   const bool has_dynamic = vlog_has_dynamic_dims(dt);
+   if (vlog_kind(dt) != V_STRUCT_DECL) {
+      // The operands of a concatenation may be arrays
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t item = vlog_param(v, i);
+         if (vlog_has_left(item) && vlog_kind(vlog_left(item)) == V_EMPTY
+             && vlog_is_spread(dt, vlog_right(item)))
+            return vlog_lower_joined_pattern(g, v);
+      }
+   }
 
    mir_value_t result = vlog_lower_x(g, ti->type);
 
@@ -4379,6 +6789,11 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
 
    vlog_node_t dim = NULL;
    int nelems;
+   if (has_dynamic) {
+      dim = vlog_shape_dim(vlog_shape_of(dt), 0);
+      nelems = vlog_size(dim);
+   }
+   else
    if (vlog_kind(dt) == V_DATA_TYPE) {
       dim = vlog_range(dt, 0);
       nelems = vlog_size(dim);
@@ -4438,6 +6853,26 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
       }
    }
 
+   if (has_dynamic) {
+      // Array of a fixed size with dynamic arrays as elements
+      array_info_t info;
+      vlog_get_array_info(g, vlog_array_type(v).elem, &info);
+
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      const int size = width / nelems;
+      mir_type_t t_part = vlog_slice_type(g, ti->type, size, false);
+
+      for (int i = 0; i < nelems; i++) {
+         vlog_node_t elem = vlog_pattern_elem(v, keys, i, def);
+         mir_value_t value = vlog_lower_element(g, &info, elem);
+         result = mir_build_insert(g->mu, mir_build_cast(g->mu, t_part, value),
+                                   result,
+                                   mir_const(g->mu, t_offset, i * size));
+      }
+
+      return result;
+   }
+
    if (dim != NULL && vlog_subkind(dim) == V_DIM_UNPACKED && width > 1) {
       result = vlog_lower_array_pattern(g, v, ti, keys, nelems, def);
       return vlog_widen_vector(g, result, context);
@@ -4468,7 +6903,7 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
       {
          mir_type_t t_offset = mir_offset_type(g->mu);
 
-         for (int i = 0, offset = 0; i < nelems; i++) {
+         for (int i = 0; i < nelems; i++) {
             vlog_node_t elem = vlog_pattern_elem(v, keys, i, def);
             vlog_node_t f = vlog_decl(dt, i);
 
@@ -4477,14 +6912,13 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
             if (elem == def)
                cast = vlog_lower_pattern_fill(g, f, 0, fti->type, v, def);
             else
-               cast = vlog_lower_as_object(g, elem, fti);
+               cast = vlog_lower_as_decl(g, f, elem, fti);
 
             mir_type_t t_part = vlog_slice_type(g, ti->type, fti->size, false);
             mir_value_t uns = mir_build_cast(g->mu, t_part, cast);
-            mir_value_t pos =  mir_const(g->mu, t_offset, offset);
+            mir_value_t pos =
+               mir_const(g->mu, t_offset, vlog_member_offset(dt, f));
             result = mir_build_insert(g->mu, uns, result, pos);
-
-            offset += fti->size;
          }
       }
       break;
@@ -4544,7 +6978,7 @@ static mir_value_t vlog_lower_output_arg(vlog_gen_t *g, vlog_node_t port,
    if (vlog_subkind(port) == V_PORT_OUTPUT)
       init = vlog_lower_type_default(g, vlog_type(port));
    else
-      init = vlog_lower_as_object(g, arg, ti);
+      init = vlog_lower_as_decl(g, port, arg, ti);
 
    mir_build_store(g->mu, tmp, init);
    return tmp;
@@ -4553,7 +6987,25 @@ static mir_value_t vlog_lower_output_arg(vlog_gen_t *g, vlog_node_t port,
 typedef struct {
    mir_value_t value;
    bool        by_ref;    // Otherwise a pointer to a temporary
+   mir_value_t owner;     // Variable with the array which has the element
 } ref_arg_t;
+
+static void vlog_pin_arrays(vlog_gen_t *g, const ref_arg_t *refs, int nrefs,
+                            int count)
+{
+   // The elements of a dynamic array or queue must not move while there is
+   // a reference to one of them
+
+   if (refs == NULL)
+      return;
+
+   for (int i = 0; i < nrefs; i++) {
+      if (refs[i].by_ref && !mir_is_null(refs[i].owner))
+         vlog_string_op(g, ARRAY_PIN, vlog_handle_type(g), 2,
+                        mir_build_load(g->mu, refs[i].owner),
+                        mir_const(g->mu, mir_offset_type(g->mu), count));
+   }
+}
 
 static bool vlog_has_ref_ports(vlog_node_t decl)
 {
@@ -4588,7 +7040,24 @@ static mir_value_t vlog_lower_ref_args(vlog_gen_t *g, vlog_node_t v,
       vlog_check_array_size(port, p);
 
       const type_info_t *ti = vlog_decl_info(g, port);
-      vlog_select_t select = vlog_lower_select(g, p);
+
+      const bool save_owner = g->want_owner;
+      g->want_owner = vlog_has_dynamic_select(p);
+
+      vlog_select_t select = vlog_lower_target(g, p);
+
+      if (g->want_owner) {
+         mir_value_t var = mir_add_var(g->mu, vlog_handle_type(g),
+                                       MIR_NULL_STAMP, ident_uniq("owner"), 0);
+         mir_build_store(g->mu, var, g->owner);
+         refs[i].owner = var;
+
+         // An element outside the bounds is a temporary
+         in_range = mir_build_and(g->mu, in_range,
+                                  mir_build_test(g->mu, g->owner));
+      }
+
+      g->want_owner = save_owner;
 
       if (vlog_is_real_element(p) && vlog_is_real_element(port)
           && mir_get_class(g->mu, select.type) != MIR_TYPE_REAL
@@ -4603,14 +7072,28 @@ static mir_value_t vlog_lower_ref_args(vlog_gen_t *g, vlog_node_t v,
 
       // A member of a structure is stored with the type of the structure so
       // compare the types in the declarations
-      vlog_node_t type = vlog_get_type(p);
+      const vlog_shape_t shape = vlog_shape_of(p);
+      const bool is_dynamic = vlog_shape_dynamic(shape);
+      const bool has_type =
+         shape.decl == NULL || !vlog_has_dynamic_dims(shape.decl)
+         || vlog_shape_unpacked(shape) == 0;
+      vlog_node_t type = has_type ? vlog_get_type(p) : NULL;
       mir_type_t actual = type == NULL || select.nelems > 1
          ? select.type : vlog_type_info(g, type)->type;
 
       const bool twostate =
          type == NULL ? ti->twostate : vlog_type_info(g, type)->twostate;
 
+      if (is_dynamic && vlog_is_dynamic(port)) {
+         // Report an error if the elements have different types
+         mir_value_t handle = vlog_load_handle(g, &select);
+         const array_type_t to = vlog_array_type(port);
+         const array_type_t from = vlog_array_type(p);
+         vlog_convert_array(g, p, &to, &from, handle);
+      }
+
       if (select.size != ti->size || twostate != ti->twostate
+          || is_dynamic != vlog_is_dynamic(port)
           || (mir_get_class(g->mu, actual) == MIR_TYPE_REAL)
           != (mir_get_class(g->mu, ti->type) == MIR_TYPE_REAL)
           || mir_is_string(g->mu, actual) != mir_is_string(g->mu, ti->type)) {
@@ -4757,7 +7240,7 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
 
       if (vlog_subkind(port) == V_PORT_INPUT) {
          const type_info_t *ti = vlog_decl_info(g, port);
-         args[pos++] = vlog_lower_as_object(g, vlog_param(v, i), ti);
+         args[pos++] = vlog_lower_as_decl(g, port, vlog_param(v, i), ti);
       }
       else if (refs != NULL && refs[i].by_ref)
          args[pos++] = refs[i].value;
@@ -4767,10 +7250,14 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
 
    mir_type_t type = MIR_NULL_TYPE;
    if (vlog_has_type(decl))
-      type = vlog_type_info(g, vlog_type(decl))->type;
+      type = vlog_decl_info(g, decl)->type;
+
+   vlog_pin_arrays(g, refs, nparams, 1);
 
    mir_value_t result = mir_build_fcall(g->mu, variant, type, MIR_NULL_STAMP,
                                         args, pos);
+
+   vlog_pin_arrays(g, refs, nparams, -1);
 
    if (vlog_has_type(decl))
       mir_build_consume(g->mu, result);
@@ -4783,7 +7270,7 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
       default:
          if (refs == NULL || !refs[i].by_ref) {
             mir_value_t value = mir_build_load(g->mu, args[first + i]);
-            vlog_assign_variable(g, vlog_param(v, i), value, NULL);
+            vlog_copy_out(g, vlog_port(decl, i), vlog_param(v, i), value);
          }
       }
    }
@@ -4812,7 +7299,7 @@ static mir_value_t vlog_lower_func_call(vlog_gen_t *g, vlog_node_t v)
    mir_value_t result_var = MIR_NULL_VALUE;
    mir_type_t type = MIR_NULL_TYPE;
    if (vlog_has_type(decl)) {
-      const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
+      const type_info_t *ti = vlog_decl_info(g, decl);
       type = ti->type;
       result_var = mir_add_var(g->mu, type, ti->stamp, ident_uniq("result"),
                                0);
@@ -5658,7 +8145,9 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          return vlog_widen_vector(g, g->saved.items[i].value, context);
    }
 
-   if (mir_is_string(g->mu, context))
+   if (vlog_is_dynamic(v))
+      return vlog_lower_dynamic(g, v, false);
+   else if (mir_is_string(g->mu, context))
       return vlog_lower_string(g, v);
 
    switch (vlog_kind(v)) {
@@ -5793,6 +8282,11 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
 
          mir_value_t value = vlog_lower_rvalue(g, vlog_value(v));
 
+         const bool has_arrays =
+            vlog_holds_arrays(left_expr) || vlog_holds_arrays(right_expr);
+         if (has_arrays)
+            vlog_check_condition(g, value);
+
          bool is_signed =
             vlog_is_signed(left_expr) && vlog_is_signed(right_expr);
 
@@ -5814,7 +8308,7 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          }
 
          const mir_class_t class = mir_get_class(g->mu, type);
-         const bool merge_x = mir_is(g->mu, value, MIR_TYPE_VEC4)
+         const bool merge_x = !has_arrays && mir_is(g->mu, value, MIR_TYPE_VEC4)
             && (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4);
 
          mir_value_t cmp;
@@ -5857,8 +8351,8 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          return mir_build_protected_init(g->mu, ti->type, context,
                                          MIR_NULL_VALUE, MIR_NULL_VALUE);
       }
-   case V_DYNAMIC_NEW:
-      fatal_at(vlog_loc(v), "sorry, a dynamic array cannot be created here");
+   case V_ARRAY_METHOD:
+      return vlog_widen_vector(g, vlog_lower_array_method(g, v), context);
    case V_NULL:
       if (!vlog_has_type(v))
          fatal_at(vlog_loc(v), "sorry, null cannot be used here");
@@ -5876,7 +8370,9 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          // The result is the value a variable of this type would have after
          // the operand is assigned to it, see 1800-2023 section 6.24.1
          mir_type_t type;
-         if (vlog_subkind(v) == V_CAST_TYPE)
+         if (vlog_subkind(v) == V_CAST_PATTERN)
+            return vlog_lower_format_pattern(g, vlog_value(v));
+         else if (vlog_subkind(v) == V_CAST_TYPE)
             type = vlog_type_info(g, vlog_type(v))->type;
          else {
             const bool issigned = vlog_is_signed(vlog_value(v));
@@ -5902,7 +8398,12 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
+   const bool save_write = g->write;
+   g->write = false;
+
    mir_value_t value = vlog_lower_expr(g, v, context);
+
+   g->write = save_write;
 
    // Expressions with short real operands have double precision
    if (vlog_is_shortreal(g, mir_get_type(g->mu, value)))
@@ -6080,6 +8581,7 @@ static bool vlog_is_computed_event(vlog_node_t v)
    case V_USER_FCALL:
    case V_CONCAT:
    case V_STREAM:
+   case V_ARRAY_METHOD:
       return !vlog_is_array(value);
    case V_METHOD_CALL:
       return vlog_subkind(value) >= V_METHOD_STRING_LEN;
@@ -6115,6 +8617,18 @@ static bool vlog_lower_event_nets(vlog_gen_t *g, const vlog_select_t *select,
    return true;
 }
 
+static mir_value_t vlog_watched_event(vlog_gen_t *g, vlog_node_t decl)
+{
+   // The event which is triggered by each change of a dynamic array has no
+   // declaration
+
+   int hops;
+   mir_value_t var = mir_search_object(g->mu, vlog_loc(decl), &hops);
+   assert(!mir_is_null(var));
+
+   return mir_build_load(g->mu, mir_build_var_upref(g->mu, hops, var.id));
+}
+
 static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -6126,13 +8640,26 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          case V_ENUM_NAME:
          case V_TYPE_DECL:
             return MIR_NULL_VALUE;
+         case V_LOCAL_DECL:
+            {
+               int hops;
+               mir_value_t var = mir_search_object(g->mu, vlog_ref(v), &hops);
+               if (mir_is_null(var))
+                  return MIR_NULL_VALUE;   // Iterator of an array method
+            }
+            // Fall-through
          case V_PORT_DECL:
          case V_NET_DECL:
          case V_VAR_DECL:
-         case V_LOCAL_DECL:
          case V_TF_PORT_DECL:
             {
                mir_type_t t_offset = mir_offset_type(g->mu);
+
+               if (vlog_is_watched(vlog_ref(v))) {
+                  mir_value_t event = vlog_watched_event(g, vlog_ref(v));
+                  mir_value_t one = mir_const(g->mu, t_offset, 1);
+                  return mir_build_level_trigger(g->mu, event, one);
+               }
 
                vlog_select_t lvalue = vlog_lower_select(g, v);
                mir_value_t count = mir_const(g->mu, t_offset, lvalue.size);
@@ -6265,12 +8792,18 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
       }
    case V_INSIDE:
    case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
       {
          mir_value_t trigger = vlog_lower_trigger(g, vlog_value(v));
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++) {
             mir_value_t p = vlog_lower_trigger(g, vlog_param(v, i));
             trigger = vlog_or_triggers(g, 2, trigger, p);
+         }
+
+         if (kind == V_ARRAY_METHOD && vlog_has_left(v)) {
+            mir_value_t with = vlog_lower_trigger(g, vlog_left(v));
+            trigger = vlog_or_triggers(g, 2, trigger, with);
          }
 
          return trigger;
@@ -6302,8 +8835,13 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
          return vlog_or_triggers(g, 3, value, left, right);
       }
    case V_SYS_FCALL:
-      if (vlog_is_type_query(vlog_subkind(v)))
-         return MIR_NULL_VALUE;   // Argument is not evaluated
+      if (vlog_is_type_query(vlog_subkind(v))) {
+         // Argument is not evaluated but a dynamic array has a size
+         if (vlog_params(v) > 0 && vlog_is_dynamic(vlog_param(v, 0)))
+            return vlog_lower_trigger(g, vlog_param(v, 0));
+
+         return MIR_NULL_VALUE;
+      }
       // Fall-through
    case V_CONCAT:
    case V_STREAM:
@@ -6762,6 +9300,9 @@ static bool vlog_has_mixed_members(vlog_gen_t *g, vlog_node_t v)
    // members which have different default values or with members which
    // have an initial value
 
+   if (vlog_has_dynamic_dims(v))
+      return false;
+
    vlog_node_t type = vlog_get_type(v);
    if (vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type))
       return vlog_is_array(type) && vlog_has_mixed_members(g, vlog_type(type));
@@ -6801,7 +9342,7 @@ static mir_value_t vlog_lower_type_default(vlog_gen_t *g, vlog_node_t v)
    mir_value_t result = vlog_lower_x(g, ti->type);
 
    const int ndecls = vlog_decls(type);
-   for (int i = 0, offset = 0; i < ndecls; i++) {
+   for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(type, i), dt = vlog_type(d);
       const type_info_t *mti = vlog_element_info(g, dt);
       const unsigned size = mti->size;
@@ -6815,8 +9356,9 @@ static mir_value_t vlog_lower_type_default(vlog_gen_t *g, vlog_node_t v)
 
       mir_type_t t_part = vlog_slice_type(g, ti->type, size, false);
       result = mir_build_insert(g->mu, mir_build_cast(g->mu, t_part, value),
-                                result, mir_const(g->mu, t_offset, offset));
-      offset += size;
+                                result,
+                                mir_const(g->mu, t_offset,
+                                          vlog_member_offset(type, d)));
    }
 
    return result;
@@ -7453,6 +9995,81 @@ static void vlog_lower_foreach_string(vlog_gen_t *g, vlog_node_t v,
 }
 
 static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
+                                   mir_block_t exit_bb, gen_stack_t *gs);
+
+static void vlog_lower_foreach_dynamic(vlog_gen_t *g, vlog_node_t v, int nth,
+                                       mir_block_t exit_bb, gen_stack_t *gs)
+{
+   // The size may be changed by the statements in the loop and may be
+   // different for each index of the other dimensions
+
+   vlog_node_t d = vlog_decl(v, nth), value = vlog_value(v);
+   const type_info_t *ti = vlog_decl_info(g, d);
+
+   mir_value_t var = vlog_add_local(g, d, ti, 1, 0);
+   mir_build_store(g->mu, var, mir_const_vec(g->mu, ti->type, 0, 0));
+
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = nth == 0 ? exit_bb : mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+
+   vlog_select_t select = vlog_lower_select(g, value);
+
+   if (nth > 0) {
+      mir_value_t *indexes LOCAL = xmalloc_array(nth, sizeof(mir_value_t));
+      for (int i = 0; i < nth; i++) {
+         vlog_node_t outer = vlog_decl(v, i);
+         if (vlog_kind(outer) == V_EMPTY)
+            fatal_at(vlog_loc(v), "sorry, a dimension before that of a "
+                     "dynamic array or queue must have a loop variable");
+
+         indexes[i] = mir_build_load(g->mu, vlog_get_local(g, outer));
+      }
+
+      vlog_select_elements(g, value, indexes, nth, &select);
+   }
+
+   mir_value_t handle =
+      vlog_valid_handle(g, &select, vlog_load_handle(g, &select));
+   mir_value_t size = vlog_int_value(g, vlog_array_count(g, handle));
+   mir_value_t cur = mir_build_load(g->mu, vlog_get_local(g, d));
+   mir_value_t cmp = mir_build_binary(g->mu, MIR_VEC_LT, ti->type, cur,
+                                      mir_build_cast(g->mu, ti->type, size));
+   mir_build_cond(g->mu, vlog_lower_test(g, cmp), body_bb, done_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+
+   if (nth + 1 == vlog_decls(v)) {
+      loop_info_t loop = { .next_bb = next_bb, .exit_bb = exit_bb };
+      gen_stack_t this = vlog_push_loop(gs, &loop);
+
+      vlog_lower_stmts(g, v, &this);
+   }
+   else
+      vlog_lower_foreach_dim(g, v, nth + 1, exit_bb, gs);
+
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, next_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+
+   mir_value_t ptr = vlog_get_local(g, d);
+   mir_value_t next =
+      mir_build_binary(g->mu, MIR_VEC_ADD, ti->type,
+                       mir_build_load(g->mu, ptr),
+                       mir_const_vec(g->mu, ti->type, 1, 0));
+   mir_build_store(g->mu, ptr, next);
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+}
+
+static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
                                    mir_block_t exit_bb, gen_stack_t *gs)
 {
    vlog_node_t d = vlog_decl(v, nth);
@@ -7472,6 +10089,11 @@ static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
    }
 
    vlog_node_t value = vlog_value(v), dim = vlog_get_dim(value, nth);
+   if (dim != NULL && vlog_is_dynamic_dim(dim)) {
+      vlog_lower_foreach_dynamic(g, v, nth, exit_bb, gs);
+      return;
+   }
+
    int64_t left, right;
    if (dim == NULL) {   // Packed structure
       left = vlog_width(value) - 1;
@@ -8035,9 +10657,9 @@ static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t result = MIR_NULL_VALUE;
    if (vlog_has_value(v)) {
-      const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(v)));
+      const type_info_t *ti = vlog_decl_info(g, vlog_ref(v));
       vlog_check_array_size(vlog_ref(v), vlog_value(v));
-      result = vlog_lower_as_object(g, vlog_value(v), ti);
+      result = vlog_lower_as_decl(g, vlog_ref(v), vlog_value(v), ti);
    }
 
    if (mir_is_null(g->exit))
@@ -8099,14 +10721,18 @@ static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
          APUSH(temps, args[i + 1]);
       }
       else
-         args[i + 1] = vlog_lower_as_object(g, vlog_param(v, i), ti);
+         args[i + 1] = vlog_lower_as_decl(g, port, vlog_param(v, i), ti);
    }
+
+   vlog_pin_arrays(g, refs, nparams, 1);
 
    mir_block_t resume_bb = mir_add_block(g->mu);
    mir_build_pcall(g->mu, func, resume_bb, args, nparams + 1);
 
    mir_set_cursor(g->mu, resume_bb, MIR_APPEND);
    mir_build_resume(g->mu, func);
+
+   vlog_pin_arrays(g, refs, nparams, -1);
 
    if (temps.count > 0) {
       for (int i = 0, pos = 0; i < nparams; i++) {
@@ -8118,7 +10744,7 @@ static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
                continue;
 
             mir_value_t value = mir_build_load(g->mu, tmp);
-            vlog_assign_variable(g, vlog_param(v, i), value, NULL);
+            vlog_copy_out(g, port, vlog_param(v, i), value);
          }
       }
 
@@ -8469,7 +11095,7 @@ static void vlog_lower_fork_process(fork_info_t *info, vlog_node_t s)
 
       const type_info_t *ti = vlog_decl_info(&g, d);
       mir_type_t type = mir_is_signal(parent->mu, args[i + 1])
-         ? ti->signal : mir_pointer_type(mu, vlog_storage_type(&g, d, ti));
+         ? ti->signal : mir_pointer_type(mu, ti->type);
 
       mir_value_t param =
          mir_add_param(mu, type, MIR_NULL_STAMP, vlog_ident(d));
@@ -8738,7 +11364,10 @@ static void vlog_lower_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
          vlog_lower_user_tcall(g, s);
       break;
    case V_VOID_CALL:
-      vlog_lower_rvalue(g, vlog_value(s));
+      if (vlog_kind(vlog_value(s)) == V_ARRAY_METHOD)
+         vlog_lower_array_method(g, vlog_value(s));
+      else
+         vlog_lower_rvalue(g, vlog_value(s));
       break;
    case V_DISABLE:
       vlog_lower_disable(g, s, gs);
@@ -8832,7 +11461,8 @@ static void vlog_find_inputs_cb(vlog_node_t v, void *context)
 
    switch (vlog_kind(v)) {
    case V_REF:
-      if (!vlog_has_ref(v) || vlog_is_string(v))
+      if (!vlog_has_ref(v) || vlog_is_string(v)
+          || vlog_has_handles(vlog_ref(v)))
          fi->reject = true;
       else {
          switch (vlog_kind(vlog_ref(v))) {
@@ -8856,7 +11486,7 @@ static void vlog_find_inputs_cb(vlog_node_t v, void *context)
       break;
    case V_LOCAL_DECL:
    case V_VAR_DECL:
-      if (vlog_is_string(v) || vlog_is_dynamic_decl(v))
+      if (vlog_is_string(v) || vlog_is_handle_object(v))
          fi->reject = true;
       else if (vlog_flags(v) & VLOG_F_STATIC)
          fi->reject = true;
@@ -9112,12 +11742,26 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          case V_SPECPARAM:
          case V_TYPE_DECL:
             break;
+         case V_LOCAL_DECL:
+            {
+               int hops;
+               mir_value_t var = mir_search_object(g->mu, vlog_ref(v), &hops);
+               if (mir_is_null(var))
+                  break;   // Iterator of an array method
+            }
+            // Fall-through
          case V_PORT_DECL:
          case V_NET_DECL:
          case V_VAR_DECL:
-         case V_LOCAL_DECL:
             {
                mir_type_t t_offset = mir_offset_type(g->mu);
+
+               if (vlog_is_watched(vlog_ref(v))) {
+                  mir_value_t event = vlog_watched_event(g, vlog_ref(v));
+                  mir_build_sched_event(g->mu, event,
+                                        mir_const(g->mu, t_offset, 1));
+                  break;
+               }
 
                vlog_select_t lvalue = vlog_lower_select(g, v);
                mir_value_t count = mir_const(g->mu, t_offset, lvalue.size);
@@ -9176,8 +11820,12 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
       break;
    case V_INSIDE:
    case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
       {
          vlog_lower_sensitivity(g, vlog_value(v));
+
+         if (kind == V_ARRAY_METHOD && vlog_has_left(v))
+            vlog_lower_sensitivity(g, vlog_left(v));
 
          const int nparams = vlog_params(v);
          for (int i = 0; i < nparams; i++)
@@ -9204,8 +11852,13 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
       vlog_lower_sensitivity(g, vlog_right(v));
       break;
    case V_SYS_FCALL:
-      if (vlog_is_type_query(vlog_subkind(v)))
-         break;   // Argument is not evaluated
+      if (vlog_is_type_query(vlog_subkind(v))) {
+         // Argument is not evaluated but a dynamic array has a size
+         if (vlog_params(v) > 0 && vlog_is_dynamic(vlog_param(v, 0)))
+            vlog_lower_sensitivity(g, vlog_param(v, 0));
+
+         break;
+      }
       // Fall-through
    case V_CONCAT:
    case V_STREAM:
@@ -11027,6 +13680,46 @@ static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    }
 }
 
+static void vlog_lower_default_init(vlog_gen_t *g, mir_value_t ptr,
+                                    vlog_node_t d, int nelems);
+
+static void vlog_lower_watch(vlog_gen_t *g, vlog_node_t v, mir_value_t ptr,
+                             tree_t wrap)
+{
+   // Create the event for the processes which wait for a change of the
+   // value of a dynamic array
+
+   const array_type_t type = vlog_array_type(v);
+
+   array_info_t info;
+   vlog_get_array_info(g, type.elem, &info);
+
+   mir_type_t t_logic = mir_logic_type(g->mu);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_signal = mir_signal_type(g->mu, t_logic);
+
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+   mir_value_t init = mir_const(g->mu, t_logic, LOGIC_0);
+   mir_value_t flags = mir_const(g->mu, t_offset, SIG_F_HIDDEN);
+   mir_value_t locus = mir_build_debug_locus(g->mu, tree_to_object(wrap));
+
+   mir_value_t signal = mir_build_init_signal(g->mu, t_logic, one, one, init,
+                                              flags, locus, MIR_NULL_VALUE);
+
+   ident_t name = ident_sprintf("%s$change", istr(vlog_ident(v)));
+   mir_value_t var =
+      mir_add_var(g->mu, t_signal, MIR_NULL_STAMP, name, MIR_VAR_SIGNAL);
+   mir_build_store(g->mu, var, signal);
+
+   mir_put_object(g->mu, vlog_loc(v), var);
+
+   mir_value_t handle =
+      vlog_ensure_array(g, &info, mir_build_load(g->mu, ptr));
+   handle = vlog_string_op(g, ARRAY_WATCH, vlog_handle_type(g), 2, handle,
+                           signal);
+   mir_build_store(g->mu, ptr, handle);
+}
+
 static void vlog_lower_var_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
 {
    const type_info_t *ti = vlog_decl_info(g, v);
@@ -11046,19 +13739,26 @@ static void vlog_lower_var_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
       mir_put_object(g->mu, v, var);
       return;
    }
-   else if (vlog_is_unsized(v)) {
-      mir_value_t var = mir_add_var(g->mu, vlog_storage_type(g, v, ti),
-                                    MIR_NULL_STAMP, vlog_ident(v), 0);
+   else if (vlog_is_handle_object(v)) {
+      const int nelems = vlog_size(v);
 
-      mir_value_t init;
-      if (vlog_has_value(v))
-         init = vlog_lower_dynamic_value(g, vlog_value(v), ti);
-      else
-         init = vlog_empty_dynamic(g, ti);
+      mir_type_t type = ti->type;
+      if (nelems > 1)
+         type = mir_carray_type(g->mu, nelems, type);
 
-      mir_build_store(g->mu, var, init);
-
+      mir_value_t var = mir_add_var(g->mu, type, MIR_NULL_STAMP,
+                                    vlog_ident(v), 0);
       mir_put_object(g->mu, v, var);
+
+      if (vlog_has_value(v)) {
+         mir_value_t init = vlog_lower_initial_value(g, v, vlog_value(v), ti);
+         vlog_store_object(g, var, nelems, init);
+      }
+      else
+         vlog_lower_default_init(g, var, v, nelems);
+
+      if (vlog_is_watched(v))
+         vlog_lower_watch(g, v, var, wrap);
       return;
    }
 
@@ -11136,7 +13836,7 @@ static void vlog_lower_port_decl(vlog_gen_t *g, vlog_node_t v)
 
 static void vlog_lower_genvar_decl(vlog_gen_t *g, vlog_node_t v)
 {
-   const type_info_t *ti = vlog_type_info(g, vlog_type(v));
+   const type_info_t *ti = vlog_decl_info(g, v);
 
    mir_value_t var = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
                                  vlog_ident(v), 0);
@@ -11150,19 +13850,17 @@ static void vlog_lower_default_init(vlog_gen_t *g, mir_value_t ptr,
 {
    vlog_node_t dt = vlog_type(d);
 
-   if (vlog_is_dynamic_decl(d)) {
-      const type_info_t *ti = vlog_type_info(g, dt);
-      mir_build_store(g->mu, ptr, vlog_empty_dynamic(g, ti));
-      return;
-   }
+   const bool dynamic = vlog_decl_info(g, d) == g->handle;
 
    mir_value_t init;
-   if (vlog_is_real(dt))
+   if (dynamic)
+      init = vlog_empty_array(g);
+   else if (vlog_is_real(dt))
       init = vlog_lower_default_value(g, vlog_decl_info(g, d));
    else
       init = vlog_lower_type_default(g, dt);
 
-   if (nelems > 1 && vlog_has_mixed_members(g, dt)) {
+   if (nelems > 1 && !dynamic && vlog_has_mixed_members(g, dt)) {
       // The planes of a four-state value may be different.  Must not add
       // blocks here as the cursor may be in the middle of the entry block.
       mir_type_t t_offset = mir_offset_type(g->mu);
@@ -11222,7 +13920,7 @@ static void vlog_lower_static_storage(vlog_gen_t *g, vlog_node_t tf)
       const type_info_t *ti = vlog_decl_info(g, d);
       const int nelems = vlog_kind(d) == V_LOCAL_DECL ? vlog_size(d) : 1;
 
-      mir_type_t type = vlog_storage_type(g, d, ti);
+      mir_type_t type = ti->type;
       if (nelems > 1)
          type = mir_carray_type(g->mu, nelems, ti->type);
 
@@ -11267,7 +13965,7 @@ static void vlog_lower_static_members(vlog_gen_t *g, vlog_node_t class)
       const type_info_t *ti = vlog_decl_info(g, d);
       const int nelems = vlog_size(d);
 
-      mir_type_t type = vlog_storage_type(g, d, ti);
+      mir_type_t type = ti->type;
       if (nelems > 1)
          type = mir_carray_type(g->mu, nelems, ti->type);
 
@@ -11276,7 +13974,7 @@ static void vlog_lower_static_members(vlog_gen_t *g, vlog_node_t class)
       mir_value_t var = mir_add_var(g->mu, type, ti->stamp, name, 0);
       mir_put_object(g->mu, d, var);
 
-      if (vlog_has_value(d) && !vlog_is_unsized(d)) {
+      if (vlog_has_value(d)) {
          mir_value_t init = vlog_lower_initial_value(g, d, vlog_value(d), ti);
          vlog_store_object(g, var, nelems, init);
       }
@@ -11309,13 +14007,7 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
 
             const int nelems = vlog_size(d);
 
-            if (vlog_has_value(d) && vlog_is_unsized(d)) {
-               mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
-               mir_value_t init =
-                  vlog_lower_dynamic_value(g, vlog_value(d), ti);
-               mir_build_store(g->mu, ptr, init);
-            }
-            else if (vlog_has_value(d)) {
+            if (vlog_has_value(d)) {
                mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
                mir_value_t init = vlog_lower_initial_value(g, d, vlog_value(d), ti);
                vlog_store_object(g, ptr, nelems, init);
@@ -11353,6 +14045,24 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
          CANNOT_HANDLE(d);
       }
    }
+}
+
+static mir_value_t vlog_load_static(vlog_gen_t *g, vlog_node_t d,
+                                    mir_value_t ptr)
+{
+   // Value of a variable of a subroutine when it returns: a static one
+   // still has the same value in the next call
+
+   mir_value_t value = mir_build_load(g->mu, ptr);
+
+   if (!vlog_is_static_local(g, d))
+      return value;
+   else if (vlog_is_dynamic(d))
+      return vlog_string_op(g, ARRAY_SHARE, vlog_handle_type(g), 1, value);
+   else if (vlog_holds_arrays(d))
+      return vlog_share_value(g, vlog_shape_of(d), value);
+   else
+      return value;
 }
 
 static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
@@ -11441,8 +14151,9 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
 
       for (int i = 0; i < nports; i++) {
          if (!mir_is_null(ptrs[i])) {
-            mir_value_t local = vlog_get_local(&g, vlog_port(v, i));
-            mir_build_store(mu, ptrs[i], mir_build_load(mu, local));
+            vlog_node_t port = vlog_port(v, i);
+            mir_value_t local = vlog_get_local(&g, port);
+            mir_build_store(mu, ptrs[i], vlog_load_static(&g, port, local));
          }
       }
    }
@@ -11450,7 +14161,7 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
    if (!mir_block_finished(mu, MIR_NULL_BLOCK)) {
       mir_value_t value = MIR_NULL_VALUE;
       if (ti != NULL)
-         value = mir_build_load(mu, vlog_get_local(&g, v));
+         value = vlog_load_static(&g, v, vlog_get_local(&g, v));
 
       mir_build_return(mu, value);
    }
@@ -11539,7 +14250,7 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       mir_value_t local = vlog_get_local(&g, port);
 
       mir_value_t ptr = mir_build_load(mu, ptrs[i]);
-      mir_value_t result = mir_build_load(mu, local);
+      mir_value_t result = vlog_load_static(&g, port, local);
       mir_build_store(mu, ptr, result);
    }
 

@@ -454,6 +454,54 @@ static void format_char(ostream_t *out, vpiHandle it,
    vpi_release_handle(arg);
 }
 
+static void format_pattern(ostream_t *out, vpiHandle it,
+                           const format_spec_t *spec)
+{
+   // See 1800-2023 section 21.2.1.7.  The arguments are formatted before the
+   // call unless the format string is not a constant.
+
+   vpiHandle arg = vpi_scan(it);
+   if (arg == NULL)
+      return;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   s_vpi_value argval = { .format = vpiStringVal };
+   if (vpi_is_pattern(arg)) {
+      vpi_get_value(arg, &argval);
+      tb_cat(tb, argval.value.str);
+   }
+   else if (vpi_is_formatted(arg) || vpi_is_string(arg)) {
+      vpi_get_value(arg, &argval);
+      tb_printf(tb, "\"%s\"", argval.value.str);
+   }
+   else if (vpi_is_real(arg)) {
+      argval.format = vpiRealVal;
+      vpi_get_value(arg, &argval);
+      tb_printf(tb, "%g", argval.value.real);
+   }
+   else {
+      argval.format = vpiBinStrVal;
+      vpi_get_value(arg, &argval);
+      if (vpi_chk_error(NULL)) {
+         vpi_release_handle(arg);
+         return;
+      }
+
+      if (strpbrk(argval.value.str, "xXzZ") != NULL)
+         tb_printf(tb, "%d'b%s", (int)vpi_get(vpiSize, arg),
+                   argval.value.str);
+      else {
+         argval.format = vpiDecStrVal;
+         vpi_get_value(arg, &argval);
+         tb_cat(tb, argval.value.str);
+      }
+   }
+
+   format_padded(out, tb_get(tb), tb_len(tb), spec->width, spec);
+   vpi_release_handle(arg);
+}
+
 static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
 {
    const char *start = fmt, *p = fmt;
@@ -519,14 +567,7 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
             ostream_putc(out, '%');
             break;
          case 'p':
-            {
-               jit_msg(NULL, DIAG_WARN, "format specifier '%%%c' is not "
-                       "supported", *p);
-
-               vpiHandle arg = vpi_scan(it);
-               if (arg != NULL)
-                  vpi_release_handle(arg);
-            }
+            format_pattern(out, it, &spec);
             break;
          case '\0':
             jit_msg(NULL, DIAG_WARN, "missing format specifier after '%%'");

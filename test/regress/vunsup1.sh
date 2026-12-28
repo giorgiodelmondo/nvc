@@ -16,4 +16,4 @@ if nvc -e --no-save vunsup1b -r >out2 2>&1; then
 fi
 
 cat out2
-grep "sorry, selecting an element of a dynamic array is not supported" out2
+grep "sorry, a dynamic array, a queue or a structure" out2

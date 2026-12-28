@@ -36,9 +36,18 @@
 #include <assert.h>
 #include <inttypes.h>
 
+typedef struct _with_clause with_clause_t;
+
+struct _with_clause {
+   with_clause_t *outer;
+   vlog_node_t    method;
+};
+
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
 static bool             untyped_pattern;
+static vlog_node_t      index_prefix;     // Array for $ in an index
+static with_clause_t   *with_clause;      // Innermost iterator
 static bool             in_program;
 static vlog_net_kind_t  implicit_kind;
 static vlog_flags_t     lifetime;
@@ -1178,6 +1187,9 @@ static void add_type_dimensions(vlog_node_t v, vlog_node_t dt)
 
       dt = vlog_type(dt);
    }
+
+   if (vlog_has_dynamic_dims(v))
+      vlog_set_type(v, vlog_shape_leaf(vlog_shape_of(v)));
 }
 
 static vlog_node_t p_packed_array_of(vlog_node_t elem)
@@ -2247,30 +2259,358 @@ static vlog_node_t p_instance_reference(ident_t id)
    return mr;
 }
 
-static vlog_node_t dynamic_array_method(vlog_node_t call)
+static bool is_index_method(vlog_method_t method)
 {
-   // See 1800-2023 section 7.5
-
-   vlog_node_t array = vlog_value(call);
-   ident_t name = vlog_ident(call);
-
-   if (vlog_params(call) == 0 && name == ident_new("size")) {
-      vlog_node_t v = vlog_new(V_SYS_FCALL);
-      vlog_set_ident(v, ident_new("$size"));
-      vlog_set_subkind(v, V_SYSTF_SIZE);
-      vlog_add_param(v, array);
-      vlog_set_loc(v, vlog_loc(call));
-      return v;
+   switch (method) {
+   case V_METHOD_ARRAY_UNIQUE_INDEX:
+   case V_METHOD_ARRAY_FIND_INDEX:
+   case V_METHOD_ARRAY_FIND_FIRST_INDEX:
+   case V_METHOD_ARRAY_FIND_LAST_INDEX:
+      return true;
+   default:
+      return false;
    }
-   else if (vlog_params(call) == 0 && name == ident_new("delete"))
-      vlog_set_subkind(call, V_METHOD_ARRAY_DELETE);
+}
+
+static vlog_node_t p_array_method_name(vlog_node_t array)
+{
+   // method_identifier | and | or | xor | unique
+
+   static const struct {
+      const char    *name;
+      vlog_method_t  method;
+      int            min, max;
+      bool           queue;
+   } methods[] = {
+      { "size",             V_METHOD_ARRAY_SIZE,             0, 0 },
+      { "delete",           V_METHOD_ARRAY_DELETE,           0, 1 },
+      { "push_back",        V_METHOD_ARRAY_PUSH_BACK,        1, 1, true },
+      { "push_front",       V_METHOD_ARRAY_PUSH_FRONT,       1, 1, true },
+      { "pop_back",         V_METHOD_ARRAY_POP_BACK,         0, 0, true },
+      { "pop_front",        V_METHOD_ARRAY_POP_FRONT,        0, 0, true },
+      { "insert",           V_METHOD_ARRAY_INSERT,           2, 2, true },
+      { "sum",              V_METHOD_ARRAY_SUM,              0, 1 },
+      { "product",          V_METHOD_ARRAY_PRODUCT,          0, 1 },
+      { "min",              V_METHOD_ARRAY_MIN,              0, 1 },
+      { "max",              V_METHOD_ARRAY_MAX,              0, 1 },
+      { "unique_index",     V_METHOD_ARRAY_UNIQUE_INDEX,     0, 1 },
+      { "find",             V_METHOD_ARRAY_FIND,             0, 1 },
+      { "find_index",       V_METHOD_ARRAY_FIND_INDEX,       0, 1 },
+      { "find_first",       V_METHOD_ARRAY_FIND_FIRST,       0, 1 },
+      { "find_first_index", V_METHOD_ARRAY_FIND_FIRST_INDEX, 0, 1 },
+      { "find_last",        V_METHOD_ARRAY_FIND_LAST,        0, 1 },
+      { "find_last_index",  V_METHOD_ARRAY_FIND_LAST_INDEX,  0, 1 },
+      { "reverse",          V_METHOD_ARRAY_REVERSE,          0, 0 },
+      { "sort",             V_METHOD_ARRAY_SORT,             0, 1 },
+      { "rsort",            V_METHOD_ARRAY_RSORT,            0, 1 },
+      { "shuffle",          V_METHOD_ARRAY_SHUFFLE,          0, 0 },
+   };
+
+   vlog_node_t v = vlog_new(V_ARRAY_METHOD);
+   vlog_set_value(v, array);
+   vlog_set_subkind(v, V_METHOD_USER);
+
+   int min = 0, max = 1;
+   bool need_queue = false;
+
+   switch (peek()) {
+   case tAND:
+      consume(tAND);
+      vlog_set_ident(v, ident_new("and"));
+      vlog_set_subkind(v, V_METHOD_ARRAY_AND);
+      break;
+   case tOR:
+      consume(tOR);
+      vlog_set_ident(v, ident_new("or"));
+      vlog_set_subkind(v, V_METHOD_ARRAY_OR);
+      break;
+   case tXOR:
+      consume(tXOR);
+      vlog_set_ident(v, ident_new("xor"));
+      vlog_set_subkind(v, V_METHOD_ARRAY_XOR);
+      break;
+   case tUNIQUE:
+      consume(tUNIQUE);
+      vlog_set_ident(v, ident_new("unique"));
+      vlog_set_subkind(v, V_METHOD_ARRAY_UNIQUE);
+      break;
+   default:
+      {
+         ident_t id = p_identifier();
+         vlog_set_ident(v, id);
+
+         for (int i = 0; i < ARRAY_LEN(methods); i++) {
+            if (ident_new(methods[i].name) == id) {
+               vlog_set_subkind(v, methods[i].method);
+               min = methods[i].min;
+               max = methods[i].max;
+               need_queue = methods[i].queue;
+               break;
+            }
+         }
+
+         if (vlog_subkind(v) == V_METHOD_USER)
+            parse_error(&state.last_loc, "an array has no method named %pQ",
+                        id);
+      }
+      break;
+   }
+
+   const vlog_shape_t shape = vlog_shape_of(array);
+   vlog_node_t dim = vlog_shape_dynamic(shape) ? vlog_shape_dim(shape, 0) : NULL;
+   const bool is_queue =
+      shape.slice || (dim != NULL && vlog_subkind(dim) == V_DIM_QUEUE);
+
+   if (need_queue && !is_queue) {
+      parse_error(&state.last_loc, "method %pQ can only be used with a queue",
+                  vlog_ident(v));
+      vlog_set_subkind(v, V_METHOD_USER);
+   }
+
+   vlog_node_t elem = vlog_array_elem_type(array);
+   int nparams = 0;
+
+   if (optional(tLPAREN)) {
+      while (peek() != tRPAREN) {
+         if (vlog_subkind(v) >= V_METHOD_ARRAY_SUM) {
+            // Name of the iterator
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_ident(ref, p_identifier());
+            vlog_set_loc(ref, &state.last_loc);
+            vlog_add_param(v, ref);
+         }
+         else {
+            const bool is_insert = vlog_subkind(v) == V_METHOD_ARRAY_INSERT;
+            const bool is_index = is_insert && nparams == 0;
+            vlog_add_param(v, p_pattern_or_expression(is_index ? NULL : elem));
+         }
+
+         nparams++;
+
+         if (!optional(tCOMMA))
+            break;
+      }
+
+      consume(tRPAREN);
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   if (vlog_subkind(v) == V_METHOD_USER)
+      ;
+   else if (nparams < min || nparams > max) {
+      parse_error(CURRENT_LOC, "expected %d argument%s for method %pQ but "
+                  "have %d", nparams < min ? min : max,
+                  (nparams < min ? min : max) == 1 ? "" : "s", vlog_ident(v),
+                  nparams);
+      vlog_set_subkind(v, V_METHOD_USER);
+   }
+   else if (vlog_subkind(v) == V_METHOD_ARRAY_DELETE && nparams > 0) {
+      if (is_queue)
+         vlog_set_subkind(v, V_METHOD_ARRAY_REMOVE);
+      else {
+         parse_error(CURRENT_LOC, "method %pQ of a dynamic array does not "
+                     "have arguments", vlog_ident(v));
+         vlog_set_subkind(v, V_METHOD_USER);
+      }
+   }
+   else if (dim == NULL && !is_queue) {
+      switch (vlog_subkind(v)) {
+      case V_METHOD_ARRAY_SIZE:
+      case V_METHOD_ARRAY_DELETE:
+         parse_error(CURRENT_LOC, "an array of fixed size has no method named "
+                     "%pQ", vlog_ident(v));
+         vlog_set_subkind(v, V_METHOD_USER);
+         break;
+      default:
+         break;
+      }
+   }
+
+   return v;
+}
+
+static vlog_node_t p_array_method(vlog_node_t array)
+{
+   // array_method_name { attribute_instance } [ ( list_of_arguments ) ]
+   //    [ with ( expression ) ]
+
+   EXTEND("array method call");
+
+   vlog_node_t v = p_array_method_name(array);
+   const vlog_method_t method = vlog_subkind(v);
+
+   if (method == V_METHOD_ARRAY_SIZE) {
+      vlog_node_t size = vlog_new(V_SYS_FCALL);
+      vlog_set_ident(size, ident_new("$size"));
+      vlog_set_subkind(size, V_SYSTF_SIZE);
+      vlog_add_param(size, array);
+      vlog_set_loc(size, CURRENT_LOC);
+      return size;
+   }
+
+   ident_t item = ident_new("item");
+   if (method >= V_METHOD_ARRAY_SUM && vlog_params(v) == 1) {
+      item = vlog_ident(vlog_param(v, 0));
+
+      vlog_node_t call = vlog_new(V_ARRAY_METHOD);
+      vlog_set_value(call, array);
+      vlog_set_ident(call, vlog_ident(v));
+      vlog_set_subkind(call, method);
+      vlog_set_loc(call, vlog_loc(v));
+      v = call;
+   }
+
+   vlog_node_t elem = vlog_array_elem_type(array);
+
+   if (peek() == tWITH) {
+      consume(tWITH);
+
+      switch (method) {
+      case V_METHOD_ARRAY_REVERSE:
+      case V_METHOD_ARRAY_SHUFFLE:
+         parse_error(&state.last_loc, "method %pQ cannot have a with clause",
+                     vlog_ident(v));
+         break;
+      default:
+         if (method != V_METHOD_USER && method < V_METHOD_ARRAY_SUM)
+            parse_error(&state.last_loc, "method %pQ cannot have a with "
+                        "clause", vlog_ident(v));
+         break;
+      }
+
+      // Variables for the element and its index
+      vlog_node_t d = vlog_new(V_LOCAL_DECL);
+      vlog_set_ident(d, item);
+      vlog_set_flags(d, VLOG_F_AUTOMATIC);
+      vlog_set_loc(d, CURRENT_LOC);
+      vlog_set_type(d, elem ?: logic_type());
+
+      if (elem != NULL)
+         vlog_expand_dimensions(d);
+
+      vlog_add_decl(v, d);
+
+      vlog_node_t dt = make_integer_atom_type(DT_INT);
+      vlog_set_flags(dt, VLOG_F_SIGNED);
+
+      vlog_node_t index = vlog_new(V_LOCAL_DECL);
+      vlog_set_ident(index, ident_new("index"));
+      vlog_set_flags(index, VLOG_F_AUTOMATIC);
+      vlog_set_loc(index, CURRENT_LOC);
+      vlog_set_type(index, dt);
+      vlog_add_decl(v, index);
+
+      vlog_symtab_push(symtab, v);
+      vlog_symtab_put(symtab, d);
+
+      with_clause_t clause = { .outer = with_clause, .method = v };
+      with_clause = &clause;
+
+      consume(tLPAREN);
+      vlog_set_left(v, p_expression());
+      consume(tRPAREN);
+
+      with_clause = clause.outer;
+      vlog_symtab_pop(symtab);
+   }
    else {
-      parse_error(vlog_loc(call), "sorry, method %pQ of a dynamic array is "
-                  "not supported", name);
-      vlog_set_subkind(call, V_METHOD_USER);
+      switch (method) {
+      case V_METHOD_ARRAY_FIND:
+      case V_METHOD_ARRAY_FIND_INDEX:
+      case V_METHOD_ARRAY_FIND_FIRST:
+      case V_METHOD_ARRAY_FIND_FIRST_INDEX:
+      case V_METHOD_ARRAY_FIND_LAST:
+      case V_METHOD_ARRAY_FIND_LAST_INDEX:
+         parse_error(CURRENT_LOC, "method %pQ must have a with clause",
+                     vlog_ident(v));
+         vlog_set_subkind(v, V_METHOD_USER);
+         break;
+      default:
+         break;
+      }
    }
 
-   return call;
+   if (elem == NULL)
+      ;
+   else if (is_index_method(method)) {
+      vlog_node_t dt = make_integer_atom_type(DT_INT);
+      vlog_set_flags(dt, VLOG_F_SIGNED);
+
+      const vlog_shape_t s = { .decl = dt };
+      vlog_set_type(v, vlog_queue_type(s, CURRENT_LOC));
+   }
+   else {
+      switch (method) {
+      case V_METHOD_ARRAY_POP_BACK:
+      case V_METHOD_ARRAY_POP_FRONT:
+         vlog_set_type(v, elem);
+         break;
+      case V_METHOD_ARRAY_SUM:
+      case V_METHOD_ARRAY_PRODUCT:
+      case V_METHOD_ARRAY_AND:
+      case V_METHOD_ARRAY_OR:
+      case V_METHOD_ARRAY_XOR:
+         if (!vlog_has_left(v))
+            vlog_set_type(v, elem);
+         break;
+      case V_METHOD_ARRAY_MIN:
+      case V_METHOD_ARRAY_MAX:
+      case V_METHOD_ARRAY_UNIQUE:
+      case V_METHOD_ARRAY_FIND:
+      case V_METHOD_ARRAY_FIND_FIRST:
+      case V_METHOD_ARRAY_FIND_LAST:
+         {
+            const vlog_shape_t s = { .decl = elem };
+            vlog_set_type(v, vlog_queue_type(s, CURRENT_LOC));
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t p_iterator_index(vlog_node_t prefix)
+{
+   // iterator . index [ ( [ dimension ] ) ]
+
+   vlog_node_t index = NULL;
+   if (vlog_kind(prefix) == V_REF && vlog_has_ref(prefix)
+       && peek() == tID && peek_ident(1) == ident_new("index")) {
+      // May be inside the clause of another method
+      for (with_clause_t *w = with_clause; w != NULL && index == NULL;
+           w = w->outer) {
+         if (vlog_decl(w->method, 0) == vlog_ref(prefix))
+            index = vlog_decl(w->method, 1);
+      }
+   }
+
+   if (index == NULL)
+      return NULL;
+
+   EXTEND("iterator index");
+
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_ident(v, p_identifier());
+   vlog_set_ref(v, index);
+
+   if (optional(tLPAREN)) {
+      if (peek() != tRPAREN) {
+         int64_t nth;
+         vlog_node_t dim = p_expression();
+         if (!vlog_get_const(dim, &nth) || nth != 1)
+            parse_error(vlog_loc(dim), "sorry, only the index of the first "
+                        "dimension is supported");
+      }
+      consume(tRPAREN);
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 static vlog_node_t static_variable_ref(vlog_node_t tf, ident_t id)
@@ -2345,25 +2685,30 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
          }
       }
 
+      vlog_node_t index = p_iterator_index(prefix);
+      if (index != NULL) {
+         prefix = index;
+         continue;
+      }
+
+      if (vlog_is_dynamic(prefix) || vlog_unpacked_dims(prefix) > 0) {
+         prefix = p_array_method(prefix);
+         continue;
+      }
+
       vlog_node_t type = vlog_get_type(prefix);
 
       const bool is_event = type != NULL && vlog_kind(type) == V_DATA_TYPE
          && vlog_subkind(type) == DT_EVENT;
 
       if (is_event || vlog_is_string(prefix) || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
-          || peek_nth(2) == tLPAREN || vlog_is_dynamic(prefix)
-          || vlog_is_queue(prefix)) {
+          || peek_nth(2) == tLPAREN || vlog_is_queue(prefix)) {
          vlog_node_t call = vlog_new(V_METHOD_CALL);
          vlog_set_value(call, prefix);
 
          p_method_call_body(call);
 
          vlog_set_loc(call, CURRENT_LOC);
-
-         if (vlog_is_dynamic(prefix)) {
-            prefix = dynamic_array_method(call);
-            continue;
-         }
 
          vlog_symtab_lookup(symtab, call);
 
@@ -2404,6 +2749,9 @@ static vlog_node_t p_index_select(vlog_node_t prefix)
    consume(tLSQUARE);
 
    do {
+      vlog_node_t save_prefix = index_prefix;
+      index_prefix = prefix;
+
       vlog_node_t expr = p_expression();
       if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
          vlog_node_t ps = vlog_new(V_PART_SELECT);
@@ -2414,9 +2762,17 @@ static vlog_node_t p_index_select(vlog_node_t prefix)
 
          consume(tRSQUARE);
 
+         index_prefix = save_prefix;
+
          vlog_set_loc(ps, CURRENT_LOC);
+
+         if (vlog_is_dynamic(ps))
+            return p_member_select(ps);
+
          return ps;
       }
+
+      index_prefix = save_prefix;
 
       if (vlog_kind(prefix) == V_BIT_SELECT)
          vlog_add_param(prefix, expr);
@@ -2535,6 +2891,59 @@ static vlog_node_t call_target(vlog_node_t call)
    }
 }
 
+static bool has_format_string(ident_t name)
+{
+   static const char *const names[] = {
+      "$display", "$write", "$strobe", "$monitor", "$sformat", "$sformatf",
+      "$swrite", "$info", "$warning", "$error", "$fatal", "$fdisplay",
+      "$fwrite", "$fstrobe", "$fmonitor", "$psprintf",
+   };
+
+   for (int i = 0; i < ARRAY_LEN(names); i++) {
+      if (icmp(name, names[i]))
+         return true;
+   }
+
+   return false;
+}
+
+static void scan_format_string(vlog_node_t v, text_buf_t *specs)
+{
+   // Store the letter of each format specifier which has an argument
+
+   number_t n = vlog_number(v);
+   tb_rewind(specs);
+
+   bool percent = false;
+   for (int i = number_width(n) / 8 - 1; i >= 0; i--) {
+      const char ch = number_byte(n, i);
+      if (!percent)
+         percent = ch == '%';
+      else if (isdigit_iso88591(ch) || ch == '-' || ch == '.')
+         continue;
+      else {
+         if (ch != '%' && ch != 'm' && ch != 'M')
+            tb_append(specs, ch);
+
+         percent = false;
+      }
+   }
+}
+
+static vlog_node_t format_as_pattern(vlog_node_t value)
+{
+   vlog_node_t dt = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(dt, DT_STRING);
+   vlog_set_loc(dt, vlog_loc(value));
+
+   vlog_node_t v = vlog_new(V_CAST);
+   vlog_set_subkind(v, V_CAST_PATTERN);
+   vlog_set_type(v, dt);
+   vlog_set_value(v, value);
+   vlog_set_loc(v, vlog_loc(value));
+   return v;
+}
+
 static void p_list_of_arguments(vlog_node_t call)
 {
    // [ expression ] { , [ expression ] } { , . identifier ( [ expression ] ) }
@@ -2547,11 +2956,20 @@ static void p_list_of_arguments(vlog_node_t call)
 
    vlog_node_t sub = call_target(call);
 
+   LOCAL_TEXT_BUF specs = tb_new();
+   const vlog_kind_t kind = vlog_kind(call);
+   const bool formatted = (kind == V_SYS_TCALL || kind == V_SYS_FCALL)
+      && has_format_string(vlog_ident(call));
+   int nspec = 0;
+
    do {
       if (peek() == tCOMMA || peek() == tRPAREN) {
          vlog_node_t v = vlog_new(V_EMPTY);
          vlog_set_loc(v, &state.last_loc);
          vlog_add_param(call, v);
+
+         if (nspec < tb_len(specs))
+            nspec++;
       }
       else if (optional(tDOT)) {
          vlog_node_t v = vlog_new(V_PORT_CONN);
@@ -2582,7 +3000,19 @@ static void p_list_of_arguments(vlog_node_t call)
          if (sub != NULL && nth < vlog_ports(sub))
             port = vlog_port(sub, nth);
 
-         vlog_add_param(call, p_pattern_or_expression(port));
+         vlog_node_t v = p_pattern_or_expression(port);
+
+         if (nspec < tb_len(specs)) {
+            const char spec = tb_get(specs)[nspec++];
+            if (spec == 'p' || spec == 'P')
+               v = format_as_pattern(v);
+         }
+         else if (formatted && vlog_kind(v) == V_STRING) {
+            scan_format_string(v, specs);
+            nspec = 0;
+         }
+
+         vlog_add_param(call, v);
       }
    } while (optional(tCOMMA));
 }
@@ -3298,6 +3728,7 @@ static vlog_node_t p_package_scope(void)
 }
 
 static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt);
+static vlog_node_t p_dynamic_array_new(vlog_node_t dt);
 
 static vlog_node_t p_package_scoped_identifier(void)
 {
@@ -3352,6 +3783,48 @@ static vlog_node_t p_type_identifier(void)
    return v;
 }
 
+static vlog_node_t array_concatenation(vlog_node_t v, vlog_node_t dt)
+{
+   // A concatenation assigned to an unpacked array has elements or other
+   // arrays as operands, see 1800-2023 section 10.10
+
+   if (dt == NULL || vlog_kind(v) != V_CONCAT || vlog_has_value(v))
+      return v;
+
+   vlog_node_t type = vlog_value_type(dt);
+   if (type == NULL)
+      return v;
+   else if (vlog_kind(type) == V_TYPE_DECL) {
+      if (!vlog_has_dynamic_dims(type))
+         return v;
+   }
+   else if (vlog_kind(type) != V_DATA_TYPE || !vlog_is_array(type))
+      return v;
+
+   vlog_node_t p = vlog_new(V_PATTERN_EXPR);
+   vlog_set_type(p, type);
+   vlog_set_loc(p, vlog_loc(v));
+
+   vlog_node_t elem = vlog_element_type(type, 0);
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t right = vlog_param(v, i);
+
+      vlog_node_t item = vlog_new(V_PATTERN_ITEM);
+      vlog_set_loc(item, vlog_loc(right));
+      vlog_set_right(item, array_concatenation(right, elem));
+
+      vlog_node_t pos = vlog_new(V_EMPTY);
+      vlog_set_loc(pos, vlog_loc(right));
+      vlog_set_left(item, pos);
+
+      vlog_add_param(p, item);
+   }
+
+   return p;
+}
+
 static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
 {
    // The type of an assignment pattern is given by its context which is
@@ -3359,6 +3832,8 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
 
    if (peek() == tTICK)
       return p_assignment_pattern_expression(dt ? vlog_value_type(dt) : NULL);
+   else if (peek() == tNEW && peek_nth(2) == tLSQUARE && dt != NULL)
+      return p_dynamic_array_new(vlog_value_type(dt));
 
    BEGIN("expression");
 
@@ -3373,7 +3848,7 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
 
    vlog_node_t v = p_binary_expression(head, 0, dt);
    untyped_pattern = save_untyped;
-   return v;
+   return array_concatenation(v, dt);
 }
 
 static vlog_node_t get_type_parameter(vlog_node_t dt)
@@ -3467,6 +3942,11 @@ static void p_assignment_pattern(vlog_node_t expr)
    else if (!untyped_pattern)
       parse_error(CURRENT_LOC, "cannot determine type of assignment pattern");
 
+   if (peek() == tRBRACE && dt != NULL && vlog_is_dynamic(expr)) {
+      consume(tRBRACE);   // Same as an empty concatenation
+      return;
+   }
+
    bool have_error = false;
    do {
       vlog_node_t v = vlog_new(V_PATTERN_ITEM);
@@ -3477,7 +3957,9 @@ static void p_assignment_pattern(vlog_node_t expr)
 
          // A nested pattern is the value of each element of an array
          vlog_node_t type = NULL;
-         if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE)
+         if (dt != NULL && vlog_has_dynamic_dims(dt))
+            type = vlog_element_type(dt, 0);
+         else if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE)
             type = is_dependent_type(dt)
                ? get_type_parameter(dt) : vlog_element_type(dt, 0);
 
@@ -3568,7 +4050,8 @@ static void p_assignment_pattern(vlog_node_t expr)
       }
       else {
          vlog_node_t type = vlog_element_type(dt, vlog_params(expr));
-         if (dt != NULL && is_dependent_type(dt))
+         if (dt != NULL && is_dependent_type(dt)
+             && !vlog_has_dynamic_dims(dt))
             type = get_type_parameter(dt);
 
          vlog_node_t head = p_pattern_or_expression(type);
@@ -3747,6 +4230,55 @@ static vlog_node_t p_parenthesised_expression(vlog_node_t dt)
       return p_cast(v);
    else
       return v;
+}
+
+static vlog_node_t p_last_index(void)
+{
+   // $
+
+   BEGIN("last index");
+
+   consume(tDOLLAR);
+
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_number(zero, number_from_int(0));
+   vlog_set_loc(zero, CURRENT_LOC);
+
+   vlog_node_t prefix = index_prefix;
+   if (prefix == NULL || !vlog_is_dynamic(prefix)) {
+      parse_error(CURRENT_LOC, "$ can only be used in the index of a queue");
+      return zero;
+   }
+
+   if (vlog_kind(prefix) == V_BIT_SELECT) {
+      // The next index is added to this node
+      const int nparams = vlog_params(prefix);
+      vlog_node_t copy = vlog_new(V_BIT_SELECT);
+      vlog_set_value(copy, vlog_value(prefix));
+      vlog_set_loc(copy, vlog_loc(prefix));
+
+      for (int i = 0; i < nparams; i++)
+         vlog_add_param(copy, vlog_param(prefix, i));
+
+      prefix = copy;
+   }
+
+   vlog_node_t size = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(size, ident_new("$size"));
+   vlog_set_subkind(size, V_SYSTF_SIZE);
+   vlog_add_param(size, prefix);
+   vlog_set_loc(size, CURRENT_LOC);
+
+   vlog_node_t one = vlog_new(V_NUMBER);
+   vlog_set_number(one, number_from_int(1));
+   vlog_set_loc(one, CURRENT_LOC);
+
+   vlog_node_t v = vlog_new(V_BINARY);
+   vlog_set_subkind(v, V_BINARY_MINUS);
+   vlog_set_left(v, size);
+   vlog_set_right(v, one);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 typedef struct {
@@ -4003,6 +4535,12 @@ static vlog_node_t p_primary(void)
             break;
          }
 
+         if (optional(tRBRACE)) {
+            head = vlog_new(V_CONCAT);   // Empty queue
+            vlog_set_loc(head, CURRENT_LOC);
+            break;
+         }
+
          vlog_node_t head2 = p_expression();
          if (peek() == tLBRACE)
             head = p_multiple_concatenation(head2);
@@ -4018,6 +4556,8 @@ static vlog_node_t p_primary(void)
    case tTICK:
       head = p_assignment_pattern_expression(NULL);
       break;
+   case tDOLLAR:
+      return p_last_index();
    default:
       one_of(tID, tSTRING, tNUMBER, tUNSNUM, tREAL, tSYSTASK, tLPAREN,
              tLBRACE, tNULL, tTICK);
@@ -4131,6 +4671,9 @@ static vlog_node_t p_nonbinary_expression(void)
    // primary | unary_operator { attribute_instance } primary
    //   | inc_or_dec_expression | ( operator_assignment )
    //   | conditional_expression | inside_expression | tagged_union_expression
+
+   if (peek() == tDOLLAR && index_prefix != NULL)
+      return p_primary();
 
    switch (peek()) {
    case tID:
@@ -4849,6 +5392,14 @@ static vlog_node_t save_right_side(vlog_node_t block, vlog_node_t lhs,
    if (is_constant_value(value))
       return value;
 
+   const vlog_shape_t s = vlog_shape_of(lhs);
+   if (s.decl != NULL && vlog_has_dynamic_dims(s.decl)
+       && (vlog_shape_unpacked(s) > 0 || vlog_is_element(lhs))) {
+      vlog_node_t ref = save_value(block, vlog_value_type(lhs), value);
+      vlog_expand_dimensions(vlog_ref(ref));
+      return ref;
+   }
+
    vlog_node_t prefix = lhs;
    int nselects = 0;
    if (vlog_kind(lhs) == V_BIT_SELECT) {
@@ -5059,7 +5610,7 @@ static vlog_node_t p_dynamic_array_new(vlog_node_t dt)
    consume(tRSQUARE);
 
    if (optional(tLPAREN)) {
-      vlog_set_value(v, p_expression());
+      vlog_set_value(v, p_pattern_or_expression(dt));
       consume(tRPAREN);
    }
 
@@ -5141,7 +5692,7 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
    switch (peek()) {
    case tNEW:
       if (peek_nth(2) == tLSQUARE)
-         vlog_set_value(v, p_dynamic_array_new(vlog_get_type(lhs)));
+         vlog_set_value(v, p_dynamic_array_new(vlog_value_type(lhs)));
       else
          vlog_set_value(v, p_class_new(vlog_get_type(lhs)));
       break;
@@ -5881,6 +6432,49 @@ static void p_loop_variables(vlog_node_t loop)
                   "loop variable");
 }
 
+static vlog_node_t p_foreach_prefix(vlog_node_t prefix)
+{
+   // The indexes before the last pair of brackets select an element which
+   // is another array as in "foreach (a[0].b[i])"
+
+   while (peek() == tLSQUARE && vlog_shape_unpacked(vlog_shape_of(prefix)) > 0) {
+      int next = 2, depth = 1;
+      for (; next < TOKENQ_SIZE - 1 && depth > 0; next++) {
+         const token_t tok = peek_nth(next);
+         if (tok == tLSQUARE)
+            depth++;
+         else if (tok == tRSQUARE)
+            depth--;
+         else if (tok == tSEMI || tok == tEOF)
+            return prefix;
+      }
+
+      if (peek_nth(next) != tLSQUARE && peek_nth(next) != tDOT)
+         break;
+
+      consume(tLSQUARE);
+
+      vlog_node_t expr = p_expression();
+
+      if (vlog_kind(prefix) == V_BIT_SELECT)
+         vlog_add_param(prefix, expr);
+      else {
+         vlog_node_t bs = vlog_new(V_BIT_SELECT);
+         vlog_set_loc(bs, CURRENT_LOC);
+         vlog_set_value(bs, prefix);
+         vlog_add_param(bs, expr);
+
+         prefix = bs;
+      }
+
+      consume(tRSQUARE);
+
+      prefix = p_member_select(prefix);
+   }
+
+   return prefix;
+}
+
 static vlog_node_t p_loop_statement(void)
 {
    // forever statement_or_null
@@ -5995,11 +6589,21 @@ static vlog_node_t p_loop_statement(void)
             vlog_set_value(v, p_hierarchical_identifier(p_identifier()));
          else {
             vlog_node_t ref = vlog_new(V_REF);
-            vlog_set_ident(ref, p_identifier());
-            vlog_set_loc(ref, &state.last_loc);
-            vlog_symtab_lookup(symtab, ref);
+            if (peek_scope() != 0) {
+               vlog_node_t d = p_package_scoped_identifier();
+               vlog_set_ident(ref, d != NULL ? vlog_ident(d) : error_marker());
+               if (d != NULL)
+                  vlog_set_ref(ref, d);
+            }
+            else
+               vlog_set_ident(ref, p_identifier());
 
-            vlog_set_value(v, ref);
+            vlog_set_loc(ref, &state.last_loc);
+
+            if (!vlog_has_ref(ref))
+               vlog_symtab_lookup(symtab, ref);
+
+            vlog_set_value(v, p_foreach_prefix(p_member_select(ref)));
          }
 
          vlog_symtab_push(symtab, v);
@@ -7952,13 +8556,8 @@ static vlog_node_t p_method_call_statement(vlog_node_t call)
    }
 
    if (vlog_subkind(call) == V_METHOD_ARRAY_DELETE) {
-      vlog_node_t zero = vlog_new(V_NUMBER);
-      vlog_set_number(zero, number_from_int(0));
-      vlog_set_loc(zero, vlog_loc(call));
-
-      vlog_node_t empty = vlog_new(V_DYNAMIC_NEW);
-      vlog_set_type(empty, vlog_get_type(vlog_value(call)));
-      vlog_set_left(empty, zero);
+      vlog_node_t empty = vlog_new(V_PATTERN_EXPR);
+      vlog_set_type(empty, vlog_value_type(vlog_value(call)));
       vlog_set_loc(empty, vlog_loc(call));
 
       vlog_set_target(v, vlog_value(call));
@@ -7967,7 +8566,9 @@ static vlog_node_t p_method_call_statement(vlog_node_t call)
    }
 
    if (vlog_subkind(call) != V_METHOD_USER && !vlog_is_blocking_method(call)
-       && vlog_subkind(call) != V_METHOD_KEY_PUT)
+       && vlog_subkind(call) != V_METHOD_KEY_PUT
+       && (vlog_kind(call) != V_ARRAY_METHOD
+           || !vlog_is_array_update(call)))
       warn_at(vlog_loc(call), "ignoring result of method %pQ called as a "
               "statement", vlog_ident(call));
 
@@ -8027,7 +8628,8 @@ static vlog_node_t p_statement_item(ident_t id)
 
             switch (peek()) {
             case tSEMI:
-               if (vlog_kind(lhs) == V_METHOD_CALL) {
+               if (vlog_kind(lhs) == V_METHOD_CALL
+                   || vlog_kind(lhs) == V_ARRAY_METHOD) {
                   v = p_method_call_statement(lhs);
                   break;
                }
@@ -8626,6 +9228,30 @@ static vlog_node_t p_unsized_dimension(void)
    return v;
 }
 
+static vlog_node_t p_queue_dimension(void)
+{
+   // [ $ [ : constant_expression ] ]
+
+   BEGIN("queue dimension");
+
+   consume(tLSQUARE);
+   consume(tDOLLAR);
+
+   vlog_node_t v = vlog_new(V_DIMENSION);
+   vlog_set_subkind(v, V_DIM_QUEUE);
+
+   if (optional(tCOLON)) {
+      vlog_node_t max = p_constant_expression();
+      vlog_set_left(v, max);
+      vlog_set_right(v, max);
+   }
+
+   consume(tRSQUARE);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
 static vlog_node_t p_variable_dimension(void)
 {
    // unsized_dimension | unpacked_dimension | associative_dimension
@@ -8638,8 +9264,7 @@ static vlog_node_t p_variable_dimension(void)
    case tRSQUARE:
       return p_unsized_dimension();
    case tDOLLAR:
-      what = "queues";
-      break;
+      return p_queue_dimension();
    case tTIMES:
    case tSTRINGK:
    case tSVINT:
@@ -8684,7 +9309,7 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_variable_dimension());
 
-   if (is_member && !vlog_is_unsized(v)) {
+   if (is_member) {
       // The dimensions of a member are part of its type
       vlog_node_t d = vlog_new(kind);
       vlog_set_ident(d, vlog_ident(v));
@@ -8698,7 +9323,7 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
 
    if (optional(tEQ)) {
       if (peek() == tNEW && peek_nth(2) == tLSQUARE)
-         vlog_set_value(v, p_dynamic_array_new(vlog_get_type(v)));
+         vlog_set_value(v, p_dynamic_array_new(vlog_value_type(v)));
       else if (peek() == tNEW)
          vlog_set_value(v, p_class_new(vlog_get_type(v)));
       else
@@ -9017,13 +9642,8 @@ static void p_tf_port_dimensions(vlog_node_t port)
    while (peek() == tLSQUARE)
       vlog_add_range(dims, p_variable_dimension());
 
-   if (vlog_is_unsized(dims))
-      parse_error(&state.last_loc, "sorry, dynamic array arguments are not "
-                  "supported");
-   else {
-      vlog_add_type_dimensions(port, dims);
-      check_array_elements(vlog_type(port), "arguments");
-   }
+   vlog_add_type_dimensions(port, dims);
+   check_array_elements(vlog_type(port), "arguments");
 }
 
 static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
@@ -9579,7 +10199,16 @@ static void p_class_property(vlog_node_t parent)
 
    BEGIN("class property");
 
+   const int first = vlog_decls(parent);
+
    p_data_declaration(parent, V_VAR_DECL);
+
+   const int ndecls = vlog_decls(parent);
+   for (int i = first; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(parent, i);
+      if (vlog_kind(d) == V_VAR_DECL)
+         vlog_set_flags(d, vlog_flags(d) | VLOG_F_MEMBER);
+   }
 }
 
 static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,

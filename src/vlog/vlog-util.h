@@ -22,6 +22,14 @@
 
 bool vlog_is_net(vlog_node_t v);
 unsigned vlog_dimensions(vlog_node_t v);
+// Type of an object or of the part which is left after some selects:
+// this does not need new nodes so can be used when lowering
+typedef struct {
+   vlog_node_t decl;    // Declaration or data type or NULL if not known
+   int         skip;    // Number of dimensions which were selected
+   bool        slice;   // First dimension is that of a slice of a queue
+} vlog_shape_t;
+
 bool vlog_get_const(vlog_node_t v, int64_t *value);
 int64_t vlog_must_be_const(vlog_node_t v);
 bool vlog_is_const(vlog_node_t v);
@@ -37,6 +45,7 @@ vlog_node_t vlog_slice(vlog_node_t v, unsigned low, unsigned width);
 unsigned vlog_total_elements(vlog_node_t decl);
 int vlog_unpacked_dims(vlog_node_t v);
 vlog_node_t vlog_value_type(vlog_node_t v);
+vlog_node_t vlog_queue_type(vlog_shape_t s, const loc_t *loc);
 void vlog_add_type_dimensions(vlog_node_t v, vlog_node_t dims);
 bool vlog_type_query(vlog_node_t v, int64_t *result);
 bool vlog_is_signed(vlog_node_t v);
@@ -44,9 +53,22 @@ bool vlog_is_real(vlog_node_t v);
 bool vlog_is_string(vlog_node_t v);
 bool vlog_is_string_char(vlog_node_t v);
 bool vlog_is_string_update(vlog_node_t v);
-bool vlog_is_unsized(vlog_node_t v);
 bool vlog_is_dynamic(vlog_node_t v);
-vlog_node_t vlog_dynamic_type(vlog_node_t v);
+bool vlog_is_array_update(vlog_node_t v);
+bool vlog_is_spread(vlog_node_t type, vlog_node_t v);
+void vlog_expand_dimensions(vlog_node_t v);
+bool vlog_is_dynamic_dim(vlog_node_t dim);
+bool vlog_has_dynamic_dims(vlog_node_t v);
+bool vlog_has_handles(vlog_node_t v);
+bool vlog_is_handle_object(vlog_node_t v);
+unsigned vlog_member_offset(vlog_node_t type, vlog_node_t member);
+vlog_shape_t vlog_shape_of(vlog_node_t v);
+vlog_shape_t vlog_shape_elem(vlog_shape_t s);
+vlog_node_t vlog_shape_dim(vlog_shape_t s, int nth);
+vlog_node_t vlog_shape_leaf(vlog_shape_t s);
+unsigned vlog_shape_width(vlog_shape_t s);
+int vlog_shape_unpacked(vlog_shape_t s);
+bool vlog_shape_dynamic(vlog_shape_t s);
 bool vlog_is_queue(vlog_node_t v);
 bool vlog_is_queue_method(vlog_node_t v);
 bool vlog_is_blocking_method(vlog_node_t v);
@@ -70,9 +92,11 @@ bool vlog_has_type_params(vlog_node_t v);
 bool vlog_has_unpacked_dims(vlog_node_t dt);
 bool vlog_make_packed_array(vlog_node_t v, vlog_node_t elem);
 vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth);
+vlog_node_t vlog_array_elem_type(vlog_node_t v);
 bool is_implicit_data_type(vlog_node_t v);
 bool is_net_data_type(vlog_node_t dt);
 vlog_node_t vlog_longest_static_prefix(vlog_node_t v);
+bool vlog_watch_array(vlog_node_t v);
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b);
 uint32_t vlog_hash_node(vlog_node_t v);
 vlog_node_t vlog_get_type(vlog_node_t v);

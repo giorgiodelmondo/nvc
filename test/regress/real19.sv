@@ -1,0 +1,72 @@
+module real19;
+  real r[$], d[], f[3], n[$][2], rs[$];
+  typedef struct { real a; int b; real c[2]; real q[$]; } st;
+  st s, t, sq[$];
+  shortreal sr[$], sf[2];
+  string str;
+  localparam real P[2] = '{1.5, 2.5};
+  function automatic real mean(input real a[]);
+    return a.sum() / a.size();
+  endfunction
+  function automatic void add1(ref real a[$]);
+    a.push_back(1.25);
+  endfunction
+  task automatic slow(ref real x);
+    #1 x = x * 2;
+  endtask
+  initial begin
+    r = '{1.5, -2.25, 3};
+    $display("%p %f %f %p %p", r, r.sum(), mean(r), r.min(), r.max());
+    f = r;
+    $display("%p %p", f, f[1]);
+    d = f;
+    d[0] = 9;
+    $display("%p %b %b", d, d == f, r == f);
+    n.push_back('{0.5, 0.25});
+    n.push_back(P);
+    $display("%p %f %p", n, n[1][0], n[0]);
+    n[0][1] = 7;
+    $display("%f", n[0][1]);
+    $display("%b", n == n);
+    s.a = 1.5;
+    s.c = '{2.5, 3.5};
+    s.q = '{4.5};
+    t = s;
+    t.q.push_back(5.5);
+    t.a += 1;
+    $display("%p %p", s, t);
+    sq.push_back(t);
+    $display("%p %f %f", sq, sq[0].c[1], sq[0].q[1]);
+    d = s.c;
+    $display("%p %f %f %f", d, s.c.sum(), f.sum(), f.product());
+    r.sort();
+    $display("%p", r);
+    f.rsort();
+    $display("%p", f);
+    rs = r.find with (item > 0);
+    $display("%p", rs);
+    sr.push_back(0.1);
+    sf = '{0.1, 0.2};
+    $display("%p %f %f %p", sr, sr[0], sf[1], sf);
+    sr = sf;
+    $display("%p %0d", sr, $bits(sr));
+    $display("%b %b", 1.5 inside {r}, 8.0 inside {f, r});
+    add1(r);
+    $display("%p", r);
+    r[7] = 1;
+    $display("%f", r[9]);
+    r = {r, 5, f};
+    $display("%p", r);
+    slow(r[0]);
+    $display("%f", r[0]);
+    r[$] = 11;
+    void'(r.pop_front());
+    $display("%f %p", r[$], r[1:2]);
+    foreach (r[i]) r[i] = i;
+    $display("%p", r);
+    d = new[2];
+    $display("%p", d);
+    f = '{default: 2};
+    $display("%p", f);
+  end
+endmodule

@@ -33,8 +33,21 @@ static void resolve_pattern(vlog_node_t v, vlog_node_t dt);
 static bool is_incomplete_pattern(vlog_node_t v)
 {
    // The type is that of a type parameter or not known yet
-   return vlog_kind(v) == V_PATTERN_EXPR
-      && (!vlog_has_type(v) || vlog_kind(vlog_type(v)) == V_TYPE_DECL);
+   if (vlog_kind(v) != V_PATTERN_EXPR)
+      return false;
+   else if (!vlog_has_type(v))
+      return true;
+   else if (vlog_has_dynamic_dims(vlog_type(v))) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         if (is_incomplete_pattern(vlog_right(vlog_param(v, i))))
+            return true;
+      }
+
+      return false;
+   }
+   else
+      return vlog_kind(vlog_type(v)) == V_TYPE_DECL;
 }
 
 static bool is_array_pattern(vlog_node_t v)
@@ -794,6 +807,8 @@ static void resolve_patterns_cb(vlog_node_t v, void *ctx)
    case V_PATTERN_EXPR:
       if (!vlog_has_type(v))
          break;
+      else if (vlog_has_dynamic_dims(vlog_type(v)))
+         resolve_pattern(v, vlog_type(v));
       else if (vlog_kind(vlog_type(v)) == V_TYPE_DECL)
          resolve_pattern(v, vlog_get_type(vlog_type(v)));
       else if (vlog_kind(vlog_type(v)) == V_DATA_TYPE)

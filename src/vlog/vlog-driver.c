@@ -421,6 +421,7 @@ static void find_drivers_cb(vlog_node_t v, void *context)
          add_driver(vd, vlog_param(v, 0), v);
       break;
    case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
       if (vlog_method_target(v) != NULL)
          add_driver(vd, vlog_method_target(v), v);
       break;

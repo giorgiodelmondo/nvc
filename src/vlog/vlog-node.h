@@ -228,6 +228,7 @@ typedef enum {
    V_NESTED,
    V_PATH_DECL,
    V_PATH_DELAY,
+   V_ARRAY_METHOD,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -256,6 +257,7 @@ typedef enum {
    V_DIM_UNPACKED,
    V_DIM_UNSIZED,
    V_DIM_SIZE,
+   V_DIM_QUEUE,      // Bounds have the largest index if there is one
 } vlog_dimension_kind_t;
 
 typedef enum {
@@ -448,6 +450,32 @@ typedef enum {
    V_METHOD_KEY_GET,
    V_METHOD_KEY_TRY_GET,
    V_METHOD_KEY_PUT,
+   V_METHOD_ARRAY_PUSH_BACK,    // First method of queues and arrays
+   V_METHOD_ARRAY_PUSH_FRONT,
+   V_METHOD_ARRAY_POP_BACK,
+   V_METHOD_ARRAY_POP_FRONT,
+   V_METHOD_ARRAY_INSERT,
+   V_METHOD_ARRAY_REMOVE,
+   V_METHOD_ARRAY_SUM,
+   V_METHOD_ARRAY_PRODUCT,
+   V_METHOD_ARRAY_AND,
+   V_METHOD_ARRAY_OR,
+   V_METHOD_ARRAY_XOR,
+   V_METHOD_ARRAY_MIN,
+   V_METHOD_ARRAY_MAX,
+   V_METHOD_ARRAY_UNIQUE,
+   V_METHOD_ARRAY_UNIQUE_INDEX,
+   V_METHOD_ARRAY_FIND,
+   V_METHOD_ARRAY_FIND_INDEX,
+   V_METHOD_ARRAY_FIND_FIRST,
+   V_METHOD_ARRAY_FIND_FIRST_INDEX,
+   V_METHOD_ARRAY_FIND_LAST,
+   V_METHOD_ARRAY_FIND_LAST_INDEX,
+   V_METHOD_ARRAY_REVERSE,
+   V_METHOD_ARRAY_SORT,
+   V_METHOD_ARRAY_RSORT,
+   V_METHOD_ARRAY_SHUFFLE,
+   V_METHOD_ARRAY_SIZE,
 } vlog_method_t;
 
 typedef enum {
@@ -456,6 +484,7 @@ typedef enum {
    V_CAST_SIGN,
    V_CAST_STRING,
    V_CAST_CONST,
+   V_CAST_PATTERN,   // String for the %p format specifier
 } vlog_cast_t;
 
 typedef enum {
@@ -471,6 +500,8 @@ typedef enum {
    VLOG_F_GENERATE = (1 << 9),
    VLOG_F_NESTED = (1 << 10),
    VLOG_F_STATIC = (1 << 11),
+   VLOG_F_MEMBER = (1 << 12),    // Variable is part of an object of a class
+   VLOG_F_WATCHED = (1 << 13),   // Processes wait for a change of an array
 } vlog_flags_t;
 
 typedef enum {

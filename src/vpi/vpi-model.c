@@ -740,6 +740,8 @@ static c_vpiObject *build_expr(vlog_node_t v)
    case V_UNARY:
    case V_SYS_FCALL:
    case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
+   case V_DYNAMIC_NEW:
    case V_EMPTY:
    case V_PREFIX:
    case V_POSTFIX:
@@ -2400,6 +2402,19 @@ bool vpi_is_formatted(vpiHandle handle)
    vstring_t id;
    c_vpiObject *obj = from_handle(handle);
    return obj != NULL && vpi_get_string_id(vpi_context(), obj, &id);
+}
+
+bool vpi_is_pattern(vpiHandle handle)
+{
+   // True if the value is already formatted for the %p specifier
+
+   c_vpiObject *obj = from_handle(handle);
+   c_operation *op = obj != NULL ? is_operation(obj) : NULL;
+   if (op == NULL || op->subtype == vpiNullOp)
+      return false;
+
+   vlog_node_t where = op->expr.where;
+   return vlog_kind(where) == V_CAST && vlog_subkind(where) == V_CAST_PATTERN;
 }
 
 bool vpi_is_real(vpiHandle handle)

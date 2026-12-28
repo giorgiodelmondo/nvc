@@ -80,7 +80,7 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
       }
       else if (vlog_subkind(v) == V_DIM_SIZE)
          return get_fold_state(vlog_right(v), ctx);
-      else if (vlog_subkind(v) == V_DIM_UNSIZED && ctx->anysize)
+      else if (vlog_is_dynamic_dim(v) && ctx->anysize)
          return FOLD_CONST;   // The size is not part of the type
       else {
          ctx->nonconst = NULL;
@@ -167,6 +167,9 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
    case V_PART_SELECT:
       return MAX(get_fold_state(vlog_left(v), ctx),
                  get_fold_state(vlog_right(v), ctx));
+   case V_ARRAY_METHOD:
+      return get_size_state(vlog_has_type(v) ? vlog_type(v) : vlog_left(v),
+                            ctx);
    case V_PATTERN_EXPR:
       return get_size_state(vlog_type(v), ctx);
    case V_CAST:
@@ -468,6 +471,9 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       }
    case V_CAST:
       {
+         if (vlog_subkind(v) == V_CAST_PATTERN)
+            return FOLD_NON_CONST;
+
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
          if (vlog_subkind(v) == V_CAST_WIDTH)
             state = MAX(state, get_fold_state(vlog_left(v), ctx));
@@ -1151,7 +1157,7 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
 
 static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
 {
-   if (vlog_subkind(v) == V_DIM_UNSIZED)
+   if (vlog_is_dynamic_dim(v) && !vlog_has_left(v))
       return v;
 
    vlog_node_t left = fold_const_expr(vlog_left(v), ctx);
@@ -1231,6 +1237,9 @@ static vlog_node_t fold_enum_decl(vlog_node_t v, fold_ctx_t *ctx)
 
 static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
 {
+   if (vlog_is_dynamic(vlog_value(v)))
+      return v;   // The bounds of a slice of a queue can be variables
+
    if (vlog_subkind(v) == V_RANGE_CONST) {
       vlog_node_t left = fold_const_expr(vlog_left(v), ctx);
       if (left != NULL)
@@ -1649,6 +1658,7 @@ static void vlog_fold_pre_cb(vlog_node_t v, void *context)
    case V_PART_SELECT:
    case V_MEMBER_REF:
    case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
       if (vlog_kind(vlog_value(v)) == V_BIT_SELECT)
          hset_insert(ctx->prefixes, vlog_value(v));
       break;

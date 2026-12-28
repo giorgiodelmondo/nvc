@@ -255,6 +255,7 @@ static bool is_subroutine_or_block(vlog_node_t v)
    case V_GEN_BLOCK:
    case V_FOR_LOOP:
    case V_FOREACH:
+   case V_ARRAY_METHOD:
       return true;
    default:
       return false;

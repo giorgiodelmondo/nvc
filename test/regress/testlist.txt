@@ -1888,3 +1888,15 @@ display19       verilog,gold
 let1            verilog,gold
 randcase1       verilog,gold
 wavelog4        shell,tcl
+dynarr5         verilog,gold
+dynarr6         verilog,gold
+queue1          verilog,gold
+queue2          verilog,gold
+queue3          verilog,gold
+queue4          verilog,gold
+queue5          verilog,gold
+queue6          verilog,H=1m
+display20       verilog,gold
+real19          verilog,gold
+idle3           verilog
+queue7          verilog,gold

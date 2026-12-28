@@ -2504,7 +2504,6 @@ START_TEST(test_loop1)
       {  6, "continue statement can only be used in a loop" },
       {  7, "foreach loop has 3 variables but 'a' only has 2 dimensions" },
       {  8, "cannot assign to constant 'i'" },
-      {  9, "sorry, foreach loops over dynamic arrays are not supported" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2544,10 +2543,7 @@ START_TEST(test_inside2)
 
    const error_t expect[] = {
       {  8, "inside can only be used with the case keyword" },
-      {  5, "sorry, arrays are not supported in the inside operator" },
-      {  6, "sorry, only integral operands are supported in the" },
       {  7, "invalid operands for binary expression" },
-      {  9, "sorry, only integral operands are supported in the" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2566,7 +2562,6 @@ START_TEST(test_types2)
    input_from_file(TESTDIR "/vlog/types2.sv");
 
    const error_t expect[] = {
-      {  5, "sorry, queues are not supported" },
       {  6, "sorry, associative arrays are not supported" },
       {  7, "packed dimensions cannot be used with this type" },
       {  8, "packed dimensions cannot be used with this type" },
@@ -2725,7 +2720,6 @@ START_TEST(test_func5)
    input_from_file(TESTDIR "/vlog/func5.sv");
 
    const error_t expect[] = {
-      {  3, "sorry, dynamic array arguments are not supported" },
       {  9, "unpacked arrays with elements of this type are not" },
       { -1, NULL }
    };
@@ -2770,7 +2764,6 @@ START_TEST(test_array2)
    input_from_file(TESTDIR "/vlog/array2.sv");
 
    const error_t expect[] = {
-      { 18, "sorry, unpacked array concatenations are not supported" },
       { 19, "an unpacked array is not compatible with a value which is" },
       { 23, "the type of an assignment pattern must be a structure or "
         "array" },
@@ -3130,8 +3123,6 @@ START_TEST(test_dynarr2)
    input_from_file(TESTDIR "/vlog/dynarr2.sv");
 
    const error_t expect[] = {
-      {  6, "sorry, method 'reverse' of a dynamic array is not supported" },
-      {  7, "sorry, method 'sum' of a dynamic array is not supported" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -3393,26 +3384,12 @@ START_TEST(test_dynarr3)
    input_from_file(TESTDIR "/vlog/dynarr3.sv");
 
    const error_t expect[] = {
-      {  3, "sorry, dynamic arrays with more than one dimension are not "
-        "supported" },
-      {  4, "sorry, dynamic arrays with more than one dimension are not "
-        "supported" },
-      { 11, "a dynamic array can only be created for a variable which is a "
-        "dynamic array" },
       { 12, "a dynamic array is not compatible with a value which is not an "
         "array" },
-      { 13, "sorry, only another dynamic array or new can be assigned to or "
-        "compared with a dynamic array" },
       { 14, "a dynamic array is not compatible with a value which is not an "
         "array" },
       { 15, "an unpacked array cannot be an operand of this operator" },
       { 16, "a dynamic array is not compatible with a value which is not an "
-        "array" },
-      { 17, "sorry, only another dynamic array or new can be assigned to or "
-        "compared with a dynamic array" },
-      { 18, "sorry, only another dynamic array or new can be assigned to or "
-        "compared with a dynamic array" },
-      { 19, "a dynamic array is not compatible with a value which is not an "
         "array" },
       { 19, "a dynamic array is not compatible with a value which is not an "
         "array" },
@@ -3437,26 +3414,22 @@ START_TEST(test_heap1)
         "array or an object of a class is not supported" },
       { 11, "sorry, a port connection which waits for a change of a dynamic "
         "array or an object of a class is not supported" },
-      { 12, "sorry, a continuous assignment which waits for a change of a "
-        "dynamic array or an object of a class is not supported" },
       { 13, "'d' cannot be driven by continuous assignment" },
-      { 13, "sorry, a continuous assignment which waits for a change of a "
-        "dynamic array or an object of a class is not supported" },
-      { 15, "sorry, waiting for a change of a dynamic array or an object of "
-        "a class is not supported" },
       { 16, "sorry, waiting for a change of a dynamic array or an object of "
         "a class is not supported" },
       { 17, "sorry, waiting for a change of a dynamic array or an object of "
         "a class is not supported" },
-      { 19, "sorry, a dynamic array or an object of a class cannot be the "
-        "target of a non-blocking assignment" },
-      { 20, "sorry, a dynamic array or an object of a class cannot be the "
-        "target of a non-blocking assignment" },
-      { 23, "sorry, waiting for a change of a dynamic array or an object of "
-        "a class is not supported" },
+      { 19, "a dynamic array, one of its elements or an object of a class "
+        "cannot be the target of a non-blocking assignment" },
+      { 20, "a dynamic array, one of its elements or an object of a class "
+        "cannot be the target of a non-blocking assignment" },
       { 24, "the procedure is not resumed by a change of 'h' as it is a "
         "dynamic array or an object of a class" },
-      { 25, "the procedure is not resumed by a change of 'd' as it is a "
+      { 28, "sorry, waiting for a change of a dynamic array or an object of "
+        "a class is not supported" },
+      { 31, "sorry, waiting for a change of a dynamic array or an object of "
+        "a class is not supported" },
+      { 33, "the procedure is not resumed by a change of 'h' as it is a "
         "dynamic array or an object of a class" },
       { -1, NULL }
    };
@@ -3501,7 +3474,6 @@ START_TEST(test_class5)
       { 19, "value of type 'b' is not compatible with 'c'" },
       { 20, "value of type 'b' is not compatible with 'c'" },
       { 21, "value of type 'integral' is not compatible with 'class'" },
-      { 22, "sorry, members which are dynamic arrays are not supported" },
       { 23, "sorry, messages with this type are not supported" },
       { -1, NULL }
    };
@@ -3588,6 +3560,50 @@ START_TEST(test_randomize1)
 
    vlog_node_t m = vlog_parse();
    fail_if(m == NULL);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_dynarr4)
+{
+   input_from_file(TESTDIR "/vlog/dynarr4.sv");
+
+   const error_t expect[] = {
+      { 24, "method 'push_back' can only be used with a queue" },
+      { 25, "expected 1 argument for method 'push_back' but have 0" },
+      { 26, "an array has no method named 'nope'" },
+      { 28, "method 'push_back' can only be used with a queue" },
+      { 33, "$ can only be used in the index of a queue" },
+      { 13, "a slice of a dynamic array or queue cannot be the target of" },
+      { 14, "the elements of the arrays have different types" },
+      { 15, "the elements of the arrays have different types" },
+      { 16, "a dynamic array is not compatible with a value which is not an" },
+      { 17, "a dynamic array can only be created for a variable which is a" },
+      { 18, "an unpacked array cannot be an operand of this operator" },
+      { 19, "sorry, a dynamic array cannot be used as a whole here" },
+      { 20, "the elements of the arrays have different types" },
+      { 21, "a dynamic array is not compatible with a value which is not an" },
+      { 22, "the elements of a dynamic array or queue can only be given by" },
+      { 23, "value of type 'integral' is not compatible with 'string'" },
+      { 27, "sorry, a dynamic array cannot be used as a whole here" },
+      { 31, "a dynamic array, one of its elements or an object of a class" },
+      { 32, "a dynamic array, one of its elements or an object of a class" },
+      { 34, "target cannot be driven by continuous assignment" },
+      { 35, "sorry, a dynamic array cannot be used as a whole here" },
+      { 36, "the elements of the arrays have different types" },
+      { 37, "foreach loop has 2 variables but 'q' only has 1 unpacked" },
+      { 40, "target cannot be driven by continuous assignment" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+
+   vlog_check(m);
 
    fail_unless(vlog_parse() == NULL);
 
@@ -3731,6 +3747,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_real2);
    tcase_add_test(tc, test_let1);
    tcase_add_test(tc, test_randomize1);
+   tcase_add_test(tc, test_dynarr4);
    suite_add_tcase(s, tc);
 
    return s;

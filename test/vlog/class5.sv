@@ -19,7 +19,7 @@ module top;
     h = j;                              // Error
     h = y ? h : j;                      // Error
     h = 5;                              // Error
-    h.d = new[3];                       // Error
+    h.d = new[3];                       // OK
     m.put(h);                           // Error
   end
 endmodule

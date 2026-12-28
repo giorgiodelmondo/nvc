@@ -15,7 +15,7 @@ module array2;
     c[1] = b;                // OK
     a[0:1] = b[2:3];         // OK
     a = '{default: 0};       // OK
-    a = {1, 2, 3, 4};        // Error
+    a = {1, 2, 3, 4};        // OK
     i = f(a);                // Error
     if (a == b) i = 1;       // OK
     i = c[1][2];             // OK
