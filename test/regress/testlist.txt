@@ -1842,3 +1842,4 @@ param17         verilog,gold,gN=9,gK=3,gU=text,gu1.R=2.25,gu1.S=5,g*.V=8'hAF
 gate12          verilog,gold
 always10        verilog
 pack1           verilog
+nba4            verilog

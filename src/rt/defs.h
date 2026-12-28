@@ -53,7 +53,10 @@ typedef enum {
 #define NET_F_HAS_INITIAL  (1 << 5)
 #define NET_F_FAST_DRIVER  (1 << 6)
 #define NET_F_EFFECTIVE    (1 << 7)
-typedef uint8_t net_flags_t;
+#define NET_F_SHARED       0xff       // May be copied from the signal flags
+#define NET_F_NONBLOCK     (1 << 8)
+#define NET_F_SKIPPED      (1 << 9)
+typedef uint16_t net_flags_t;
 
 // Unused                  (1 << 8)
 #define SIG_F_STD_LOGIC    (1 << 9)

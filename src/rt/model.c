@@ -140,6 +140,7 @@ typedef struct _rt_model {
    deferq_t           inactiveq;
    deferq_t           next_inactiveq;
    deferq_t           nonblockq;
+   deferq_t           skippedq;
    deferq_t           observedq;
    deferq_t           reactiveq;
    deferq_t           next_reactiveq;
@@ -732,6 +733,7 @@ void model_free(rt_model_t *m)
    free(m->inactiveq.tasks);
    free(m->next_inactiveq.tasks);
    free(m->nonblockq.tasks);
+   free(m->skippedq.tasks);
    free(m->observedq.tasks);
    free(m->reactiveq.tasks);
    free(m->next_reactiveq.tasks);
@@ -1756,6 +1758,9 @@ static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset)
    old->chain = new;
    old->width = offset;
 
+   if (new->flags & NET_F_SKIPPED)
+      deferq_do(&m->skippedq, NULL, new);
+
    if (old->pending == NULL)
       new->pending = NULL;
    else if (pointer_tag(old->pending) == 1)
@@ -1886,6 +1891,7 @@ static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
    s->parent  = parent;
 
    s->shared.flags = flags;
+   assert(size <= sizeof(uint64_t));
    s->shared.size  = count * size;
 
    APUSH(parent->signals, s);
@@ -1894,7 +1900,8 @@ static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
    s->nexus.size         = size;
    s->nexus.n_sources    = 0;
    s->nexus.offset       = 0;
-   s->nexus.flags        = flags | NET_F_FAST_DRIVER | NET_F_HAS_INITIAL;
+   s->nexus.flags        = (flags & NET_F_SHARED) | NET_F_FAST_DRIVER
+      | NET_F_HAS_INITIAL;
    s->nexus.signal       = s;
    s->nexus.pending      = NULL;
    s->nexus.active_delta = DELTA_CYCLE_MAX;
@@ -3414,6 +3421,68 @@ static void notify_event(rt_model_t *m, rt_nexus_t *n)
    wakeup_all(m, &(n->pending));
 }
 
+static void queue_nonblocking(rt_model_t *m, rt_nexus_t *n, const void *value)
+{
+   // Update the nexus in the next non-blocking assignment region
+
+   rt_source_t *src = get_pseudo_source(m, n, SOURCE_DEPOSIT);
+
+   waveform_t *w = alloc_waveform(m);
+   w->when  = m->now;
+   w->next  = NULL;
+   w->value = alloc_value(m, n);
+
+   copy_value_ptr(n, &w->value, value);
+
+   queue_waveform(m, &src->u.pseudo.waveforms, w);
+
+   n->flags &= ~NET_F_SKIPPED;
+   n->flags |= NET_F_NONBLOCK;
+
+   deferq_do(&m->nonblockq, async_pseudo_source, src);
+}
+
+static bool can_skip_nonblocking(rt_nexus_t *n, const void *value)
+{
+   // A non-blocking assignment of the current value has no effect unless
+   // another assignment to the same nexus is queued.  If the value is
+   // changed later in this time step then the assignment is queued by
+   // restore_skipped.
+
+   if (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_NONBLOCK
+                   | NET_F_PENDING))
+      return false;
+   else if (n->outputs != NULL)
+      return false;
+   else if (n->n_sources > 1)
+      return false;
+   else if (n->n_sources == 1
+            && (n->sources.tag != SOURCE_DEPOSIT
+                || n->sources.u.pseudo.waveforms.next != NULL))
+      return false;
+
+   return cmp_bytes(nexus_effective(n), value, n->size * n->width);
+}
+
+static inline void restore_skipped(rt_model_t *m, rt_nexus_t *n)
+{
+   // Called before the effective value changes
+   if (unlikely(n->flags & NET_F_SKIPPED))
+      queue_nonblocking(m, n, nexus_effective(n));
+}
+
+static void clear_skipped(rt_model_t *m)
+{
+   // Start of the non-blocking assignment region
+
+   for (int i = 0; i < m->skippedq.count; i++) {
+      rt_nexus_t *n = m->skippedq.tasks[i].arg;
+      n->flags &= ~NET_F_SKIPPED;
+   }
+
+   m->skippedq.count = 0;
+}
+
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value)
 {
    TRACE("update %s effective value %s", trace_nexus(n), fmt_nexus(n, value));
@@ -3426,6 +3495,7 @@ static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value)
    n->active_delta = m->iteration;
 
    if (!cmp_bytes(eff, value, valuesz)) {
+      restore_skipped(m, n);
       copy2(last, eff, value, valuesz);
       notify_event(m, n);
    }
@@ -3582,6 +3652,8 @@ static void update_pseudo_source(rt_model_t *m, rt_source_t *src)
 
    rt_nexus_t *n = src->u.pseudo.nexus;
    waveform_t *w_now = &(src->u.pseudo.waveforms);
+
+   n->flags &= ~NET_F_NONBLOCK;
 
    if (w_now->next != NULL && w_now->next->when == m->now) {
       waveform_t *w_next = w_now->next;
@@ -3755,8 +3827,10 @@ static void run_reactive(rt_model_t *m)
          deferq_swap(&m->next_reactiveq, &m->reactiveq);
          deferq_run(m, &m->next_reactiveq);
       }
-      else
+      else {
+         clear_skipped(m);
          deferq_run(m, &m->nonblockq);
+      }
 
       if (m->stop_delta > 0 && ++count == m->stop_delta) {
          reached_iteration_limit(m);
@@ -3764,6 +3838,8 @@ static void run_reactive(rt_model_t *m)
       }
    } while ((m->reactiveq.count > 0 || m->reinactiveq.count > 0
              || m->nonblockq.count > 0) && !m->force_stop);
+
+   clear_skipped(m);
 
    if (heap_size(m->driving_heap) > 0 || heap_size(m->effective_heap) > 0
        || m->procq.count > 0 || m->observedq.count > 0)
@@ -3827,6 +3903,7 @@ static void model_cycle(rt_model_t *m)
                // A non-blocking assignment with a delay updates the
                // variable after the processes that run at this time
                rt_source_t *source = untag_pointer(e, rt_source_t);
+               source->u.pseudo.nexus->flags |= NET_F_NONBLOCK;
                deferq_do(&m->nonblockq, async_pseudo_source, source);
             }
             break;
@@ -3910,6 +3987,8 @@ static void model_cycle(rt_model_t *m)
 
    if (m->next_is_delta)
       goto next_delta;
+
+   clear_skipped(m);
 
    if (m->nonblockq.count > 0) {
       TRACE("begin non-blocking assignment region");
@@ -4353,6 +4432,7 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       }
 
       if (!cmp_bytes(eff, vptr, valuesz)) {
+         restore_skipped(m, n);
          copy2(last, eff, vptr, valuesz);
          m->trigger_epoch++;
 
@@ -4392,6 +4472,18 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
       count -= n->width;
       assert(count >= 0);
 
+      if (nonblock && after == 0) {
+         if (!can_skip_nonblocking(n, vptr))
+            queue_nonblocking(m, n, vptr);
+         else if (!(n->flags & NET_F_SKIPPED)) {
+            n->flags |= NET_F_SKIPPED;
+            deferq_do(&m->skippedq, NULL, n);
+         }
+
+         vptr += n->width * n->size;
+         continue;
+      }
+
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_DEPOSIT);
 
       waveform_t *w = alloc_waveform(m);
@@ -4403,10 +4495,7 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
 
       queue_waveform(m, &src->u.pseudo.waveforms, w);
 
-      if (nonblock && after == 0)
-         deferq_do(&m->nonblockq, async_pseudo_source, src);
-      else
-         deltaq_insert_pseudo_source(m, after, src);
+      deltaq_insert_pseudo_source(m, after, src);
 
       vptr += n->width * n->size;
    }

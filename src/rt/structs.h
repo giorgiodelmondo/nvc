@@ -234,8 +234,8 @@ typedef struct _rt_nexus {
    delta_cycle_t  active_delta;
    delta_cycle_t  event_delta;
    uint32_t       width;
-   net_flags_t    flags;
-   uint8_t        size;
+   net_flags_t    flags : 12;
+   net_flags_t    size : 4;      // Bytes in each element, at most eight
    uint8_t        n_sources;
    uint8_t        rank;
    uint64_t       last_event;
