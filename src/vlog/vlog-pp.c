@@ -71,6 +71,7 @@ static hash_t        *macro_args = NULL;
 static loc_stack_t    macro_locs;
 static int            line_delta;     // Changed by `line
 static int            arg_newlines;   // In the arguments of a macro usage
+static ident_t        open_usage;     // Macro name at the end of a macro text
 static char          *line_file;
 
 extern loc_t yylloc;
@@ -156,23 +157,23 @@ static token_t lex_directive(scan_buf_t buf)
    // TODO: use a DFA here
 
    if (buf.len == 7 && strncmp(buf.ptr, "`define", buf.len) == 0)
-      return make_token(tDEFINE, buf, (yylval_t){});
+      return make_token(tDEFINE, buf, (yylval_t){ .span = buf });
    if (buf.len == 6 && strncmp(buf.ptr, "`ifdef", buf.len) == 0)
-      return make_token(tIFDEF, buf, (yylval_t){});
+      return make_token(tIFDEF, buf, (yylval_t){ .span = buf });
    if (buf.len == 7 && strncmp(buf.ptr, "`ifndef", buf.len) == 0)
-      return make_token(tIFNDEF, buf, (yylval_t){});
+      return make_token(tIFNDEF, buf, (yylval_t){ .span = buf });
    if (buf.len == 6 && strncmp(buf.ptr, "`endif", buf.len) == 0)
-      return make_token(tENDIF, buf, (yylval_t){});
+      return make_token(tENDIF, buf, (yylval_t){ .span = buf });
    if (buf.len == 5 && strncmp(buf.ptr, "`else", buf.len) == 0)
-      return make_token(tCONDELSE, buf, (yylval_t){});
+      return make_token(tCONDELSE, buf, (yylval_t){ .span = buf });
    if (buf.len == 6 && strncmp(buf.ptr, "`elsif", buf.len) == 0)
-      return make_token(tCONDELSIF, buf, (yylval_t){});
+      return make_token(tCONDELSIF, buf, (yylval_t){ .span = buf });
    if (buf.len == 12 && strncmp(buf.ptr, "`undefineall", buf.len) == 0)
-      return make_token(tUNDEFALL, buf, (yylval_t){});
+      return make_token(tUNDEFALL, buf, (yylval_t){ .span = buf });
    if (buf.len == 6 && strncmp(buf.ptr, "`undef", buf.len) == 0)
-      return make_token(tUNDEF, buf, (yylval_t){});
+      return make_token(tUNDEF, buf, (yylval_t){ .span = buf });
    if (buf.len == 8 && strncmp(buf.ptr, "`include", buf.len) == 0)
-      return make_token(tINCLUDE, buf, (yylval_t){});
+      return make_token(tINCLUDE, buf, (yylval_t){ .span = buf });
 
    if (buf.len == 10 && strncmp(buf.ptr, "`timescale", buf.len) == 0)
       return make_token(tTEXT, buf, (yylval_t){ .span = buf });
@@ -458,6 +459,27 @@ static ident_t p_identifier(void)
       return error_marker();
 }
 
+static ident_t p_macro_identifier(void)
+{
+   // An identifier in a directive which is part of the text of a macro may
+   // be a formal argument
+
+   ident_t id = p_identifier();
+
+   const char *text = macro_args ? hash_get(macro_args, id) : NULL;
+   if (text == NULL)
+      return id;
+
+   while (isspace_iso88591(*text))
+      text++;
+
+   size_t len = 0;
+   while (isalnum_iso88591(text[len]) || text[len] == '_')
+      len++;
+
+   return len > 0 ? ident_new_n(text, len) : id;
+}
+
 static macro_arg_t p_formal_argument(void)
 {
    // simple_identifier [ = default_text ]
@@ -505,7 +527,7 @@ static macro_t *p_text_macro_name(void)
    optional(tWHITESPACE);
 
    macro_t *m = xcalloc(sizeof(macro_t));
-   m->name = p_identifier();
+   m->name = p_macro_identifier();
    m->loc  = state.last_loc;
    m->text = tb_new();
 
@@ -546,14 +568,34 @@ static void p_text_macro_definition(void)
    while (in_block_comment || not_at_token(tNEWLINE)) {
       token_t tok = peek();
       switch (tok) {
+      case tID:
+         if (macro_args != NULL) {
+            // Definition in the text of another macro
+            const char *rep = hash_get(macro_args, p_identifier());
+            if (rep != NULL)
+               tb_cat(m->text, rep);
+            else
+               tb_catn(m->text, state.last_lval.span.ptr,
+                       state.last_lval.span.len);
+            break;
+         }
+         // Fall-through
       case tTEXT:
       case tWHITESPACE:
-      case tID:
       case tMACROUSAGE:
       case tSTRING:
       case tMACROQUOTE:
       case tMACROESCQUOTE:
       case tMACROJOIN:
+      case tDEFINE:
+      case tUNDEF:
+      case tUNDEFALL:
+      case tINCLUDE:
+      case tIFDEF:
+      case tIFNDEF:
+      case tCONDELSIF:
+      case tCONDELSE:
+      case tENDIF:
          consume(tok);
          tb_catn(m->text, state.last_lval.span.ptr, state.last_lval.span.len);
          break;
@@ -598,6 +640,9 @@ static void p_text_macro_definition(void)
          break;
       }
    }
+
+   if (peek() == tEOF && macro_locs.count > 0)
+      return;   // At the end of the text of another macro
 
    consume(tNEWLINE);
    tb_append(output, '\n');
@@ -794,6 +839,11 @@ static void expand_actual_arguments(macro_t *m, hash_t *args, hash_t *outer)
       pop_buffer();
       APOP(macro_locs);
 
+      if (open_usage != NULL) {
+         error_at(&state.last_loc, "macro %pQ requires arguments", open_usage);
+         open_usage = NULL;
+      }
+
       hash_put(args, name, tb_claim(tb));
       free(text);
    }
@@ -892,6 +942,8 @@ static void p_list_of_actual_arguments(macro_t *m)
    }
 }
 
+static void p_named_macro_usage(ident_t name);
+
 static void p_text_macro_usage(void)
 {
    // `text_macro_identifier [ ( list_of_actual_arguments ) ]
@@ -917,10 +969,34 @@ static void p_text_macro_usage(void)
       return;
    }
 
+   ident_t name = ident_new_n(span.ptr + 1, span.len - 1);
+
+   if (macro_args != NULL && hash_get(macros, name) == NULL) {
+      // The name of the macro may be an argument of the enclosing macro
+      const char *text = hash_get(macro_args, name);
+      while (text != NULL && isspace_iso88591(*text))
+         text++;
+
+      size_t len = 0;
+      while (text != NULL && (isalnum_iso88591(text[len]) || text[len] == '_'))
+         len++;
+
+      if (len > 0)
+         name = ident_new_n(text, len);
+   }
+
+   p_named_macro_usage(name);
+
+   if (open_usage != NULL && macro_locs.count == 0) {
+      error_at(&state.last_loc, "macro %pQ requires arguments", open_usage);
+      open_usage = NULL;
+   }
+}
+
+static void p_named_macro_usage(ident_t name)
+{
    const int saved_newlines = arg_newlines;
    arg_newlines = 0;
-
-   ident_t name = ident_new_n(span.ptr + 1, span.len - 1);
 
    macro_t *m = hash_get(macros, name);
    if (m == NULL) {
@@ -947,7 +1023,7 @@ static void p_text_macro_usage(void)
       // no arguments
       scan_buf_t buf = get_input_buffer();
 
-      bool has_args = false;
+      bool has_args = false, at_end = true;
       char peek;
       while (scan_peek(buf, &peek)) {
          if (peek == ' ' || peek == '\t')
@@ -956,8 +1032,17 @@ static void p_text_macro_usage(void)
             has_args = true;
             break;
          }
-         else
+         else {
+            at_end = false;
             break;
+         }
+      }
+
+      if (!has_args && at_end && macro_locs.count > 0) {
+         // The arguments may follow the usage of the enclosing macro
+         open_usage = name;
+         arg_newlines = saved_newlines;
+         return;
       }
 
       if (has_args) {
@@ -1025,6 +1110,12 @@ static void p_text_macro_usage(void)
    }
 
    arg_newlines = saved_newlines;
+
+   if (open_usage != NULL) {
+      name = open_usage;
+      open_usage = NULL;
+      p_named_macro_usage(name);
+   }
 }
 
 static char *p_include_macro(const loc_t *loc)
@@ -1069,7 +1160,7 @@ static bool p_ifdef_condition(void)
    switch (peek()) {
    case tID:
       {
-         ident_t id = p_identifier();
+         ident_t id = p_macro_identifier();
          cond = hash_get(macros, id) != NULL;
       }
       break;
@@ -1250,7 +1341,7 @@ static void p_undef_compiler_directive(void)
 
    optional(tWHITESPACE);
 
-   ident_t id = p_identifier();
+   ident_t id = p_macro_identifier();
 
    hash_delete(macros, id);
 }
