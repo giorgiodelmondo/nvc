@@ -1837,3 +1837,4 @@ static1         verilog
 genblk4         verilog,gold
 pattern6        verilog
 upname1         verilog,gold
+pattern7        verilog

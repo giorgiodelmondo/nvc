@@ -37,6 +37,18 @@ static bool is_incomplete_pattern(vlog_node_t v)
       && (!vlog_has_type(v) || vlog_kind(vlog_type(v)) == V_TYPE_DECL);
 }
 
+static bool is_array_pattern(vlog_node_t v)
+{
+   // The type has the dimensions in the declaration of an array: these
+   // may be different in each instance
+   if (vlog_kind(v) != V_PATTERN_EXPR || !vlog_has_type(v))
+      return false;
+
+   vlog_node_t dt = vlog_type(v);
+   return vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) > 0
+      && vlog_subkind(vlog_range(dt, 0)) != V_DIM_PACKED;
+}
+
 static bool is_unresolved_key(vlog_node_t key)
 {
    // The name of a member or of a data type if there is no such member
@@ -59,7 +71,7 @@ static vlog_node_t copy_pattern(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i), right = vlog_right(item);
-      if (is_incomplete_pattern(right))
+      if (is_incomplete_pattern(right) || is_array_pattern(right))
          right = copy_pattern(right);
 
       vlog_node_t new = vlog_new(V_PATTERN_ITEM);
@@ -661,8 +673,8 @@ static void resolve_pattern(vlog_node_t v, vlog_node_t dt)
       }
 
       vlog_node_t right = vlog_right(item);
-      if (vlog_kind(right) == V_PATTERN_EXPR
-          && (!vlog_has_type(right) || vlog_kind(vlog_type(right)) == V_TYPE_DECL))
+      if (is_incomplete_pattern(right)
+          || (elem != NULL && is_array_pattern(right)))
          resolve_pattern(right, elem ? vlog_value_type(elem) : NULL);
    }
 }
@@ -681,11 +693,25 @@ static void resolve_operand(vlog_node_t v, vlog_node_t target)
       resolve_pattern(v, vlog_value_type(target));
 }
 
+static bool is_remote_object(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_HIER_REF:
+      return vlog_has_ref(v);
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+      return is_remote_object(vlog_value(v));
+   default:
+      return false;
+   }
+}
+
 static vlog_node_t bind_pattern(vlog_node_t v, vlog_node_t target)
 {
    // The nodes may belong to a library so a copy is changed
 
-   if (is_incomplete_pattern(v)) {
+   if (is_incomplete_pattern(v)
+       || (is_array_pattern(v) && is_remote_object(target))) {
       vlog_node_t copy = copy_pattern(v);
       resolve_pattern(copy, vlog_value_type(target));
       return copy;
