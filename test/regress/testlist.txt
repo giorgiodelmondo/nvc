@@ -1850,3 +1850,4 @@ specify9        verilog,no-specify
 notify1         verilog,fail,gold
 nettype2        verilog
 switch1         verilog
+pack2           verilog

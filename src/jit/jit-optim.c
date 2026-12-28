@@ -297,6 +297,7 @@ typedef struct {
    size_t      tabsz;
    int64_t     consttab[MAX_CONSTS];
    unsigned    nconsts;
+   bool        inline_args;
 } lvn_state_t;
 
 static void jit_lvn_mov(jit_ir_t *ir, lvn_state_t *state);
@@ -807,7 +808,12 @@ static void jit_lvn_recv(jit_ir_t *ir, lvn_state_t *state)
 
    const unsigned vreg = state->func->nregs + 1 + nth;
 
-   if (state->regvn[vreg] != VN_INVALID)
+   if (state->inline_args) {
+      // The code generator may produce this value directly without
+      // writing it to the argument slot
+      state->regvn[ir->result] = lvn_new_value(state);
+   }
+   else if (state->regvn[vreg] != VN_INVALID)
       state->regvn[ir->result] = state->regvn[vreg];
    else {
       valnum_t vn = lvn_new_value(state);
@@ -990,6 +996,11 @@ void jit_do_lvn(jit_func_t *f)
          for (int j = 0; j < f->nregs + 1 + TRACK_ARGS; j++)
             state.regvn[j] = VN_INVALID;
       }
+
+      if (ir->op == MACRO_PACK)
+         state.inline_args = true;
+      else if (ir->op != J_RECV)
+         state.inline_args = false;
 
       switch (ir->op) {
       case J_MUL: jit_lvn_mul(ir, &state); break;
