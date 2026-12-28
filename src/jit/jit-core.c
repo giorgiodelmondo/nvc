@@ -743,8 +743,9 @@ static void jit_transition(jit_thread_local_t *thread, jit_t *j,
    }
 }
 
-static bool jit_try_vcall(jit_t *j, jit_func_t *f, jit_scalar_t *args,
-                          tlab_t *tlab)
+__attribute__((always_inline))
+static inline bool jit_try_vcall(jit_t *j, jit_func_t *f, jit_scalar_t *args,
+                                 tlab_t *tlab)
 {
    jit_thread_local_t *thread = jit_thread_local();
    const jit_state_t oldstate = thread->state;

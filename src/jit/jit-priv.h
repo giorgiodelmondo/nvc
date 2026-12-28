@@ -508,6 +508,12 @@ void fast_sched_waveform(jit_anchor_t *anchor, sig_shared_t *shared,
                          int64_t after, int64_t reject, bool scalar);
 void fast_sched_waveform_s0(jit_anchor_t *anchor, sig_shared_t *shared,
                             int32_t offset, jit_scalar_t value);
+void fast_deposit_signal(jit_anchor_t *anchor, sig_shared_t *shared,
+                         int32_t offset, int32_t count, jit_scalar_t value,
+                         bool scalar);
+void fast_sched_deposit(jit_anchor_t *anchor, sig_shared_t *shared,
+                        int32_t offset, int32_t count, jit_scalar_t value,
+                        bool scalar, int64_t after);
 void fast_sched_waveform_0(jit_anchor_t *anchor, sig_shared_t *shared,
                            int32_t offset, int32_t count, jit_scalar_t value);
 void fast_drive_signal(jit_anchor_t *anchor, sig_shared_t *shared,

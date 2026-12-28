@@ -336,6 +336,8 @@ code_cache_t *code_cache_new(void)
 
    shash_put(s, "nvc.sched_waveform", &fast_sched_waveform);
    shash_put(s, "nvc.sched_waveform_s0", &fast_sched_waveform_s0);
+   shash_put(s, "nvc.deposit_signal", &fast_deposit_signal);
+   shash_put(s, "nvc.sched_deposit", &fast_sched_deposit);
    shash_put(s, "nvc.sched_waveform_0", &fast_sched_waveform_0);
    shash_put(s, "nvc.sched_process", &fast_sched_process);
    shash_put(s, "nvc.test_event", &__nvc_test_event);

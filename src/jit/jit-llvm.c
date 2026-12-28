@@ -133,6 +133,8 @@ typedef enum {
    LLVM_SCHED_WAVEFORM,
    LLVM_SCHED_WAVEFORM_S0,
    LLVM_SCHED_WAVEFORM_0,
+   LLVM_DEPOSIT_SIGNAL,
+   LLVM_SCHED_DEPOSIT,
    LLVM_TEST_EVENT,
    LLVM_LAST_EVENT,
    LLVM_SCHED_PROCESS,
@@ -921,6 +923,33 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
                                                 ARRAY_LEN(args), false);
 
          fn = llvm_add_fn(obj, "nvc.sched_waveform_0", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+      }
+      break;
+
+   case LLVM_DEPOSIT_SIGNAL:
+   case LLVM_SCHED_DEPOSIT:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT32],
+            obj->types[LLVM_INT32],
+            obj->types[LLVM_INT64],
+            obj->types[LLVM_INT1],
+            obj->types[LLVM_INT64],
+         };
+
+         // The last argument is the delay
+         const bool deposit = which == LLVM_DEPOSIT_SIGNAL;
+         obj->fntypes[which] =
+            LLVMFunctionType(obj->types[LLVM_VOID], args,
+                             ARRAY_LEN(args) - deposit, false);
+
+         const char *sym =
+            deposit ? "nvc.deposit_signal" : "nvc.sched_deposit";
+
+         fn = llvm_add_fn(obj, sym, obj->fntypes[which]);
          llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
       }
       break;
@@ -2951,6 +2980,27 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
          };
          llvm_call_fn(obj, LLVM_SCHED_WAVEFORM_0, args, ARRAY_LEN(args));
       }
+
+      return nsend;
+   }
+   else if ((exit->arg1.exit == JIT_EXIT_DEPOSIT_SIGNAL && nsend == 5)
+            || (exit->arg1.exit == JIT_EXIT_SCHED_DEPOSIT && nsend == 6)) {
+      LLVMValueRef args[7] = {
+         PTR(cgb->func->anchor),
+         cgen_coerce_value(obj, cgb, ir[0].arg2, LLVM_PTR),
+         cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_INT32),
+         cgen_coerce_value(obj, cgb, ir[2].arg2, LLVM_INT32),
+         cgen_coerce_value(obj, cgb, ir[3].arg2, LLVM_INT64),
+         cgen_coerce_value(obj, cgb, ir[4].arg2, LLVM_INT1),
+      };
+
+      if (nsend == 6)
+         args[6] = cgen_coerce_value(obj, cgb, ir[5].arg2, LLVM_INT64);
+
+      cgen_sync_irpos(obj, cgb, exit);
+
+      llvm_call_fn(obj, nsend == 6 ? LLVM_SCHED_DEPOSIT : LLVM_DEPOSIT_SIGNAL,
+                   args, nsend + 1);
 
       return nsend;
    }

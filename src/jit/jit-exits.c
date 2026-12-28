@@ -301,6 +301,34 @@ void fast_sched_waveform_s0(jit_anchor_t *anchor, sig_shared_t *shared,
    thread->anchor = NULL;
 }
 
+void fast_deposit_signal(jit_anchor_t *anchor, sig_shared_t *shared,
+                         int32_t offset, int32_t count, jit_scalar_t value,
+                         bool scalar)
+{
+   jit_thread_local_t *thread = jit_attach_thread(anchor);
+
+   if (scalar)
+      x_deposit_signal(shared, offset, count, &value.integer);
+   else
+      x_deposit_signal(shared, offset, count, value.pointer);
+
+   thread->anchor = NULL;
+}
+
+void fast_sched_deposit(jit_anchor_t *anchor, sig_shared_t *shared,
+                        int32_t offset, int32_t count, jit_scalar_t value,
+                        bool scalar, int64_t after)
+{
+   jit_thread_local_t *thread = jit_attach_thread(anchor);
+
+   if (scalar)
+      x_sched_deposit(shared, offset, count, &value.integer, after);
+   else
+      x_sched_deposit(shared, offset, count, value.pointer, after);
+
+   thread->anchor = NULL;
+}
+
 void fast_sched_waveform_0(jit_anchor_t *anchor, sig_shared_t *shared,
                            int32_t offset, int32_t count, jit_scalar_t value)
 {
