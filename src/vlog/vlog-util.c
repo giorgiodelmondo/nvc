@@ -3687,6 +3687,52 @@ static void static_calls_cb(vlog_node_t v, void *context)
    }
 }
 
+static void may_suspend_cb(vlog_node_t v, void *context)
+{
+   static_list_t *list = context;
+
+   switch (vlog_kind(v)) {
+   case V_TIMING:
+   case V_WAIT:
+   case V_FORK:
+   case V_EVENT_CONTROL:
+   case V_METHOD_CALL:
+      break;
+   case V_BASSIGN:
+      if (!vlog_has_delay(v))
+         return;
+      break;
+   case V_USER_TCALL:
+      if (vlog_has_ref(v)) {
+         static_calls_cb(v, context);
+         return;
+      }
+      break;
+   default:
+      return;
+   }
+
+   static_list_add(list, NULL);
+}
+
+bool vlog_may_suspend(vlog_node_t v)
+{
+   // True if a process may have to wait for something while it executes
+   // the statement or one of the tasks called by it
+
+   static_list_t list = {};
+   vlog_visit(v, may_suspend_cb, &list);
+
+   bool found = false;
+   for (unsigned i = 0; !found && i < list.count; i++) {
+      if (!(found = list.items[i] == NULL))
+         vlog_visit(list.items[i], may_suspend_cb, &list);
+   }
+
+   free(list.items);
+   return found;
+}
+
 static bool vlog_may_overlap(vlog_node_t tf)
 {
    // True if a second call may start before the first one returns

@@ -2993,6 +2993,15 @@ static void async_run_process(rt_model_t *m, void *arg)
    rt_proc_t *proc = arg;
 
    assert(proc->wakeable.pending);
+
+   if (proc->wakeable.armed && proc->fork == NULL) {
+      // The process is still in the list of its trigger so ignore the
+      // events that happen while it runs
+      run_process(m, proc);
+      proc->wakeable.pending = false;
+      return;
+   }
+
    proc->wakeable.pending = false;
 
    if (unlikely(proc->fork != NULL)) {
@@ -5497,6 +5506,8 @@ void x_enable_trigger(rt_trigger_t *trigger)
       rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
       if (proc->fork != NULL)
          proc->fork->armed = trigger;
+      else if (model_thread(m)->tlab == NULL)
+         obj->armed = 1;   // Static sensitivity set during reset
    }
 }
 

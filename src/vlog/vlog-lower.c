@@ -115,6 +115,7 @@ struct _vlog_gen {
    fork_info_t   *fork;       // Set for a process started by a fork
    saved_list_t   saved;        // Values of expressions evaluated earlier
    unsigned       nforks;
+   vlog_node_t    armed;        // Event control enabled once on reset
 };
 
 typedef struct {
@@ -6055,7 +6056,10 @@ static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          else if (vlog_lower_wait_computed_event(g, ctrl))
             break;
 
-         mir_value_t trigger_var = vlog_lower_trigger_var(g, ctrl);
+         mir_value_t trigger_var = MIR_NULL_VALUE;
+         if (ctrl != g->armed)
+            trigger_var = vlog_lower_trigger_var(g, ctrl);
+
          if (!mir_is_null(trigger_var)) {
             mir_value_t trigger = mir_build_load(g->mu, trigger_var);
             mir_build_sched_event(g->mu, trigger, MIR_NULL_VALUE);
@@ -7880,6 +7884,39 @@ static void vlog_lower_driver(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static bool vlog_has_static_sensitivity(vlog_node_t v, vlog_node_t timing)
+{
+   // True if the process waits only for this event control and the events
+   // do not have to be checked by the process itself
+
+   vlog_node_t ctrl = vlog_value(timing);
+
+   const int nparams = vlog_params(ctrl);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(ctrl, i);
+      if (vlog_is_computed_event(p) || vlog_params(p) > 0)
+         return false;
+   }
+
+   const int nstmts = vlog_stmts(timing);
+   for (int i = 0; i < nstmts; i++) {
+      if (vlog_may_suspend(vlog_stmt(timing, i)))
+         return false;
+   }
+
+   vlog_node_t s0 = vlog_stmt(v, 0);
+   if (s0 != timing) {
+      // The event control is the last statement in the block
+      const int nbody = vlog_stmts(s0) - 1;
+      for (int i = 0; i < nbody; i++) {
+         if (vlog_may_suspend(vlog_stmt(s0, i)))
+            return false;
+      }
+   }
+
+   return vlog_stmts(v) == 1;
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_find_shared(g, v);
@@ -7901,8 +7938,16 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       // regenerating it on each invocation
       vlog_node_t ctrl = vlog_value(s0);
       if (vlog_kind(ctrl) == V_EVENT_CONTROL
-          && vlog_variable_event(ctrl) == NULL)
-         vlog_lower_trigger_var(g, ctrl);
+          && vlog_variable_event(ctrl) == NULL) {
+         mir_value_t trigger_var = vlog_lower_trigger_var(g, ctrl);
+
+         if (!mir_is_null(trigger_var)
+             && vlog_has_static_sensitivity(v, s0)) {
+            mir_value_t trigger = mir_build_load(g->mu, trigger_var);
+            mir_build_sched_event(g->mu, trigger, MIR_NULL_VALUE);
+            g->armed = ctrl;
+         }
+      }
    }
 
    mir_build_return(g->mu, MIR_NULL_VALUE);

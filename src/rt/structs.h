@@ -51,6 +51,7 @@ typedef struct {
    unsigned        zombie : 1;
    unsigned        reschedule : 1;
    unsigned        reactive : 1;    // Belongs to a program
+   unsigned        armed : 1;       // Sensitivity is never cleared
    rt_trigger_t   *trigger;
 } rt_wakeable_t;
 
