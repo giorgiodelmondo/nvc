@@ -5343,24 +5343,33 @@ static void p_loop_variables(vlog_node_t loop)
    vlog_node_t dt = make_integer_atom_type(DT_INT);
    vlog_set_flags(dt, VLOG_F_SIGNED);
 
+   // Dimensions without a variable are not iterated over and may be left
+   // out at the end
+   int skipped = 0;
    do {
-      vlog_node_t v;
       if (peek() == tID) {
-         v = vlog_new(V_LOCAL_DECL);
+         for (; skipped > 0; skipped--) {
+            vlog_node_t e = vlog_new(V_EMPTY);
+            vlog_set_loc(e, &state.last_loc);
+            vlog_add_decl(loop, e);
+         }
+
+         vlog_node_t v = vlog_new(V_LOCAL_DECL);
          vlog_set_ident(v, p_identifier());
          vlog_set_type(v, dt);
          vlog_set_flags(v, VLOG_F_AUTOMATIC | VLOG_F_CONST);
          vlog_set_loc(v, &state.last_loc);
 
          vlog_symtab_put(symtab, v);
+         vlog_add_decl(loop, v);
       }
-      else {
-         v = vlog_new(V_EMPTY);   // Do not iterate over this dimension
-         vlog_set_loc(v, &state.last_loc);
-      }
-
-      vlog_add_decl(loop, v);
+      else
+         skipped++;
    } while (optional(tCOMMA));
+
+   if (vlog_decls(loop) == 0)
+      parse_error(&state.last_loc, "a foreach loop must have at least one "
+                  "loop variable");
 }
 
 static vlog_node_t p_loop_statement(void)

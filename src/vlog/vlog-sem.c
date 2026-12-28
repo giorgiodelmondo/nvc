@@ -2580,8 +2580,12 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
       break;
    case V_UNARY_IDENTITY:
    case V_UNARY_NEG:
+      allow = TM_INTEGRAL | TM_REAL | TM_CONST;
+      break;
    case V_UNARY_NOT:
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
+      if (tmask & TM_REAL)
+         result = TM(DT_LOGIC) | (tmask & TM_CONST);
       break;
    }
 

@@ -1083,6 +1083,33 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
    vlog_node_t dt = vlog_new(V_DATA_TYPE);
    vlog_set_loc(dt, vlog_loc(v));
 
+   if (vlog_kind(value) == V_NUMBER && !vlog_is_signed(value)
+       && (vlog_flags(vtype) & VLOG_F_SIGNED)) {
+      // The value is converted to signed with the same width, see
+      // 1800-2023 section 6.20.2
+      number_t n = vlog_number(value);
+      const unsigned nbits = number_width(n);
+
+      const uint64_t *abits, *bbits;
+      number_get(n, &abits, &bbits);
+
+      jit_scalar_t a, b;
+      if (nbits <= 64) {
+         a.integer = abits[0];
+         b.integer = bbits[0];
+      }
+      else {
+         a.pointer = (void *)abits;
+         b.pointer = (void *)bbits;
+      }
+
+      vlog_node_t conv = vlog_new(V_NUMBER);
+      vlog_set_loc(conv, vlog_loc(value));
+      vlog_set_number(conv, number_from_jit(nbits, true, a, b));
+
+      vlog_set_value(v, (value = conv));
+   }
+
    int width = 32;
    bool issigned = true;
    const vlog_kind_t kind = vlog_kind(value);

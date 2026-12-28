@@ -4264,6 +4264,23 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
    force_from_site(m, s, values, offset, count, NULL, 0);
 }
 
+static bool has_continuous_driver(rt_nexus_t *n)
+{
+   // The continuous assignment to a Verilog variable gives its value
+   // again after a release, see 1800-2023 section 10.6.2
+
+   if (tree_kind(n->signal->where) != T_VERILOG)
+      return false;
+
+   for (rt_source_t *s = &(n->sources); s && n->n_sources > 0;
+        s = s->chain_input) {
+      if (s->tag == SOURCE_DRIVER || s->tag == SOURCE_PORT)
+         return true;
+   }
+
+   return false;
+}
+
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
                     release_mode_t mode)
 {
@@ -4281,7 +4298,7 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
       src->disconnected = 1;
 
-      switch (mode) {
+      switch (has_continuous_driver(n) ? RELEASE_RECOMPUTE : mode) {
       case RELEASE_RECOMPUTE:
          update_driving(m, n, true);
          if (n->flags & NET_F_EFFECTIVE)

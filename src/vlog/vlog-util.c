@@ -1503,7 +1503,9 @@ vlog_node_t vlog_element_type(vlog_node_t dt, unsigned nth)
       if (vlog_ranges(dt) == 1 && vlog_has_type(dt))
          return vlog_type(dt);   // Array of structures
       else if (vlog_ranges(dt) > 1
-               && (is_unpacked_dim(vlog_range(dt, 0)) || vlog_has_type(dt))) {
+               && (is_unpacked_dim(vlog_range(dt, 0)) || vlog_has_type(dt)
+                   || vlog_subkind(dt) == DT_LOGIC
+                   || vlog_subkind(dt) == DT_BIT)) {
          vlog_node_t sub = vlog_new(V_DATA_TYPE);
          vlog_set_loc(sub, vlog_loc(dt));
          vlog_set_subkind(sub, vlog_subkind(dt));
@@ -1737,8 +1739,19 @@ vlog_node_t vlog_value_type(vlog_node_t v)
       if (vlog_is_array(v))
          return select_array_type(vlog_value_type(vlog_value(v)),
                                   vlog_params(v), NULL);
-      else
-         return vlog_get_type(v);
+      else {
+         vlog_node_t type = vlog_get_type(v);
+         if (type == NULL) {
+            // Element of a packed array with more dimensions
+            type = vlog_value_type(vlog_value(v));
+
+            const int nparams = vlog_params(v);
+            for (int i = 0; i < nparams && type != NULL; i++)
+               type = vlog_element_type(type, 0);
+         }
+
+         return type;
+      }
    case V_PART_SELECT:
       if (vlog_is_array(v))
          return select_array_type(vlog_value_type(vlog_value(v)), 0, v);
