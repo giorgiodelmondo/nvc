@@ -94,8 +94,15 @@ typedef enum {
    V_TCHECK_SETUP,
    V_TCHECK_HOLD,
    V_TCHECK_RECOVERY,
-   V_TCHECK_REMOVAL
+   V_TCHECK_REMOVAL,
+   V_TCHECK_WIDTH,
+   V_TCHECK_PERIOD,
 } vlog_tcheck_kind_t;
+
+typedef enum {
+   V_PATH_PARALLEL,
+   V_PATH_FULL,
+} vlog_path_kind_t;
 
 typedef enum {
    V_MODULE,
@@ -219,6 +226,8 @@ typedef enum {
    V_MODPORT,
    V_BIND,
    V_NESTED,
+   V_PATH_DECL,
+   V_PATH_DELAY,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;

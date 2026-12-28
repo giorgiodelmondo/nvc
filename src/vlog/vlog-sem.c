@@ -3260,7 +3260,12 @@ static void vlog_check_tcheck_event(vlog_node_t v)
    if (vlog_kind(val) == V_EVENT)
       val = vlog_value(val);
 
-   assert(vlog_kind(val) == V_REF);
+   while (vlog_kind(val) == V_BIT_SELECT || vlog_kind(val) == V_PART_SELECT)
+      val = vlog_value(val);
+
+   if (vlog_kind(val) != V_REF || !vlog_has_ref(val))
+      return;   // Was an earlier error
+
    vlog_node_t ref = vlog_ref(val);
    vlog_kind_t ref_kind = vlog_kind(ref);
 
@@ -3286,9 +3291,19 @@ static void vlog_check_tcheck(vlog_node_t v)
 {
    vlog_tcheck_kind_t kind = vlog_subkind(v);
 
+   if (vlog_params(v) > 3) {
+      vlog_node_t notifier = vlog_param(v, 3);
+      if (vlog_kind(notifier) == V_REF && vlog_has_ref(notifier)
+          && vlog_is_net(notifier))
+         error_at(vlog_loc(notifier), "notifier %pQ must be a variable",
+                  vlog_ident(notifier));
+   }
+
    switch (kind) {
    case V_TCHECK_SETUP:
    case V_TCHECK_HOLD:
+   case V_TCHECK_WIDTH:
+   case V_TCHECK_PERIOD:
       {
          vlog_check_tcheck_event(vlog_param(v, 0));
          vlog_check_tcheck_event(vlog_param(v, 1));

@@ -1,0 +1,6 @@
+36ns+1: timing check violation: $setup(35ns, 36ns, 3ns)
+53500ps+0: timing check violation: $hold(52ns, 53500ps, 2ns)
+81500ps+0: timing check violation: $width(79500ps, 81500ps, 4ns)
+84500ps+0: timing check violation: $period(79500ps, 84500ps, 10ns)
+89500ps+0: timing check violation: $period(81500ps, 89500ps, 10ns)
+PASSED

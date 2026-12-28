@@ -8201,6 +8201,344 @@ static uint8_t vlog_target_strength(vlog_node_t v)
       return vlog_is_net(v) ? ST_STRONG : 0;
 }
 
+static vlog_node_t vlog_path_net(vlog_node_t v)
+{
+   // The net assigned by a continuous assignment to this expression if it
+   // is at the end of a module path
+
+   if (opt_get_int(OPT_NO_SPECIFY))
+      return NULL;
+
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         v = vlog_value(v);
+         break;
+      case V_REF:
+      case V_PORT_DECL:
+         if (!vlog_has_ref(v))
+            return NULL;
+
+         v = vlog_ref(v);
+         break;
+      case V_NET_DECL:
+         return vlog_has_delay(v) ? v : NULL;
+      default:
+         return NULL;
+      }
+   }
+}
+
+static bool vlog_has_path_delay(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_CONCAT) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         if (vlog_has_path_delay(vlog_param(v, i)))
+            return true;
+      }
+
+      return false;
+   }
+   else
+      return vlog_path_net(v) != NULL;
+}
+
+static mir_value_t vlog_lower_edge(vlog_gen_t *g, mir_value_t nets,
+                                   v_event_kind_t edge)
+{
+   // True if the last change of the net was this kind of transition: see
+   // 1800-2023 section 9.4.2
+
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+
+   mir_value_t cur_ptr = mir_build_resolved(g->mu, nets);
+   mir_value_t cur_packed =
+      mir_build_pack(g->mu, t_logic, mir_build_load(g->mu, cur_ptr));
+   mir_value_t cur = mir_build_unpack(g->mu, cur_packed, 0, MIR_NULL_VALUE);
+
+   mir_value_t last_ptr = mir_build_last_value(g->mu, nets);
+   mir_value_t last_packed =
+      mir_build_pack(g->mu, t_logic, mir_build_load(g->mu, last_ptr));
+   mir_value_t last = mir_build_unpack(g->mu, last_packed, 0, MIR_NULL_VALUE);
+
+   mir_type_t type = mir_get_type(g->mu, cur);
+   const int from = (edge == V_EVENT_POSEDGE) ? LOGIC_0 : LOGIC_1;
+   const int to = (edge == V_EVENT_POSEDGE) ? LOGIC_1 : LOGIC_0;
+   mir_value_t from_k = mir_const(g->mu, type, from);
+   mir_value_t to_k = mir_const(g->mu, type, to);
+
+   mir_value_t leave =
+      mir_build_and(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, last, from_k),
+                    mir_build_cmp(g->mu, MIR_CMP_NEQ, cur, from_k));
+   mir_value_t enter =
+      mir_build_and(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, cur, to_k),
+                    mir_build_cmp(g->mu, MIR_CMP_NEQ, last, to_k));
+
+   return mir_build_or(g->mu, leave, enter);
+}
+
+static mir_value_t vlog_lower_min_time(vlog_gen_t *g, mir_value_t a,
+                                       mir_value_t b)
+{
+   mir_value_t less = mir_build_cmp(g->mu, MIR_CMP_LT, a, b);
+   return mir_build_select(g->mu, mir_time_type(g->mu), less, a, b);
+}
+
+static mir_value_t vlog_lower_max_time(vlog_gen_t *g, mir_value_t a,
+                                       mir_value_t b)
+{
+   mir_value_t less = mir_build_cmp(g->mu, MIR_CMP_LT, a, b);
+   return mir_build_select(g->mu, mir_time_type(g->mu), less, b, a);
+}
+
+static mir_value_t vlog_lower_path_transition(vlog_gen_t *g, vlog_node_t path,
+                                              const mir_value_t old[4],
+                                              const mir_value_t new[4])
+{
+   // Select the delay for a transition, see 1800-2023 section 30.5.  The
+   // arrays are true when the value is 0, 1, Z and X.
+
+   enum { T01, T10, T0Z, TZ1, T1Z, TZ0, T0X, TX1, T1X, TX0, TXZ, TZX };
+
+   vlog_node_t delay = vlog_delay(path);
+   const int ndelays = 1 + vlog_params(delay);
+
+   mir_value_t given[12], t[12];
+   assert(ndelays <= 12);
+   given[0] = vlog_lower_time(g, vlog_value(delay));
+   for (int i = 1; i < ndelays; i++)
+      given[i] = vlog_lower_time(g, vlog_param(delay, i - 1));
+
+   static const uint8_t map1[] = { 0, 0, 0, 0, 0, 0 };
+   static const uint8_t map2[] = { 0, 1, 0, 0, 1, 1 };
+   static const uint8_t map3[] = { 0, 1, 2, 0, 2, 1 };
+   static const uint8_t map6[] = { 0, 1, 2, 3, 4, 5 };
+
+   const uint8_t *map;
+   switch (ndelays) {
+   case 1:  map = map1; break;
+   case 2:  map = map2; break;
+   case 3:  map = map3; break;
+   default: map = map6; break;
+   }
+
+   for (int i = 0; i < 6; i++)
+      t[i] = given[map[i]];
+
+   if (ndelays == 12) {
+      for (int i = 6; i < 12; i++)
+         t[i] = given[i];
+   }
+   else {
+      // Transitions to X are as early as possible and from X as late as
+      // possible, see table 30-4
+      t[T0X] = vlog_lower_min_time(g, t[T01], t[T0Z]);
+      t[TX1] = vlog_lower_max_time(g, t[T01], t[TZ1]);
+      t[T1X] = vlog_lower_min_time(g, t[T10], t[T1Z]);
+      t[TX0] = vlog_lower_max_time(g, t[T10], t[TZ0]);
+      t[TXZ] = vlog_lower_max_time(g, t[T1Z], t[T0Z]);
+      t[TZX] = vlog_lower_min_time(g, t[TZ1], t[TZ0]);
+   }
+
+   mir_type_t t_time = mir_time_type(g->mu);
+
+#define SELECT(cond, a, b) mir_build_select(g->mu, t_time, (cond), (a), (b))
+   mir_value_t to0 = SELECT(old[2], t[TZ0], SELECT(old[3], t[TX0], t[T10]));
+   mir_value_t to1 = SELECT(old[2], t[TZ1], SELECT(old[3], t[TX1], t[T01]));
+   mir_value_t toz = SELECT(old[0], t[T0Z], SELECT(old[3], t[TXZ], t[T1Z]));
+   mir_value_t tox = SELECT(old[0], t[T0X], SELECT(old[2], t[TZX], t[T1X]));
+
+   return SELECT(new[0], to0, SELECT(new[1], to1, SELECT(new[2], toz, tox)));
+#undef SELECT
+}
+
+static void vlog_lower_logic_tests(vlog_gen_t *g, mir_value_t byte,
+                                   mir_value_t tests[4])
+{
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   mir_value_t packed = mir_build_pack(g->mu, t_logic, byte);
+
+   static const uint8_t bits[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+   for (int i = 0; i < 4; i++) {
+      mir_value_t k = mir_const_vec(g->mu, t_logic, bits[i][0], bits[i][1]);
+      tests[i] = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, packed, k));
+   }
+}
+
+static mir_value_t vlog_lower_path_condition(vlog_gen_t *g, vlog_node_t path)
+{
+   // The path is also active if the condition is X or Z, see 1800-2023
+   // section 30.4.4
+
+   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+   mir_value_t value = vlog_lower_rvalue(g, vlog_value(path));
+   mir_value_t not =
+      mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic,
+                      vlog_lower_cast(g, mir_vec4_type(g->mu,
+                         mir_get_size(g->mu, mir_get_type(g->mu, value)),
+                         false), value));
+   return mir_build_not(g->mu, vlog_lower_test(g, not));
+}
+
+static mir_value_t vlog_lower_path_delay(vlog_gen_t *g, vlog_node_t net,
+                                         unsigned pos, mir_value_t nets,
+                                         mir_value_t byte)
+{
+   // Of the paths that end at this bit use those with the most recent
+   // transition at the input, and the shortest delay of these: see
+   // 1800-2023 section 30.5.3
+
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_time, 0);
+
+   mir_value_t old[4], new[4];
+   vlog_lower_logic_tests(
+      g, mir_build_load(g->mu, mir_build_resolved(g->mu, nets)), old);
+   vlog_lower_logic_tests(g, byte, new);
+
+   mir_value_t elapsed = mir_const(g->mu, t_time, INT64_MAX), delay = zero;
+
+   vlog_node_t list = vlog_delay(net);
+   assert(vlog_kind(list) == V_PATH_DELAY);
+
+   const int npaths = vlog_params(list);
+   mir_value_t *conds LOCAL = xcalloc_array(npaths, sizeof(mir_value_t));
+
+   mir_value_t any = MIR_NULL_VALUE;
+   for (int i = 0; i < npaths; i++) {
+      vlog_node_t path = vlog_param(list, i);
+      conds[i] = MIR_NULL_VALUE;
+      if (vlog_has_value(path) && vlog_kind(vlog_value(path)) != V_EMPTY) {
+         conds[i] = vlog_lower_path_condition(g, path);
+         any = mir_is_null(any) ? conds[i]
+            : mir_build_or(g->mu, any, conds[i]);
+      }
+   }
+
+   for (int i = 0; i < npaths; i++) {
+      vlog_node_t path = vlog_param(list, i);
+      const bool parallel = vlog_subkind(path) == V_PATH_PARALLEL;
+
+      // Find which bit at the end of the path this is
+      int64_t bit = -1;
+      const int nstmts = vlog_stmts(path);
+      for (int j = 0; j < nstmts && bit == -1; j++) {
+         vlog_node_t term = vlog_stmt(path, j);
+         if (vlog_path_net(term) != net)
+            continue;
+
+         vlog_select_t s = vlog_lower_select(g, term);
+         int64_t first;
+         if (mir_get_const(g->mu, s.dst_offset, &first)
+             && pos >= first && pos < first + s.size)
+            bit = pos - first;
+      }
+
+      if (bit == -1)
+         continue;
+
+      mir_value_t cond = conds[i];
+      if (vlog_has_value(path) && vlog_kind(vlog_value(path)) == V_EMPTY
+          && !mir_is_null(any))
+         cond = mir_build_not(g->mu, any);   // Path with ifnone
+
+      mir_value_t value = vlog_lower_path_transition(g, path, old, new);
+
+      const int nparams = vlog_params(path);
+      for (int j = 0; j < nparams; j++) {
+         vlog_node_t term = vlog_param(path, j);
+         v_event_kind_t edge = V_EVENT_LEVEL;
+         if (vlog_kind(term) == V_EVENT) {
+            edge = vlog_subkind(term);
+            term = vlog_value(term);
+         }
+
+         vlog_select_t s = vlog_lower_select(g, term);
+         if (!mir_is_signal(g->mu, s.obj))
+            continue;
+
+         mir_value_t input = mir_build_array_ref(g->mu, s.obj, s.dst_offset);
+         unsigned count = s.size;
+         if (parallel) {
+            if (bit < s.size)
+               input = mir_build_array_ref(g->mu, input,
+                                           mir_const(g->mu, t_offset, bit));
+            count = 1;
+         }
+
+         mir_value_t last =
+            mir_build_last_event(g->mu, input,
+                                 mir_const(g->mu, t_offset, count));
+
+         mir_value_t sooner = mir_build_cmp(g->mu, MIR_CMP_LT, last, elapsed);
+         mir_value_t same = mir_build_cmp(g->mu, MIR_CMP_EQ, last, elapsed);
+         mir_value_t shorter = mir_build_cmp(g->mu, MIR_CMP_LT, value, delay);
+         mir_value_t take =
+            mir_build_or(g->mu, sooner, mir_build_and(g->mu, same, shorter));
+
+         if (!mir_is_null(cond))
+            take = mir_build_and(g->mu, take, cond);
+
+         if (count == 1
+             && (edge == V_EVENT_POSEDGE || edge == V_EVENT_NEGEDGE))
+            take = mir_build_and(g->mu, take,
+                                 vlog_lower_edge(g, input, edge));
+
+         elapsed = mir_build_select(g->mu, t_time, take, last, elapsed);
+         delay = mir_build_select(g->mu, t_time, take, value, delay);
+      }
+   }
+
+   // Part of the delay has passed if the input changed earlier
+   mir_value_t late = mir_build_cmp(g->mu, MIR_CMP_LEQ, delay, elapsed);
+   mir_value_t remain =
+      mir_build_sub(g->mu, t_time, delay,
+                    mir_build_select(g->mu, t_time, late, zero, elapsed));
+   return mir_build_select(g->mu, t_time, late, zero, remain);
+}
+
+static bool vlog_lower_path_drive(vlog_gen_t *g, vlog_node_t target,
+                                  const vlog_select_t *lvalue,
+                                  mir_value_t src, mir_value_t after)
+{
+   // Each bit of an output with module paths has its own delay
+
+   vlog_node_t net = vlog_path_net(target);
+   int64_t offset, count;
+   if (net == NULL || !mir_get_const(g->mu, lvalue->dst_offset, &offset)
+       || !mir_get_const(g->mu, lvalue->count, &count))
+      return false;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+
+   for (int i = 0; i < count; i++) {
+      mir_value_t nets =
+         mir_build_array_ref(g->mu, lvalue->obj,
+                             mir_const(g->mu, t_offset, offset + i));
+
+      mir_value_t ptr = src, byte = src;
+      if (mir_is(g->mu, src, MIR_TYPE_POINTER)) {
+         ptr = mir_build_array_ref(g->mu, src, mir_const(g->mu, t_offset, i));
+         byte = mir_build_load(g->mu, ptr);
+      }
+
+      mir_value_t delay = vlog_lower_path_delay(g, net, offset + i, nets, byte);
+
+      // The longer of the delays is used, see 1800-2023 section 30.6
+      if (!mir_is_null(after))
+         delay = vlog_lower_max_time(g, delay, after);
+
+      mir_build_sched_waveform(g->mu, nets, one, byte, delay, delay);
+   }
+
+   return true;
+}
+
 static mir_block_t vlog_lower_initial_driver(vlog_gen_t *g, vlog_node_t target,
                                              uint8_t strength)
 {
@@ -8337,8 +8675,10 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
    vlog_lower_driver(g, target);
 
+   const bool path_delay = vlog_has_path_delay(target);
+
    vlog_select_t to, from;
-   if (!vlog_has_delay(v)
+   if (!vlog_has_delay(v) && !path_delay
        && vlog_get_static_nets(g, target, &to)
        && vlog_get_static_nets(g, vlog_value(v), &from)
        && (!vlog_is_twostate(g, target)
@@ -8357,18 +8697,20 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
-   if (vlog_has_delay(v))
+   if (vlog_has_delay(v) || path_delay)
       start_bb = vlog_lower_initial_driver(g, target, strength);
 
    mir_type_t type;
    unsigned nlvalues = 1, targetsz = 0;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
+   vlog_node_t *nodes LOCAL = NULL;
    if (vlog_kind(target) == V_CONCAT) {
       nlvalues = vlog_count_lvalues(target);
       lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+      nodes = xmalloc_array(nlvalues, sizeof(vlog_node_t));
 
       unsigned index = 0;
-      vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+      vlog_lower_lvalues(g, target, lvalues, nodes, &index);
       assert(index == nlvalues);
 
       for (int i = 0; i < nlvalues; i++)
@@ -8417,7 +8759,11 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
          src = mir_build_array_ref(g->mu, unpacked, pos);
       }
 
-      if (mir_is_null(after))
+      if (path_delay
+          && vlog_lower_path_drive(g, nodes ? nodes[i] : target, &(lvalues[i]),
+                                   src, after))
+         ;
+      else if (mir_is_null(after))
          mir_build_put_driver(g->mu, nets, lvalues[i].count, src);
       else
          mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, after,
@@ -8559,7 +8905,9 @@ static void vlog_lower_mos_switch(vlog_gen_t *g, vlog_node_t v)
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
-   if (vlog_has_delay(v))
+   const bool path_delay = vlog_has_path_delay(target);
+
+   if (vlog_has_delay(v) || path_delay)
       start_bb = vlog_lower_initial_driver(g, target, ST_STRONG);
 
    int ninst = 1;
@@ -8640,7 +8988,10 @@ static void vlog_lower_mos_switch(vlog_gen_t *g, vlog_node_t v)
    mir_value_t src = mir_build_array_ref(g->mu, out,
                                          mir_const(g->mu, t_offset, 0));
 
-   if (!vlog_has_delay(v))
+   if (path_delay && !vlog_has_delay(v)
+       && vlog_lower_path_drive(g, target, &lvalue, src, MIR_NULL_VALUE))
+      ;
+   else if (!vlog_has_delay(v))
       mir_build_put_driver(g->mu, dst, lvalue.count, src);
    else {
       mir_value_t one = mir_const(g->mu, t_offset, 1);
@@ -8695,7 +9046,9 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
-   if (vlog_has_delay(v))
+   const bool path_delay = vlog_has_path_delay(vlog_target(v));
+
+   if (vlog_has_delay(v) || path_delay)
       start_bb = vlog_lower_initial_driver(g, vlog_target(v), strength);
 
    mir_value_t *inputs LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
@@ -8857,7 +9210,13 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    mir_value_t nets =
       mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
 
-   if (!vlog_has_delay(v))
+   if (path_delay && (ninst == 1 || !vlog_has_delay(v))
+       && vlog_lower_path_drive(g, vlog_target(v), &lvalue, unpacked,
+                                vlog_has_delay(v)
+                                ? vlog_lower_delay3(g, vlog_delay(v), result)
+                                : MIR_NULL_VALUE))
+      ;
+   else if (!vlog_has_delay(v))
       mir_build_put_driver(g->mu, nets, lvalue.count, unpacked);
    else if (ninst == 1) {
       mir_value_t after = vlog_lower_delay3(g, vlog_delay(v), result);
@@ -8908,7 +9267,10 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 
    // The value is copied by the kernel if there is no conversion
    bool copied = false;
-   const bool can_copy = !vlog_has_delay(v) && !vlog_is_array(port)
+   const bool path_delay = vlog_subkind(port) == V_PORT_OUTPUT
+      && vlog_has_path_delay(vlog_value(v));
+   const bool can_copy = !vlog_has_delay(v) && !path_delay
+      && !vlog_is_array(port)
       && !vlog_is_real(port);
 
    mir_type_t t_port = ti->type;
@@ -8971,11 +9333,12 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
       return;
    }
 
-   if (vlog_has_delay(v))
+   if (vlog_has_delay(v) || path_delay)
       start_bb = vlog_lower_initial_driver(g, vlog_value(v), ST_STRONG);
 
    unsigned nlvalues = 1, targetsz = 0;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
+   vlog_node_t *nodes LOCAL = NULL;
    mir_value_t resize;
    uint8_t strength;
 
@@ -8988,9 +9351,10 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
          if (vlog_kind(target) == V_CONCAT) {
             nlvalues = vlog_count_lvalues(target);
             lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+            nodes = xmalloc_array(nlvalues, sizeof(vlog_node_t));
 
             unsigned index = 0;
-            vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+            vlog_lower_lvalues(g, target, lvalues, nodes, &index);
             assert(index == nlvalues);
 
             for (int i = 0; i < nlvalues; i++)
@@ -9066,7 +9430,11 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
                                       lvalues[i].src_offset);
       mir_value_t src = mir_build_array_ref(g->mu, unpacked, pos);
 
-      if (mir_is_null(after))
+      if (path_delay
+          && vlog_lower_path_drive(g, nodes ? nodes[i] : vlog_value(v),
+                                   &(lvalues[i]), src, after))
+         ;
+      else if (mir_is_null(after))
          mir_build_put_driver(g->mu, nets, lvalues[i].count, src);
       else
          mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, after,
@@ -9097,42 +9465,16 @@ static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v)
 
    vlog_select_t lvalue = vlog_lower_select(g, sig);
    mir_value_t count = mir_const(g->mu, t_offset, lvalue.size);
-   mir_value_t last_event = mir_build_last_event(g->mu, lvalue.obj, count);
+   mir_value_t signal =
+      mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
+   mir_value_t last_event = mir_build_last_event(g->mu, signal, count);
    mir_value_t cond = mir_build_cmp(g->mu, MIR_CMP_EQ, last_event, t_zero);
 
    if ((edge == V_EVENT_POSEDGE || edge == V_EVENT_NEGEDGE)
        && lvalue.size == 1) {
-      // Only a transition of the right kind is an event, IEEE 1800-2023
-      // section 9.4.2
-      mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
       mir_value_t nets =
          mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
-
-      mir_value_t cur_ptr = mir_build_resolved(g->mu, nets);
-      mir_value_t cur_packed =
-         mir_build_pack(g->mu, t_logic, mir_build_load(g->mu, cur_ptr));
-      mir_value_t cur = mir_build_unpack(g->mu, cur_packed, 0, MIR_NULL_VALUE);
-
-      mir_value_t last_ptr = mir_build_last_value(g->mu, nets);
-      mir_value_t last_packed =
-         mir_build_pack(g->mu, t_logic, mir_build_load(g->mu, last_ptr));
-      mir_value_t last =
-         mir_build_unpack(g->mu, last_packed, 0, MIR_NULL_VALUE);
-
-      mir_type_t type = mir_get_type(g->mu, cur);
-      const int from = (edge == V_EVENT_POSEDGE) ? LOGIC_0 : LOGIC_1;
-      const int to = (edge == V_EVENT_POSEDGE) ? LOGIC_1 : LOGIC_0;
-      mir_value_t from_k = mir_const(g->mu, type, from);
-      mir_value_t to_k = mir_const(g->mu, type, to);
-
-      mir_value_t leave =
-         mir_build_and(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, last, from_k),
-                       mir_build_cmp(g->mu, MIR_CMP_NEQ, cur, from_k));
-      mir_value_t enter =
-         mir_build_and(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, cur, to_k),
-                       mir_build_cmp(g->mu, MIR_CMP_NEQ, last, to_k));
-
-      cond = mir_build_and(g->mu, cond, mir_build_or(g->mu, leave, enter));
+      cond = mir_build_and(g->mu, cond, vlog_lower_edge(g, nets, edge));
    }
 
    if (vlog_params(v) > 1) {
@@ -9144,6 +9486,31 @@ static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v)
    return cond;
 }
 
+static void vlog_lower_notifier(vlog_gen_t *g, vlog_node_t v)
+{
+   // Toggle the notifier when a timing check reports a violation: see
+   // 1800-2023 section 31.6
+
+   vlog_select_t s = vlog_lower_select(g, v);
+   mir_value_t nets = mir_build_array_ref(g->mu, s.obj, s.dst_offset);
+   mir_value_t byte = mir_build_load(g->mu, mir_build_resolved(g->mu, nets));
+
+   mir_value_t tests[4];
+   vlog_lower_logic_tests(g, byte, tests);
+
+   mir_type_t type = mir_get_type(g->mu, byte);
+   mir_value_t zero = mir_const(g->mu, type, LOGIC_0);
+   mir_value_t one = mir_const(g->mu, type, LOGIC_1);
+   mir_value_t highz = mir_const(g->mu, type, LOGIC_Z);
+
+   mir_value_t next =
+      mir_build_select(g->mu, type, tests[0], one,
+                       mir_build_select(g->mu, type, tests[2], highz, zero));
+
+   mir_build_deposit_signal(g->mu, nets,
+                            mir_const(g->mu, mir_offset_type(g->mu), 1), next);
+}
+
 static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
 {
    vlog_tcheck_kind_t tkind = vlog_subkind(tcheck);
@@ -9153,6 +9520,8 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
    case V_TCHECK_HOLD:
    case V_TCHECK_RECOVERY:
    case V_TCHECK_REMOVAL:
+   case V_TCHECK_WIDTH:
+   case V_TCHECK_PERIOD:
       {
          assert(vlog_params(tcheck) >= 3);
 
@@ -9163,6 +9532,8 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          // $hold      stamp   check   stamp         <= check < stamp + limit
          // $removal   check   stamp   check - limit <  stamp < check
          // $recovery  stamp   check   stamp         <= check < stamp + limit
+         // $width     stamp   check   check - limit <  stamp < check - threshold
+         // $period    stamp   check   check - limit <  stamp < check
          //
          // The inequalities convert to:
          //    limit >  check - stamp  >  0
@@ -9204,6 +9575,15 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          // is far enough from this one
          mir_value_t never = mir_const(g->mu, t_time, INT64_MIN / 2);
          mir_build_store(g->mu, stamp_var, never);
+
+         // A check with a notifier may run more than once at the same time
+         // so save the time of the event before the last one as well
+         mir_value_t prev_var = mir_add_var(g->mu, t_time,  MIR_NULL_STAMP,
+                                            ident_new("prev"), 0);
+         mir_build_store(g->mu, prev_var, never);
+         mir_value_t fired_var = mir_add_var(g->mu, t_time,  MIR_NULL_STAMP,
+                                             ident_new("fired"), 0);
+         mir_build_store(g->mu, fired_var, never);
          mir_build_return(g->mu, MIR_NULL_VALUE);
 
          mir_block_t start_bb = mir_add_block(g->mu);
@@ -9239,12 +9619,27 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
 
          // Check time limit if check was active
          mir_set_cursor(g->mu, check_bb, MIR_APPEND);
-         mir_value_t stamp = mir_build_load(g->mu, stamp_var);
+         mir_value_t last_stamp = mir_build_load(g->mu, stamp_var);
+         mir_value_t repeat =
+            mir_build_cmp(g->mu, MIR_CMP_EQ, last_stamp, now);
+         mir_value_t prev = mir_build_load(g->mu, prev_var);
+         mir_value_t stamp =
+            mir_build_select(g->mu, t_time, repeat, prev, last_stamp);
          mir_value_t diff_time = mir_build_sub(g->mu, t_time, now, stamp);
 
          mir_value_t limit_val = vlog_lower_rvalue(g, v_limit);
          mir_value_t limit_time = mir_build_cast(g->mu, t_time, limit_val);
          mir_value_t ok = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff_time, limit_time);
+
+         if (tkind == V_TCHECK_WIDTH && vlog_params(tcheck) > 4) {
+            // Shorter pulses are not reported
+            mir_value_t threshold =
+               mir_build_cast(g->mu, t_time,
+                              vlog_lower_rvalue(g, vlog_param(tcheck, 4)));
+            mir_value_t ignore =
+               mir_build_cmp(g->mu, MIR_CMP_LEQ, diff_time, threshold);
+            ok = mir_build_or(g->mu, ok, ignore);
+         }
 
          mir_value_t stamp_display = stamp;
          if (fail_simul) {
@@ -9260,12 +9655,22 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
                                              now, stamp);
          }
 
+         mir_value_t fired = mir_build_load(g->mu, fired_var);
+         ok = mir_build_or(g->mu, ok,
+                           mir_build_cmp(g->mu, MIR_CMP_EQ, fired, now));
+
          mir_block_t fire_bb = mir_add_block(g->mu);
          mir_build_cond(g->mu, ok, stamp_bb, fire_bb);
 
          mir_set_cursor(g->mu, fire_bb, MIR_APPEND);
+         mir_build_store(g->mu, fired_var, now);
          mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(tcheck));
          mir_build_tcheck(g->mu, stamp_display, limit_time, locus);
+
+         if (vlog_params(tcheck) > 3
+             && vlog_kind(vlog_param(tcheck, 3)) != V_EMPTY)
+            vlog_lower_notifier(g, vlog_param(tcheck, 3));
+
          mir_build_jump(g->mu, stamp_bb);
 
          // Store time if stamp was active
@@ -9274,6 +9679,11 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          mir_build_cond(g->mu, stamp_cond, sample_bb, start_bb);
 
          mir_set_cursor(g->mu, sample_bb, MIR_APPEND);
+         mir_value_t old = mir_build_load(g->mu, stamp_var);
+         mir_value_t again = mir_build_cmp(g->mu, MIR_CMP_EQ, old, now);
+         mir_value_t keep = mir_build_load(g->mu, prev_var);
+         mir_build_store(g->mu, prev_var,
+                         mir_build_select(g->mu, t_time, again, keep, old));
          mir_build_store(g->mu, stamp_var, now);
          mir_build_jump(g->mu, start_bb);
       }
@@ -10175,6 +10585,12 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
             case V_TCHECK_REMOVAL:
                name = ident_uniq("$removal");
                break;
+            case V_TCHECK_WIDTH:
+               name = ident_uniq("$width");
+               break;
+            case V_TCHECK_PERIOD:
+               name = ident_uniq("$period");
+               break;
             default:
                should_not_reach_here();
                break;
@@ -10309,6 +10725,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
          {
             if (vlog_has_delay(v))
                break;   // Output of a primitive
+            else if (vlog_subkind(port) == V_PORT_OUTPUT
+                     && vlog_has_path_delay(value))
+               break;   // Must have a driver for the delay
             else if (vlog_is_event_type(port))
                ;   // Must be triggered in both modules
             else if (vlog_is_pulled_net(vlog_ref(port)) && !vlog_is_net(value))

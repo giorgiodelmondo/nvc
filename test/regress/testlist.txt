@@ -1844,3 +1844,7 @@ always10        verilog
 pack1           verilog
 nba4            verilog
 copy1           verilog
+specify7        verilog
+specify8        verilog
+specify9        verilog,no-specify
+notify1         verilog,fail,gold

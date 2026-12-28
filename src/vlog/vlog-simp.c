@@ -1117,6 +1117,163 @@ static vlog_node_t simp_block(vlog_node_t v)
    return f;
 }
 
+typedef struct {
+   vlog_node_t from;
+   vlog_node_t to;
+} replace_ref_t;
+
+static void replace_ref_cb(vlog_node_t v, void *context)
+{
+   const replace_ref_t *r = context;
+   if (vlog_has_ref(v) && vlog_ref(v) == r->from)
+      vlog_set_ref(v, r->to);
+}
+
+static vlog_node_t simp_path_variable(vlog_node_t mod, vlog_node_t port)
+{
+   // The delay of a path to an output variable is the delay of a new net
+   // which is connected to the port in place of the variable
+
+   vlog_node_t var = vlog_ref(port);
+
+   replace_ref_t r = { .from = port, .to = var };
+   vlog_visit_only(mod, replace_ref_cb, &r, V_REF);
+
+   vlog_node_t net = vlog_new(V_NET_DECL);
+   vlog_set_loc(net, vlog_loc(var));
+   vlog_set_ident(net, vlog_ident(var));
+   vlog_set_subkind(net, V_NET_WIRE);
+   vlog_set_type(net, vlog_type(var));
+
+   const int nports = vlog_ports(mod);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(mod, i);
+      if (vlog_has_ref(p) && vlog_ref(p) == var)
+         vlog_set_ref(p, port);
+   }
+
+   vlog_set_ident(var, ident_prefix(vlog_ident(var), ident_new("reg"), '$'));
+   vlog_set_ref(port, net);
+   vlog_add_decl(mod, net);
+
+   vlog_node_t target = vlog_new(V_REF);
+   vlog_set_loc(target, vlog_loc(var));
+   vlog_set_ident(target, vlog_ident(net));
+   vlog_set_ref(target, net);
+
+   vlog_node_t value = vlog_new(V_REF);
+   vlog_set_loc(value, vlog_loc(var));
+   vlog_set_ident(value, vlog_ident(var));
+   vlog_set_ref(value, var);
+
+   vlog_node_t a = vlog_new(V_ASSIGN);
+   vlog_set_loc(a, vlog_loc(var));
+   vlog_set_ident(a, ident_prefix(vlog_ident(net), ident_new("path"), '#'));
+   vlog_set_target(a, target);
+   vlog_set_value(a, value);
+   vlog_add_stmt(mod, a);
+
+   return net;
+}
+
+static void simp_path_decl(vlog_node_t mod, vlog_node_t path)
+{
+   // Save the module path in the nets at the end of it: see
+   // vlog_lower_path_drive
+
+   const int nstmts = vlog_stmts(path);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t term = vlog_stmt(path, i);
+      while (vlog_kind(term) == V_BIT_SELECT
+             || vlog_kind(term) == V_PART_SELECT)
+         term = vlog_value(term);
+
+      if (vlog_kind(term) != V_REF || !vlog_has_ref(term))
+         continue;
+
+      vlog_node_t d = vlog_ref(term);
+      if (vlog_kind(d) == V_PORT_DECL) {
+         if (!vlog_has_ref(d))
+            continue;
+
+         vlog_node_t port = d;
+         d = vlog_ref(port);
+
+         if (vlog_kind(d) == V_VAR_DECL && vlog_ranges(d) == 0
+             && !vlog_is_real(d) && vlog_subkind(port) == V_PORT_OUTPUT)
+            d = simp_path_variable(mod, port);
+      }
+      else if (vlog_kind(d) == V_VAR_DECL) {
+         // The name in a declaration like "output q; reg q;"
+         const int nports = vlog_ports(mod);
+         for (int j = 0; j < nports; j++) {
+            vlog_node_t p = vlog_port(mod, j);
+            if (vlog_kind(p) != V_REF || !vlog_has_ref(p))
+               continue;
+
+            vlog_node_t port = vlog_ref(p);
+            if (vlog_kind(port) == V_PORT_DECL && vlog_has_ref(port)
+                && vlog_ident(port) == vlog_ident(term)) {
+               if (vlog_ref(port) == d && vlog_ranges(d) == 0
+                   && !vlog_is_real(d))
+                  d = simp_path_variable(mod, port);
+               else
+                  d = vlog_ref(port);   // Second path to the same port
+               break;
+            }
+         }
+      }
+
+      if (vlog_kind(d) != V_NET_DECL)
+         continue;
+
+      vlog_set_ref(term, d);
+
+      if (vlog_has_value(d)) {
+         // The driver must have the delay of the path
+         vlog_node_t target = vlog_new(V_REF);
+         vlog_set_loc(target, vlog_loc(d));
+         vlog_set_ident(target, vlog_ident(d));
+         vlog_set_ref(target, d);
+
+         vlog_node_t a = vlog_new(V_ASSIGN);
+         vlog_set_loc(a, vlog_loc(d));
+         vlog_set_ident(a, ident_prefix(vlog_ident(d), ident_new("path"),
+                                        '#'));
+         vlog_set_target(a, target);
+         vlog_set_value(a, vlog_value(d));
+         vlog_add_stmt(mod, a);
+
+         vlog_set_value(d, NULL);
+      }
+
+      if (!vlog_has_delay(d)) {
+         vlog_node_t delay = vlog_new(V_PATH_DELAY);
+         vlog_set_loc(delay, vlog_loc(path));
+         vlog_set_delay(d, delay);
+      }
+
+      vlog_add_param(vlog_delay(d), path);
+   }
+}
+
+static void simp_specify(vlog_node_t mod)
+{
+   int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+
+      const int nitems = vlog_stmts(s);
+      for (int j = 0; j < nitems; j++) {
+         vlog_node_t path = vlog_stmt(s, j);
+         if (vlog_kind(path) == V_PATH_DECL)
+            simp_path_decl(mod, path);
+      }
+   }
+}
+
 static vlog_node_t simp_scope(vlog_node_t v, simp_ctx_t *ctx)
 {
    const unsigned first = APOP(ctx->scopes);
@@ -1124,6 +1281,10 @@ static vlog_node_t simp_scope(vlog_node_t v, simp_ctx_t *ctx)
       vlog_add_stmt(v, ctx->pending.items[i]);
 
    ctx->pending.count = first;
+
+   if (vlog_kind(v) == V_MODULE)
+      simp_specify(v);
+
    return v;
 }
 

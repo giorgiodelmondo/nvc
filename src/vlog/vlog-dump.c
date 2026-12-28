@@ -1555,6 +1555,9 @@ void vlog_dump(vlog_node_t v, int indent)
       tab(indent);
       print_syntax("#bind%s\n", istr(vlog_ident(v)));
       break;
+   case V_PATH_DECL:
+   case V_PATH_DELAY:
+      break;
    case V_NESTED:
       vlog_dump(vlog_ref(v), indent);
       break;

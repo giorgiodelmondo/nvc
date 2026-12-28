@@ -470,7 +470,13 @@ entries set the timing generics of VITAL models named as in IEEE
 .Ql $removal
 and
 .Ql $recrem
-are annotated; module path delays are not yet supported.
+are annotated; delays of module paths are not yet annotated.
+.\" --no-specify
+.It Fl \-no\-specify
+Ignore the delays of module paths in Verilog
+.Ql specify
+blocks.  Also implies
+.Fl \-no\-timing\-checks .
 .\" --no-timing-checks
 .It Fl \-no\-timing\-checks
 Disable Verilog

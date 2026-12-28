@@ -1971,7 +1971,10 @@ static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
          case V_TCHECK:
             // TODO: Should names here be unique ?
             p->name = ident_sprintf("%s", path);
-            p->wakeable.postponed = true;
+            if (vlog_params(v) > 3 && vlog_kind(vlog_param(v, 3)) != V_EMPTY)
+               p->wakeable.reactive = true;   // Changes the notifier
+            else
+               p->wakeable.postponed = true;
             break;
          default:
             should_not_reach_here();
@@ -6812,6 +6815,8 @@ void x_timing_check(int64_t stamp, int64_t limit, object_t *where)
       [V_TCHECK_HOLD]     = "$hold",
       [V_TCHECK_RECOVERY] = "$recovery",
       [V_TCHECK_REMOVAL]  = "$removal",
+      [V_TCHECK_WIDTH]    = "$width",
+      [V_TCHECK_PERIOD]   = "$period",
    };
 
    rt_model_t *m = get_model();

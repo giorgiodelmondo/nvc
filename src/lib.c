@@ -856,7 +856,10 @@ static void lib_read_meta(fbuf_t *f, unit_meta_t *meta)
    }
 
    meta->no_collapse = fbuf_get_uint(f);
-   meta->no_tchecks = fbuf_get_uint(f);
+
+   const unsigned timing = fbuf_get_uint(f);
+   meta->no_tchecks = !!(timing & 1);
+   meta->no_specify = !!(timing & 2);
 }
 
 static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
@@ -1085,7 +1088,8 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
 
    object_write(unit->object, f, ident_ctx, loc_ctx);
 
-   if (unit->meta.cover_file != NULL || unit->meta.no_collapse || unit->meta.no_tchecks) {
+   if (unit->meta.cover_file != NULL || unit->meta.no_collapse || unit->meta.no_tchecks
+       || unit->meta.no_specify) {
       write_u8('M', f);
 
       if (unit->meta.cover_file != NULL) {
@@ -1097,7 +1101,7 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
          fbuf_put_uint(f, 0);
 
       fbuf_put_uint(f, unit->meta.no_collapse);
-      fbuf_put_uint(f, unit->meta.no_tchecks);
+      fbuf_put_uint(f, unit->meta.no_tchecks | unit->meta.no_specify << 1);
    }
 
    write_u8('\0', f);

@@ -646,6 +646,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "stats",            no_argument,       0, 'S' },
       { "trace",            no_argument,       0, 't' },
       { "no-timing-checks", no_argument,       0, 'n' },
+      { "no-specify",       no_argument,       0, 'Y' },
       { "generic-default",  required_argument, 0, 'D' },
       { 0, 0, 0, 0 }
    };
@@ -716,6 +717,11 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       case 'n':
          opt_set_int(OPT_NO_TCHECKS, 1);
          meta.no_tchecks = true;
+         break;
+      case 'Y':
+         opt_set_int(OPT_NO_TCHECKS, 1);
+         opt_set_int(OPT_NO_SPECIFY, 1);
+         meta.no_tchecks = meta.no_specify = true;
          break;
       case 0:
          // Set a flag
@@ -1205,6 +1211,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    opt_set_int(OPT_NO_COLLAPSE, meta->no_collapse);
    opt_set_int(OPT_NO_TCHECKS, meta->no_tchecks);
+   opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
 
    wave_dumper_t *dumper = NULL;
    if (wave_fname != NULL) {
@@ -2725,6 +2732,8 @@ static void usage(void)
            { "-O0, -O1, -O2, -O3", "Set optimisation level (default is -O2)" },
            { "--no-collapse", "Do not collapse multiple signals into one" },
            { "--no-save", "Do not save the elaborated design to disk" },
+           { "--no-specify",
+             "Ignore the path delays and timing checks of Verilog modules" },
            { "--sdf=[min=|typ=|max=][INSTANCE=]FILE",
              "Annotate timing from an SDF file" },
            { "--stats", "Print statistics about instantiated design units" },

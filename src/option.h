@@ -83,6 +83,7 @@ typedef enum {
    OPT_EXCL_VERBOSE,
    OPT_LOWER_MIR,
    OPT_NO_TCHECKS,
+   OPT_NO_SPECIFY,
 
    OPT_LAST_NAME
 } opt_name_t;

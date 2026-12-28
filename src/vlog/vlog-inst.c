@@ -323,10 +323,13 @@ static void hier_names_cb(vlog_node_t v, void *ctx)
    case V_TASK_DECL:
    case V_CLASS_DECL:
    case V_CAST:
+   case V_PATH_DECL:
+   case V_PATH_DELAY:
       if (bc->nested)
          hset_insert(bc->names, v);
 
       if (vlog_kind(v) != V_TASK_DECL && vlog_kind(v) != V_CLASS_DECL
+          && vlog_kind(v) != V_PATH_DECL && vlog_kind(v) != V_PATH_DELAY
           && vlog_has_type(v)) {
          vlog_node_t type = vlog_type(v);
          if (vlog_kind(type) != V_TYPE_DECL)
@@ -365,6 +368,14 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
    case V_TASK_DECL:
    case V_CLASS_DECL:
       return !bc->nested || hset_contains(bc->names, v);
+   case V_NET_DECL:
+      if (!vlog_has_delay(v))
+         return false;
+      // Fall-through
+   case V_PATH_DECL:
+   case V_PATH_DELAY:
+      // The module paths and the nets at the end refer to each other
+      return bc->names == NULL || hset_contains(bc->names, v);
    case V_ENUM_DECL:
       return is_dependent_enum(v, bc);
    case V_ENUM_NAME:
