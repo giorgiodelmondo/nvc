@@ -3928,6 +3928,19 @@ static void async_pseudo_source(rt_model_t *m, void *arg)
    update_pseudo_source(m, src);
 }
 
+static inline bool has_simple_driver(rt_nexus_t *n)
+{
+   // True if the only source is a driver which gives the driving value
+   // without a resolution function and this is also the effective value
+
+   if (n->n_sources != 1 || (n->flags & (NET_F_SWITCH | NET_F_EFFECTIVE)))
+      return false;
+   else if (n->sources.tag != SOURCE_DRIVER || n->sources.disconnected)
+      return false;
+
+   return (n->flags & NET_F_R_IDENT) || n->signal->resolution == NULL;
+}
+
 static void put_driver(rt_model_t *m, rt_nexus_t *n, int count,
                        const void *values, rt_proc_t *proc)
 {
@@ -3953,7 +3966,10 @@ static void put_driver(rt_model_t *m, rt_nexus_t *n, int count,
       d->u.driver.waveforms.when = m->now;
       n->active_delta = m->iteration;
 
-      calculate_driving_value(m, n);
+      if (has_simple_driver(n))
+         put_effective(m, n, vptr);
+      else
+         calculate_driving_value(m, n);
 
       for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
          switch (o->tag) {

@@ -18,7 +18,7 @@
 #ifndef _RT_COPY_H
 #define _RT_COPY_H
 
-#include "prim.h"
+#include "util.h"
 
 void _copy2(void *p1, void *p2, const void *src, size_t len);
 
@@ -41,6 +41,25 @@ static inline bool cmp_bytes(const void *a, const void *b, size_t size)
 {
    if (size == 1)
       return *(unsigned char *)a == *(unsigned char *)b;
+#if !ASAN_ENABLED
+   else if (size >= 4 && size <= 8) {
+      // The two words overlap unless the size is eight
+      const size_t tail = size - 4;
+      const uint32_t head_diff =
+         unaligned_load(a, uint32_t) ^ unaligned_load(b, uint32_t);
+      const uint32_t tail_diff = unaligned_load(a + tail, uint32_t)
+         ^ unaligned_load(b + tail, uint32_t);
+      return (head_diff | tail_diff) == 0;
+   }
+   else if (size == 2 || size == 3) {
+      const size_t tail = size - 2;
+      const uint16_t head_diff =
+         unaligned_load(a, uint16_t) ^ unaligned_load(b, uint16_t);
+      const uint16_t tail_diff = unaligned_load(a + tail, uint16_t)
+         ^ unaligned_load(b + tail, uint16_t);
+      return (head_diff | tail_diff) == 0;
+   }
+#endif
    else
       return _cmp_bytes(a, b, size);
 }

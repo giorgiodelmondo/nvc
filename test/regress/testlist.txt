@@ -1860,3 +1860,5 @@ live3           shell
 live4           shell
 trigger1        verilog,gold
 trigger2        shell
+putdrv1         verilog
+putdrv2         mixed
