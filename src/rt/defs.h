@@ -74,6 +74,7 @@ typedef uint16_t net_flags_t;
 #define SIG_F_CACHE_EVENT  (1 << 10)
 #define SIG_F_EVENT_FLAG   (1 << 11)
 #define SIG_F_REGISTER     (1 << 12)
+#define SIG_F_HIDDEN       (1 << 13)  // Not the value of the declaration
 typedef uint32_t sig_flags_t;
 
 typedef enum {
@@ -113,6 +114,61 @@ typedef enum {
    UNIQUE_NO_MATCH = 0x80,   // Violation of a unique or priority qualifier
    UNIQUE_OVERLAP,           // More than one match for unique or unique0
 } unique_op_t;
+
+typedef enum {
+   ARRAY_NEW = 0xc0,      // Create a dynamic array or queue
+   ARRAY_FILL,            // Set the elements to the default value
+   ARRAY_SHARE,           // Copy the value
+   ARRAY_SHARE_VALUE,     // Copy arrays which are part of a vector
+   ARRAY_OWN,             // Make sure an element can be changed
+   ARRAY_ASSIGN,          // Replace the value of the variable
+   ARRAY_PUSH,
+   ARRAY_POP,
+   ARRAY_INSERT,
+   ARRAY_REMOVE,
+   ARRAY_TRIM,            // Limit the size of a bounded queue
+   ARRAY_SLICE,
+   ARRAY_APPEND,
+   ARRAY_COPY,
+   ARRAY_CHECK,           // Error if the array does not have this size
+   ARRAY_PIN,             // Start or end of a reference to an element
+   ARRAY_ORDER,           // Positions of the elements in some order
+   ARRAY_PICK,            // Array with the elements in some positions
+   ARRAY_FORMAT,          // String for the %p format specifier
+   ARRAY_WATCH,           // Trigger an event after each change
+} array_op_t;
+
+typedef enum {
+   ARRAY_REVERSE,
+   ARRAY_SHUFFLE,
+   ARRAY_MIN,
+   ARRAY_MAX,
+   ARRAY_SORT,
+   ARRAY_RSORT,
+   ARRAY_UNIQUE,
+} array_order_t;
+
+typedef enum {
+   ARRAY_KEY_UNSIGNED,
+   ARRAY_KEY_SIGNED,
+   ARRAY_KEY_REAL,
+   ARRAY_KEY_STRING,
+} array_key_t;
+
+// Layout of an element: the number of scalars and some flags
+#define ARRAY_FOUR_STATE 0x1    // Two words for each scalar
+#define ARRAY_HANDLES    0x2    // Each scalar is a dynamic array
+#define ARRAY_EMBEDDED   0x4    // Table has the arrays inside a vector
+#define ARRAY_LAYOUT(count, flags) (((int64_t)(count) << 8) | (flags))
+#define ARRAY_SCALARS(layout)      ((layout) >> 8)
+
+#define ARRAY_ORDER_FLAGS(order, kind, width) \
+   (((int64_t)(width) << 16) | ((kind) << 8) | (order))
+#define ARRAY_KEY_ORDER(flags) ((flags) & 0xff)
+#define ARRAY_KEY_KIND(flags)  (((flags) >> 8) & 0xff)
+#define ARRAY_KEY_WIDTH(flags) ((flags) >> 16)
+
+#define ARRAY_UNKNOWN INT64_MIN    // Index with unknown bits
 
 typedef enum {
    VSTRING_ADD_BITS,      // Append characters to the string being built

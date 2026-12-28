@@ -811,10 +811,11 @@ bool is_signal_scope(rt_scope_t *s)
 rt_signal_t *find_signal(rt_scope_t *scope, tree_t decl, uint32_t *offset)
 {
    for (int i = 0; i < scope->signals.count; i++) {
-      if (scope->signals.items[i]->where == decl) {
+      rt_signal_t *s = scope->signals.items[i];
+      if (s->where == decl && !(s->shared.flags & SIG_F_HIDDEN)) {
          if (offset != NULL)
             *offset = 0;
-         return scope->signals.items[i];
+         return s;
       }
    }
 

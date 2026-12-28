@@ -841,6 +841,7 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
          gvn_load(mu, node, block, opt);
          break;
       case MIR_OP_FCALL:
+      case MIR_OP_STRING_OP:
          gvn_fcall(mu, node, block, opt);
          break;
       case MIR_OP_INIT_SIGNAL:
@@ -852,7 +853,6 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
       case MIR_OP_ALL:
       case MIR_OP_FORK_CONTROL:
       case MIR_OP_TRIGGER_COUNT:
-      case MIR_OP_STRING_OP:
       case MIR_OP_LAST_VALUE:
       case MIR_OP_LAST_EVENT:
       case MIR_OP_LAST_ACTIVE:

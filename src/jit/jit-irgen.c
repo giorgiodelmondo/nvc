@@ -2332,6 +2332,11 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
       assert(mir_is(g->mu, arg, MIR_TYPE_ACCESS));
       j_mov(g, g->map[n.id], irgen_get_value(g, arg));
    }
+   else if (result_kind == MIR_TYPE_POINTER) {
+      // Object or elements of a dynamic array
+      assert(mir_is_vector(g->mu, arg) || mir_is_integral(g->mu, arg));
+      j_mov(g, g->map[n.id], irgen_get_value(g, arg));
+   }
    else if (result_kind == MIR_TYPE_VEC4 || result_kind == MIR_TYPE_VEC2) {
       mir_type_t arg_type = mir_get_type(g->mu, arg);
 
@@ -2549,6 +2554,18 @@ static void irgen_op_select(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t iftrue  = irgen_get_arg(g, n, 1);
    jit_value_t iffalse = irgen_get_arg(g, n, 2);
+
+   if (jit_value_is_addr(iftrue)) {
+      jit_value_t tmp = irgen_alloc_temp(g);
+      irgen_lea(g, tmp, iftrue);
+      iftrue = tmp;
+   }
+
+   if (jit_value_is_addr(iffalse)) {
+      jit_value_t tmp = irgen_alloc_temp(g);
+      irgen_lea(g, tmp, iffalse);
+      iffalse = tmp;
+   }
 
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
    if (!mir_equals(arg0, g->flags)) {
@@ -2889,13 +2906,23 @@ static void irgen_op_trigger_count(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_string_op(jit_irgen_t *g, mir_value_t n)
 {
    j_send(g, 0, jit_value_from_int64(irgen_get_enum(g, n, 0)));
-   for (int i = 1; i < 4; i++)
-      j_send(g, i, irgen_get_arg(g, n, i));
+   for (int i = 1; i < 4; i++) {
+      jit_value_t arg = irgen_get_arg(g, n, i);
+      if (jit_value_is_addr(arg)) {
+         jit_value_t tmp = irgen_alloc_temp(g);
+         irgen_lea(g, tmp, arg);
+         arg = tmp;
+      }
+
+      j_send(g, i, arg);
+   }
 
    // Both planes of a four-state value are needed for a message
    mir_value_t arg = mir_get_arg(g->mu, n, 1);
    if (mir_is(g->mu, arg, MIR_TYPE_VEC4))
       j_send(g, 4, irgen_get_slot(g, arg, 1));
+
+   irgen_emit_debuginfo(g, n);   // For stack traces
 
    macro_exit(g, JIT_EXIT_STRING_OP);
 
