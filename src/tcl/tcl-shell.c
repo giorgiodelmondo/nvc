@@ -5233,6 +5233,38 @@ static bool shell_print_element(tcl_shell_t *sh, vlog_node_t type,
 
 static bool shell_print_array(tcl_shell_t *sh, vlog_shape_t shape,
                               const void *ptr, bool fourstate,
+                              const shell_format_t *fmt, text_buf_t *tb);
+
+static bool shell_print_assoc(tcl_shell_t *sh, vlog_shape_t elem,
+                              const varray_t *a, const shell_format_t *fmt,
+                              text_buf_t *tb)
+{
+   uint64_t key;
+   char *ptr;
+   bool first = true;
+
+   tb_cat(tb, "'{");
+   for (assoc_iter_t it = {}; vassoc_next(a->assoc->map, &it, &key, &ptr);
+        first = false) {
+      if (!first)
+         tb_append(tb, ',');
+
+      if (shell_cut_value(fmt, tb))
+         return true;
+
+      varray_format_key(a, key, tb);
+      tb_append(tb, ':');
+
+      if (!shell_print_array(sh, elem, ptr, a->layout & ARRAY_FOUR_STATE,
+                             fmt, tb))
+         return false;
+   }
+   tb_append(tb, '}');
+   return true;
+}
+
+static bool shell_print_array(tcl_shell_t *sh, vlog_shape_t shape,
+                              const void *ptr, bool fourstate,
                               const shell_format_t *fmt, text_buf_t *tb)
 {
    // Dynamic arrays and queues are not stored in signals
@@ -5250,6 +5282,8 @@ static bool shell_print_array(tcl_shell_t *sh, vlog_shape_t shape,
       const varray_t *a = *(const varray_t **)ptr;
       if (a == NULL)
          count = stride = 0;
+      else if (a->assoc != NULL)
+         return shell_print_assoc(sh, elem, a, fmt, tb);
       else {
          fourstate = !!(a->layout & ARRAY_FOUR_STATE);
          count  = a->count;
@@ -5475,6 +5509,10 @@ static void shell_vlog_dims(vlog_node_t v, text_buf_t *tb)
          tb_cat(tb, " []");
       else if (vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_QUEUE)
          tb_cat(tb, " [$]");
+      else if (vlog_kind(r) == V_DIMENSION && vlog_is_assoc_dim(r)) {
+         tb_append(tb, ' ');
+         vlog_dimension_name(r, tb);
+      }
       else if (vlog_bounds(r, &left, &right))
          tb_printf(tb, " [%"PRIi64":%"PRIi64"]", left, right);
       else

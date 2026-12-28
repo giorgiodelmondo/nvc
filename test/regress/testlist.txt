@@ -1922,3 +1922,4 @@ assoc5          verilog,gold
 assoc6          verilog,gold
 assoc7          verilog,H=1m
 assoc8          verilog,gold
+assoc9          shell,tcl
