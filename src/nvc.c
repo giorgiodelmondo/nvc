@@ -652,6 +652,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-timing-checks", no_argument,       0, 'n' },
       { "no-specify",       no_argument,       0, 'Y' },
       { "no-assertions",    no_argument,       0, 'A' },
+      { "no-unique-checks", no_argument,       0, 'U' },
       { "generic-default",  required_argument, 0, 'D' },
       { 0, 0, 0, 0 }
    };
@@ -730,6 +731,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case 'A':
          meta.no_assertions = true;
+         break;
+      case 'U':
+         opt_set_int(OPT_NO_UNIQUE, 1);
+         meta.no_unique = true;
          break;
       case 0:
          // Set a flag
@@ -1271,6 +1276,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    opt_set_int(OPT_NO_COLLAPSE, meta->no_collapse);
    opt_set_int(OPT_NO_TCHECKS, meta->no_tchecks);
    opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
+   opt_set_int(OPT_NO_UNIQUE, meta->no_unique);
 
    warn_skipped_assertions(top, meta);
 
@@ -2803,6 +2809,8 @@ static void usage(void)
            { "--no-save", "Do not save the elaborated design to disk" },
            { "--no-specify",
              "Ignore the path delays and timing checks of Verilog modules" },
+           { "--no-unique-checks",
+             "Do not report violations of unique, unique0 and priority" },
            { "--sdf=[min=|typ=|max=][INSTANCE=]FILE",
              "Annotate timing from an SDF file" },
            { "--stats", "Print statistics about instantiated design units" },

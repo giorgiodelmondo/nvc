@@ -190,4 +190,5 @@ void set_default_options(void)
    opt_set_int(OPT_NO_TCHECKS, 0);
    opt_set_int(OPT_NO_SPECIFY, 0);
    opt_set_int(OPT_NO_ASSERTIONS, 0);
+   opt_set_int(OPT_NO_UNIQUE, 0);
 }

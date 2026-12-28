@@ -405,6 +405,9 @@ typedef enum {
    V_ASSERT_IMMEDIATE,
    V_ASSERT_OBSERVED,    // Declared with assert #0
    V_ASSERT_FINAL,
+   V_ASSERT_UNIQUE,      // Reports for the statement which contains it
+   V_ASSERT_UNIQUE0,
+   V_ASSERT_PRIORITY,
 } vlog_assert_kind_t;
 
 typedef enum {

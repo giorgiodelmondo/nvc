@@ -1,0 +1,13 @@
+3fs+0: no branch of the unique case matches in instance :unique2 at 
+4fs+0: no branch of the priority case matches
+5fs+0: no branch of the unique case matches
+6fs+0: no branch of the unique if matches
+7fs+0: no branch of the priority if matches
+8fs+0: no branch of the unique case matches
+9fs+0: more than one branch of the unique case matches
+10fs+0: more than one branch of the unique case matches
+11fs+0: more than one branch of the unique case matches
+12fs+0: more than one branch of the unique if matches
+13fs+0: no branch of the unique if matches
+14fs+1: no branch of the unique case matches in instance :unique2:u
+done

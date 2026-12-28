@@ -1868,3 +1868,5 @@ vstruct3        verilog
 class1          verilog
 class2          verilog,fail,gold
 class3          verilog,fail,gold
+unique2         verilog,gold
+unique3         shell

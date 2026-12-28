@@ -110,6 +110,11 @@ typedef enum {
 } queue_op_t;
 
 typedef enum {
+   UNIQUE_NO_MATCH = 0x80,   // Violation of a unique or priority qualifier
+   UNIQUE_OVERLAP,           // More than one match for unique or unique0
+} unique_op_t;
+
+typedef enum {
    VSTRING_ADD_BITS,      // Append characters to the string being built
    VSTRING_ADD_STRING,    // Append copies of another string
    VSTRING_FINISH,        // Returns the string that was built

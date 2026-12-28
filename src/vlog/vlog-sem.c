@@ -1873,6 +1873,8 @@ static void vlog_check_assert(vlog_node_t v)
    const vlog_assert_kind_t kind = vlog_subkind(v);
    if (kind == V_ASSERT_CONCURRENT)
       return;   // Not checked yet
+   else if (kind >= V_ASSERT_UNIQUE)
+      return;   // Added by the parser
 
    vlog_check_expr(vlog_value(v));
 

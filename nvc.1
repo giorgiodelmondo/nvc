@@ -496,6 +496,21 @@ block timing checks and set VHDL VITAL
 .Ql TimingChecksOn
 generics to false.  See
 .Sx TIMING CHECKS .
+.\" --no-unique-checks
+.It Fl \-no\-unique\-checks
+Do not report a warning when no item of a SystemVerilog
+.Ql case
+or
+.Ql if
+statement declared
+.Ql unique
+or
+.Ql priority
+matches, or when several items of one declared
+.Ql unique
+or
+.Ql unique0
+match.
 .\"
 .It Fl O0 , Fl O1 , Fl O2 , Fl O3
 Set LLVM optimisation level.  Default is

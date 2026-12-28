@@ -5295,15 +5295,54 @@ static vlog_node_t p_subroutine_call_statement(void)
    return v;
 }
 
-static void p_unique_priority(void)
+static vlog_assert_kind_t p_unique_priority(void)
 {
    // unique | unique0 | priority
 
    BEGIN("unique priority");
 
-   // The qualifier does not change which statement is executed.
-   // TODO: issue the violation reports in 1800-2023 section 12.4.2
-   one_of(tUNIQUE, tUNIQUE0, tPRIORITY);
+   switch (one_of(tUNIQUE, tUNIQUE0, tPRIORITY)) {
+   case tUNIQUE: return V_ASSERT_UNIQUE;
+   case tUNIQUE0: return V_ASSERT_UNIQUE0;
+   default: return V_ASSERT_PRIORITY;
+   }
+}
+
+static void add_unique_check(vlog_node_t v, vlog_node_t last,
+                             vlog_assert_kind_t kind, const char *name)
+{
+   // The violation report of a statement declared unique, unique0 or
+   // priority is a special assertion at the end of the else branch or
+   // default item, which is created if there is none.  See 1800-2023
+   // sections 12.4.2 and 12.5.3.
+
+   const bool is_if = vlog_kind(v) == V_IF;
+
+   if (last == NULL) {
+      last = vlog_new(is_if ? V_COND : V_CASE_ITEM);
+      vlog_set_loc(last, CURRENT_LOC);
+
+      if (is_if)
+         vlog_add_cond(v, last);
+      else
+         vlog_add_stmt(v, last);
+   }
+   else if (kind == V_ASSERT_PRIORITY)
+      return;   // Always has a match
+   else
+      kind = V_ASSERT_UNIQUE0;
+
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_loc(zero, CURRENT_LOC);
+   vlog_set_number(zero, number_from_int(0));
+
+   vlog_node_t check = vlog_new(V_ASSERT);
+   vlog_set_loc(check, CURRENT_LOC);
+   vlog_set_subkind(check, kind);
+   vlog_set_ident(check, ident_new(name));
+   vlog_set_value(check, zero);
+
+   vlog_add_stmt(last, check);
 }
 
 static vlog_node_t p_conditional_statement(void)
@@ -5316,8 +5355,9 @@ static vlog_node_t p_conditional_statement(void)
 
    vlog_node_t v = vlog_new(V_IF);
 
+   vlog_assert_kind_t check = V_ASSERT_IMMEDIATE;
    if (scan(tUNIQUE, tUNIQUE0, tPRIORITY))
-      p_unique_priority();
+      check = p_unique_priority();
 
    consume(tIF);
    consume(tLPAREN);
@@ -5348,6 +5388,11 @@ static vlog_node_t p_conditional_statement(void)
       vlog_node_t s = p_statement_or_null();
       if (s != NULL)
          vlog_add_stmt(c, s);
+   }
+
+   if (check != V_ASSERT_IMMEDIATE) {
+      const int last = vlog_conds(v) - 1;
+      add_unique_check(v, stop ? vlog_cond(v, last) : NULL, check, "if");
    }
 
    vlog_set_loc(v, CURRENT_LOC);
@@ -5751,8 +5796,9 @@ static vlog_node_t p_case_statement(void)
 
    BEGIN("case statement");
 
+   vlog_assert_kind_t check = V_ASSERT_IMMEDIATE;
    if (scan(tUNIQUE, tUNIQUE0, tPRIORITY))
-      p_unique_priority();
+      check = p_unique_priority();
 
    vlog_case_kind_t kind = V_CASE_NORMAL;
    switch (one_of(tCASE, tCASEX, tCASEZ)) {
@@ -5790,11 +5836,19 @@ static vlog_node_t p_case_statement(void)
       vlog_set_subkind(v, (kind = V_CASE_INSIDE));
    }
 
+   vlog_node_t default_item = NULL;
    do {
-      vlog_add_stmt(v, p_case_item(kind, type));
+      vlog_node_t item = p_case_item(kind, type);
+      vlog_add_stmt(v, item);
+
+      if (vlog_params(item) == 0)
+         default_item = item;
    } while (not_at_token(tENDCASE));
 
    consume(tENDCASE);
+
+   if (check != V_ASSERT_IMMEDIATE)
+      add_unique_check(v, default_item, check, "case");
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;

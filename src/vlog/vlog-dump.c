@@ -1412,6 +1412,13 @@ static void vlog_dump_assert(vlog_node_t v, int indent)
 {
    tab(indent);
 
+   if (vlog_kind(v) == V_ASSERT && vlog_subkind(v) >= V_ASSERT_UNIQUE) {
+      static const char *names[] = { "unique", "unique0", "priority" };
+      print_syntax("; /* %s */\n",
+                   names[vlog_subkind(v) - V_ASSERT_UNIQUE]);
+      return;
+   }
+
    const vlog_kind_t kind = vlog_kind(v);
    print_syntax("#%s", kind == V_ASSERT ? "assert"
                 : kind == V_ASSUME ? "assume" : "cover");

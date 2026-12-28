@@ -2204,6 +2204,19 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
    return cast;
 }
 
+static void vlog_lower_unique_fail(vlog_gen_t *g, vlog_node_t check,
+                                   unique_op_t op)
+{
+   // Violation of a unique, unique0 or priority qualifier.  The report is
+   // made by the kernel at the end of the time step.
+
+   if (g->constfunc)
+      return;
+
+   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(check));
+   vlog_string_op(g, op, mir_offset_type(g->mu), 1, locus);
+}
+
 static mir_value_t vlog_string_operand(vlog_gen_t *g, vlog_node_t v,
                                        mir_value_t value)
 {
@@ -6885,11 +6898,108 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static vlog_node_t vlog_overlap_check(vlog_gen_t *g, vlog_node_t last)
+{
+   // Returns the assertion added by the parser to the else branch or
+   // default item if more than one match must be reported
+
+   const int nstmts = last == NULL ? 0 : vlog_stmts(last);
+   if (nstmts == 0 || g->constfunc || opt_get_int(OPT_NO_UNIQUE))
+      return NULL;
+
+   vlog_node_t s = vlog_stmt(last, nstmts - 1);
+   if (vlog_kind(s) != V_ASSERT || vlog_subkind(s) == V_ASSERT_PRIORITY)
+      return NULL;
+
+   return vlog_subkind(s) >= V_ASSERT_UNIQUE ? s : NULL;
+}
+
+static mir_value_t *vlog_lower_later_tests(vlog_gen_t *g,
+                                           const mir_value_t *tests, int count)
+{
+   // For each test the logical or of those which follow it
+
+   mir_value_t *later = xcalloc_array(count, sizeof(mir_value_t));
+   mir_value_t any = MIR_NULL_VALUE;
+   for (int i = count - 1; i >= 0; i--) {
+      later[i] = any;
+
+      if (mir_is_null(tests[i]))
+         continue;   // Default item
+      else if (mir_is_null(any))
+         any = tests[i];
+      else
+         any = mir_build_or(g->mu, any, tests[i]);
+   }
+
+   return later;
+}
+
+static void vlog_lower_overlap(vlog_gen_t *g, vlog_node_t check,
+                               mir_value_t more)
+{
+   // Report a violation if any of the following tests is also true
+
+   if (mir_is_null(more))
+      return;
+
+   mir_block_t fail_bb = mir_add_block(g->mu);
+   mir_block_t cont_bb = mir_add_block(g->mu);
+
+   mir_build_cond(g->mu, more, fail_bb, cont_bb);
+
+   mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
+   vlog_lower_unique_fail(g, check, UNIQUE_OVERLAP);
+   mir_build_jump(g->mu, cont_bb);
+
+   mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
+}
+
+static mir_value_t *vlog_lower_all_conds(vlog_gen_t *g, vlog_node_t v)
+{
+   // Evaluate all the conditions of a unique if before the first branch
+
+   const int nconds = vlog_conds(v);
+
+   int ntests = 0;
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (!vlog_has_value(c))
+         continue;
+      else if (vlog_has_side_effects(vlog_value(c)))
+         return NULL;
+
+      ntests++;
+   }
+
+   if (ntests < 2)
+      return NULL;
+
+   mir_value_t *tests = xcalloc_array(nconds, sizeof(mir_value_t));
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (vlog_has_value(c))
+         tests[i] = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(c)));
+      else
+         tests[i] = MIR_NULL_VALUE;
+   }
+
+   return tests;
+}
+
 static void vlog_lower_if(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    mir_block_t exit_bb = MIR_NULL_BLOCK;
 
    const int nconds = vlog_conds(v);
+   vlog_node_t last = vlog_cond(v, nconds - 1);
+   vlog_node_t check =
+      vlog_has_value(last) ? NULL : vlog_overlap_check(g, last);
+   mir_value_t *tests LOCAL =
+      check != NULL ? vlog_lower_all_conds(g, v) : NULL;
+   mir_value_t *later LOCAL =
+      tests != NULL ? vlog_lower_later_tests(g, tests, nconds) : NULL;
+
    for (int i = 0; i < nconds; i++) {
       vlog_node_t c = vlog_cond(v, i);
       mir_block_t next_bb = MIR_NULL_BLOCK;
@@ -6898,8 +7008,11 @@ static void vlog_lower_if(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          if (i > 0)
             mir_set_loc(g->mu, vlog_loc(vlog_value(c)));   // The else if
 
-         mir_value_t value = vlog_lower_rvalue(g, vlog_value(c));
-         mir_value_t cmp = vlog_lower_test(g, value);
+         mir_value_t cmp;
+         if (tests != NULL)
+            cmp = tests[i];
+         else
+            cmp = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(c)));
 
          mir_block_t btrue = mir_add_block(g->mu);
 
@@ -6914,6 +7027,9 @@ static void vlog_lower_if(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          mir_build_cond(g->mu, cmp, btrue, next_bb);
 
          mir_set_cursor(g->mu, btrue, MIR_APPEND);
+
+         if (later != NULL)
+            vlog_lower_overlap(g, check, later[i]);
       }
 
       vlog_lower_stmts(g, c, gs);
@@ -7270,6 +7386,16 @@ static void vlog_lower_jump(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
 static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
+   switch (vlog_subkind(v)) {
+   case V_ASSERT_UNIQUE:
+   case V_ASSERT_PRIORITY:
+      if (!opt_get_int(OPT_NO_UNIQUE))
+         vlog_lower_unique_fail(g, v, UNIQUE_NO_MATCH);
+      return;
+   case V_ASSERT_UNIQUE0:
+      return;   // See vlog_lower_overlap
+   }
+
    mir_value_t expr = vlog_lower_rvalue(g, vlog_value(v));
    mir_value_t test = vlog_lower_test(g, expr);
    mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
@@ -7312,6 +7438,75 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    }
 }
 
+static bool vlog_case_constant(vlog_node_t v, number_t *result)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      *result = vlog_number(v);
+      return true;
+   case V_REF:
+      return vlog_has_ref(v) && vlog_case_constant(vlog_ref(v), result);
+   case V_ENUM_NAME:
+   case V_LOCALPARAM:
+      return vlog_has_value(v) && vlog_case_constant(vlog_value(v), result);
+   default:
+      return false;
+   }
+}
+
+static bool vlog_disjoint_items(vlog_node_t v)
+{
+   // True if the expressions of the case items are constants and any two
+   // of different items have a bit with different values
+
+   typedef struct {
+      number_t number;
+      int      item;
+   } expr_t;
+
+   uint8_t wild = 0;   // Bit mask of values which match any other
+   switch (vlog_subkind(v)) {
+   case V_CASE_INSIDE:
+   case V_CASE_X: wild = (1 << LOGIC_X) | (1 << LOGIC_Z); break;
+   case V_CASE_Z: wild = (1 << LOGIC_Z); break;
+   }
+
+   SCOPED_A(expr_t) list = AINIT;
+
+   const int nitems = vlog_stmts(v);
+   for (int i = 0; i < nitems; i++) {
+      vlog_node_t item = vlog_stmt(v, i);
+      const int nparams = vlog_params(item);
+      for (int j = 0; j < nparams; j++) {
+         expr_t new = { .item = i };
+         if (!vlog_case_constant(vlog_param(item, j), &new.number))
+            return false;
+
+         const unsigned width = number_width(new.number);
+         for (int k = 0; k < list.count; k++) {
+            const expr_t *e = &(list.items[k]);
+            if (e->item == i)
+               continue;
+
+            const unsigned common = MIN(width, number_width(e->number));
+            bool differ = false;
+            for (unsigned b = 0; b < common && !differ; b++) {
+               const vlog_logic_t b0 = number_bit(new.number, b);
+               const vlog_logic_t b1 = number_bit(e->number, b);
+               differ = b0 != b1 && !(((1 << b0) | (1 << b1)) & wild);
+            }
+
+            if (!differ)
+               return false;
+         }
+
+         APUSH(list, new);
+      }
+   }
+
+   return true;
+}
+
 static void vlog_lower_case_inside(vlog_gen_t *g, vlog_node_t v,
                                    gen_stack_t *gs)
 {
@@ -7326,18 +7521,46 @@ static void vlog_lower_case_inside(vlog_gen_t *g, vlog_node_t v,
    const int nitems = vlog_stmts(v);
    for (int i = 0; i < nitems; i++) {
       vlog_node_t item = vlog_stmt(v, i);
-      if (vlog_params(item) == 0) {
+      if (vlog_params(item) == 0)
          default_item = item;
-         continue;
+   }
+
+   vlog_node_t check = vlog_overlap_check(g, default_item);
+   mir_value_t *tests LOCAL = NULL, *later LOCAL = NULL;
+   if (check != NULL && !vlog_disjoint_items(v)) {
+      tests = xcalloc_array(nitems, sizeof(mir_value_t));
+      for (int i = 0; i < nitems; i++) {
+         vlog_node_t item = vlog_stmt(v, i);
+         if (item == default_item)
+            tests[i] = MIR_NULL_VALUE;
+         else
+            tests[i] =
+               vlog_lower_test(g, vlog_lower_inside(g, value, shared, item));
       }
 
-      mir_value_t match = vlog_lower_inside(g, value, shared, item);
+      later = vlog_lower_later_tests(g, tests, nitems);
+   }
+
+   for (int i = 0; i < nitems; i++) {
+      vlog_node_t item = vlog_stmt(v, i);
+      if (item == default_item)
+         continue;
+
+      mir_value_t test;
+      if (tests != NULL)
+         test = tests[i];
+      else
+         test = vlog_lower_test(g, vlog_lower_inside(g, value, shared, item));
 
       mir_block_t item_bb = mir_add_block(g->mu);
       mir_block_t else_bb = mir_add_block(g->mu);
-      mir_build_cond(g->mu, vlog_lower_test(g, match), item_bb, else_bb);
+      mir_build_cond(g->mu, test, item_bb, else_bb);
 
       mir_set_cursor(g->mu, item_bb, MIR_APPEND);
+
+      if (later != NULL)
+         vlog_lower_overlap(g, check, later[i]);
+
       vlog_lower_stmts(g, item, gs);
 
       if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
@@ -7364,6 +7587,45 @@ static mir_value_t vlog_lower_case_expr(vlog_gen_t *g, vlog_node_t v,
    // Compare the numbers of the entries in the table
    mir_type_t type = mir_vec4_type(g->mu, 32, false);
    return mir_build_cast(g->mu, type, vlog_lower_string(g, v));
+}
+
+static mir_value_t vlog_lower_case_test(vlog_gen_t *g, vlog_node_t item,
+                                        const mir_value_t *exprs,
+                                        mir_vec_op_t op, mir_value_t value)
+{
+   mir_type_t type = mir_get_type(g->mu, value);
+   const bool is_real = mir_is(g->mu, value, MIR_TYPE_REAL);
+   const bool is_signed = !is_real && mir_get_signed(g->mu, type);
+
+   mir_value_t comb = MIR_NULL_VALUE;
+   const int nparams = vlog_params(item);
+   for (int j = 0; j < nparams; j++) {
+      mir_value_t expr = exprs[j];
+      mir_type_t expr_type = mir_get_type(g->mu, expr);
+      if (!is_signed && !is_real && mir_is_vector(g->mu, expr)) {
+         // No sign extension here
+         const int size = mir_get_size(g->mu, expr_type);
+         mir_type_t us_type = mir_vec4_type(g->mu, size, false);
+         expr = mir_build_cast(g->mu, us_type, expr);
+      }
+
+      mir_value_t cast = vlog_lower_cast(g, type, expr);
+
+      mir_value_t test;
+      if (mir_is_vector(g->mu, cast)) {
+         mir_value_t eq = mir_build_binary(g->mu, op, type, cast, value);
+         test = mir_build_test(g->mu, eq);
+      }
+      else
+         test = mir_build_cmp(g->mu, MIR_CMP_EQ, cast, value);
+
+      if (mir_is_null(comb))
+         comb = test;
+      else
+         comb = mir_build_or(g->mu, comb, test);
+   }
+
+   return comb;
 }
 
 static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -7460,6 +7722,21 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    value = vlog_lower_cast(g, type, value);
 
+   vlog_node_t check =
+      default_item == -1 ? NULL
+      : vlog_overlap_check(g, vlog_stmt(v, default_item));
+   mir_value_t *tests LOCAL = NULL, *later LOCAL = NULL;
+   if (check != NULL && !vlog_disjoint_items(v)) {
+      tests = xcalloc_array(nitems, sizeof(mir_value_t));
+      for (int i = 0, nexpr = 0; i < nitems; i++) {
+         vlog_node_t item = vlog_stmt(v, i);
+         tests[i] = vlog_lower_case_test(g, item, exprs + nexpr, op, value);
+         nexpr += vlog_params(item);
+      }
+
+      later = vlog_lower_later_tests(g, tests, nitems);
+   }
+
    for (int i = 0, nexpr = 0; i < nitems; i++) {
       vlog_node_t item = vlog_stmt(v, i);
       assert(vlog_kind(item) == V_CASE_ITEM);
@@ -7469,33 +7746,13 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       mir_block_t else_bb = mir_add_block(g->mu);
 
-      mir_value_t comb = MIR_NULL_VALUE;
-      const int nparams = vlog_params(item);
-      for (int j = 0; j < nparams; j++) {
-         mir_value_t expr = exprs[nexpr++];
-         mir_type_t expr_type = mir_get_type(g->mu, expr);
-         if (!is_signed && !is_real && mir_is_vector(g->mu, expr)) {
-            // No sign extension here
-            const int size = mir_get_size(g->mu, expr_type);
-            mir_type_t us_type = mir_vec4_type(g->mu, size, false);
-            expr = mir_build_cast(g->mu, us_type, expr);
-         }
+      mir_value_t comb;
+      if (tests != NULL)
+         comb = tests[i];
+      else
+         comb = vlog_lower_case_test(g, item, exprs + nexpr, op, value);
 
-         mir_value_t cast = vlog_lower_cast(g, type, expr);
-
-         mir_value_t test;
-         if (mir_is_vector(g->mu, cast)) {
-            mir_value_t eq = mir_build_binary(g->mu, op, type, cast, value);
-            test = mir_build_test(g->mu, eq);
-         }
-         else
-            test = mir_build_cmp(g->mu, MIR_CMP_EQ, cast, value);
-
-         if (mir_is_null(comb))
-            comb = test;
-         else
-            comb = mir_build_or(g->mu, comb, test);
-      }
+      nexpr += vlog_params(item);
 
       if (mir_is_null(comb))
          mir_build_jump(g->mu, blocks[i]);
@@ -7518,6 +7775,10 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       assert(vlog_kind(item) == V_CASE_ITEM);
 
       mir_set_cursor(g->mu, blocks[i], MIR_APPEND);
+
+      if (later != NULL && i != default_item)
+         vlog_lower_overlap(g, check, later[i]);
+
       vlog_lower_stmts(g, item, gs);
 
       if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))

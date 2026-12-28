@@ -103,6 +103,13 @@ typedef struct {
    unsigned      max;
 } deferq_t;
 
+typedef struct {
+   rt_proc_t   *proc;     // Cancelled if this process resumes
+   rt_scope_t  *scope;
+   object_t    *where;
+   unique_op_t  op;
+} violation_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -170,6 +177,7 @@ typedef struct _rt_model {
    unsigned           ntriggers;
    uint64_t           fork_serial;
    A(rt_queue_t *)    queues;
+   A(violation_t)     violations; // Not reported yet
    A(uint64_t)        msgbuf;     // Message being built
    rt_message_t      *message;    // Last message received
 } rt_model_t;
@@ -223,6 +231,7 @@ static void free_process(rt_model_t *m, rt_proc_t *proc);
 static void end_forked_process(rt_model_t *m, rt_proc_t *proc);
 static rt_fork_t *get_fork(rt_proc_t *proc);
 static void flush_reports(rt_model_t *m, rt_proc_t *proc);
+static void keep_violations(rt_model_t *m, rt_proc_t *proc);
 
 static int fmt_time_r(char *buf, size_t len, int64_t t, const char *sep)
 {
@@ -642,6 +651,8 @@ static void leave_queue(rt_proc_t *proc)
 
 static void free_process(rt_model_t *m, rt_proc_t *proc)
 {
+   keep_violations(m, proc);
+
    if (proc->fork != NULL) {
       rt_join_t *join = proc->fork->join;
       if (join != NULL && --(join->refs) == 0)
@@ -720,6 +731,7 @@ void model_free(rt_model_t *m)
       free_queue(m->queues.items[i]);
    ACLEAR(m->queues);
    ACLEAR(m->msgbuf);
+   ACLEAR(m->violations);
    free(m->message);
 
    if (m->switches != NULL)
@@ -1132,6 +1144,56 @@ static void debug_process(rt_model_t *m, rt_proc_t *proc)
    thread->active_scope = NULL;
 }
 
+static void cancel_violations(rt_model_t *m, rt_proc_t *proc)
+{
+   // The statements are evaluated again after the process resumes so any
+   // violation was a glitch: see 1800-2023 section 12.4.2.1
+
+   unsigned wptr = 0;
+   for (unsigned i = 0; i < m->violations.count; i++) {
+      if (m->violations.items[i].proc != proc)
+         m->violations.items[wptr++] = m->violations.items[i];
+   }
+
+   ATRIM(m->violations, wptr);
+}
+
+static void keep_violations(rt_model_t *m, rt_proc_t *proc)
+{
+   for (unsigned i = 0; i < m->violations.count; i++) {
+      if (m->violations.items[i].proc == proc)
+         m->violations.items[i].proc = NULL;
+   }
+}
+
+static void async_report_violations(rt_model_t *m, void *arg)
+{
+   for (unsigned i = 0; i < m->violations.count; i++) {
+      const violation_t *v = &(m->violations.items[i]);
+
+      vlog_node_t check = vlog_from_object(v->where);
+      const bool priority = vlog_subkind(check) == V_ASSERT_PRIORITY;
+      const char *name = istr(vlog_ident(check));
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      get_instance_name(v->scope, tb);
+
+      diag_t *d = diag_new(DIAG_WARN, &(v->where->loc));
+      if (v->op == UNIQUE_OVERLAP)
+         diag_printf(d, "more than one branch of the unique %s matches", name);
+      else
+         diag_printf(d, "no branch of the %s %s matches",
+                     priority ? "priority" : "unique", name);
+      diag_printf(d, " in instance %s at %s:%d", tb_get(tb),
+                  loc_file_str(&(v->where->loc)), v->where->loc.first_line);
+      diag_show_source(d, false);
+
+      emit_vhdl_diag(d, SEVERITY_WARNING);
+   }
+
+   ATRIM(m->violations, 0);
+}
+
 static void run_process(rt_model_t *m, rt_proc_t *proc)
 {
    TRACE("run %sprocess %s", *mptr_get(proc->privdata) ? "" :  "stateless ",
@@ -1141,6 +1203,9 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
 
    if (unlikely(proc->fork != NULL))
       flush_reports(m, proc);
+
+   if (unlikely(m->violations.count > 0))
+      cancel_violations(m, proc);
 
    if (obj->trigger != NULL) {
       if (unlikely(jit_debug_hooks > 0))
@@ -5785,6 +5850,8 @@ void x_sched_inactive(void)
 
    TRACE("schedule process %s in inactive region", istr(proc->name));
 
+   keep_violations(m, proc);   // Not an event control
+
    set_pending(&proc->wakeable);
 
    if (proc->fork != NULL)
@@ -6643,6 +6710,32 @@ static rt_queue_t *get_queue(rt_model_t *m, int64_t id)
       jit_msg(NULL, DIAG_FATAL, "semaphore or mailbox is null");
 
    return m->queues.items[id - 1];
+}
+
+void x_unique_fail(unique_op_t op, object_t *where)
+{
+   rt_proc_t *proc = get_active_proc();
+   if (proc == NULL)
+      return;   // May be called during constant folding
+
+   rt_model_t *m = get_model();
+
+   for (unsigned i = 0; i < m->violations.count; i++) {
+      const violation_t *v = &(m->violations.items[i]);
+      if (v->proc == proc && v->where == where && v->op == op)
+         return;
+   }
+
+   if (m->violations.count == 0)
+      deferq_do(&m->observedq, async_report_violations, NULL);
+
+   violation_t new = {
+      .proc  = proc,
+      .scope = get_active_scope(m),
+      .where = where,
+      .op    = op,
+   };
+   APUSH(m->violations, new);
 }
 
 void x_queue_op(queue_op_t op, jit_scalar_t *args)
