@@ -3396,6 +3396,46 @@ START_TEST(test_nettype2)
 }
 END_TEST
 
+START_TEST(test_dynarr3)
+{
+   input_from_file(TESTDIR "/vlog/dynarr3.sv");
+
+   const error_t expect[] = {
+      {  3, "sorry, dynamic arrays with more than one dimension are not "
+        "supported" },
+      {  4, "sorry, dynamic arrays with more than one dimension are not "
+        "supported" },
+      { 11, "a dynamic array can only be created for a variable which is a "
+        "dynamic array" },
+      { 12, "a dynamic array is not compatible with a value which is not an "
+        "array" },
+      { 13, "sorry, only another dynamic array or new can be assigned to or "
+        "compared with a dynamic array" },
+      { 14, "a dynamic array is not compatible with a value which is not an "
+        "array" },
+      { 15, "an unpacked array cannot be an operand of this operator" },
+      { 16, "a dynamic array is not compatible with a value which is not an "
+        "array" },
+      { 17, "sorry, only another dynamic array or new can be assigned to or "
+        "compared with a dynamic array" },
+      { 18, "sorry, only another dynamic array or new can be assigned to or "
+        "compared with a dynamic array" },
+      { 19, "a dynamic array is not compatible with a value which is not an "
+        "array" },
+      { 19, "a dynamic array is not compatible with a value which is not an "
+        "array" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3525,6 +3565,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_nettype2);
    tcase_add_test(tc, test_prop2);
    tcase_add_test(tc, test_prop3);
+   tcase_add_test(tc, test_dynarr3);
    suite_add_tcase(s, tc);
 
    return s;

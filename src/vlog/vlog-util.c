@@ -1329,6 +1329,28 @@ bool vlog_is_dynamic(vlog_node_t v)
    }
 }
 
+vlog_node_t vlog_dynamic_type(vlog_node_t v)
+{
+   // Return the type of the elements if the declaration or the value of
+   // the expression is a dynamic array
+
+   switch (vlog_kind(v)) {
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+      return vlog_is_unsized(v) ? vlog_type(v) : NULL;
+   case V_REF:
+      return vlog_is_dynamic(v) ? vlog_type(vlog_ref(v)) : NULL;
+   case V_DYNAMIC_NEW:
+      return vlog_has_type(v) ? vlog_type(v) : NULL;
+   case V_COND_EXPR:
+      if (vlog_dynamic_type(vlog_right(v)) == NULL)
+         return NULL;
+      return vlog_dynamic_type(vlog_left(v));
+   default:
+      return NULL;
+   }
+}
+
 bool is_top_level(vlog_node_t v)
 {
    switch (vlog_kind(v)) {

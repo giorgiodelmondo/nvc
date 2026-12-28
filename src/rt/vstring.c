@@ -374,6 +374,12 @@ int64_t x_string_op(vstring_op_t op, const jit_scalar_t *args)
       tb_printf(get_builder(), "%g", args[0].real);
       return finish_builder();
 
+   case VSTRING_CHECK_SIZE:
+      if (args[0].integer < 0)
+         jit_msg(NULL, DIAG_FATAL, "the size of a dynamic array cannot be "
+                 "%"PRIi64, args[0].integer);
+      return args[0].integer;
+
    case VSTRING_SHORTREAL:
       {
          const jit_scalar_t result = { .real = (float)args[0].real };

@@ -46,6 +46,7 @@ bool vlog_is_string_char(vlog_node_t v);
 bool vlog_is_string_update(vlog_node_t v);
 bool vlog_is_unsized(vlog_node_t v);
 bool vlog_is_dynamic(vlog_node_t v);
+vlog_node_t vlog_dynamic_type(vlog_node_t v);
 bool vlog_is_queue(vlog_node_t v);
 bool vlog_is_queue_method(vlog_node_t v);
 bool vlog_is_blocking_method(vlog_node_t v);

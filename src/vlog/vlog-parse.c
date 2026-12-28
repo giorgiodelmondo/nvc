@@ -8179,7 +8179,9 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
       add_type_dimensions(v, datatype);
 
    if (optional(tEQ)) {
-      if (peek() == tNEW && vlog_is_queue(v))
+      if (peek() == tNEW && peek_nth(2) == tLSQUARE)
+         vlog_set_value(v, p_dynamic_array_new(vlog_get_type(v)));
+      else if (peek() == tNEW && vlog_is_queue(v))
          vlog_set_value(v, p_class_new(vlog_get_type(v)));
       else
          vlog_set_value(v, p_pattern_or_expression(v));

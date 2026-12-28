@@ -127,6 +127,7 @@ typedef enum {
    VSTRING_FORMAT_INT,
    VSTRING_FORMAT_REAL,
    VSTRING_SHORTREAL,     // Round a real number to single precision
+   VSTRING_CHECK_SIZE,    // Error if the size of a dynamic array is negative
 } vstring_op_t;
 
 typedef enum {

@@ -1862,3 +1862,5 @@ trigger1        verilog,gold
 trigger2        shell
 putdrv1         verilog
 putdrv2         mixed
+dynarr3         verilog
+dynarr4         verilog,fail,gold
