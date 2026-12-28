@@ -107,6 +107,7 @@ static vlog_node_t p_select(ident_t id);
 static void p_method_call_body(vlog_node_t v);
 static vlog_net_kind_t p_net_type(void);
 static void p_module_or_generate_item(vlog_node_t mod);
+static void p_directive_list(void);
 static vlog_node_t p_module_declaration(void);
 static vlog_node_t p_program_declaration(void);
 static vlog_node_t p_interface_declaration(void);
@@ -4366,6 +4367,16 @@ static vlog_node_t p_delay_value(void)
 
          vlog_node_t v = vlog_new(V_NUMBER);
          vlog_set_number(v, number_from_int(value));
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+   case tONESTEP:
+      {
+         consume(tONESTEP);
+         parse_error(CURRENT_LOC, "sorry, the delay 1step is not supported");
+
+         vlog_node_t v = vlog_new(V_NUMBER);
+         vlog_set_number(v, number_from_int(0));
          vlog_set_loc(v, CURRENT_LOC);
          return v;
       }
@@ -10531,6 +10542,49 @@ static bool scan_instantiation(void)
    }
 }
 
+static bool p_unsupported_item(void)
+{
+   // Reserved words of constructs which are not implemented and would
+   // otherwise be taken for the name of a module
+
+   static const char *const switches[] = {
+      "nmos", "pmos", "cmos", "rnmos", "rpmos", "rcmos"
+   };
+
+   ident_t name = peek_ident(1);
+
+   if (icmp(name, "extern")) {
+      switch (peek_nth(2)) {
+      case tFUNCTION:
+      case tTASK:
+      case tMODULE:
+      case tINTERFACE:
+      case tPROGRAM:
+      case tPRIMITIVE:
+      case tID:
+         p_identifier();
+         parse_error(CURRENT_LOC, "sorry, extern declarations are not "
+                     "supported");
+         drop_tokens_until(&state, tSEMI);
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   for (int i = 0; i < ARRAY_LEN(switches); i++) {
+      if (icmp(name, switches[i])) {
+         p_identifier();
+         parse_error(CURRENT_LOC, "sorry, the switch primitive %pQ is not "
+                     "supported", name);
+         drop_tokens_until(&state, tSEMI);
+         return true;
+      }
+   }
+
+   return false;
+}
+
 static void p_module_or_generate_item(vlog_node_t mod)
 {
    // { attribute_instance } parameter_override
@@ -10646,6 +10700,8 @@ static void p_module_or_generate_item(vlog_node_t mod)
          p_module_common_item(mod);
          break;
       }
+      else if (peek_reference() == NULL && p_unsupported_item())
+         break;
       else {
          vlog_node_t ref = peek_reference();
          if (ref == NULL && !peek_scope()) {
@@ -12344,6 +12400,34 @@ static vlog_node_t p_description(void)
          next_bind++;
          return v;
       }
+   case tID:
+      if (p_unsupported_item())
+         ;
+      else if (icmp(peek_ident(1), "config")) {
+         p_identifier();
+         parse_error(CURRENT_LOC, "sorry, configurations are not supported");
+
+         while (not_at_token(tEOF)) {
+            const bool last = peek() == tID
+               && icmp(peek_ident(1), "endconfig");
+            consume(peek());
+            if (last)
+               break;
+         }
+
+         if (optional(tCOLON))
+            p_identifier();
+      }
+      else {
+         expect(tPRIMITIVE, tMODULE, tINTERFACE, tPACKAGE, tPROGRAM, tCLASS,
+                tTYPEDEF, tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION, tTASK,
+                tBIND);
+         return NULL;
+      }
+
+      // Continue with the next description in the file
+      p_directive_list();
+      return peek() == tEOF ? NULL : p_description();
    default:
       expect(tPRIMITIVE, tMODULE, tINTERFACE, tPACKAGE, tPROGRAM, tCLASS, tTYPEDEF,
              tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION, tTASK, tBIND);

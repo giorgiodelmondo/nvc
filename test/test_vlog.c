@@ -2316,6 +2316,67 @@ START_TEST(test_pp18)
 }
 END_TEST
 
+START_TEST(test_pp19)
+{
+   input_from_file(TESTDIR "/vlog/pp19.v");
+
+   const error_t expect[] = {
+      {  2, "macro 'bad' undefined" },
+      {  8, "the text of the macro after `include must be a file name in "
+         "quotes" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   vlog_preprocess(tb, false);
+
+   ck_assert_str_eq(
+      tb_get(tb),
+      "\n"
+      "\n"
+      "\n"
+      "one\n"
+      "hello\n"
+      "\n"
+      "two x y\n"
+      " three\n"
+      "\n"
+      "four\n");
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_unsupp1)
+{
+   input_from_file(TESTDIR "/vlog/unsupp1.sv");
+
+   const error_t expect[] = {
+      {  1, "sorry, extern declarations are not supported" },
+      {  3, "sorry, configurations are not supported" },
+      { 11, "sorry, the switch primitive 'nmos' is not supported" },
+      { 12, "sorry, the switch primitive 'rcmos' is not supported" },
+      { 14, "sorry, the delay 1step is not supported" },
+      { 20, "sorry, extern declarations are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+
+   vlog_node_t i = vlog_parse();
+   fail_if(i == NULL);
+   fail_unless(vlog_kind(i) == V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_hiercall1)
 {
    input_from_file(TESTDIR "/vlog/hiercall1.v");
@@ -3324,6 +3385,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_pp17);
    tcase_add_test(tc, test_number3);
    tcase_add_test(tc, test_pp18);
+   tcase_add_test(tc, test_pp19);
+   tcase_add_test(tc, test_unsupp1);
    tcase_add_test(tc, test_hiercall1);
    tcase_add_test(tc, test_constvar1);
    tcase_add_test(tc, test_loop1);
