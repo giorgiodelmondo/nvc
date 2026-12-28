@@ -3360,6 +3360,9 @@ void vlog_check(vlog_node_t v)
    case V_LOCALPARAM:
       vlog_check_localparam(v);
       break;
+   case V_SPECPARAM:
+      vlog_check_expr(vlog_value(v));
+      break;
    case V_GENVAR_DECL:
       vlog_check_genvar_decl(v);
       break;

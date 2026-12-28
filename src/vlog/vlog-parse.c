@@ -4193,6 +4193,8 @@ static bool may_be_real(vlog_node_t v)
    case V_HIER_REF:
       if (!vlog_has_ref(v))
          return true;
+      else if (vlog_kind(vlog_ref(v)) == V_SPECPARAM)
+         return may_be_real(vlog_value(vlog_ref(v)));
       // Fall-through
    case V_BIT_SELECT:
    case V_MEMBER_REF:
@@ -4224,6 +4226,7 @@ static bool may_be_real(vlog_node_t v)
    case V_BINARY:
       return may_be_real(vlog_left(v)) || may_be_real(vlog_right(v));
    case V_UNARY:
+   case V_MIN_TYP_MAX:
       return may_be_real(vlog_value(v));
    case V_OP_ASSIGN:
       return may_be_real(vlog_target(v));
@@ -9577,13 +9580,15 @@ static vlog_node_t p_width_timing_check(void)
 
    (void)p_timing_check_limit();
 
-   consume(tCOMMA);
-
-   (void)p_constant_mintypmax_expression();
-
+   // The threshold is often omitted and this is accepted by other
+   // simulators
    if (optional(tCOMMA)) {
-      if (peek() == tID)
-         p_identifier();
+      (void)p_constant_mintypmax_expression();
+
+      if (optional(tCOMMA)) {
+         if (peek() == tID)
+            p_identifier();
+      }
    }
 
    consume(tRPAREN);
@@ -9757,6 +9762,7 @@ static vlog_node_t p_pulse_control_specparam(void)
    BEGIN("pulse control specparam");
 
    vlog_node_t v = vlog_new(V_SPECPARAM);
+   vlog_set_ident(v, ident_new("PATHPULSE$"));
 
    consume(tPATHPULSE);
    consume(tEQ);
@@ -10848,6 +10854,9 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tSPECIFY:
       vlog_add_stmt(mod, p_specify_block());
       break;
+   case tSPECPARAM:
+      p_specparam_declaration(mod);
+      break;
    case tGENERATE:
       p_generate_region(mod);
       break;
@@ -10870,7 +10879,7 @@ static void p_non_port_module_item(vlog_node_t mod)
              tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tCASE,
              tFOR, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE,
              tSTRINGK, tIMPORT, tDEFPARAM, tBIND, tFINAL, tASSERT, tASSUME, tCOVER,
-             tSYSTASK, tSPECIFY, tGENERATE, tMODULE, tPROGRAM, tINTERFACE);
+             tSYSTASK, tSPECIFY, tSPECPARAM, tGENERATE, tMODULE, tPROGRAM, tINTERFACE);
       drop_tokens_until(&state, tSEMI);
    }
 }

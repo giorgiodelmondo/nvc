@@ -1439,6 +1439,12 @@ void vlog_dump(vlog_node_t v, int indent)
    case V_GENVAR_DECL:
       vlog_dump_genvar_decl(v, indent);
       break;
+   case V_SPECPARAM:
+      tab(indent);
+      print_syntax("#specparam %s = ", istr(vlog_ident(v)));
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(";\n");
+      break;
    case V_ALWAYS:
       vlog_dump_always(v, indent);
       break;

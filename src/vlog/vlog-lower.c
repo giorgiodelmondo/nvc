@@ -9673,6 +9673,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          vlog_lower_genvar_decl(&g, d);
          break;
       case V_LOCALPARAM:
+      case V_SPECPARAM:
          break;  // Always inlined for now
       case V_FUNC_DECL:
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,

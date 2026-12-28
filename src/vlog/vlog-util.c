@@ -962,6 +962,7 @@ bool vlog_is_real(vlog_node_t v)
       return vlog_is_real(vlog_target(v));
    case V_BIT_SELECT:
    case V_MIN_TYP_MAX:
+   case V_SPECPARAM:
       return vlog_is_real(vlog_value(v));
    case V_UNARY:
       switch (vlog_subkind(v)) {
@@ -2122,6 +2123,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_PART_SELECT:
    case V_CONCAT:
    case V_STREAM:
+   case V_SPECPARAM:
       return NULL;
    case V_BIT_SELECT:
       {

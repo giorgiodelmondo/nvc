@@ -323,6 +323,7 @@ void vlog_trans(vlog_node_t mod, tree_t out)
       case V_UNION_DECL:
       case V_INTERFACE_PORT:
       case V_MODPORT:
+      case V_SPECPARAM:
          break;
       default:
          CANNOT_HANDLE(d);
