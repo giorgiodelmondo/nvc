@@ -370,6 +370,9 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_TIMING:
    case V_FOREVER:
    case V_FOREACH:
+      if (vlog_kind(v) == V_FOREACH && vlog_is_dynamic(vlog_value(v)))
+         build_sensitivity(ctrl, vlog_value(v), set, is_comb);
+
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)

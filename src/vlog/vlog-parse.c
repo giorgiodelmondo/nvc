@@ -1119,11 +1119,32 @@ static vlog_node_t p_packed_dimension(void)
    return v;
 }
 
+static bool scan_associative_dimension(void);
+static vlog_node_t p_variable_dimension(void);
+
 static vlog_node_t p_unpacked_dimension(void)
 {
    // [ constant_range ] | [ constant_expression ]
 
    BEGIN("unpacked dimension");
+
+   if (peek_nth(2) == tRSQUARE || peek_nth(2) == tDOLLAR
+       || scan_associative_dimension()) {
+      p_variable_dimension();
+      parse_error(CURRENT_LOC, "sorry, dynamic arrays, queues and associative "
+                  "arrays are not supported here");
+
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, CURRENT_LOC);
+
+      vlog_node_t v = vlog_new(V_DIMENSION);
+      vlog_set_subkind(v, V_DIM_UNPACKED);
+      vlog_set_left(v, zero);
+      vlog_set_right(v, zero);
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
 
    consume(tLSQUARE);
 
@@ -2286,6 +2307,79 @@ static bool is_index_method(vlog_method_t method)
    }
 }
 
+static bool has_iterator(vlog_method_t method)
+{
+   // True for the methods in 1800-2023 section 7.12
+
+   return method >= V_METHOD_ARRAY_SUM && method <= V_METHOD_ARRAY_SHUFFLE;
+}
+
+static bool find_assoc_method(vlog_node_t v, ident_t id, int *nargs)
+{
+   // Methods of associative arrays, see 1800-2023 section 7.9
+
+   static const struct {
+      const char    *name;
+      vlog_method_t  method;
+      int            nargs;
+   } methods[] = {
+      { "num",    V_METHOD_ARRAY_SIZE,   0 },
+      { "exists", V_METHOD_ASSOC_EXISTS, 1 },
+      { "first",  V_METHOD_ASSOC_FIRST,  1 },
+      { "last",   V_METHOD_ASSOC_LAST,   1 },
+      { "next",   V_METHOD_ASSOC_NEXT,   1 },
+      { "prev",   V_METHOD_ASSOC_PREV,   1 },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(methods); i++) {
+      if (ident_new(methods[i].name) == id) {
+         vlog_set_subkind(v, methods[i].method);
+         *nargs = methods[i].nargs;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static void check_assoc_method(vlog_node_t v, vlog_node_t key)
+{
+   // Some methods do not make sense for an associative array or need to
+   // know the type of the index
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ARRAY_REVERSE:
+   case V_METHOD_ARRAY_SORT:
+   case V_METHOD_ARRAY_RSORT:
+   case V_METHOD_ARRAY_SHUFFLE:
+      parse_error(CURRENT_LOC, "method %pQ cannot be used with an "
+                  "associative array", vlog_ident(v));
+      vlog_set_subkind(v, V_METHOD_USER);
+      break;
+   case V_METHOD_ASSOC_FIRST:
+   case V_METHOD_ASSOC_LAST:
+   case V_METHOD_ASSOC_NEXT:
+   case V_METHOD_ASSOC_PREV:
+   case V_METHOD_ARRAY_UNIQUE_INDEX:
+   case V_METHOD_ARRAY_FIND_INDEX:
+   case V_METHOD_ARRAY_FIND_FIRST_INDEX:
+   case V_METHOD_ARRAY_FIND_LAST_INDEX:
+      if (!vlog_has_type(key)) {
+         parse_error(CURRENT_LOC, "method %pQ cannot be used with an "
+                     "associative array which has a wildcard index",
+                     vlog_ident(v));
+         vlog_set_subkind(v, V_METHOD_USER);
+      }
+      break;
+   case V_METHOD_ARRAY_DELETE:
+      if (vlog_params(v) > 0)
+         vlog_set_subkind(v, V_METHOD_ASSOC_DELETE);
+      break;
+   default:
+      break;
+   }
+}
+
 static vlog_node_t p_array_method_name(vlog_node_t array)
 {
    // method_identifier | and | or | xor | unique
@@ -2326,6 +2420,7 @@ static vlog_node_t p_array_method_name(vlog_node_t array)
 
    int min = 0, max = 1;
    bool need_queue = false;
+   vlog_node_t key = vlog_assoc_dim(array);
 
    switch (peek()) {
    case tAND:
@@ -2352,6 +2447,11 @@ static vlog_node_t p_array_method_name(vlog_node_t array)
       {
          ident_t id = p_identifier();
          vlog_set_ident(v, id);
+
+         if (key != NULL && find_assoc_method(v, id, &max)) {
+            min = max;
+            break;
+         }
 
          for (int i = 0; i < ARRAY_LEN(methods); i++) {
             if (ident_new(methods[i].name) == id) {
@@ -2386,7 +2486,7 @@ static vlog_node_t p_array_method_name(vlog_node_t array)
 
    if (optional(tLPAREN)) {
       while (peek() != tRPAREN) {
-         if (vlog_subkind(v) >= V_METHOD_ARRAY_SUM) {
+         if (has_iterator(vlog_subkind(v))) {
             // Name of the iterator
             vlog_node_t ref = vlog_new(V_REF);
             vlog_set_ident(ref, p_identifier());
@@ -2395,7 +2495,7 @@ static vlog_node_t p_array_method_name(vlog_node_t array)
          }
          else {
             const bool is_insert = vlog_subkind(v) == V_METHOD_ARRAY_INSERT;
-            const bool is_index = is_insert && nparams == 0;
+            const bool is_index = key != NULL || (is_insert && nparams == 0);
             vlog_add_param(v, p_pattern_or_expression(is_index ? NULL : elem));
          }
 
@@ -2419,6 +2519,8 @@ static vlog_node_t p_array_method_name(vlog_node_t array)
                   nparams);
       vlog_set_subkind(v, V_METHOD_USER);
    }
+   else if (key != NULL)
+      check_assoc_method(v, key);
    else if (vlog_subkind(v) == V_METHOD_ARRAY_DELETE && nparams > 0) {
       if (is_queue)
          vlog_set_subkind(v, V_METHOD_ARRAY_REMOVE);
@@ -2444,6 +2546,19 @@ static vlog_node_t p_array_method_name(vlog_node_t array)
    return v;
 }
 
+static vlog_node_t int_type(void)
+{
+   vlog_node_t dt = make_integer_atom_type(DT_INT);
+   vlog_set_flags(dt, VLOG_F_SIGNED);
+   return dt;
+}
+
+static vlog_node_t array_index_type(vlog_node_t array)
+{
+   vlog_node_t key = vlog_assoc_dim(array);
+   return key != NULL && vlog_has_type(key) ? vlog_type(key) : int_type();
+}
+
 static vlog_node_t p_array_method(vlog_node_t array)
 {
    // array_method_name { attribute_instance } [ ( list_of_arguments ) ]
@@ -2464,7 +2579,7 @@ static vlog_node_t p_array_method(vlog_node_t array)
    }
 
    ident_t item = ident_new("item");
-   if (method >= V_METHOD_ARRAY_SUM && vlog_params(v) == 1) {
+   if (has_iterator(method) && vlog_params(v) == 1) {
       item = vlog_ident(vlog_param(v, 0));
 
       vlog_node_t call = vlog_new(V_ARRAY_METHOD);
@@ -2487,7 +2602,7 @@ static vlog_node_t p_array_method(vlog_node_t array)
                      vlog_ident(v));
          break;
       default:
-         if (method != V_METHOD_USER && method < V_METHOD_ARRAY_SUM)
+         if (method != V_METHOD_USER && !has_iterator(method))
             parse_error(&state.last_loc, "method %pQ cannot have a with "
                         "clause", vlog_ident(v));
          break;
@@ -2505,14 +2620,11 @@ static vlog_node_t p_array_method(vlog_node_t array)
 
       vlog_add_decl(v, d);
 
-      vlog_node_t dt = make_integer_atom_type(DT_INT);
-      vlog_set_flags(dt, VLOG_F_SIGNED);
-
       vlog_node_t index = vlog_new(V_LOCAL_DECL);
       vlog_set_ident(index, ident_new("index"));
       vlog_set_flags(index, VLOG_F_AUTOMATIC);
       vlog_set_loc(index, CURRENT_LOC);
-      vlog_set_type(index, dt);
+      vlog_set_type(index, array_index_type(array));
       vlog_add_decl(v, index);
 
       vlog_symtab_push(symtab, v);
@@ -2548,14 +2660,18 @@ static vlog_node_t p_array_method(vlog_node_t array)
    if (elem == NULL)
       ;
    else if (is_index_method(method)) {
-      vlog_node_t dt = make_integer_atom_type(DT_INT);
-      vlog_set_flags(dt, VLOG_F_SIGNED);
-
-      const vlog_shape_t s = { .decl = dt };
+      const vlog_shape_t s = { .decl = array_index_type(array) };
       vlog_set_type(v, vlog_queue_type(s, CURRENT_LOC));
    }
    else {
       switch (method) {
+      case V_METHOD_ASSOC_EXISTS:
+      case V_METHOD_ASSOC_FIRST:
+      case V_METHOD_ASSOC_LAST:
+      case V_METHOD_ASSOC_NEXT:
+      case V_METHOD_ASSOC_PREV:
+         vlog_set_type(v, int_type());
+         break;
       case V_METHOD_ARRAY_POP_BACK:
       case V_METHOD_ARRAY_POP_FRONT:
          vlog_set_type(v, elem);
@@ -2598,8 +2714,15 @@ static vlog_node_t p_iterator_index(vlog_node_t prefix)
       // May be inside the clause of another method
       for (with_clause_t *w = with_clause; w != NULL && index == NULL;
            w = w->outer) {
-         if (vlog_decl(w->method, 0) == vlog_ref(prefix))
-            index = vlog_decl(w->method, 1);
+         if (vlog_decl(w->method, 0) != vlog_ref(prefix))
+            continue;
+
+         index = vlog_decl(w->method, 1);
+
+         vlog_node_t key = vlog_assoc_dim(vlog_value(w->method));
+         if (key != NULL && !vlog_has_type(key))
+            parse_error(&state.last_loc, "the index of an associative array "
+                        "with a wildcard index cannot be used here");
       }
    }
 
@@ -3962,6 +4085,9 @@ static void p_assignment_pattern(vlog_node_t expr)
       return;
    }
 
+   const bool is_assoc = dt != NULL && vlog_assoc_dim(dt) != NULL;
+   vlog_node_t elem = is_assoc ? vlog_element_type(dt, 0) : NULL;
+
    bool have_error = false;
    do {
       vlog_node_t v = vlog_new(V_PATTERN_ITEM);
@@ -3979,6 +4105,21 @@ static void p_assignment_pattern(vlog_node_t expr)
                ? get_type_parameter(dt) : vlog_element_type(dt, 0);
 
          vlog_set_right(v, p_pattern_or_expression(type));
+      }
+      else if (is_assoc) {
+         vlog_node_t head = p_expression();
+         vlog_set_loc(v, vlog_loc(head));
+
+         if (optional(tCOLON)) {
+            vlog_set_left(v, head);
+            vlog_set_right(v, p_pattern_or_expression(elem));
+         }
+         else {
+            parse_error(vlog_loc(head), "each element in the assignment "
+                        "pattern of an associative array must have an index");
+            vlog_set_left(v, head);
+            vlog_set_right(v, head);
+         }
       }
       else if (is_member_key(dt)) {
          vlog_node_t type = peek_reference();
@@ -4260,7 +4401,8 @@ static vlog_node_t p_last_index(void)
    vlog_set_loc(zero, CURRENT_LOC);
 
    vlog_node_t prefix = index_prefix;
-   if (prefix == NULL || !vlog_is_dynamic(prefix)) {
+   if (prefix == NULL || !vlog_is_dynamic(prefix)
+       || vlog_assoc_dim(prefix) != NULL) {
       parse_error(CURRENT_LOC, "$ can only be used in the index of a queue");
       return zero;
    }
@@ -6451,8 +6593,7 @@ static void p_loop_variables(vlog_node_t loop)
 
    BEGIN("loop variables");
 
-   vlog_node_t dt = make_integer_atom_type(DT_INT);
-   vlog_set_flags(dt, VLOG_F_SIGNED);
+   const vlog_shape_t shape = vlog_shape_of(vlog_value(loop));
 
    // Dimensions without a variable are not iterated over and may be left
    // out at the end
@@ -6465,9 +6606,13 @@ static void p_loop_variables(vlog_node_t loop)
             vlog_add_decl(loop, e);
          }
 
+         vlog_node_t dim = vlog_shape_dim(shape, vlog_decls(loop));
+         const bool is_assoc =
+            dim != NULL && vlog_is_assoc_dim(dim) && vlog_has_type(dim);
+
          vlog_node_t v = vlog_new(V_LOCAL_DECL);
          vlog_set_ident(v, p_identifier());
-         vlog_set_type(v, dt);
+         vlog_set_type(v, is_assoc ? vlog_type(dim) : int_type());
          vlog_set_flags(v, VLOG_F_AUTOMATIC | VLOG_F_CONST);
          vlog_set_loc(v, &state.last_loc);
 
@@ -8606,7 +8751,9 @@ static vlog_node_t p_method_call_statement(vlog_node_t call)
       return v;
    }
 
-   if (vlog_subkind(call) == V_METHOD_ARRAY_DELETE) {
+   if (vlog_subkind(call) == V_METHOD_ARRAY_DELETE
+       && vlog_assoc_dim(vlog_value(call)) == NULL
+       && !vlog_has_assoc_select(vlog_value(call))) {
       vlog_node_t empty = vlog_new(V_PATTERN_EXPR);
       vlog_set_type(empty, vlog_value_type(vlog_value(call)));
       vlog_set_loc(empty, vlog_loc(call));
@@ -9303,20 +9450,17 @@ static vlog_node_t p_queue_dimension(void)
    return v;
 }
 
-static vlog_node_t p_variable_dimension(void)
+static bool scan_associative_dimension(void)
 {
-   // unsized_dimension | unpacked_dimension | associative_dimension
-   //   | queue_dimension
+   // True if there is a data type or an asterisk between the brackets
 
-   BEGIN("variable dimension");
-
-   const char *what = NULL;
    switch (peek_nth(2)) {
-   case tRSQUARE:
-      return p_unsized_dimension();
-   case tDOLLAR:
-      return p_queue_dimension();
    case tTIMES:
+      return peek_nth(3) == tRSQUARE;
+   case tSTRUCT:
+   case tUNION:
+   case tENUM:
+      return true;
    case tSTRINGK:
    case tSVINT:
    case tINTEGER:
@@ -9326,20 +9470,82 @@ static vlog_node_t p_variable_dimension(void)
    case tBYTE:
    case tSHORTINT:
    case tLONGINT:
-      what = "associative arrays";
+   case tTIME:
+   case tSVREAL:
+   case tSHORTREAL:
+   case tREALTIME:
+      return peek_nth(3) != tTICK;   // Not a cast
+   case tID:
       break;
    default:
-      return p_unpacked_dimension();
+      return false;
    }
 
+   vlog_node_t d;
+   if (peek_nth(3) != tSCOPE)
+      d = vlog_symtab_query(symtab, peek_ident(2));
+   else if (peek_nth(4) != tID)
+      return false;
+   else if (is_unit_prefix(peek_ident(2)))
+      d = vlog_symtab_query_unit(symtab, peek_ident(4));
+   else {
+      vlog_node_t pack = find_package(peek_ident(2));
+      if (pack == NULL)
+         return false;
+
+      d = vlog_symtab_query_package(symtab, pack, peek_ident(4));
+   }
+
+   return d != NULL && is_data_type(d)
+      && peek_nth(peek_nth(3) == tSCOPE ? 5 : 3) != tTICK;
+}
+
+static vlog_node_t p_associative_dimension(void)
+{
+   // [ data_type ] | [ * ]
+
+   BEGIN("associative dimension");
+
    consume(tLSQUARE);
-   parse_error(CURRENT_LOC, "sorry, %s are not supported", what);
-   drop_tokens_until(&state, tRSQUARE);
 
    vlog_node_t v = vlog_new(V_DIMENSION);
-   vlog_set_subkind(v, V_DIM_UNSIZED);
+   vlog_set_subkind(v, V_DIM_ASSOC);
+
+   if (!optional(tTIMES)) {
+      vlog_node_t type = p_data_type();
+      if (!vlog_is_key_type(type)) {
+         parse_error(&state.last_loc, "sorry, associative arrays with an "
+                     "index of this type are not supported");
+         type = logic_type();
+      }
+
+      vlog_set_type(v, type);
+   }
+
+   consume(tRSQUARE);
+
    vlog_set_loc(v, CURRENT_LOC);
    return v;
+}
+
+static vlog_node_t p_variable_dimension(void)
+{
+   // unsized_dimension | unpacked_dimension | associative_dimension
+   //   | queue_dimension
+
+   BEGIN("variable dimension");
+
+   switch (peek_nth(2)) {
+   case tRSQUARE:
+      return p_unsized_dimension();
+   case tDOLLAR:
+      return p_queue_dimension();
+   default:
+      if (scan_associative_dimension())
+         return p_associative_dimension();
+      else
+         return p_unpacked_dimension();
+   }
 }
 
 static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,

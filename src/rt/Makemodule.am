@@ -28,6 +28,8 @@ lib_libnvc_a_SOURCES += \
 	src/rt/random.h \
 	src/rt/random.c \
 	src/rt/varray.h \
+	src/rt/vassoc.c \
+	src/rt/vassoc.h \
 	src/rt/varray.c \
 	src/rt/vstring.h \
 	src/rt/vstring.c

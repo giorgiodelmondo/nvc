@@ -210,7 +210,13 @@ static void vlog_dump_dimensions(vlog_node_t v, int indent)
    for (; dim < ndims; dim++) {
       vlog_node_t d = vlog_range(v, dim);
       print_syntax(" [");
-      if (vlog_subkind(d) == V_DIM_QUEUE) {
+      if (vlog_is_assoc_dim(d)) {
+         if (vlog_has_type(d))
+            vlog_dump(vlog_type(d), indent);
+         else
+            print_syntax("*");
+      }
+      else if (vlog_subkind(d) == V_DIM_QUEUE) {
          print_syntax("$");
          if (vlog_has_left(d)) {
             print_syntax(":");

@@ -1914,3 +1914,11 @@ wide9           shell
 wide10          shell,tcl
 queue10         verilog
 queue8          verilog,gold
+assoc1          verilog,gold
+assoc2          verilog,gold
+assoc3          verilog,gold
+assoc4          verilog,gold
+assoc5          verilog,gold
+assoc6          verilog,gold
+assoc7          verilog,H=1m
+assoc8          verilog,gold

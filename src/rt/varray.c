@@ -43,6 +43,9 @@ typedef struct {
 
 static __thread order_t order;
 
+static __thread wide_key_t *scratch_key;
+static __thread size_t      scratch_size;
+
 static const uint64_t zero_word = 0;
 
 static A(int64_t *)  tables;
@@ -169,16 +172,15 @@ static uint64_t *share_words(uint64_t *words, const int64_t *table)
    return copy;
 }
 
-static void share_elems(varray_t *a, int64_t first, int64_t count)
+static void share_copy(const varray_t *a, char *p, int64_t count)
 {
-   // The elements were copied from another array
+   // The elements at this address were copied from another array
 
    if (!(a->layout & (ARRAY_HANDLES | ARRAY_EMBEDDED)))
       return;
 
    const size_t stride = scalar_bytes(a);
    const int64_t nscalars = count * ARRAY_SCALARS(a->layout);
-   char *p = elem_ptr(a, first);
 
    for (int64_t i = 0; i < nscalars; i++, p += stride) {
       if (a->layout & ARRAY_HANDLES)
@@ -186,6 +188,11 @@ static void share_elems(varray_t *a, int64_t first, int64_t count)
       else
          *(uint64_t **)p = share_words(*(uint64_t **)p, a->table);
    }
+}
+
+static void share_elems(varray_t *a, int64_t first, int64_t count)
+{
+   share_copy(a, elem_ptr(a, first), count);
 }
 
 static varray_t *clone_part(const varray_t *a, int64_t first, int64_t count)
@@ -199,8 +206,55 @@ static varray_t *clone_part(const varray_t *a, int64_t first, int64_t count)
    return new;
 }
 
+static vassoc_t *new_map(const varray_t *a, int64_t key)
+{
+   // All keys which do not fit in a word are compared in the same way
+
+   array_key_t kind = ASSOC_KEY_KIND(key);
+   if (kind == ARRAY_KEY_WILDCARD || ASSOC_KEY_WIDTH(key) > 64)
+      kind = ARRAY_KEY_WIDE;
+
+   return vassoc_new(kind, elem_bytes(a));
+}
+
+static varray_t *alloc_assoc(int64_t key, int64_t layout, const int64_t *table)
+{
+   varray_t *a = alloc_array(layout, table, 0, 0);
+
+   a->assoc = jit_mspace_alloc(sizeof(assoc_t));
+   memset(a->assoc, '\0', sizeof(assoc_t));
+
+   a->assoc->key = key;
+   a->assoc->map = new_map(a, key);
+   return a;
+}
+
+static varray_t *clone_assoc(const varray_t *a, bool empty)
+{
+   varray_t *new = alloc_assoc(a->assoc->key, a->layout, a->table);
+   new->assoc->init = a->assoc->init;
+   new->assoc->def  = a->assoc->def;
+
+   if (empty)
+      return new;
+
+   uint64_t key;
+   char *from;
+   for (assoc_iter_t it = {}; vassoc_next(a->assoc->map, &it, &key, &from);) {
+      char *to = vassoc_insert(new->assoc->map, key);
+      memcpy(to, from, elem_bytes(a));
+      share_copy(new, to, 1);
+   }
+
+   new->count = a->count;
+   return new;
+}
+
 static varray_t *clone_array(const varray_t *a)
 {
+   if (a->assoc != NULL)
+      return clone_assoc(a, false);
+
    return clone_part(a, 0, a->count);
 }
 
@@ -614,6 +668,9 @@ static void format_integer(text_buf_t *tb, const format_src_t *src,
    tb_cat(tb, p);
 }
 
+static const char *format_assoc(text_buf_t *tb, const char *desc,
+                                const format_src_t *src, unsigned pos);
+
 static const char *format_value(text_buf_t *tb, const char *desc,
                                 const format_src_t *src, unsigned pos)
 {
@@ -759,9 +816,499 @@ static const char *format_value(text_buf_t *tb, const char *desc,
       }
       return desc;
 
+   case 'a':
+      return format_assoc(tb, desc, src, pos);
+
    default:
       should_not_reach_here();
    }
+}
+
+static inline uint64_t top_mask(unsigned width)
+{
+   return width % 64 == 0 ? UINT64_MAX : (UINT64_C(1) << (width % 64)) - 1;
+}
+
+static bool decode_key(int64_t flags, jit_scalar_t arg, uint64_t *key)
+{
+   // Convert an index to the form which is used in the map.  A key with
+   // more than one word is only valid until the next call.
+
+   const array_key_t kind = ASSOC_KEY_KIND(flags);
+   const unsigned width = ASSOC_KEY_WIDTH(flags);
+
+   if (flags & ASSOC_UNKNOWN)
+      return false;
+
+   if (kind == ARRAY_KEY_STRING) {
+      *key = (vstring_t)arg.integer;
+      return true;
+   }
+   else if (kind != ARRAY_KEY_WILDCARD && width <= 64) {
+      *key = arg.integer;
+      if (kind == ARRAY_KEY_SIGNED)
+         *key ^= UINT64_C(1) << 63;
+      return true;
+   }
+
+   const uint64_t *words = (const uint64_t *)&arg.integer;
+   const size_t nwords = (width + 63) / 64;
+
+   if (flags & ASSOC_POINTER) {
+      const uint64_t *const *planes = arg.pointer;
+      words = planes[0];
+
+      for (size_t i = 0; planes[1] != NULL && i < nwords; i++) {
+         const uint64_t mask = i + 1 == nwords ? top_mask(width) : UINT64_MAX;
+         if (planes[1][i] & mask)
+            return false;
+      }
+   }
+
+   if (nwords > scratch_size) {
+      scratch_key = xrealloc(scratch_key, sizeof(wide_key_t)
+                             + nwords * sizeof(uint64_t));
+      scratch_size = nwords;
+   }
+
+   wide_key_t *wk = scratch_key;
+   memcpy(wk->words, words, nwords * sizeof(uint64_t));
+   wk->nwords = nwords;
+
+   wk->words[nwords - 1] &= top_mask(width);
+
+   if (kind == ARRAY_KEY_SIGNED)
+      wk->words[nwords - 1] ^= UINT64_C(1) << ((width - 1) % 64);
+   else if (kind == ARRAY_KEY_WILDCARD) {
+      // Zeros on the left are ignored
+      while (wk->nwords > 0 && wk->words[wk->nwords - 1] == 0)
+         wk->nwords--;
+   }
+
+   *key = (uintptr_t)wk;
+   return true;
+}
+
+static uint64_t save_key(uint64_t key)
+{
+   if (key != (uintptr_t)scratch_key || key == 0)
+      return key;
+
+   const size_t bytes =
+      sizeof(wide_key_t) + scratch_key->nwords * sizeof(uint64_t);
+   wide_key_t *copy = jit_mspace_alloc(bytes);
+   memcpy(copy, scratch_key, bytes);
+   return (uintptr_t)copy;
+}
+
+static size_t wide_key_words(int64_t type, uint64_t key)
+{
+   // Size of one plane of the vector for a key or zero if it is one word
+
+   const array_key_t kind = ASSOC_KEY_KIND(type);
+   if (kind == ARRAY_KEY_STRING)
+      return 0;
+   else if (kind != ARRAY_KEY_WILDCARD && ASSOC_KEY_WIDTH(type) <= 64)
+      return 0;
+
+   return MAX(1, ((const wide_key_t *)(uintptr_t)key)->nwords);
+}
+
+static void encode_key(int64_t type, uint64_t key, uint64_t *out,
+                       uint64_t *planes)
+{
+   // Reverse of decode_key.  The result has one word or for a wide key the
+   // addresses of the two planes of a vector which are stored in PLANES.
+
+   const array_key_t kind = ASSOC_KEY_KIND(type);
+   const unsigned width = ASSOC_KEY_WIDTH(type);
+
+   if (kind == ARRAY_KEY_STRING)
+      out[0] = key;
+   else if (kind != ARRAY_KEY_WILDCARD && width <= 64) {
+      if (kind == ARRAY_KEY_SIGNED)
+         key ^= UINT64_C(1) << 63;
+
+      out[0] = key & top_mask(width);
+   }
+   else {
+      const wide_key_t *wk = (const wide_key_t *)(uintptr_t)key;
+      const size_t nwords = wide_key_words(type, key);
+      memset(planes, '\0', nwords * 2 * sizeof(uint64_t));
+      memcpy(planes, wk->words, wk->nwords * sizeof(uint64_t));
+
+      if (kind == ARRAY_KEY_SIGNED)
+         planes[nwords - 1] ^= UINT64_C(1) << ((width - 1) % 64);
+
+      out[0] = (uintptr_t)planes;
+      out[1] = (uintptr_t)(planes + nwords);
+   }
+}
+
+static void load_key(int64_t type, uint64_t key, uint64_t *out)
+{
+   // The planes of a wide key are in the garbage collected heap
+
+   const size_t nwords = wide_key_words(type, key);
+   uint64_t *planes = NULL;
+   if (nwords > 0)
+      planes = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
+
+   encode_key(type, key, out, planes);
+}
+
+static uint64_t *alloc_planes(int64_t type, uint64_t key)
+{
+   // Used for printing which may be outside of the simulation
+   return xmalloc_array(wide_key_words(type, key) * 2 + 1, sizeof(uint64_t));
+}
+
+static format_src_t key_source(int64_t type, uint64_t key, uint64_t *out,
+                               uint64_t *planes)
+{
+   encode_key(type, key, out, planes);
+
+   unsigned width = ASSOC_KEY_WIDTH(type);
+   switch (ASSOC_KEY_KIND(type)) {
+   case ARRAY_KEY_STRING:
+      width = 32;
+      break;
+   case ARRAY_KEY_WILDCARD:
+      {
+         const wide_key_t *wk = (const wide_key_t *)(uintptr_t)key;
+         width = MAX(1, wk->nwords) * 64;
+         if (width == 64)
+            out[0] = *(const uint64_t *)(uintptr_t)out[0];
+      }
+      break;
+   }
+
+   const format_src_t src = { .words = out, .size = width };
+   return src;
+}
+
+static void format_key(text_buf_t *tb, int64_t type, uint64_t key)
+{
+   uint64_t out[2], *planes LOCAL = alloc_planes(type, key);
+   const format_src_t src = key_source(type, key, out, planes);
+
+   if (ASSOC_KEY_KIND(type) == ARRAY_KEY_STRING)
+      format_value(tb, "s", &src, 0);
+   else
+      format_integer(tb, &src, 0, src.size,
+                     ASSOC_KEY_KIND(type) == ARRAY_KEY_SIGNED);
+}
+
+void varray_format_key(const varray_t *a, uint64_t key, text_buf_t *tb)
+{
+   format_key(tb, a->assoc->key, key);
+}
+
+static const char *format_assoc(text_buf_t *tb, const char *desc,
+                                const format_src_t *src, unsigned pos)
+{
+   // Size of a scalar and types of the keys and elements
+
+   const unsigned size = strtoul(desc, (char **)&desc, 10);
+   const char *kdesc = desc + 1, *elem = kdesc + 1;
+   if (*kdesc != '*')
+      elem = format_value(tb, kdesc, NULL, 0);
+
+   desc = format_value(tb, elem, NULL, 0);
+
+   if (src == NULL)
+      return desc;
+
+   const varray_t *a = get_array(read_bits(src, 0, pos, 64));
+
+   tb_cat(tb, "'{");
+
+   if (a != NULL) {
+      uint64_t key;
+      char *ptr;
+      const int64_t type = a->assoc->key;
+      bool first = true;
+      for (assoc_iter_t it = {}; vassoc_next(a->assoc->map, &it, &key, &ptr);
+           first = false) {
+         if (!first)
+            tb_append(tb, ',');
+
+         if (*kdesc == '*')
+            format_key(tb, type, key);
+         else {
+            uint64_t out[2], *planes LOCAL = alloc_planes(type, key);
+            const format_src_t ksrc = key_source(type, key, out, planes);
+            format_value(tb, kdesc, &ksrc, 0);
+         }
+
+         tb_append(tb, ':');
+
+         const format_src_t sub = {
+            .words     = (const uint64_t *)ptr,
+            .size      = size,
+            .fourstate = a->layout & ARRAY_FOUR_STATE,
+         };
+         format_value(tb, elem, &sub, 0);
+      }
+   }
+
+   tb_append(tb, '}');
+   return desc;
+}
+
+static void key_warning(int64_t flags, const uint64_t *key, const char *what)
+{
+   if (key == NULL)
+      jit_msg(NULL, DIAG_WARN, "%s ignored as the index of the associative "
+              "array is unknown", what);
+   else {
+      LOCAL_TEXT_BUF tb = tb_new();
+      format_key(tb, flags, *key);
+      jit_msg(NULL, DIAG_WARN, "%s an associative array which has no element "
+              "with index %s", what, tb_get(tb));
+   }
+}
+
+static varray_t *assoc_keys(const varray_t *a, int64_t layout)
+{
+   if (a == NULL || a->count == 0)
+      return NULL;
+
+   varray_t *new = alloc_array(layout, NULL, a->count, a->count);
+
+   uint64_t key;
+   char *ptr, *p = new->data;
+   for (assoc_iter_t it = {}; vassoc_next(a->assoc->map, &it, &key, &ptr);
+        p += elem_bytes(new)) {
+      uint64_t out[2] = {};
+      load_key(a->assoc->key, key, out);
+      memcpy(p, out, elem_bytes(new));
+   }
+
+   return new;
+}
+
+static varray_t *assoc_values(const varray_t *a)
+{
+   if (a == NULL || a->count == 0)
+      return NULL;
+
+   varray_t *new = alloc_array(a->layout, a->table, a->count, a->count);
+
+   uint64_t key;
+   char *ptr, *p = new->data;
+   for (assoc_iter_t it = {}; vassoc_next(a->assoc->map, &it, &key, &ptr);
+        p += elem_bytes(a))
+      memcpy(p, ptr, elem_bytes(a));
+
+   share_elems(new, 0, a->count);
+   return new;
+}
+
+static bool assoc_same_keys(const varray_t *a, const varray_t *b)
+{
+   const int64_t acount = a == NULL ? 0 : a->count;
+   const int64_t bcount = b == NULL ? 0 : b->count;
+
+   if (acount != bcount)
+      return false;
+   else if (acount == 0 || a == b)
+      return true;
+
+   uint64_t akey, bkey;
+   char *aptr, *bptr;
+   for (assoc_iter_t ai = {}, bi = {};
+        vassoc_next(a->assoc->map, &ai, &akey, &aptr)
+           && vassoc_next(b->assoc->map, &bi, &bkey, &bptr);) {
+      if (!vassoc_same_key(a->assoc->map, akey, bkey))
+         return false;
+   }
+
+   return true;
+}
+
+static char *insert_entry(varray_t *a, uint64_t key)
+{
+   char *ptr = vassoc_insert(a->assoc->map, save_key(key));
+   a->count++;
+
+   const char *init = a->assoc->def ?: a->assoc->init;
+   if (init != NULL) {
+      memcpy(ptr, init, elem_bytes(a));
+      share_copy(a, ptr, 1);
+   }
+
+   return ptr;
+}
+
+static void assoc_op(array_op_t op, jit_scalar_t *args)
+{
+   // Operations on associative arrays, see 1800-2023 sections 7.8 and 7.9
+
+   const int64_t flags = args[3].integer;
+
+   varray_t *a = get_array(args[1].integer);
+   int64_t result = args[1].integer;
+   uint64_t key;
+
+   switch (op) {
+   case ASSOC_NEW:
+      {
+         // Type of the keys, layout and table
+         const int64_t layout = args[2].integer;
+         const int64_t *table = NULL;
+         if (layout & ARRAY_EMBEDDED)
+            table = intern_table(args[3].pointer);
+
+         result = get_handle(alloc_assoc(args[1].integer, layout, table));
+      }
+      break;
+
+   case ASSOC_DEFAULT:
+      {
+         // Pointer to the value and true for one in an assignment pattern
+         char *copy = jit_mspace_alloc(elem_bytes(a));
+         memcpy(copy, args[2].pointer, elem_bytes(a));
+         share_copy(a, copy, 1);
+
+         if (flags)
+            a->assoc->def = copy;
+         else
+            a->assoc->init = copy;
+      }
+      break;
+
+   case ASSOC_FIND:
+      {
+         const bool valid = decode_key(flags, args[2], &key);
+         const char *ptr = NULL;
+         if (valid && a != NULL)
+            ptr = vassoc_find(a->assoc->map, key);
+
+         if (!valid)
+            key_warning(flags, NULL, "read");
+         else if (ptr == NULL && a != NULL && a->assoc->def != NULL)
+            ptr = a->assoc->def;
+         else if (ptr == NULL && !(flags & ASSOC_QUIET))
+            key_warning(flags, &key, "read of");
+
+         result = (intptr_t)ptr;
+      }
+      break;
+
+   case ASSOC_OWN:
+      {
+         char *ptr = NULL;
+         if (!decode_key(flags, args[2], &key))
+            key_warning(flags, NULL, "assignment");
+         else {
+            ptr = vassoc_find(a->assoc->map, key);
+
+            if (ptr != NULL || !(flags & ASSOC_NO_ALLOC)) {
+               varray_t *own = own_array(a);
+               if (ptr == NULL)
+                  ptr = insert_entry(own, key);
+               else if (own != a)
+                  ptr = vassoc_find(own->assoc->map, key);
+
+               a = own;
+               notify_change(a);
+            }
+         }
+
+         a->assoc->owned = ptr;
+         result = get_handle(a);
+      }
+      break;
+
+   case ASSOC_OWNED:
+      result = (intptr_t)a->assoc->owned;
+      a->assoc->owned = NULL;
+      break;
+
+   case ASSOC_EXISTS:
+      if (!decode_key(flags, args[2], &key)) {
+         key_warning(flags, NULL, "method exists");
+         result = 0;
+      }
+      else
+         result = a != NULL && vassoc_find(a->assoc->map, key) != NULL;
+      break;
+
+   case ASSOC_REMOVE:
+      if (!decode_key(flags, args[2], &key))
+         key_warning(flags, NULL, "method delete");
+      else if (a != NULL && vassoc_find(a->assoc->map, key) != NULL) {
+         // There may be a reference to the removed element
+         a = own_array(a);
+         vassoc_remove(a->assoc->map, key, a->pins == 0);
+         a->count--;
+         notify_change(a);
+         result = get_handle(a);
+      }
+      break;
+
+   case ASSOC_CLEAR:
+      // The default value in an assignment pattern is not removed
+      if (a == NULL || a->count == 0)
+         break;
+      else if (a->watch != NULL) {
+         a->assoc->map = new_map(a, a->assoc->key);
+         a->count = 0;
+         notify_change(a);
+      }
+      else
+         result = get_handle(clone_assoc(a, true));
+      break;
+
+   case ASSOC_STEP:
+      {
+         // Pointer to the key which is replaced, returns false if there is
+         // no other
+         const assoc_dir_t dir = ASSOC_KEY_DIR(flags);
+         uint64_t *ptr = args[2].pointer;
+         const bool use_key = dir == ASSOC_NEXT_KEY || dir == ASSOC_PREV_KEY;
+
+         result = 0;
+
+         if (use_key) {
+            jit_scalar_t arg = { .pointer = ptr };
+            if (!(flags & ASSOC_POINTER))
+               arg.integer = *ptr;
+
+            if (!decode_key(flags, arg, &key)) {
+               key_warning(flags, NULL,
+                           dir == ASSOC_NEXT_KEY ? "method next"
+                           : "method prev");
+               break;
+            }
+         }
+
+         if (a != NULL && vassoc_step(a->assoc->map, dir, &key)) {
+            load_key(a->assoc->key, key, ptr);
+            result = 1;
+         }
+      }
+      break;
+
+   case ASSOC_KEYS:
+      result = get_handle(assoc_keys(a, args[2].integer));
+      break;
+
+   case ASSOC_VALUES:
+      result = get_handle(assoc_values(a));
+      break;
+
+   case ASSOC_SAME_KEYS:
+      result = assoc_same_keys(a, get_array(args[2].integer));
+      break;
+
+   default:
+      should_not_reach_here();
+   }
+
+   args[0].integer = result;
+   args[1].integer = 0;
 }
 
 void x_array_op(array_op_t op, jit_scalar_t *args)
@@ -769,6 +1316,11 @@ void x_array_op(array_op_t op, jit_scalar_t *args)
    // The first element of the array is the operation and the result is
    // returned in the first two.  Operations which change an array return
    // the value to store in the variable.
+
+   if (op >= ASSOC_NEW) {
+      assoc_op(op, args);
+      return;
+   }
 
    const int64_t arg0 = args[1].integer;
    const int64_t arg1 = args[2].integer;
@@ -847,7 +1399,21 @@ void x_array_op(array_op_t op, jit_scalar_t *args)
             break;
          }
 
-         if (new == NULL) {
+         if (a->assoc != NULL) {
+            const char *init = a->assoc->init;
+            if (new == NULL)
+               a->assoc = alloc_assoc(a->assoc->key, a->layout,
+                                      a->table)->assoc;
+            else {
+               if (new->shared || new->pins > 0 || new->watch != NULL)
+                  new = clone_array(new);
+
+               a->assoc = new->assoc;
+            }
+
+            a->assoc->init = init;
+         }
+         else if (new == NULL) {
             a->base = a->data = NULL;
             a->size = 0;
          }

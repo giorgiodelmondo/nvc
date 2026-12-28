@@ -18,6 +18,8 @@
 
 #include "prim.h"
 #include "rt/defs.h"
+#include "rt/vassoc.h"
+#include "util.h"
 
 // The value of a SystemVerilog dynamic array or queue is the address of
 // one of these objects in the garbage collected heap or zero if it is
@@ -29,8 +31,18 @@
 // changes the array through one of the copies makes a new object: this is
 // done here as limit is zero then.  An object which is not shared is only
 // referenced by one variable.
+//
+// An associative array is the same object without the contiguous elements.
 
 typedef struct _varray varray_t;
+
+typedef struct {
+   vassoc_t   *map;
+   int64_t     key;       // Type of the keys, see ASSOC_KEY
+   const char *init;      // Value of a new element or null if it is zero
+   const char *def;       // Default value in an assignment pattern
+   char       *owned;     // Result of the last ASSOC_OWN operation
+} assoc_t;
 
 struct _varray {
    char          *data;      // First element
@@ -46,6 +58,7 @@ struct _varray {
    bool           fixed;     // The bounds below are valid
    int32_t        left;      // Of the array an argument was copied from
    int32_t        right;
+   assoc_t       *assoc;     // Null for a dynamic array or queue
 };
 
 // Implementation of the array operations in the intermediate code
@@ -53,5 +66,7 @@ void x_array_op(array_op_t op, jit_scalar_t *args);
 
 // Returns a copy if the object may be used by more than one variable
 varray_t *varray_own(varray_t *a);
+
+void varray_format_key(const varray_t *a, uint64_t key, text_buf_t *tb);
 
 #endif  // _RT_VARRAY_H

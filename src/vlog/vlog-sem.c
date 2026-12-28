@@ -365,6 +365,20 @@ static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
       return;
    }
 
+   vlog_node_t lkey = vlog_assoc_dim(left), rkey = vlog_assoc_dim(right);
+   if (lkey != NULL || rkey != NULL) {
+      if (lkey == NULL || rkey == NULL) {
+         error_at(vlog_loc(right), "an associative array is not compatible "
+                  "with an array of another kind");
+         return;
+      }
+      else if (!vlog_same_keys(lkey, rkey)) {
+         error_at(vlog_loc(right), "the associative arrays have indexes of "
+                  "different types");
+         return;
+      }
+   }
+
    vlog_node_t lelem = vlog_element_type(vlog_value_type(left), 0);
    vlog_node_t relem = vlog_element_type(vlog_value_type(right), 0);
 
@@ -1250,7 +1264,13 @@ static void vlog_check_primitive(vlog_node_t udp)
 
 static void vlog_check_dimension(vlog_node_t v)
 {
-   if (vlog_is_dynamic_dim(v) && !vlog_has_left(v))
+   if (vlog_is_assoc_dim(v)) {
+      if (vlog_has_type(v) && !vlog_is_key_type(vlog_type(v)))
+         error_at(vlog_loc(v), "sorry, associative arrays with an index of "
+                  "this type are not supported");
+      return;
+   }
+   else if (vlog_is_dynamic_dim(v) && !vlog_has_left(v))
       return;
 
    vlog_node_t left = vlog_left(v);
@@ -1412,6 +1432,15 @@ static void vlog_check_foreach(vlog_node_t v)
          error_at(vlog_loc(value), "foreach loop has %d variables but %pQ "
                   "only has %d unpacked dimensions", nvars, vlog_ident(value),
                   ndims);
+
+      const vlog_shape_t shape = vlog_shape_of(vlog_value(v));
+      for (int i = 0; i < MIN(nvars, ndims); i++) {
+         vlog_node_t dim = vlog_shape_dim(shape, i);
+         if (vlog_is_assoc_dim(dim) && !vlog_has_type(dim)
+             && vlog_kind(vlog_decl(v, i)) != V_EMPTY)
+            error_at(vlog_loc(vlog_decl(v, i)), "a foreach loop cannot be "
+                     "used with a wildcard index");
+      }
    }
    else if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE
             && vlog_subkind(dt) == DT_STRING) {
@@ -2413,9 +2442,42 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    return tmask;
 }
 
+static void vlog_check_key(vlog_node_t dim, vlog_node_t v, type_mask_t mask)
+{
+   // Index of an associative array, see 1800-2023 section 7.8
+
+   if (mask == TM_ERROR || (vlog_has_type(dim)
+                            && is_dependent_type(vlog_type(dim))))
+      return;
+
+   const bool is_string = vlog_has_type(dim) && vlog_is_string(vlog_type(dim));
+
+   if (vlog_is_array(v) || vlog_is_dynamic(v)
+       || !(mask & (TM_INTEGRAL | TM_STRING))
+       || (is_string && !(mask & TM_STRING))
+       || (!is_string && only_string(mask)))
+      error_at(vlog_loc(v), "value of type '%s' cannot be the index of an "
+               "associative array with an index of type '%s'",
+               vlog_is_array(v) || vlog_is_dynamic(v)
+               ? "array" : type_mask_str(mask),
+               !vlog_has_type(dim) ? "*"
+               : type_mask_str(get_type_mask(vlog_type(dim))));
+}
+
 static type_mask_t vlog_check_bit_select(vlog_node_t v)
 {
-   vlog_check_params(v);
+   const vlog_shape_t shape = vlog_shape_of(vlog_value(v));
+   if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl)) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i), dim = vlog_shape_dim(shape, i);
+         const type_mask_t mask = vlog_check_expr_or_array(p);
+         if (dim != NULL && vlog_is_assoc_dim(dim))
+            vlog_check_key(dim, p, mask);
+      }
+   }
+   else
+      vlog_check_params(v);
 
    if (vlog_is_string_char(v))
       return TM(DT_BYTE);
@@ -2457,6 +2519,11 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
 
    vlog_node_t right = vlog_right(v);
    vlog_check_expr(right);
+
+   if (vlog_assoc_dim(vlog_value(v)) != NULL) {
+      error_at(vlog_loc(v), "an associative array does not have slices");
+      return TM_ERROR;
+   }
 
    return vlog_check_index(v);
 }
@@ -2900,6 +2967,12 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
    else if (vlog_subkind(v) == V_SYSTF_BITS && !is_data_type(p)
        && vlog_is_string(p))
       return TM_INTEGRAL;   // Depends on the value
+   else if (max > 1 && vlog_assoc_dim(p) != NULL
+            && vlog_subkind(v) != V_SYSTF_SIZE) {
+      error_at(vlog_loc(p), "sorry, system function %pQ is not supported for "
+               "an associative array", vlog_ident(v));
+      return TM_ERROR;
+   }
    else if (vlog_is_dynamic(p) && max > 1)
       return TM_INTEGRAL;   // Same for the bounds of a dynamic array
    else if (vlog_is_dynamic(p) && vlog_subkind(v) == V_SYSTF_BITS)
@@ -3054,7 +3127,7 @@ static type_mask_t vlog_check_dynamic_new(vlog_node_t v)
    }
 
    if (!vlog_has_type(v) || !vlog_is_dynamic(v)
-       || vlog_subkind(vlog_shape_dim(vlog_shape_of(v), 0)) == V_DIM_QUEUE) {
+       || vlog_subkind(vlog_shape_dim(vlog_shape_of(v), 0)) != V_DIM_UNSIZED) {
       error_at(vlog_loc(v), "a dynamic array can only be created for a "
                "variable which is a dynamic array");
       return TM_ERROR;
@@ -3114,6 +3187,7 @@ static type_mask_t vlog_check_dynamic_pattern(vlog_node_t v)
    // Assignment pattern or concatenation for a dynamic array or a queue
 
    vlog_node_t dt = vlog_type(v), elem = vlog_element_type(dt, 0);
+   vlog_node_t key = vlog_assoc_dim(dt);
    const type_mask_t emask = get_type_mask(elem);
    type_mask_t cmask = TM_CONST;
 
@@ -3127,7 +3201,22 @@ static type_mask_t vlog_check_dynamic_pattern(vlog_node_t v)
       type_mask_t rmask = vlog_check_expr_or_array(right);
       cmask &= rmask;
 
-      if (!vlog_has_left(item) || vlog_kind(vlog_left(item)) != V_EMPTY)
+      if (key != NULL) {
+         if (!vlog_has_left(item))
+            ;
+         else if (vlog_kind(vlog_left(item)) == V_EMPTY) {
+            error_at(vlog_loc(item), "each element in the assignment pattern "
+                     "of an associative array must have an index");
+            continue;
+         }
+         else
+            vlog_check_key(key, vlog_left(item),
+                           vlog_check_expr_or_array(vlog_left(item)));
+
+         if (rmask != TM_ERROR)
+            vlog_check_argument(elem, right, rmask);
+      }
+      else if (!vlog_has_left(item) || vlog_kind(vlog_left(item)) != V_EMPTY)
          error_at(vlog_loc(item), "the elements of a dynamic array or queue "
                   "can only be given by position");
       else if (rmask == TM_ERROR)
@@ -3139,6 +3228,36 @@ static type_mask_t vlog_check_dynamic_pattern(vlog_node_t v)
    }
 
    return emask == TM_ERROR ? TM_ERROR : emask | cmask;
+}
+
+static type_mask_t vlog_check_assoc_method(vlog_node_t v)
+{
+   // Methods with an index as the argument, see 1800-2023 section 7.9
+
+   vlog_node_t dim = vlog_assoc_dim(vlog_value(v)), p = vlog_param(v, 0);
+   const type_mask_t mask = vlog_check_expr_or_array(p);
+
+   vlog_check_key(dim, p, mask);
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ASSOC_DELETE:
+      return TM_EMPTY;
+   case V_METHOD_ASSOC_EXISTS:
+      break;
+   default:
+      if (mask != TM_ERROR) {
+         vlog_check_variable_lvalue(p, p);
+
+         // A vector can be converted to a string but the reverse is
+         // probably a mistake
+         if (vlog_is_string(p) != vlog_is_string(vlog_type(dim)))
+            error_at(vlog_loc(p), "the argument for method %pQ must have the "
+                     "type of the index", vlog_ident(v));
+      }
+      break;
+   }
+
+   return TM(DT_INT);
 }
 
 static type_mask_t vlog_check_array_method(vlog_node_t v, bool is_stmt)
@@ -3165,6 +3284,9 @@ static type_mask_t vlog_check_array_method(vlog_node_t v, bool is_stmt)
    vlog_node_t elem = vlog_array_elem_type(value);
    if (elem == NULL)
       return TM_ERROR;
+
+   if (method >= V_METHOD_ASSOC_EXISTS && method <= V_METHOD_ASSOC_PREV)
+      return vlog_check_assoc_method(v);
 
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {

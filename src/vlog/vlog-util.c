@@ -1297,6 +1297,7 @@ static bool is_unpacked_dim(vlog_node_t dim)
    case V_DIM_SIZE:
    case V_DIM_UNSIZED:
    case V_DIM_QUEUE:
+   case V_DIM_ASSOC:
       return true;
    default:
       return false;
@@ -1427,14 +1428,113 @@ int vlog_max_selects(vlog_node_t v)
 
 bool vlog_is_dynamic_dim(vlog_node_t dim)
 {
-   // True for the dimension of a dynamic array or a queue
+   // True for the dimension of a dynamic array, queue or associative array
 
    switch (vlog_subkind(dim)) {
    case V_DIM_UNSIZED:
    case V_DIM_QUEUE:
+   case V_DIM_ASSOC:
       return true;
    default:
       return false;
+   }
+}
+
+bool vlog_is_assoc_dim(vlog_node_t dim)
+{
+   return vlog_kind(dim) == V_DIMENSION && vlog_subkind(dim) == V_DIM_ASSOC;
+}
+
+bool vlog_is_key_type(vlog_node_t type)
+{
+   // True if the index of an associative array can have this type
+
+   if (is_dependent_type(type))
+      return true;   // Checked when the type is known
+   else if (vlog_has_unpacked_dims(type) || vlog_has_handles(type))
+      return false;
+
+   type = vlog_get_type(type);
+
+   switch (vlog_kind(type)) {
+   case V_ENUM_DECL:
+      return true;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      return !!(vlog_flags(type) & VLOG_F_PACKED);
+   case V_DATA_TYPE:
+      switch (vlog_subkind(type)) {
+      case DT_LOGIC:
+      case DT_IMPLICIT:
+      case DT_INTEGER:
+      case DT_TIME:
+      case DT_BIT:
+      case DT_BYTE:
+      case DT_SHORTINT:
+      case DT_INT:
+      case DT_LONGINT:
+         return !vlog_is_array(type);
+      case DT_STRING:
+         return vlog_ranges(type) == 0;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+vlog_node_t vlog_assoc_dim(vlog_node_t v)
+{
+   // Dimension of an expression or object which is an associative array or
+   // NULL if it is not
+
+   const vlog_shape_t s = vlog_shape_of(v);
+   if (s.slice || !vlog_shape_dynamic(s))
+      return NULL;
+
+   vlog_node_t dim = vlog_shape_dim(s, 0);
+   return vlog_is_assoc_dim(dim) ? dim : NULL;
+}
+
+bool vlog_same_keys(vlog_node_t a, vlog_node_t b)
+{
+   // True if the dimensions of two associative arrays have the same type
+
+   if (!vlog_has_type(a) || !vlog_has_type(b))
+      return !vlog_has_type(a) && !vlog_has_type(b);
+
+   vlog_node_t atype = vlog_type(a), btype = vlog_type(b);
+   return is_dependent_type(atype) || is_dependent_type(btype)
+      || vlog_type_match(atype, btype);
+}
+
+bool vlog_has_assoc_select(vlog_node_t v)
+{
+   // True if the object is part of an element of an associative array
+
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_BIT_SELECT:
+         {
+            const vlog_shape_t s = vlog_shape_of(vlog_value(v));
+            if (s.decl != NULL && vlog_has_dynamic_dims(s.decl)) {
+               const int nparams = vlog_params(v);
+               for (int i = 0; i < nparams; i++) {
+                  vlog_node_t dim = vlog_shape_dim(s, i);
+                  if (dim != NULL && vlog_is_assoc_dim(dim))
+                     return true;
+               }
+            }
+         }
+         // Fall-through
+      case V_PART_SELECT:
+      case V_MEMBER_REF:
+         v = vlog_value(v);
+         break;
+      default:
+         return false;
+      }
    }
 }
 
@@ -1452,6 +1552,7 @@ bool vlog_is_array_update(vlog_node_t v)
    case V_METHOD_ARRAY_INSERT:
    case V_METHOD_ARRAY_REMOVE:
    case V_METHOD_ARRAY_DELETE:
+   case V_METHOD_ASSOC_DELETE:
    case V_METHOD_ARRAY_REVERSE:
    case V_METHOD_ARRAY_SORT:
    case V_METHOD_ARRAY_RSORT:
@@ -2097,6 +2198,9 @@ static void add_array_dimension(vlog_node_t type, vlog_node_t dim)
       vlog_set_left(r, vlog_left(dim));
       vlog_set_right(r, vlog_right(dim));
    }
+
+   if (vlog_has_type(dim))
+      vlog_set_type(r, vlog_type(dim));
 
    vlog_add_range(type, r);
 }
@@ -3612,6 +3716,8 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
       if (vlog_subkind(ar) != vlog_subkind(br)
           || ((vlog_flags(ar) ^ vlog_flags(br)) & VLOG_F_SIGNED))
          return false;
+      else if (vlog_is_assoc_dim(ar) && !vlog_same_keys(ar, br))
+         return false;
       else if (vlog_is_dynamic_dim(ar))
          continue;
 
@@ -3738,6 +3844,8 @@ static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type)
       else if (vlog_is_dynamic_dim(ar) || vlog_is_dynamic_dim(br)) {
          if (vlog_subkind(ar) != vlog_subkind(br))
             return false;
+         else if (vlog_is_assoc_dim(ar) && !vlog_same_keys(ar, br))
+            return false;
 
          continue;
       }
@@ -3817,10 +3925,23 @@ static void format_type_range(vlog_node_t r, text_buf_t *tb)
       tb_cat(tb, "[$]");
    else if (vlog_subkind(r) == V_DIM_QUEUE && vlog_get_const(vlog_left(r), &left))
       tb_printf(tb, "[$:%"PRIi64"]", left);
+   else if (vlog_is_assoc_dim(r)) {
+      tb_append(tb, '[');
+      if (vlog_has_type(r))
+         vlog_type_name(vlog_type(r), tb);
+      else
+         tb_append(tb, '*');
+      tb_append(tb, ']');
+   }
    else if (vlog_bounds(r, &left, &right))
       tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
    else
       tb_cat(tb, "[?]");
+}
+
+void vlog_dimension_name(vlog_node_t r, text_buf_t *tb)
+{
+   format_type_range(r, tb);
 }
 
 static void format_enum_name(vlog_node_t d, vlog_node_t type, text_buf_t *tb)
@@ -4061,8 +4182,17 @@ vlog_node_t vlog_method_target(vlog_node_t v)
 {
    // Returns the argument which is assigned by the method or NULL
 
-   if (vlog_kind(v) == V_ARRAY_METHOD)
-      return vlog_is_array_update(v) ? vlog_value(v) : NULL;
+   if (vlog_kind(v) == V_ARRAY_METHOD) {
+      switch (vlog_subkind(v)) {
+      case V_METHOD_ASSOC_FIRST:
+      case V_METHOD_ASSOC_LAST:
+      case V_METHOD_ASSOC_NEXT:
+      case V_METHOD_ASSOC_PREV:
+         return vlog_param(v, 0);   // The key which was found
+      default:
+         return vlog_is_array_update(v) ? vlog_value(v) : NULL;
+      }
+   }
 
    if (!vlog_is_queue_method(v) || vlog_params(v) == 0)
       return NULL;

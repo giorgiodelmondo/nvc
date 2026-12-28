@@ -260,6 +260,7 @@ typedef enum {
    V_DIM_UNSIZED,
    V_DIM_SIZE,
    V_DIM_QUEUE,      // Bounds have the largest index if there is one
+   V_DIM_ASSOC,      // Has the type of the index unless it is a wildcard
 } vlog_dimension_kind_t;
 
 typedef enum {
@@ -478,6 +479,12 @@ typedef enum {
    V_METHOD_ARRAY_RSORT,
    V_METHOD_ARRAY_SHUFFLE,
    V_METHOD_ARRAY_SIZE,
+   V_METHOD_ASSOC_EXISTS,       // First method of associative arrays
+   V_METHOD_ASSOC_DELETE,
+   V_METHOD_ASSOC_FIRST,
+   V_METHOD_ASSOC_LAST,
+   V_METHOD_ASSOC_NEXT,
+   V_METHOD_ASSOC_PREV,
 } vlog_method_t;
 
 typedef enum {

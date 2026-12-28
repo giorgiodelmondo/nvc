@@ -137,6 +137,18 @@ typedef enum {
    ARRAY_FORMAT,          // String for the %p format specifier
    ARRAY_WATCH,           // Trigger an event after each change
    ARRAY_BOUNDS,          // Bounds of the array of fixed size it was made of
+   ASSOC_NEW,             // Create an associative array
+   ASSOC_DEFAULT,         // Value of new or of missing elements
+   ASSOC_FIND,            // Address of an element or zero
+   ASSOC_OWN,             // Make sure an element exists and can be changed
+   ASSOC_OWNED,           // Address of the element after ASSOC_OWN
+   ASSOC_EXISTS,
+   ASSOC_REMOVE,
+   ASSOC_CLEAR,
+   ASSOC_STEP,            // Find the first, last, next or previous key
+   ASSOC_KEYS,            // Queue with all the keys in order
+   ASSOC_VALUES,          // Queue with the elements in the same order
+   ASSOC_SAME_KEYS,
 } array_op_t;
 
 typedef enum {
@@ -154,6 +166,8 @@ typedef enum {
    ARRAY_KEY_SIGNED,
    ARRAY_KEY_REAL,
    ARRAY_KEY_STRING,
+   ARRAY_KEY_WIDE,        // More than one word
+   ARRAY_KEY_WILDCARD,
 } array_key_t;
 
 // Layout of an element: the number of scalars and some flags
@@ -170,6 +184,17 @@ typedef enum {
 #define ARRAY_KEY_WIDTH(flags) ((flags) >> 16)
 
 #define ARRAY_UNKNOWN INT64_MIN    // Index with unknown bits
+
+// Type of the keys of an associative array and some flags
+#define ASSOC_UNKNOWN  0x100    // Key has unknown bits
+#define ASSOC_QUIET    0x200    // No warning if there is no element
+#define ASSOC_POINTER  0x400    // Address of a four-state vector
+#define ASSOC_NO_ALLOC 0x800    // Do not create a new element
+#define ASSOC_DIR_SHIFT 12
+#define ASSOC_KEY(kind, width) (((int64_t)(width) << 16) | (kind))
+#define ASSOC_KEY_KIND(flags)  ((flags) & 0xff)
+#define ASSOC_KEY_DIR(flags)   (((flags) >> ASSOC_DIR_SHIFT) & 0xf)
+#define ASSOC_KEY_WIDTH(flags) ((flags) >> 16)
 
 typedef enum {
    VSTRING_ADD_BITS,      // Append characters to the string being built

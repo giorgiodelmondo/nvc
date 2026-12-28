@@ -2562,7 +2562,6 @@ START_TEST(test_types2)
    input_from_file(TESTDIR "/vlog/types2.sv");
 
    const error_t expect[] = {
-      {  6, "sorry, associative arrays are not supported" },
       {  7, "packed dimensions cannot be used with this type" },
       {  8, "packed dimensions cannot be used with this type" },
       {  9, "packed dimensions cannot be used with this type" },
@@ -3670,6 +3669,101 @@ START_TEST(test_dpi2)
 }
 END_TEST
 
+START_TEST(test_assoc1)
+{
+   input_from_file(TESTDIR "/vlog/assoc1.sv");
+
+   const error_t expect[] = {
+      { 18, "value of type 'integral' cannot be the index of an associative "
+        "array with an index of type 'string'" },
+      { 19, "value of type 'real' cannot be the index of an associative array "
+        "with an index of type 'int'" },
+      { 20, "value of type 'int' cannot be the index of an associative array "
+        "with an index of type 'string'" },
+      { 20, "the argument for method 'first' must have the type of the index" },
+      { 21, "a foreach loop cannot be used with a wildcard index" },
+      { 22, "an associative array is not compatible with an array of another "
+        "kind" },
+      { 23, "the associative arrays have indexes of different types" },
+      { 24, "a dynamic array can only be created for a variable which is a "
+        "dynamic array" },
+      { 25, "an associative array does not have slices" },
+      { 26, "target cannot be assigned in a procedural block" },
+      { 27, "the elements of a dynamic array or queue can only be given by "
+        "position" },
+      { 28, "a dynamic array is not compatible with a value which is not an "
+        "array" },
+      { 29, "a dynamic array, one of its elements or an object of a class "
+        "cannot be the target of a non-blocking assignment" },
+      { 30, "sorry, system function '$high' is not supported for an "
+        "associative array" },
+      { 31, "the associative arrays have indexes of different types" },
+      { 32, "an associative array is not compatible with an array of another "
+        "kind" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = do_parse_check(V_MODULE);
+
+   // Type of the index
+   vlog_node_t d0 = vlog_decl(m, 0);
+   fail_unless(vlog_kind(d0) == V_VAR_DECL);
+   fail_unless(vlog_ranges(d0) == 1);
+
+   vlog_node_t r0 = vlog_range(d0, 0);
+   fail_unless(vlog_kind(r0) == V_DIMENSION);
+   fail_unless(vlog_subkind(r0) == V_DIM_ASSOC);
+   fail_unless(vlog_kind(vlog_type(r0)) == V_DATA_TYPE);
+   fail_unless(vlog_subkind(vlog_type(r0)) == DT_STRING);
+
+   vlog_node_t d3 = vlog_decl(m, 3);
+   fail_unless(vlog_subkind(vlog_range(d3, 0)) == V_DIM_ASSOC);
+   fail_if(vlog_has_type(vlog_range(d3, 0)));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_assoc2)
+{
+   input_from_file(TESTDIR "/vlog/assoc2.sv");
+
+   const error_t expect[] = {
+      { 4, "sorry, associative arrays with an index of this type are not "
+        "supported" },
+      { 7, "method 'push_back' can only be used with a queue" },
+      { 8, "method 'first' cannot be used with an associative array which has "
+        "a wildcard index" },
+      { 9, "method 'sort' cannot be used with an associative array" },
+      { 10, "expected 1 argument for method 'exists' but have 0" },
+      { 11, "expected 1 argument for method 'exists' but have 2" },
+      { 12, "each element in the assignment pattern of an associative array "
+        "must have an index" },
+      { 12, "each element in the assignment pattern of an associative array "
+        "must have an index" },
+      { 13, "an array has no method named 'foo'" },
+      { 14, "the index of an associative array with a wildcard index cannot be "
+        "used here" },
+      { 15, "$ can only be used in the index of a queue" },
+      { 16, "an array has no method named 'exists'" },
+      { 17, "unexpected + while parsing subroutine call statement, expecting "
+        "one of . or )" },
+      { 21, "sorry, dynamic arrays, queues and associative arrays are not "
+        "supported here" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_check(do_parse_only(V_MODULE));
+   vlog_check(do_parse_only(V_MODULE));
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3809,6 +3903,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_dynarr4);
    tcase_add_test(tc, test_dpi1);
    tcase_add_test(tc, test_dpi2);
+   tcase_add_test(tc, test_assoc1);
+   tcase_add_test(tc, test_assoc2);
    suite_add_tcase(s, tc);
 
    return s;

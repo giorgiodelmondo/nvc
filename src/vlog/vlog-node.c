@@ -70,7 +70,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_TARGET | I_VALUE | I_IDENT | I_DELAY | I_PARAMS),
 
    // V_DIMENSION
-   (I_SUBKIND | I_LEFT | I_RIGHT | I_FLAGS),
+   (I_SUBKIND | I_LEFT | I_RIGHT | I_FLAGS | I_TYPE),
 
    // V_IF
    (I_CONDS),

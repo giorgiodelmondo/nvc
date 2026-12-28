@@ -1,0 +1,9 @@
+** Warning: 0ms+0: read of an associative array which has no element with index 5
+** Warning: 0ms+0: read of an associative array which has no element with index "abc"
+** Warning: 0ms+0: read of an associative array which has no element with index 4660
+** Warning: 0ms+0: read of an associative array which has no element with index 1
+** Warning: 0ms+0: assignment ignored as the index of the associative array is unknown
+** Warning: 0ms+0: read ignored as the index of the associative array is unknown
+** Warning: 0ms+0: method exists ignored as the index of the associative array is unknown
+** Warning: 0ms+0: method delete ignored as the index of the associative array is unknown
+PASSED
