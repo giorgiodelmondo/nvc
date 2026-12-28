@@ -1155,6 +1155,13 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
    thread->anchor = NULL;
 }
 
+static inline uint64_t *vector_result(jit_scalar_t *args, int nwords)
+{
+   // The generated code passes a buffer if the result is temporary
+   return args[JIT_VEC_RESULT_ARG].pointer
+      ?: jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
+}
+
 DLLEXPORT
 void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
                   int size)
@@ -1376,8 +1383,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
       {
          assert(size > 64);
 
-         void *ptr = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
-         uint64_t *aresult = ptr, *bresult = aresult + nwords;
+         uint64_t *aresult = vector_result(args, nwords);
+         uint64_t *bresult = aresult + nwords;
 
          const int arg_size = args[2].integer;
          const int msb_word = (arg_size - 1) / 64;
@@ -1444,8 +1451,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
       {
          assert(size > 64);
 
-         void *ptr = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
-         uint64_t *aresult = ptr, *bresult = aresult + nwords;
+         uint64_t *aresult = vector_result(args, nwords);
+         uint64_t *bresult = aresult + nwords;
 
          const uint64_t *afull = args[0].pointer;
          const uint64_t *bfull = args[1].pointer;
@@ -1537,8 +1544,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             args[1].integer = bbits;
          }
          else {
-            void *ptr = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
-            uint64_t *aresult = ptr, *bresult = aresult + nwords;
+            uint64_t *aresult = vector_result(args, nwords);
+            uint64_t *bresult = aresult + nwords;
 
             for (int i = 0; i < nwords; i++) {
                const int offset = bitpos + i * 64;
@@ -1576,8 +1583,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
          const bool is_true = (abits & ~bbits) != 0;
          const bool is_false = (abits | bbits) == 0;
 
-         void *ptr = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
-         uint64_t *aresult = ptr, *bresult = aresult + nwords;
+         uint64_t *aresult = vector_result(args, nwords);
+         uint64_t *bresult = aresult + nwords;
 
          const uint64_t *atrue = args[2].pointer;
          const uint64_t *afalse = args[4].pointer;
@@ -1609,8 +1616,7 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
       {
          uint64_t *aresult, *bresult, *a2, *b2;
          if (size > 64) {
-            void *ptr = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
-            aresult = ptr;
+            aresult = vector_result(args, nwords);
             bresult = aresult + nwords;
 
             memcpy(aresult, args[0].pointer, nwords * sizeof(uint64_t));
@@ -1818,7 +1824,7 @@ void __nvc_pack(const uint8_t *src, int32_t size, jit_scalar_t *args)
 {
    if (size > 64) {
       const int nwords = (size + 63) / 64;
-      uint64_t *mem = jit_mspace_alloc(nwords * 2 * sizeof(uint64_t));
+      uint64_t *mem = vector_result(args, nwords);
       uint64_t *abits = mem, *bbits = mem + nwords;
 
       for (int i = 0; i < nwords * 2; i++)

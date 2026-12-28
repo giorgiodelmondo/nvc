@@ -87,6 +87,7 @@ typedef enum {
    OPT_NO_SPECIFY,
    OPT_NO_ASSERTIONS,
    OPT_NO_UNIQUE,
+   OPT_STACK_VECTORS,
 
    OPT_LAST_NAME
 } opt_name_t;

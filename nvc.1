@@ -1877,6 +1877,11 @@ on Windows and
 on all other platforms.  This list is only searched when the argument to
 .Fl \-load
 is not a valid path and does not contain a directory separator.
+.It Ev NVC_STACK_VECTORS
+Set to
+.Cm 0
+to allocate all intermediate results of Verilog expressions with more
+than 64 bits on the garbage collected heap.
 .El
 .\" .Sh FILES
 .\" .Sh EXIT STATUS

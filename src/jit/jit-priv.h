@@ -255,6 +255,10 @@ typedef enum {
    JIT_VEC_EXTRACT,
 } jit_vec_op_t;
 
+// Argument with a pointer to the memory for the result of $VEC4OP and
+// $PACK if this has more than 64 bits or null to allocate it
+#define JIT_VEC_RESULT_ARG 6
+
 typedef uint32_t jit_label_t;
 #define JIT_LABEL_INVALID UINT32_MAX
 

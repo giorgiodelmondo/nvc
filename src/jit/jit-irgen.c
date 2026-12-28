@@ -42,6 +42,9 @@ typedef A(jit_value_t) value_list_t;
 
 #define PATCH_CHUNK_SZ  4
 #define MAX_STACK_ALLOC 65536
+#define MAX_VECTOR_ALLOC 8192
+#define VECTOR_HEAP -1
+#define VECTOR_ALIAS -2
 #define DEDUP_PREFIX    16384
 
 struct _patch_list {
@@ -56,6 +59,17 @@ struct _irgen_label {
    patch_list_t   patchlist;
    irgen_label_t *next;
 };
+
+typedef enum {
+   VECTOR_PTR,      // Pointer to memory which is never modified
+   VECTOR_STACK,    // Memory for the bits is on the stack
+   VECTOR_FRAME,    // Memory for the bits is next to the variables
+} vector_mem_t;
+
+typedef struct {
+   vector_mem_t mem;
+   unsigned     offset;
+} vector_var_t;
 
 typedef struct {
    jit_func_t     *func;
@@ -72,6 +86,11 @@ typedef struct {
    size_t          oldptr;
    jit_value_t     statereg;
    jit_value_t     contextarg;
+   jit_value_t     vectors;
+   int            *vecoffs;
+   vector_var_t   *vecvars;
+   unsigned        framevecs;
+   unsigned        vecsz;
    mir_value_t     flags;
    mir_block_t     curblock;
    unsigned        bufsz;
@@ -742,6 +761,75 @@ static void macro_vec4op(jit_irgen_t *g, jit_vec_op_t op, int size)
 
 ////////////////////////////////////////////////////////////////////////////////
 // MIR to JIT IR lowering
+
+static int irgen_vector_bytes(jit_irgen_t *g, mir_type_t type)
+{
+   return (mir_get_size(g->mu, type) + 63) / 64 * 2 * sizeof(uint64_t);
+}
+
+static bool irgen_has_buffer(jit_irgen_t *g, mir_value_t var)
+{
+   // True if a variable has its own memory for the bits of a vector
+
+   return var.tag == MIR_TAG_VAR && g->vecvars != NULL
+      && g->vecvars[var.id].mem != VECTOR_PTR;
+}
+
+static jit_value_t irgen_get_buffer(jit_irgen_t *g, mir_value_t var)
+{
+   const vector_var_t *vv = &(g->vecvars[var.id]);
+
+   if (vv->mem == VECTOR_FRAME)
+      return jit_addr_from_value(g->statereg, g->framevecs + vv->offset);
+   else
+      return jit_addr_from_value(g->vectors, vv->offset);
+}
+
+static void irgen_copy_bits(jit_irgen_t *g, jit_value_t dest, jit_value_t abits,
+                            jit_value_t bbits, int size)
+{
+   const int nwords = (size + 63) / 64;
+   jit_value_t src[] = { abits, bbits };
+
+   if (nwords <= 8) {
+      jit_value_t tmp = irgen_alloc_temp(g);
+      for (int i = 0; i < 2; i++) {
+         for (int j = 0; j < nwords; j++) {
+            const int off = (i * nwords + j) * sizeof(uint64_t);
+            j_load(g, JIT_SZ_64, tmp,
+                   jit_addr_from_value(src[i], j * sizeof(uint64_t)));
+            j_store(g, JIT_SZ_64, tmp, jit_addr_from_value(dest, off));
+         }
+      }
+   }
+   else {
+      const int bytes = nwords * sizeof(uint64_t);
+      jit_value_t count = irgen_alloc_temp(g);
+      for (int i = 0; i < 2; i++) {
+         j_mov(g, count, jit_value_from_int64(bytes));
+         macro_move(g, jit_addr_from_value(dest, i * bytes),
+                    jit_addr_from_value(src[i], 0), count);
+      }
+   }
+}
+
+static void irgen_vector_result(jit_irgen_t *g, mir_value_t n)
+{
+   // Memory for the result of an operation on vectors over 64 bits
+
+   if (mir_get_size(g->mu, mir_get_type(g->mu, n)) <= 64)
+      return;
+
+   if (g->vecoffs == NULL || g->vecoffs[n.id] < 0) {
+      // Allocate from the global heap
+      j_send(g, JIT_VEC_RESULT_ARG, jit_value_from_int64(0));
+      return;
+   }
+
+   jit_value_t ptr = irgen_alloc_temp(g);
+   j_add(g, ptr, g->vectors, jit_value_from_int64(g->vecoffs[n.id]));
+   j_send(g, JIT_VEC_RESULT_ARG, ptr);
+}
 
 static int irgen_repr_bits(mir_repr_t repr)
 {
@@ -1874,10 +1962,43 @@ static void irgen_op_cmp(jit_irgen_t *g, mir_value_t n)
    g->flags = n;
 }
 
+static void irgen_load_vector(jit_irgen_t *g, mir_value_t n, mir_value_t var)
+{
+   // Load a variable which has its own memory for the bits of a vector
+
+   const int size = mir_get_size(g->mu, mir_get_type(g->mu, n));
+   const int bytes = (size + 63) / 64 * sizeof(uint64_t);
+
+   jit_value_t abits = irgen_get_slot(g, n, 0);
+   jit_value_t bbits = irgen_get_slot(g, n, 1);
+   jit_value_t buffer = irgen_get_buffer(g, var);
+
+   if (g->vecoffs[n.id] == VECTOR_ALIAS)
+      irgen_lea(g, abits, buffer);
+   else {
+      if (g->vecoffs[n.id] < 0)
+         macro_galloc(g, abits, jit_value_from_int64(bytes * 2));
+      else
+         j_add(g, abits, g->vectors, jit_value_from_int64(g->vecoffs[n.id]));
+
+      irgen_copy_bits(g, abits, buffer, jit_addr_from_value(buffer, bytes),
+                      size);
+   }
+
+   j_add(g, bbits, abits, jit_value_from_int64(bytes));
+}
+
 static void irgen_op_load(jit_irgen_t *g, mir_value_t n)
 {
-   jit_value_t addr = jit_addr_from_value(irgen_get_arg(g, n, 0), 0);
    mir_type_t type = mir_get_type(g->mu, n);
+
+   mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
+   if (irgen_has_buffer(g, arg0)) {
+      irgen_load_vector(g, n, arg0);
+      return;
+   }
+
+   jit_value_t addr = jit_addr_from_value(irgen_get_arg(g, n, 0), 0);
 
    switch (mir_get_class(g->mu, type)) {
    case MIR_TYPE_OFFSET:
@@ -1969,9 +2090,16 @@ static void irgen_op_store(jit_irgen_t *g, mir_value_t n)
    mir_value_t arg0 = mir_get_arg(g->mu, n, 0);
    mir_value_t arg1 = mir_get_arg(g->mu, n, 1);
 
+   mir_type_t type = mir_get_pointer(g->mu, mir_get_type(g->mu, arg0));
+
+   if (irgen_has_buffer(g, arg0)) {
+      irgen_copy_bits(g, irgen_get_buffer(g, arg0), irgen_get_slot(g, arg1, 0),
+                      irgen_get_slot(g, arg1, 1), mir_get_size(g->mu, type));
+      return;
+   }
+
    jit_value_t addr = irgen_get_value(g, arg0);
    jit_value_t value = irgen_get_value(g, arg1);
-   mir_type_t type = mir_get_pointer(g->mu, mir_get_type(g->mu, arg0));
 
    switch (mir_get_class(g->mu, type)) {
    case MIR_TYPE_OFFSET:
@@ -2369,6 +2497,7 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
          j_send(g, 0, abits);
          j_send(g, 1, bbits);
          j_send(g, 2, jit_value_from_int64(arg_size));
+         irgen_vector_result(g, n);
 
          if (arg_signed)
             macro_vec4op(g, JIT_VEC_SEXT, result_size);
@@ -2604,6 +2733,7 @@ static void irgen_op_ternary(jit_irgen_t *g, mir_value_t n)
       j_send(g, 3, btrue);
       j_send(g, 4, afalse);
       j_send(g, 5, bfalse);
+      irgen_vector_result(g, n);
 
       macro_vec4op(g, JIT_VEC_TERNARY, result_size);
 
@@ -4232,6 +4362,7 @@ static void irgen_op_pack(jit_irgen_t *g, mir_value_t n)
 
    if (mir_is(g->mu, arg, MIR_TYPE_POINTER)) {
       const int size = mir_get_size(g->mu, mir_get_type(g->mu, n));
+      irgen_vector_result(g, n);
       macro_pack(g, unpacked, jit_value_from_int64(size));
 
       j_recv(g, abits, 0);
@@ -4416,6 +4547,7 @@ static void irgen_op_binary(jit_irgen_t *g, mir_value_t n)
       j_send(g, 1, bleft);
       j_send(g, 2, aright);
       j_send(g, 3, bright);
+      irgen_vector_result(g, n);
 
       macro_vec4op(g, jop, size);
 
@@ -4793,6 +4925,7 @@ static void irgen_op_unary(jit_irgen_t *g, mir_value_t n)
       j_send(g, 1, xbits);
       j_send(g, 2, jit_value_from_int64(0));
       j_send(g, 3, jit_value_from_int64(0));
+      irgen_vector_result(g, n);
 
       macro_vec4op(g, map[op], isize);
 
@@ -4990,6 +5123,7 @@ static void irgen_op_insert(jit_irgen_t *g, mir_value_t n)
          j_send(g, 3, bpart);
          j_send(g, 4, jit_value_from_int64(part_size));
          j_send(g, 5, pos);
+         irgen_vector_result(g, n);
 
          macro_vec4op(g, JIT_VEC_INSERT, full_size);
 
@@ -5051,6 +5185,7 @@ static void irgen_op_extract(jit_irgen_t *g, mir_value_t n)
       j_send(g, 1, bfull);
       j_send(g, 2, jit_value_from_int64(arg_size));
       j_send(g, 3, pos);
+      irgen_vector_result(g, n);
 
       macro_vec4op(g, JIT_VEC_EXTRACT, size);
 
@@ -5537,30 +5672,38 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
    DEBUG_ONLY(if (nops == 0) j_trap(g));
 }
 
-static void irgen_stack_vars(jit_irgen_t *g)
+static bool irgen_all_on_stack(jit_irgen_t *g)
 {
-   bool all_on_stack;
    switch (mir_get_kind(g->mu)) {
    case MIR_UNIT_PROCESS:
    case MIR_UNIT_PROPERTY:
-      all_on_stack = g->stateless;
-      break;
+      return g->stateless;
    case MIR_UNIT_INSTANCE:
    case MIR_UNIT_PROCEDURE:
    case MIR_UNIT_PACKAGE:
    case MIR_UNIT_PROTECTED:
-      all_on_stack = false;
-      break;
+      return false;
    default:
-      all_on_stack = !g->needs_context;
-      break;
+      return !g->needs_context;
    }
+}
+
+static void irgen_stack_vars(jit_irgen_t *g)
+{
+   if (g->vecsz > 0) {
+      g->vectors = irgen_alloc_reg(g, 1);
+      macro_salloc(g, g->vectors, g->vecsz);
+   }
+
+   const bool all_on_stack = irgen_all_on_stack(g);
 
    const int nvars = mir_count_vars(g->mu);
    for (int i = 0; i < nvars; i++) {
       mir_value_t var = mir_get_var(g->mu, i);
       const mir_var_flags_t flags = mir_get_var_flags(g->mu, var);
       if (!all_on_stack && !(flags & MIR_VAR_TEMP))
+         continue;
+      else if (irgen_has_buffer(g, var))
          continue;
 
       g->vars[i] = irgen_alloc_reg(g, 1);
@@ -5609,6 +5752,20 @@ static void irgen_context_struct(jit_irgen_t *g)
       }
    }
 
+   if (g->vecvars != NULL) {
+      sz = ALIGN_UP(sz, sizeof(uint64_t));
+      g->framevecs = sz;
+      for (int i = 0; i < nvars; i++) {
+         mir_value_t var = mir_get_var(g->mu, i);
+         if (g->vecvars[i].mem != VECTOR_FRAME)
+            continue;
+
+         mir_type_t type = mir_get_var_type(g->mu, var);
+         const size_t end = g->vecvars[i].offset + irgen_vector_bytes(g, type);
+         sz = MAX(sz, g->framevecs + end);
+      }
+   }
+
    if (kind == MIR_UNIT_PROTECTED) {
       // Protected types must always be allocated on the global heap
       // as the result may be stored in an access
@@ -5617,6 +5774,23 @@ static void irgen_context_struct(jit_irgen_t *g)
    else {
       macro_lalloc(g, g->statereg, jit_value_from_int64(sz));
       g->used_tlab = true;
+   }
+
+   for (int i = 0; g->vecvars != NULL && i < nvars; i++) {
+      if (g->vecvars[i].mem == VECTOR_FRAME) {
+         // The variable always points to the same memory
+         mir_value_t var = mir_get_var(g->mu, i);
+         mir_type_t type = mir_get_var_type(g->mu, var);
+         const int bytes = irgen_vector_bytes(g, type);
+         jit_value_t buffer = irgen_get_buffer(g, var);
+         jit_value_t ptr = irgen_alloc_temp(g);
+
+         irgen_lea(g, ptr, buffer);
+         j_store(g, JIT_SZ_PTR, ptr, g->vars[i]);
+         j_add(g, ptr, ptr, jit_value_from_int64(bytes / 2));
+         j_store(g, JIT_SZ_PTR, ptr,
+                 jit_addr_from_value(g->vars[i], sizeof(uint64_t)));
+      }
    }
 
    // Publish the variable offset table early to handle circular references
@@ -5742,6 +5916,324 @@ static void irgen_jump_table(jit_irgen_t *g)
 
    irgen_bind_label(g, cont);
    mask_free(&have);
+}
+
+static bool irgen_makes_vector(jit_irgen_t *g, mir_value_t n)
+{
+   // Operations that need memory for a vector over 64 bits
+
+   switch (mir_get_op(g->mu, n)) {
+   case MIR_OP_PACK:
+   case MIR_OP_CAST:
+   case MIR_OP_BINARY:
+   case MIR_OP_UNARY:
+   case MIR_OP_INSERT:
+   case MIR_OP_EXTRACT:
+   case MIR_OP_TERNARY:
+      return mir_is_vector(g->mu, n)
+         && mir_get_size(g->mu, mir_get_type(g->mu, n)) > 64;
+   case MIR_OP_LOAD:
+      return irgen_has_buffer(g, mir_get_arg(g->mu, n, 0));
+   default:
+      return false;
+   }
+}
+
+static bool irgen_copies_vector(jit_irgen_t *g, mir_value_t n)
+{
+   // Operations that only read the bits of their arguments and do not
+   // keep a pointer to them
+
+   switch (mir_get_op(g->mu, n)) {
+   case MIR_OP_CAST:
+      return mir_is_vector(g->mu, n);
+   case MIR_OP_UNPACK:
+   case MIR_OP_BINARY:
+   case MIR_OP_UNARY:
+   case MIR_OP_INSERT:
+   case MIR_OP_EXTRACT:
+   case MIR_OP_TERNARY:
+   case MIR_OP_TEST:
+   case MIR_OP_DEFINED:
+   case MIR_OP_CONSUME:
+   case MIR_OP_COMMENT:
+      return true;
+   case MIR_OP_STORE:
+      return irgen_has_buffer(g, mir_get_arg(g->mu, n, 0));
+   default:
+      return false;
+   }
+}
+
+static void irgen_vector_vars(jit_irgen_t *g)
+{
+   // Local variables that hold a vector over 64 bits have their own
+   // memory for the bits if they are only used by loads and stores
+
+   const int nvars = mir_count_vars(g->mu);
+   if (nvars == 0)
+      return;
+
+   const mir_unit_kind_t kind = mir_get_kind(g->mu);
+   const bool all_on_stack = irgen_all_on_stack(g);
+   const bool private_frame = !g->needs_context
+      && (kind == MIR_UNIT_PROCESS || kind == MIR_UNIT_PROCEDURE);
+
+   int count = 0;
+   unsigned framesz = 0;
+   for (int i = 0; i < nvars; i++) {
+      mir_value_t var = mir_get_var(g->mu, i);
+      mir_type_t type = mir_get_var_type(g->mu, var);
+      const mir_var_flags_t flags = mir_get_var_flags(g->mu, var);
+
+      if (mir_get_class(g->mu, type) != MIR_TYPE_VEC4
+          || mir_get_size(g->mu, type) <= 64 || (flags & MIR_VAR_HEAP))
+         continue;
+
+      const bool on_stack = all_on_stack || (flags & MIR_VAR_TEMP);
+      if (!on_stack && !private_frame)
+         continue;
+
+      unsigned *sum = on_stack ? &g->vecsz : &framesz;
+      const int size = irgen_vector_bytes(g, type);
+      if (*sum + size > MAX_VECTOR_ALLOC / 2)
+         continue;
+
+      if (g->vecvars == NULL)
+         g->vecvars = xcalloc_array(nvars, sizeof(vector_var_t));
+
+      g->vecvars[i].mem    = on_stack ? VECTOR_STACK : VECTOR_FRAME;
+      g->vecvars[i].offset = *sum;
+
+      *sum += size;
+      count++;
+   }
+
+   const int nblocks = mir_count_blocks(g->mu);
+   for (int i = 0; i < nblocks && count > 0; i++) {
+      mir_block_t b = mir_get_block(g->mu, i);
+      const int nops = mir_count_nodes(g->mu, b);
+      for (int j = 0; j < nops; j++) {
+         mir_value_t n = mir_get_node(g->mu, b, j);
+         const mir_op_t op = mir_get_op(g->mu, n);
+         const int nargs = mir_count_args(g->mu, n);
+         for (int k = 0; k < nargs; k++) {
+            mir_value_t arg = mir_get_arg(g->mu, n, k);
+            if (arg.tag == MIR_TAG_VAR
+                && (k > 0 || (op != MIR_OP_LOAD && op != MIR_OP_STORE)))
+               g->vecvars[arg.id].mem = VECTOR_PTR;
+         }
+      }
+   }
+}
+
+// Block of a vector which cannot be allocated on the stack and position
+// of the last use if this is not in the same block as the definition
+enum { NOT_LOCAL = -1, SHARED = INT_MAX };
+
+typedef struct {
+   int block;
+   int last;
+} vector_live_t;
+
+static bool irgen_vector_live(jit_irgen_t *g, vector_live_t *live)
+{
+   // Find the vectors over 64 bits that are only used by operations which
+   // do not keep a pointer to them
+
+   const int nblocks = mir_count_blocks(g->mu);
+   bool found = false;
+
+   for (int i = 0; i < nblocks; i++) {
+      mir_block_t b = mir_get_block(g->mu, i);
+      const int nops = mir_count_nodes(g->mu, b);
+      for (int j = 0; j < nops; j++) {
+         mir_value_t n = mir_get_node(g->mu, b, j);
+         const bool makes_vector = irgen_makes_vector(g, n);
+         live[n.id].block = makes_vector ? i : NOT_LOCAL;
+         live[n.id].last  = j;
+         found |= makes_vector;
+      }
+   }
+
+   if (!found)
+      return false;
+
+   for (int i = 0; i < nblocks; i++) {
+      mir_block_t b = mir_get_block(g->mu, i);
+      const int nops = mir_count_nodes(g->mu, b);
+      for (int j = 0; j < nops; j++) {
+         mir_value_t n = mir_get_node(g->mu, b, j);
+         const int nargs = mir_count_args(g->mu, n);
+         for (int k = 0; k < nargs; k++) {
+            mir_value_t arg = mir_get_arg(g->mu, n, k);
+            if (arg.tag != MIR_TAG_NODE || live[arg.id].block == NOT_LOCAL)
+               continue;
+            else if (!irgen_copies_vector(g, n))
+               live[arg.id].block = NOT_LOCAL;
+            else if (live[arg.id].block != i)
+               live[arg.id].last = SHARED;
+            else if (live[arg.id].last != SHARED)
+               live[arg.id].last = MAX(live[arg.id].last, j);
+         }
+      }
+   }
+
+   return true;
+}
+
+static bool irgen_check_vector_vars(jit_irgen_t *g, vector_live_t *live)
+{
+   // Loading a variable with its own memory must make a copy on the heap
+   // if a pointer to the value is kept.  Do not use this if there are
+   // more such loads than stores which then avoid an allocation.
+
+   if (g->vecvars == NULL)
+      return false;
+
+   const int nvars = mir_count_vars(g->mu);
+   int *balance LOCAL = xcalloc_array(nvars, sizeof(int));
+
+   const int nblocks = mir_count_blocks(g->mu);
+   for (int i = 0; i < nblocks; i++) {
+      mir_block_t b = mir_get_block(g->mu, i);
+      const int nops = mir_count_nodes(g->mu, b);
+      for (int j = 0; j < nops; j++) {
+         mir_value_t n = mir_get_node(g->mu, b, j);
+         const mir_op_t op = mir_get_op(g->mu, n);
+         if (op != MIR_OP_LOAD && op != MIR_OP_STORE)
+            continue;
+
+         mir_value_t var = mir_get_arg(g->mu, n, 0);
+         if (!irgen_has_buffer(g, var))
+            continue;
+         else if (op == MIR_OP_LOAD)
+            balance[var.id] -= live[n.id].block == NOT_LOCAL;
+         else {
+            mir_value_t value = mir_get_arg(g->mu, n, 1);
+            balance[var.id] += value.tag == MIR_TAG_NODE
+               && live[value.id].block != NOT_LOCAL;
+         }
+      }
+   }
+
+   bool changed = false;
+   for (int i = 0; i < nvars; i++) {
+      if (g->vecvars[i].mem != VECTOR_PTR && balance[i] < 0) {
+         g->vecvars[i].mem = VECTOR_PTR;
+         changed = true;
+      }
+   }
+
+   return changed;
+}
+
+static bool irgen_can_alias(jit_irgen_t *g, mir_block_t b, mir_value_t load,
+                            int pos, int last)
+{
+   // True if the variable is not changed before the last use of its value
+
+   mir_value_t var = mir_get_arg(g->mu, load, 0);
+
+   if (last == SHARED)
+      return false;
+
+   for (int i = pos + 1; i < last; i++) {
+      mir_value_t n = mir_get_node(g->mu, b, i);
+      if (mir_get_op(g->mu, n) == MIR_OP_STORE
+          && mir_equals(mir_get_arg(g->mu, n, 0), var))
+         return false;
+   }
+
+   return true;
+}
+
+static void irgen_vectors(jit_irgen_t *g, int num_nodes)
+{
+   // Allocate the vectors over 64 bits on the stack where possible
+
+   if (!opt_get_int(OPT_STACK_VECTORS))
+      return;
+
+   irgen_vector_vars(g);
+
+   vector_live_t *live LOCAL = xmalloc_array(num_nodes, sizeof(vector_live_t));
+
+   do {
+      if (!irgen_vector_live(g, live)) {
+         free(g->vecvars);
+         g->vecvars = NULL;
+         g->vecsz = 0;
+         return;
+      }
+   } while (irgen_check_vector_vars(g, live));
+
+   g->vecoffs = xmalloc_array(num_nodes, sizeof(int));
+
+   for (int i = 0; i < num_nodes; i++)
+      g->vecoffs[i] = VECTOR_HEAP;
+
+   typedef struct {
+      int offset;
+      int size;
+   } slot_t;
+
+   A(slot_t) unused = AINIT;
+
+   const int nblocks = mir_count_blocks(g->mu);
+   for (int i = 0; i < nblocks; i++) {
+      mir_block_t b = mir_get_block(g->mu, i);
+      const int nops = mir_count_nodes(g->mu, b);
+      for (int j = 0; j < nops; j++) {
+         mir_value_t n = mir_get_node(g->mu, b, j);
+
+         if (live[n.id].block == NOT_LOCAL)
+            ;
+         else if (mir_get_op(g->mu, n) == MIR_OP_LOAD
+                  && irgen_can_alias(g, b, n, j, live[n.id].last)) {
+            g->vecoffs[n.id] = VECTOR_ALIAS;
+            live[n.id].block = NOT_LOCAL;
+         }
+         else {
+            const int size = irgen_vector_bytes(g, mir_get_type(g->mu, n));
+
+            // The memory of a vector used in several blocks is not shared
+            if (live[n.id].last != SHARED) {
+               for (int k = 0; k < unused.count; k++) {
+                  if (unused.items[k].size == size) {
+                     g->vecoffs[n.id] = unused.items[k].offset;
+                     unused.items[k] = unused.items[--unused.count];
+                     break;
+                  }
+               }
+            }
+
+            if (g->vecoffs[n.id] < 0 && g->vecsz + size <= MAX_VECTOR_ALLOC) {
+               g->vecoffs[n.id] = g->vecsz;
+               g->vecsz += size;
+            }
+         }
+
+         // The arguments must not overlap the result
+         const int nargs = mir_count_args(g->mu, n);
+         for (int k = -1; k < nargs; k++) {
+            mir_value_t v = k < 0 ? n : mir_get_arg(g->mu, n, k);
+            if (v.tag != MIR_TAG_NODE || live[v.id].block != i
+                || live[v.id].last != j || g->vecoffs[v.id] < 0)
+               continue;
+
+            slot_t s = {
+               .offset = g->vecoffs[v.id],
+               .size   = irgen_vector_bytes(g, mir_get_type(g->mu, v)),
+            };
+            APUSH(unused, s);
+
+            live[v.id].block = NOT_LOCAL;   // May be used twice
+         }
+      }
+   }
+
+   ACLEAR(unused);
 }
 
 static void irgen_analyse(jit_irgen_t *g)
@@ -6030,6 +6522,7 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
       g->vars[i].kind = JIT_VALUE_INVALID;
 
    irgen_analyse(g);
+   irgen_vectors(g, num_nodes);
 
    switch (mir_get_kind(g->mu)) {
    case MIR_UNIT_INSTANCE:
@@ -6119,6 +6612,8 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
    ACLEAR(g->temps);
    free(g->blocks);
    free(g->map);
+   free(g->vecoffs);
+   free(g->vecvars);
    free(g->vars);
    free(g->params);
    free(g);

@@ -2310,6 +2310,8 @@ static void cgen_macro_salloc(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
       ptr = LLVMBuildArrayAlloca(obj->builder, obj->types[LLVM_INT8],
                                  llvm_intptr(obj, ir->arg2.int64), "");
 
+   LLVMSetAlignment(ptr, sizeof(uint64_t));
+
    LLVMPositionBuilderAtEnd(obj->builder, old_bb);
 
    cgen_pointer_result(obj, cgb, ir, ptr);
