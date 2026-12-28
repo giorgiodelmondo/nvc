@@ -167,6 +167,40 @@ static bool vlog_check_not_const(vlog_node_t decl, vlog_node_t where)
    return false;
 }
 
+static bool vlog_is_heap_object(vlog_node_t v)
+{
+   // True for a dynamic array, a class handle and the members of a class.
+   // These have no nets so nothing can wait for a change of the value.
+
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return false;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+      {
+         vlog_node_t type = vlog_get_type(d);
+         return vlog_is_unsized(d)
+            || (type != NULL && vlog_kind(type) == V_CLASS_DECL);
+      }
+   default:
+      return false;
+   }
+}
+
+static void heap_object_wait_cb(vlog_node_t v, void *context)
+{
+   if (vlog_is_heap_object(v))
+      error_at(vlog_loc(v), "sorry, %s for a change of a dynamic array or an "
+               "object of a class is not supported", (const char *)context);
+}
+
+static void vlog_check_no_heap_objects(vlog_node_t v, const char *what)
+{
+   vlog_visit_only(v, heap_object_wait_cb, (void *)what, V_REF);
+}
+
 static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
 {
    switch (vlog_kind(v)) {
@@ -257,6 +291,8 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
       else
          break;
    case V_REF:
+      if (vlog_is_heap_object(v))
+         break;
       vlog_check_net_lvalue(vlog_ref(v), v);
       return;
    case V_HIER_REF:
@@ -523,6 +559,9 @@ static void vlog_check_nbassign_ref(vlog_node_t v)
          error_at(vlog_loc(v), "argument %pQ is passed by reference and "
                   "cannot be the target of a non-blocking assignment",
                   vlog_ident(v));
+      else if (vlog_is_heap_object(v))
+         error_at(vlog_loc(v), "sorry, a dynamic array or an object of a "
+                  "class cannot be the target of a non-blocking assignment");
       break;
    default:
       break;
@@ -632,6 +671,7 @@ static void vlog_check_assign(vlog_node_t v)
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
    vlog_check_no_inc_dec(value);
+   vlog_check_no_heap_objects(value, "a continuous assignment which waits");
 
    vlog_check_same_type(target, lmask, value, rmask);
 }
@@ -778,8 +818,11 @@ static void vlog_check_net_decl(vlog_node_t v)
    vlog_check_ranges(v);
    vlog_check_initial_value(v);
 
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       vlog_check_no_inc_dec(vlog_value(v));
+      vlog_check_no_heap_objects(vlog_value(v),
+                                 "a net declaration which waits");
+   }
 }
 
 static void vlog_check_var_decl(vlog_node_t v)
@@ -1590,10 +1633,29 @@ static void vlog_check_return(vlog_node_t v)
    }
 }
 
+static void implicit_event_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+
+   if (*found || !vlog_is_heap_object(v)
+       || vlog_kind(vlog_ref(v)) != V_VAR_DECL)
+      return;
+
+   warn_at(vlog_loc(v), "the procedure is not resumed by a change of %pQ as "
+           "it is a dynamic array or an object of a class", vlog_ident(v));
+   *found = true;
+}
+
 static void vlog_check_timing(vlog_node_t v)
 {
-   vlog_check(vlog_value(v));
+   vlog_node_t ctrl = vlog_value(v);
+   vlog_check(ctrl);
    vlog_check_stmts(v);
+
+   if (vlog_kind(ctrl) == V_EVENT_CONTROL && vlog_params(ctrl) == 0) {
+      bool found = false;
+      vlog_visit_only(v, implicit_event_cb, &found, V_REF);
+   }
 }
 
 static void vlog_check_if(vlog_node_t v)
@@ -1651,8 +1713,14 @@ static void queue_event_cb(vlog_node_t v, void *context)
 static void vlog_check_event_control(vlog_node_t v)
 {
    const int nparams = vlog_params(v);
-   for (int i = 0; i < nparams; i++)
-      vlog_check_expr(vlog_param(v, i));
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      vlog_check_expr(p);
+
+      // The condition after "iff" is only read when the event happens
+      if (vlog_kind(p) == V_EVENT)
+         vlog_check_no_heap_objects(vlog_value(p), "waiting");
+   }
 
    vlog_visit_only(v, queue_event_cb, NULL, V_METHOD_CALL);
 }
@@ -1831,8 +1899,12 @@ static void vlog_check_always(vlog_node_t v)
    case V_ALWAYS_COMB:
    case V_ALWAYS_LATCH:
       // See 1800-2023 section 9.2.2.2
-      if (vlog_stmts(v) > 0)
+      if (vlog_stmts(v) > 0) {
          vlog_check_no_timing(vlog_stmt(v, 0), false);
+
+         bool found = false;
+         vlog_visit_only(v, implicit_event_cb, &found, V_REF);
+      }
       break;
    default:
       break;
@@ -1852,6 +1924,7 @@ static void vlog_check_conn_value(vlog_node_t v)
       vlog_check_expr_or_array(v);
 
    vlog_check_no_inc_dec(v);
+   vlog_check_no_heap_objects(v, "a port connection which waits");
 }
 
 static void vlog_check_modport_target(vlog_node_t v)
@@ -1970,8 +2043,10 @@ static void vlog_check_enum_name(vlog_node_t v)
 
 static void vlog_check_wait(vlog_node_t v)
 {
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       vlog_visit_only(vlog_value(v), queue_event_cb, NULL, V_METHOD_CALL);
+      vlog_check_no_heap_objects(vlog_value(v), "waiting");
+   }
 
    vlog_check_stmts(v);
 }

@@ -3436,6 +3436,49 @@ START_TEST(test_dynarr3)
 }
 END_TEST
 
+START_TEST(test_heap1)
+{
+   input_from_file(TESTDIR "/vlog/heap1.sv");
+
+   const error_t expect[] = {
+      { 10, "sorry, a net declaration which waits for a change of a dynamic "
+        "array or an object of a class is not supported" },
+      { 11, "sorry, a port connection which waits for a change of a dynamic "
+        "array or an object of a class is not supported" },
+      { 12, "sorry, a continuous assignment which waits for a change of a "
+        "dynamic array or an object of a class is not supported" },
+      { 13, "'d' cannot be driven by continuous assignment" },
+      { 13, "sorry, a continuous assignment which waits for a change of a "
+        "dynamic array or an object of a class is not supported" },
+      { 15, "sorry, waiting for a change of a dynamic array or an object of "
+        "a class is not supported" },
+      { 16, "sorry, waiting for a change of a dynamic array or an object of "
+        "a class is not supported" },
+      { 17, "sorry, waiting for a change of a dynamic array or an object of "
+        "a class is not supported" },
+      { 19, "sorry, a dynamic array or an object of a class cannot be the "
+        "target of a non-blocking assignment" },
+      { 20, "sorry, a dynamic array or an object of a class cannot be the "
+        "target of a non-blocking assignment" },
+      { 23, "sorry, waiting for a change of a dynamic array or an object of "
+        "a class is not supported" },
+      { 24, "the procedure is not resumed by a change of 'h' as it is a "
+        "dynamic array or an object of a class" },
+      { 25, "the procedure is not resumed by a change of 'd' as it is a "
+        "dynamic array or an object of a class" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3566,6 +3609,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_prop2);
    tcase_add_test(tc, test_prop3);
    tcase_add_test(tc, test_dynarr3);
+   tcase_add_test(tc, test_heap1);
    suite_add_tcase(s, tc);
 
    return s;
