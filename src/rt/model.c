@@ -1320,7 +1320,7 @@ static inline bool cmp_values(rt_nexus_t *n, rt_value_t a, rt_value_t b)
 {
    const size_t valuesz = n->width * n->size;
    if (valuesz <= sizeof(rt_value_t))
-      return a.qword == b.qword;
+      return cmp_bytes(a.bytes, b.bytes, valuesz);   // Rest is undefined
    else
       return cmp_bytes(a.ext, b.ext, valuesz);
 }
