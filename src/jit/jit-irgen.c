@@ -5806,7 +5806,7 @@ static void irgen_process_entry(jit_irgen_t *g)
       irgen_context_struct(g);
 
       // May otherwise be a stale pointer to an old object
-      j_store(g, JIT_SZ_PTR, jit_null_ptr(), irgen_pcall_ptr(g));
+      j_store(g, JIT_SZ_PTR, jit_value_from_int64(0), irgen_pcall_ptr(g));
 
       // Stash context pointer
       jit_value_t context = irgen_alloc_temp(g);
