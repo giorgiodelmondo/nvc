@@ -1193,6 +1193,8 @@ void object_copy_finish(object_copy_ctx_t *ctx)
          }
          else if ((ITEM_INT64 | ITEM_INT32) & mask)
             to->ival = from->ival;
+         else if (ITEM_NUMBER & mask)
+            to->number = from->number;
          else
             should_not_reach_here();
       }

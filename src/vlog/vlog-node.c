@@ -581,7 +581,8 @@ void vlog_add_port(vlog_node_t v, vlog_node_t p)
 {
    assert(p != NULL);
    assert(p->object.kind == V_REF || p->object.kind == V_PORT_DECL
-          || p->object.kind == V_TF_PORT_DECL);
+          || p->object.kind == V_TF_PORT_DECL
+          || p->object.kind == V_LOCAL_DECL);
    vlog_array_add(lookup_item(&vlog_object, v, I_PORTS), p);
    object_write_barrier(&(v->object), &(p->object));
 }
