@@ -1,0 +1,39 @@
+0 child a=00
+10 parent clk
+10 child clk
+11 parent clk + 1
+20 parent a=00
+20 any 00 00 00 00
+20 sum=0
+21 any 00 01 00 00
+21 sum=1
+22 parent a=01
+22 any 01 10 00 00
+22 child a=01
+22 sum=3
+23 ev
+25 any 01 10 01 00
+26 parent a=11
+26 any 11 10 01 00
+26 child a=11
+26 sum=5
+27 any 11 10 10 00
+28 any 11 10 10 11
+28 sum=7
+30 parent clk
+30 child clk
+31 parent clk + 1
+40 parent clk
+40 loop done
+40 child clk
+41 parent clk + 1
+45 any 11 10 10 01
+45 sum=5
+50 clk after disable
+50 parent clk
+50 child clk
+51 parent clk + 1
+65 parent clk
+65 child clk
+66 parent clk + 1
+3 4 2 4 21:ab 22:ab 26:ab 27:c 45:d

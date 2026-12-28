@@ -5460,6 +5460,54 @@ static void arm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
    }
 }
 
+static void disarm_trigger(rt_model_t *m, rt_trigger_t *t, rt_wakeable_t *obj)
+{
+   assert(t->level_only);
+
+   if (t->kind == OR_TRIGGER) {
+      disarm_trigger(m, t->args[0].pointer, obj);
+      disarm_trigger(m, t->args[1].pointer, obj);
+   }
+   else {
+      rt_signal_t *s = t->args[0].pointer;
+      int32_t offset = t->args[1].integer;
+      int32_t count = t->args[2].integer;
+
+      rt_nexus_t *n = split_nexus(m, s, offset, count);
+      for (; count > 0; n = n->chain) {
+         clear_event(m, &(n->pending), obj);
+
+         count -= n->width;
+         assert(count >= 0);
+      }
+   }
+}
+
+static void replace_operand(rt_model_t *m, rt_trigger_t *t)
+{
+   // The event control of an always_comb or always @* procedure with many
+   // signals creates a trigger for each signal and one or trigger for each
+   // step in the chain, but only the last one has a waiting process.  The
+   // new trigger takes the place of its operands in the pending lists so
+   // the order in which processes wake up does not change.  An edge is
+   // not removed as its cached result is used by the or trigger.
+
+   if (t->level_only && t->armed && !t->keep) {
+      disarm_trigger(m, t, &(t->wakeable));
+      t->armed = false;
+   }
+}
+
+static void keep_trigger(rt_model_t *m, rt_trigger_t *t)
+{
+   t->keep = true;
+
+   if (!t->armed) {
+      arm_trigger(m, t, &(t->wakeable));
+      t->armed = true;
+   }
+}
+
 static void grow_trigger_table(rt_model_t *m)
 {
    const unsigned newsz = MAX(m->triggertabsz * 2, TRIGGER_TAB_MIN);
@@ -5498,8 +5546,10 @@ static rt_trigger_t *new_trigger(rt_model_t *m, trigger_kind_t kind,
       for (int i = 0; hit && i < nargs; i++)
          hit &= (exist->args[i].integer == args[i].integer);
 
-      if (hit)
+      if (hit) {
+         exist->keep = true;   // May be used by another process
          return exist;
+      }
    }
 
    const size_t argsz = nargs * sizeof(jit_scalar_t);
@@ -5522,9 +5572,12 @@ static rt_trigger_t *new_trigger(rt_model_t *m, trigger_kind_t kind,
       break;
    case OR_TRIGGER:
       {
-         const rt_trigger_t *left = args[0].pointer;
-         const rt_trigger_t *right = args[1].pointer;
+         rt_trigger_t *left = args[0].pointer;
+         rt_trigger_t *right = args[1].pointer;
          t->level_only = left->level_only && right->level_only;
+
+         replace_operand(m, left);
+         replace_operand(m, right);
       }
       break;
    default:
@@ -5532,6 +5585,7 @@ static rt_trigger_t *new_trigger(rt_model_t *m, trigger_kind_t kind,
    }
 
    arm_trigger(m, t, &(t->wakeable));
+   t->armed = true;
 
    m->ntriggers++;
    return (*bucket = t);
@@ -5982,6 +6036,7 @@ void x_enable_trigger(rt_trigger_t *trigger)
    rt_wakeable_t *obj = get_active_wakeable();
    rt_model_t *m = get_model();
 
+   keep_trigger(m, trigger);
    sched_event(m, &(trigger->pending), obj);
 
    if (obj->kind == W_PROC) {
@@ -6963,6 +7018,8 @@ static void async_named_event(rt_model_t *m, void *arg)
 
 int32_t x_trigger_count(rt_trigger_t *trigger)
 {
+   keep_trigger(get_model(), trigger);
+
    return trigger->count & INT32_MAX;
 }
 

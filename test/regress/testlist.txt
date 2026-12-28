@@ -1858,3 +1858,5 @@ sva2            verilog,gold
 sva3            shell
 live3           shell
 live4           shell
+trigger1        verilog,gold
+trigger2        shell
