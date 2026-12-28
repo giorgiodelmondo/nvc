@@ -4429,7 +4429,7 @@ static shell_object_t *shell_lookup(tcl_shell_t *sh, const char *name,
 
 static void shell_add_object(tcl_shell_t *sh, shell_object_t *obj)
 {
-   // Names in the root region hide those of other top-level units
+   // Names in the design hide those of VHDL packages
    if (((obj->kind == SHELL_REGION
          && container_of(obj, shell_region_t, obj) - sh->regions
          >= sh->nregions)

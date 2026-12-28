@@ -1887,3 +1887,4 @@ real18          verilog,gold
 display19       verilog,gold
 let1            verilog,gold
 randcase1       verilog,gold
+wavelog4        shell,tcl
