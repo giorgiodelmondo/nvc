@@ -8256,18 +8256,75 @@ static mir_block_t vlog_lower_initial_driver(vlog_gen_t *g, vlog_node_t target,
    return next_bb;
 }
 
+static bool vlog_get_static_nets(vlog_gen_t *g, vlog_node_t v,
+                                 vlog_select_t *result)
+{
+   // True if the expression is a vector made of adjacent elements of a
+   // signal which are known during elaboration
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      break;
+   default:
+      return false;
+   }
+
+   if (vlog_longest_static_prefix(v) != v || vlog_is_array(v)
+       || vlog_is_real(v) || vlog_is_string(v))
+      return false;
+
+   *result = vlog_lower_select(g, v);
+
+   switch (mir_get_class(g->mu, result->type)) {
+   case MIR_TYPE_VEC2:
+   case MIR_TYPE_VEC4:
+      break;
+   default:
+      return false;
+   }
+
+   int64_t count, dst_offset, src_offset = 0;
+   return mir_is_signal(g->mu, result->obj)
+      && mir_get_const(g->mu, result->count, &count)
+      && count == result->size
+      && mir_get_const(g->mu, result->dst_offset, &dst_offset)
+      && (mir_is_null(result->src_offset)
+          || mir_get_const(g->mu, result->src_offset, &src_offset))
+      && src_offset == 0;
+}
+
+static bool vlog_lower_copy_nets(vlog_gen_t *g, const vlog_select_t *target,
+                                 const vlog_select_t *source, uint8_t strength)
+{
+   // The kernel can copy the value itself if no conversion is required
+
+   if (target->size != source->size)
+      return false;
+   else if (mir_get_class(g->mu, target->type) == MIR_TYPE_VEC2
+            && mir_get_class(g->mu, source->type) != MIR_TYPE_VEC2)
+      return false;
+
+   mir_value_t to =
+      mir_build_array_ref(g->mu, target->obj, target->dst_offset);
+   mir_value_t from =
+      mir_build_array_ref(g->mu, source->obj, source->dst_offset);
+
+   // A negative delay means the driver changes immediately and in that
+   // case the pulse rejection limit is the strength
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_build_transfer_signal(g->mu, to, from, target->count,
+                             mir_const(g->mu, t_time, strength),
+                             mir_const(g->mu, t_time, -1));
+   return true;
+}
+
 static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
-
-   vlog_lower_driver(g, vlog_target(v));
-
-   vlog_lower_sensitivity(g, vlog_value(v));
-
-   mir_build_return(g->mu, MIR_NULL_VALUE);
-
-   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
    vlog_node_t target = vlog_target(v);
 
@@ -8277,6 +8334,28 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
       assert(vlog_kind(p) == V_STRENGTH);
       strength = vlog_subkind(p);
    }
+
+   vlog_lower_driver(g, target);
+
+   vlog_select_t to, from;
+   if (!vlog_has_delay(v)
+       && vlog_get_static_nets(g, target, &to)
+       && vlog_get_static_nets(g, vlog_value(v), &from)
+       && (!vlog_is_twostate(g, target)
+           || vlog_is_twostate(g, vlog_value(v)))
+       && vlog_lower_copy_nets(g, &to, &from, strength)) {
+      mir_build_return(g->mu, MIR_NULL_VALUE);
+
+      mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+      mir_build_wait(g->mu, start_bb);
+      return;
+   }
+
+   vlog_lower_sensitivity(g, vlog_value(v));
+
+   mir_build_return(g->mu, MIR_NULL_VALUE);
+
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
    if (vlog_has_delay(v))
       start_bb = vlog_lower_initial_driver(g, target, strength);
@@ -8827,19 +8906,52 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
 
+   // The value is copied by the kernel if there is no conversion
+   bool copied = false;
+   const bool can_copy = !vlog_has_delay(v) && !vlog_is_array(port)
+      && !vlog_is_real(port);
+
+   mir_type_t t_port = ti->type;
+   if (can_copy)
+      t_port = vlog_object_type(g, ti, nelems);
+
+   vlog_select_t whole = {
+      .obj        = signal,
+      .size       = total_size,
+      .dst_offset = mir_const(g->mu, t_offset, 0),
+      .count      = mir_const(g->mu, t_offset, total_size),
+      .src_offset = mir_const(g->mu, t_offset, 0),
+      .type       = t_port,
+   }, other;
+
    {
       switch (vlog_subkind(port)) {
       case V_PORT_INPUT:
          {
-            vlog_lower_sensitivity(g, vlog_value(v));
-
             mir_value_t count = mir_const(g->mu, t_offset, total_size);
             mir_build_drive_signal(g->mu, signal, count);
+
+            copied = can_copy
+               && vlog_get_static_nets(g, vlog_value(v), &other)
+               && (!ti->twostate || vlog_is_twostate(g, vlog_value(v)))
+               && vlog_lower_copy_nets(g, &whole, &other,
+                                       vlog_is_net(port) ? ST_STRONG : 0);
+
+            if (!copied)
+               vlog_lower_sensitivity(g, vlog_value(v));
          }
          break;
       case V_PORT_OUTPUT:
          {
             vlog_lower_driver(g, vlog_value(v));
+
+            copied = can_copy
+               && vlog_get_static_nets(g, vlog_value(v), &other)
+               && (ti->twostate || !vlog_is_twostate(g, vlog_value(v)))
+               && vlog_lower_copy_nets(g, &other, &whole,
+                                       vlog_target_strength(vlog_value(v)));
+            if (copied)
+               break;
 
             mir_value_t count = mir_const(g->mu, t_offset, total_size);
             mir_build_sched_event(g->mu, signal, count);
@@ -8853,6 +8965,11 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    }
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   if (copied) {
+      mir_build_wait(g->mu, start_bb);
+      return;
+   }
 
    if (vlog_has_delay(v))
       start_bb = vlog_lower_initial_driver(g, vlog_value(v), ST_STRONG);

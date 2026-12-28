@@ -1843,3 +1843,4 @@ gate12          verilog,gold
 always10        verilog
 pack1           verilog
 nba4            verilog
+copy1           verilog

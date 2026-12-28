@@ -3699,12 +3699,90 @@ static void async_pseudo_source(rt_model_t *m, void *arg)
    update_pseudo_source(m, src);
 }
 
+static void put_driver(rt_model_t *m, rt_nexus_t *n, int count,
+                       const void *values, rt_proc_t *proc)
+{
+   const char *vptr = values;
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+
+      rt_source_t *d = find_driver(n, proc);
+      assert(d != NULL);
+
+      // Delete any pending transactions
+      for (waveform_t *it = d->u.driver.waveforms.next, *tmp = it;
+           it != NULL; it = tmp) {
+         tmp = it->next;
+         free_value(n, it->value);
+         free_waveform(m, it);
+      }
+      d->u.driver.waveforms.next = NULL;
+
+      copy_value_ptr(n, &d->u.driver.waveforms.value, vptr);
+
+      d->u.driver.waveforms.when = m->now;
+      n->active_delta = m->iteration;
+
+      calculate_driving_value(m, n);
+
+      for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+         switch (o->tag) {
+         case SOURCE_PORT:
+            defer_driving_update(m, o->u.port.output);
+            m->next_is_delta = true;
+            break;
+         case SOURCE_ACTIVE:
+            wakeup_one(m, o->u.wakeable);
+            break;
+         default:
+            should_not_reach_here();
+         }
+      }
+
+      vptr += n->size * n->width;
+   }
+}
+
+static void copy_to_driver(rt_model_t *m, rt_transfer_t *t)
+{
+   // Continuous assignment of a Verilog variable or net without a delay:
+   // replace the strength of each bit
+
+   const uint8_t *src = nexus_effective(t->source);
+   const uint8_t strength = t->reject;
+   const int count = t->count;
+
+   uint8_t small[128], *large LOCAL = NULL, *tmp = small;
+   if (count > sizeof(small))
+      tmp = large = xmalloc(count);
+
+   int pos = 0;
+   for (; pos + 8 <= count; pos += 8) {
+      uint64_t bytes;
+      memcpy(&bytes, src + pos, 8);
+      bytes &= UINT64_C(0x0303030303030303);
+      bytes |= strength * UINT64_C(0x0101010101010101);
+      memcpy(tmp + pos, &bytes, 8);
+   }
+
+   for (; pos < count; pos++)
+      tmp[pos] = (src[pos] & 3) | strength;
+
+   put_driver(m, t->target, count, tmp, t->proc);
+}
+
 static void async_transfer_signal(rt_model_t *m, void *arg)
 {
    rt_transfer_t *t = arg;
 
    assert(t->wakeable.pending);
    t->wakeable.pending = false;
+
+   if (t->after < 0) {
+      copy_to_driver(m, t);
+      return;
+   }
 
    if (unlikely(jit_debug_hooks > 0))
       debug_process(m, t->proc);
@@ -5431,9 +5509,11 @@ void x_transfer_signal(sig_shared_t *target_ss, uint32_t toffset,
 
    rt_proc_t *proc = get_active_proc();
 
-   check_delay(after);
-   check_postponed(after, proc);
-   check_reject_limit(target, after, reject);
+   if (after >= 0) {
+      check_delay(after);
+      check_postponed(after, proc);
+      check_reject_limit(target, after, reject);
+   }
 
    rt_model_t *m = get_model();
 
@@ -5450,12 +5530,18 @@ void x_transfer_signal(sig_shared_t *target_ss, uint32_t toffset,
    t->wakeable.pending   = false;
    t->wakeable.delayed   = false;
 
+   if (after < 0) {
+      t->wakeable.reschedule = proc->wakeable.reschedule;
+      t->wakeable.reactive   = proc->wakeable.reactive;
+   }
+
    for (rt_nexus_t *n = t->source; count > 0; n = n->chain) {
       sched_event(m, &(n->pending), &(t->wakeable));
 
       if (!t->wakeable.pending) {
          // Schedule initial update immediately
-         deferq_do(&m->procq, async_transfer_signal, t);
+         deferq_do(t->wakeable.reschedule ? &m->reschedq : &m->procq,
+                   async_transfer_signal, t);
          t->wakeable.pending = true;
       }
 
@@ -6007,46 +6093,7 @@ void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
    rt_proc_t *proc = get_active_proc();
    rt_model_t *m = get_model();
    rt_nexus_t *n = split_nexus(m, s, offset, count);
-   const char *vptr = values;
-   for (; count > 0; n = n->chain) {
-      count -= n->width;
-      assert(count >= 0);
-
-      rt_source_t *d = find_driver(n, proc);
-      assert(d != NULL);
-
-      // Delete any pending transactions
-      for (waveform_t *it = d->u.driver.waveforms.next, *tmp = it;
-           it != NULL; it = tmp) {
-         tmp = it->next;
-         free_value(n, it->value);
-         free_waveform(m, it);
-      }
-      d->u.driver.waveforms.next = NULL;
-
-      copy_value_ptr(n, &d->u.driver.waveforms.value, vptr);
-
-      d->u.driver.waveforms.when = m->now;
-      n->active_delta = m->iteration;
-
-      calculate_driving_value(m, n);
-
-      for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
-         switch (o->tag) {
-         case SOURCE_PORT:
-            defer_driving_update(m, o->u.port.output);
-            m->next_is_delta = true;
-            break;
-         case SOURCE_ACTIVE:
-            wakeup_one(m, o->u.wakeable);
-            break;
-         default:
-            should_not_reach_here();
-         }
-      }
-
-      vptr += n->size * n->width;
-   }
+   put_driver(m, n, count, values, proc);
 }
 
 void x_resolve_signal(sig_shared_t *ss, ffi_closure_t *closure, int32_t nlits,
