@@ -21,6 +21,7 @@
 #include "ident.h"
 #include "lib.h"
 #include "object.h"
+#include "option.h"
 #include "parse.h"
 #include "scan.h"
 #include "vlog/vlog-node.h"
@@ -52,6 +53,7 @@ static unsigned         next_bind;
 static loc_t            file_loc;
 static A(vlog_node_t)   namespaces;
 static ident_t          unit_scope;
+static bool             unit_open;
 static unsigned         loop_depth;
 static unsigned         fork_depth;
 static uint64_t         time_scale;
@@ -10300,6 +10302,8 @@ void vlog_apply_bind(vlog_node_t mod, vlog_node_t bind)
    LOCAL_TEXT_BUF tb = tb_new();
    tb_istr(tb, vlog_ident(bind));
 
+   unit_open = false;
+
    input_from_buffer(tb_get(tb), tb_len(tb), loc->file_ref, SOURCE_VERILOG);
    input_position(loc->first_line, loc->first_column + loc->column_delta + 1);
    push_keywords(VLOG_1800_2023);
@@ -12155,7 +12159,7 @@ static vlog_node_t p_description(void)
          param_kind = V_LOCALPARAM;
 
          char hash[SHA_HEX_LEN];
-         get_hex_hash(loc_file_str(&state.last_loc), hash);
+         get_hex_hash(loc_file_str(&file_loc) ?: "", hash);
 
          ident_t name = ident_sprintf("%s$%d", hash, next_namespace++);
          vlog_set_ident(v, ident_prefix(lib_name(lib_work()), name, '.'));
@@ -12395,6 +12399,13 @@ static vlog_node_t empty_bind_unit(void)
 
 static vlog_node_t end_of_file(void)
 {
+   if (opt_get_int(OPT_SINGLE_UNIT)) {
+      // The declarations are visible in the files which follow
+      vlog_symtab_resolve(symtab);
+      unit_open = true;
+      return NULL;
+   }
+
    ACLEAR(namespaces);
 
    vlog_symtab_pop(symtab);
@@ -12453,9 +12464,10 @@ vlog_node_t vlog_parse(void)
       symtab = vlog_symtab_new();
       vlog_symtab_push(symtab, NULL);   // Compilation unit scope
       vlog_symtab_poison(symtab, error_marker());
-
-      file_loc = input_file_loc();
    }
+
+   if (loc_invalid_p(&file_loc))
+      file_loc = input_file_loc();
 
    p_directive_list();
 
@@ -12474,15 +12486,20 @@ void reset_verilog_parser(void)
    state.lex_fn = processed_yylex;
    state.error_fn = vlog_parse_error_cb;
 
-   implicit_kind = V_NET_WIRE;
    lifetime = 0;
    last_attr = NULL;
    loop_depth = 0;
    fork_depth = 0;
    next_namespace = 1;
    next_bind = 1;
-   ACLEAR(namespaces);
+   file_loc = LOC_INVALID;
    record_input(NULL);
+
+   if (unit_open)
+      return;   // This file is part of the same compilation unit
+
+   implicit_kind = V_NET_WIRE;
+   ACLEAR(namespaces);
    time_scale = 1;
    time_precision = 0;
    have_timescale = false;

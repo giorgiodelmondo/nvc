@@ -1822,3 +1822,4 @@ repl2           verilog
 sens1           verilog
 reject1         normal
 modname1        verilog
+unit1           shell
