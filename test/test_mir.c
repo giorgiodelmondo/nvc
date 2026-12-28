@@ -1343,6 +1343,47 @@ START_TEST(test_gvn2)
 }
 END_TEST
 
+START_TEST(test_gvn3)
+{
+   mir_context_t *mc = mir_context_new();
+
+   mir_unit_t *mu = mir_unit_new(mc, ident_new("gvn3"), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_int32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+
+   mir_set_result(mu, t_int32);
+
+   mir_value_t p1 = mir_add_param(mu, t_int32, MIR_NULL_STAMP, ident_new("p1"));
+   mir_value_t x = mir_add_var(mu, t_int32, MIR_NULL_STAMP, ident_new("x"), 0);
+
+   mir_build_store(mu, x, p1);
+
+   mir_value_t locus = mir_add_param(mu, mir_locus_type(mu), MIR_NULL_STAMP,
+                                     ident_new("locus"));
+
+   // The variable may be written by the system task
+   mir_value_t args[] = { x };
+   mir_build_syscall(mu, ident_new("$fscanf"), MIR_NULL_TYPE, MIR_NULL_STAMP,
+                     locus, args, ARRAY_LEN(args));
+
+   mir_build_return(mu, mir_build_load(mu, x));
+
+   mir_optimise(mu, MIR_PASS_GVN);
+
+   static const mir_match_t bb0[] = {
+      { MIR_OP_STORE, VAR("x"), PARAM("p1") },
+      { MIR_OP_SYSCALL },
+      { MIR_OP_LOAD, VAR("x") },
+      { MIR_OP_RETURN, NODE(2) },
+   };
+   mir_match(mu, 0, bb0);
+
+   mir_unit_free(mu);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1374,6 +1415,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_cfg1);
    tcase_add_test(tc, test_dce2);
    tcase_add_test(tc, test_gvn2);
+   tcase_add_test(tc, test_gvn3);
    suite_add_tcase(s, tc);
 
    return s;

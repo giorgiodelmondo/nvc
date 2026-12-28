@@ -841,13 +841,13 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
          gvn_load(mu, node, block, opt);
          break;
       case MIR_OP_FCALL:
+      case MIR_OP_SYSCALL:
       case MIR_OP_STRING_OP:
          gvn_fcall(mu, node, block, opt);
          break;
       case MIR_OP_INIT_SIGNAL:
       case MIR_OP_PROTECTED_INIT:
       case MIR_OP_INSTANCE_INIT:
-      case MIR_OP_SYSCALL:
       case MIR_OP_ALLOC:
       case MIR_OP_NEW:
       case MIR_OP_ALL:
