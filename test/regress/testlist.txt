@@ -1886,3 +1886,4 @@ real17          wave,verilog,gold,dump-arrays
 real18          verilog,gold
 display19       verilog,gold
 let1            verilog,gold
+randcase1       verilog,gold

@@ -2254,6 +2254,119 @@ static PLI_INT32 urandom_range_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static uint64_t get_weight_arg(vpiHandle arg)
+{
+   s_vpi_value value = { .format = vpiVectorVal };
+   vpi_get_value(arg, &value);
+
+   if (vpi_chk_error(NULL))
+      return 0;
+
+   uint64_t result = 0;
+   const int nwords = MIN((vpi_get(vpiSize, arg) + 31) / 32, 2);
+   for (int i = 0; i < nwords; i++) {
+      const s_vpi_vecval *v = &(value.value.vector[i]);
+      result |= (uint64_t)(PLI_UINT32)(v->aval & ~v->bval) << (i * 32);
+   }
+
+   return result;
+}
+
+static PLI_INT32 randcase_tf(PLI_BYTE8 *userdata)
+{
+   // Returns the number of the branch to execute in a randcase statement or
+   // -1 if all the weights are zero, see 1800-2023 section 18.16
+
+   int nweights = 0, max = 0;
+   uint64_t *weights LOCAL = NULL, sum = 0;
+
+   vpiHandle argv = iterate_args(), arg;
+   while (argv != NULL && (arg = vpi_scan(argv)) != NULL) {
+      if (nweights == max) {
+         max = MAX(max * 2, 8);
+         weights = xrealloc_array(weights, max, sizeof(uint64_t));
+      }
+
+      sum += (weights[nweights++] = get_weight_arg(arg));
+      vpi_release_handle(arg);
+   }
+
+   int nth = -1;
+   if (sum == 0)
+      jit_msg(NULL, DIAG_WARN, "all the weights of the randcase statement "
+              "are zero");
+   else {
+      uint64_t pick = next_urandom();
+      if (sum <= UINT32_MAX)
+         pick = pick * sum >> 32;
+      else
+         pick = (pick << 32 | next_urandom()) % sum;
+
+      for (nth = 0; pick >= weights[nth]; nth++)
+         pick -= weights[nth];
+   }
+
+   put_int_result(nth);
+   return 0;
+}
+
+static PLI_INT32 randomize_tf(PLI_BYTE8 *userdata)
+{
+   // Each variable is followed by the number of values of an enumeration
+   // and these values
+
+   vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+   const bool is_func = vpi_get(vpiType, call) == vpiSysFuncCall;
+   vpi_release_handle(call);
+
+   vpiHandle argv = iterate_args(), arg;
+   while (argv != NULL && (arg = vpi_scan(argv)) != NULL) {
+      vpiHandle count = vpi_scan(argv);
+      assert(count != NULL);
+
+      const int nvalues = get_int_arg(count);
+      vpi_release_handle(count);
+
+      const int nwords = (vpi_get(vpiSize, arg) + 31) / 32;
+      s_vpi_vecval *vec LOCAL = xcalloc_array(nwords, sizeof(s_vpi_vecval));
+
+      if (nvalues == 0) {
+         for (int i = 0; i < nwords; i++)
+            vec[i].aval = next_urandom();
+      }
+      else {
+         const int pick = (uint64_t)next_urandom() * nvalues >> 32;
+         for (int i = 0; i < nvalues; i++) {
+            vpiHandle e = vpi_scan(argv);
+            assert(e != NULL);
+
+            if (i == pick) {
+               s_vpi_value value = { .format = vpiVectorVal };
+               vpi_get_value(e, &value);
+
+               const int ewords = (vpi_get(vpiSize, e) + 31) / 32;
+               memcpy(vec, value.value.vector,
+                      MIN(ewords, nwords) * sizeof(s_vpi_vecval));
+            }
+
+            vpi_release_handle(e);
+         }
+      }
+
+      s_vpi_value value = {
+         .format = vpiVectorVal,
+         .value = { .vector = vec },
+      };
+      vpi_put_value(arg, &value, NULL, vpiNoDelay);
+      vpi_release_handle(arg);
+   }
+
+   if (is_func)
+      put_int_result(1);
+
+   return 0;
+}
+
 static PLI_INT32 dist_tf(PLI_BYTE8 *userdata)
 {
    const char which = userdata[0];
@@ -3255,6 +3368,18 @@ static s_vpi_systf_data builtins[] = {
    },
    {
       .type        = vpiSysFunc,
+      .tfname      = "$nvc_randcase",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = randcase_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$nvc_randomize",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = randomize_tf
+   },
+   {
+      .type        = vpiSysFunc,
       .tfname      = "$dist_uniform",
       .sysfunctype = vpiIntFunc,
       .calltf      = dist_tf,
@@ -3517,6 +3642,7 @@ bool vpi_is_output_arg(ident_t name, int nth)
       { "$ferror", 1, 1 },
       { "$value$plusargs", 1, 1 },
       { "$random", 0, 0 },
+      { "$nvc_randomize", 0, INT_MAX },
       { "$dist_uniform", 0, 0 },
       { "$dist_normal", 0, 0 },
       { "$dist_erlang", 0, 0 },

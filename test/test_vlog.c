@@ -3570,6 +3570,31 @@ START_TEST(test_let1)
 }
 END_TEST
 
+START_TEST(test_randomize1)
+{
+   input_from_file(TESTDIR "/vlog/randomize1.sv");
+
+   const error_t expect[] = {
+      {  5, "argument of randomize must be the name of a variable" },
+      {  6, "sorry, variables of this type cannot be randomized" },
+      {  7, "argument of randomize must have an integral type" },
+      {  8, "argument of randomize must have an integral type" },
+      {  9, "argument of randomize must be the name of a variable" },
+      { 10, "argument of randomize must be the name of a variable" },
+      { 11, "sorry, randomize with constraints is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3705,6 +3730,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_class5);
    tcase_add_test(tc, test_real2);
    tcase_add_test(tc, test_let1);
+   tcase_add_test(tc, test_randomize1);
    suite_add_tcase(s, tc);
 
    return s;

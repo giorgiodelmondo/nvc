@@ -3030,6 +3030,120 @@ static vlog_node_t scale_time_function(vlog_node_t v)
    return div;
 }
 
+static bool scan_randomize(void)
+{
+   // Call of the function in the built-in package
+
+   if (peek_scope())
+      return icmp(peek_ident(1), "std") && peek_nth(3) == tID
+         && icmp(peek_ident(3), "randomize");
+   else
+      return peek() == tID && icmp(peek_ident(1), "randomize")
+         && peek_nth(2) == tLPAREN && peek_reference() == NULL;
+}
+
+static vlog_node_t p_randomize_call(vlog_kind_t kind)
+{
+   // [ std:: ] randomize ( [ variable_identifier_list ] )
+   //    [ with constraint_block ]
+
+   // Each variable is followed by the number of values of an enumeration
+   // and these values
+
+   BEGIN("randomize call");
+
+   if (peek_scope()) {
+      consume(tID);
+      consume(tSCOPE);
+   }
+
+   consume(tID);
+
+   vlog_node_t v =
+      vlog_new(kind == V_USER_TCALL ? V_SYS_TCALL : V_SYS_FCALL);
+   vlog_set_ident(v, ident_new("$nvc_randomize"));
+   vlog_set_subkind(v, V_SYSTF_NONE);
+
+   if (optional(tLPAREN)) {
+      while (not_at_token(tRPAREN)) {
+         vlog_node_t arg = p_expression();
+         vlog_node_t type = NULL;
+         if (vlog_kind(arg) == V_REF && vlog_has_ref(arg)) {
+            switch (vlog_kind(vlog_ref(arg))) {
+            case V_VAR_DECL:
+            case V_LOCAL_DECL:
+            case V_TF_PORT_DECL:
+               type = vlog_get_type(arg);
+               break;
+            default:
+               break;
+            }
+         }
+
+         if (type == NULL)
+            parse_error(vlog_loc(arg), "argument of randomize must be the name "
+                        "of a variable");
+         else if (vlog_flags(vlog_ref(arg)) & VLOG_F_CONST)
+            parse_error(vlog_loc(arg), "cannot randomize a constant");
+         else if (vlog_is_real(arg) || vlog_is_string(arg)
+                  || vlog_kind(type) == V_CLASS_DECL)
+            parse_error(vlog_loc(arg), "argument of randomize must have an "
+                        "integral type");
+         else if (vlog_ranges(vlog_ref(arg)) > 0
+                  || vlog_kind(type) == V_TYPE_DECL
+                  || ((vlog_kind(type) == V_STRUCT_DECL
+                       || vlog_kind(type) == V_UNION_DECL)
+                      && !(vlog_flags(type) & VLOG_F_PACKED)))
+            parse_error(vlog_loc(arg), "sorry, variables of this type cannot "
+                        "be randomized");
+         else {
+            const bool is_enum = vlog_kind(type) == V_ENUM_DECL;
+            const int nvalues = is_enum ? vlog_decls(type) : 0;
+
+            vlog_node_t k = vlog_new(V_NUMBER);
+            vlog_set_number(k, number_from_int(nvalues));
+            vlog_set_loc(k, vlog_loc(arg));
+
+            vlog_add_param(v, arg);
+            vlog_add_param(v, k);
+
+            for (int i = 0; i < nvalues; i++) {
+               vlog_node_t d = vlog_decl(type, i);
+               vlog_node_t r = vlog_new(V_REF);
+               vlog_set_ident(r, vlog_ident(d));
+               vlog_set_ref(r, d);
+               vlog_set_loc(r, vlog_loc(arg));
+
+               vlog_add_param(v, r);
+            }
+         }
+
+         if (!optional(tCOMMA))
+            break;
+      }
+
+      consume(tRPAREN);
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   if (optional(tWITH)) {
+      parse_error(&state.last_loc, "sorry, randomize with constraints is not "
+                  "supported");
+
+      int depth = 0;
+      do {
+         switch (peek()) {
+         case tLBRACE: depth++; break;
+         case tRBRACE: depth--; break;
+         }
+         skip_token();
+      } while (depth > 0 && not_at_token(tENDMODULE));
+   }
+
+   return v;
+}
+
 static vlog_node_t p_subroutine_call(vlog_kind_t kind)
 {
    // tf_call | system_tf_call | method_call | [ std:: ] randomize_call
@@ -3038,6 +3152,8 @@ static vlog_node_t p_subroutine_call(vlog_kind_t kind)
 
    if (peek() == tSYSTASK)
       return p_system_tf_call(kind);
+   else if (scan_randomize())
+      return p_randomize_call(kind);
    else if (peek_nth(2) == tDOT && !scan_hier_tf_name())
       return p_method_call();
    else
@@ -6046,6 +6162,53 @@ static vlog_node_t p_case_statement(void)
    return v;
 }
 
+static vlog_node_t p_randcase_statement(void)
+{
+   // randcase randcase_item { randcase_item } endcase
+
+   // The branch is chosen by a function which is passed all the weights
+
+   BEGIN("randcase statement");
+
+   consume(tID);
+
+   vlog_node_t v = vlog_new(V_CASE);
+   vlog_set_subkind(v, V_CASE_NORMAL);
+
+   vlog_node_t call = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(call, ident_new("$nvc_randcase"));
+   vlog_set_subkind(call, V_SYSTF_NONE);
+
+   int nth = 0;
+   do {
+      vlog_node_t item = vlog_new(V_CASE_ITEM);
+
+      vlog_node_t k = vlog_new(V_NUMBER);
+      vlog_set_number(k, number_from_int(nth++));
+      vlog_set_loc(k, &state.last_loc);
+      vlog_add_param(item, k);
+
+      vlog_add_param(call, p_expression());
+
+      consume(tCOLON);
+
+      vlog_set_loc(item, &state.last_loc);
+
+      vlog_node_t s = p_statement_or_null();
+      if (s != NULL)
+         vlog_add_stmt(item, s);
+
+      vlog_add_stmt(v, item);
+   } while (not_at_token(tENDCASE));
+
+   consume(tENDCASE);
+
+   vlog_set_loc(call, CURRENT_LOC);
+   vlog_set_value(v, call);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
 static vlog_node_t p_event_trigger(void)
 {
    // -> hierarchical_event_identifier ;
@@ -7835,6 +7998,9 @@ static vlog_node_t p_statement_item(ident_t id)
          p_expect_property_statement(vlog_symtab_static_scope(symtab));
          return empty_statement();
       }
+      else if (peek_nth(2) != tEQ && peek_nth(2) != tLE
+               && icmp(peek_ident(1), "randcase") && peek_reference() == NULL)
+         return p_randcase_statement();
 
       switch (peek_nth(peek_scope() + 2)) {
       case tLPAREN:
