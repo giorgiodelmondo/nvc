@@ -1909,3 +1909,4 @@ dpi5            verilog,fail,gold,dpi
 dpi6            verilog,dpi,H=1m
 chandle1        verilog,gold,dpi
 dpi7            shell,tcl
+concat10        verilog

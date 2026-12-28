@@ -4204,7 +4204,14 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       type = mir_get_type(g->mu, cast);
    }
 
-   if (mir_is_signal(g->mu, lvalues[0].obj)) {
+   // A concatenation can have both signals and local variables
+   bool have_signal = false, have_vector = false;
+   for (int i = 0; i < nlvalues; i++) {
+      have_signal |= mir_is_signal(g->mu, lvalues[i].obj);
+      have_vector |= mir_points_to_vector(g->mu, lvalues[i].obj);
+   }
+
+   if (have_signal) {
       mir_value_t unpacked;
       if (mir_is_vector(g->mu, cast)) {
          mir_value_t tmp = MIR_NULL_VALUE;
@@ -4223,6 +4230,9 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
 
       for (int i = 0, offset = 0; i < nlvalues;
            offset += lvalues[i].size, i++) {
+         if (!mir_is_signal(g->mu, lvalues[i].obj))
+            continue;
+
          mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
                                                 lvalues[i].dst_offset);
 
@@ -4260,11 +4270,15 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
          }
       }
    }
-   else if (mir_points_to_vector(g->mu, lvalues[0].obj)) {
+
+   if (have_vector) {
       mir_type_t t_offset = mir_offset_type(g->mu);
 
       for (int i = 0, offset = 0; i < nlvalues;
            offset += lvalues[i].size, i++) {
+         if (!mir_points_to_vector(g->mu, lvalues[i].obj))
+            continue;
+
          mir_block_t merge_bb = MIR_NULL_BLOCK;
 
          mir_type_t part_type;
@@ -4345,7 +4359,8 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
          }
       }
    }
-   else {
+
+   if (!have_signal && !have_vector) {
       assert(nlvalues == 1);
       mir_build_store(g->mu, lvalues[0].obj, cast);
    }
