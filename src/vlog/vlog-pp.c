@@ -1027,7 +1027,7 @@ static void p_text_macro_usage(void)
    arg_newlines = saved_newlines;
 }
 
-static char *p_include_macro(void)
+static char *p_include_macro(const loc_t *loc)
 {
    // `include text_macro_usage
 
@@ -1049,8 +1049,8 @@ static char *p_include_macro(void)
       end--;
 
    if (end - begin < 3 || *begin != '"' || end[-1] != '"') {
-      parse_error(&state.last_loc, "the text of the macro after `include must "
-                  "be a file name in quotes");
+      parse_error(loc, "the text of the macro after `include must be a file "
+                  "name in quotes");
       return NULL;
    }
 
@@ -1170,7 +1170,7 @@ static void p_include_compiler_directive(void)
       break;
    case tMACROUSAGE:
       loc = yylloc;
-      if ((file_name = p_include_macro()) == NULL)
+      if ((file_name = p_include_macro(&loc)) == NULL)
          return;
       break;
    case tERROR:
