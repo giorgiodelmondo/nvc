@@ -2552,6 +2552,59 @@ tree_t vlog_find_block(tree_t where, ident_t id)
    return NULL;
 }
 
+static bool declares_subroutine(tree_t where, ident_t id)
+{
+   const int ndecls = tree_decls(where);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(where, i);
+      if (tree_kind(d) != T_VERILOG)
+         continue;
+
+      vlog_node_t vd = tree_vlog(d);
+      const vlog_kind_t kind = vlog_kind(vd);
+      if ((kind == V_FUNC_DECL || kind == V_TASK_DECL) && vlog_ident(vd) == id)
+         return true;
+   }
+
+   return false;
+}
+
+tree_t vlog_find_first_block(tree_t where, vlog_node_t v)
+{
+   // Find the first component of a hierarchical name in one scope.  This
+   // may also be the name of the module: see 1800-2023 section 23.8.
+
+   ident_t id = vlog_mod_ref_name(v);
+   if (id == NULL)
+      return NULL;
+
+   if (vlog_is_upward_call(v)) {
+      ident_t name = ident_until(id, '(');
+      return tree_kind(where) == T_BLOCK && declares_subroutine(where, name)
+         ? where : NULL;
+   }
+
+   tree_t b = vlog_find_block(where, id);
+   if (b != NULL)
+      return b;
+
+   vlog_node_t body = vlog_block_body(where);
+   if (body != NULL && vlog_kind(body) == V_INST_BODY
+       && vlog_has_ident2(body) && vlog_ident2(body) == id)
+      return where;
+
+   return NULL;
+}
+
+bool vlog_is_upward_call(vlog_node_t v)
+{
+   // The name "f()" stands for the nearest enclosing scope which declares
+   // the subroutine: see 1800-2023 section 23.8.1
+
+   ident_t id = vlog_ident(v);
+   return ident_char(id, ident_len(id) - 1) == ')';
+}
+
 bool vlog_scope_has_mod_ref(vlog_node_t v, tree_t where)
 {
    assert(vlog_kind(v) == V_MOD_REF);
@@ -2559,8 +2612,7 @@ bool vlog_scope_has_mod_ref(vlog_node_t v, tree_t where)
    while (vlog_has_value(v))
       v = vlog_value(v);
 
-   ident_t id = vlog_mod_ref_name(v);
-   return id != NULL && vlog_find_block(where, id) != NULL;
+   return vlog_find_first_block(where, v) != NULL;
 }
 
 tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
@@ -2575,13 +2627,19 @@ tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
    if (id == NULL)
       return NULL;
 
-   tree_t b = vlog_find_block(where, id);
-   if (b == NULL && first && tree_kind(where) != T_ELAB) {
+   tree_t b;
+   if (!first)
+      b = vlog_find_block(where, id);
+   else if ((b = vlog_find_first_block(where, v)) == NULL
+            && tree_kind(where) != T_ELAB) {
       // Not in this scope: look for a top-level instance
-      b = vlog_find_block(tree_container(where), id);
+      b = vlog_find_first_block(tree_container(where), v);
    }
 
-   if (b == NULL)
+   if (b == NULL && first && vlog_is_upward_call(v))
+      error_at(vlog_loc(v), "no visible declaration for %pQ",
+               ident_until(id, '('));
+   else if (b == NULL)
       error_at(vlog_loc(v), "cannot find %pQ in hierarchical identifier", id);
 
    return b;

@@ -259,6 +259,15 @@ static bool is_subroutine_or_block(vlog_node_t v)
    }
 }
 
+static bool is_module_call(const vlog_scope_t *s, vlog_node_t v)
+{
+   if (s->container == NULL || vlog_kind(s->container) != V_MODULE)
+      return false;
+
+   const vlog_kind_t kind = vlog_kind(v);
+   return (kind == V_USER_FCALL || kind == V_USER_TCALL) && !vlog_has_value(v);
+}
+
 void vlog_symtab_resolve(vlog_symtab_t *st)
 {
    // Bind names which were used before their declaration
@@ -302,6 +311,24 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
       vlog_node_t v = st->top->deferred.items[i];
       if (defer)
          APUSH(st->top->parent->deferred, v);
+      else if (is_module_call(st->top, v)) {
+         // Search upwards for the name in the enclosing instances
+         ident_t name = vlog_ident(v);
+         warn_at(vlog_loc(v), "no visible declaration for %pQ, it must be "
+                 "declared in an enclosing instance", name);
+
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_ident(mr, ident_sprintf("%s()", istr(name)));
+         vlog_set_loc(mr, vlog_loc(v));
+
+         vlog_node_t href = vlog_new(V_HIER_REF);
+         vlog_set_ident(href, name);
+         vlog_set_value(href, mr);
+         vlog_set_loc(href, vlog_loc(v));
+
+         vlog_set_value(v, href);
+         vlog_set_global_flags(href, VLOG_GF_HIER_REF);
+      }
       else if (vlog_kind(v) != V_MOD_REF) {
          ident_t name = vlog_ident(v);
          error_at(vlog_loc(v), "no visible declaration for %pQ", name);

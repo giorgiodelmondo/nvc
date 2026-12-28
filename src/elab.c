@@ -5721,11 +5721,15 @@ static bool elab_is_block_path(vlog_node_t prefix, tree_t where)
          return false;
 
       where = vlog_walk_mod_refs(up, where);
+      return vlog_find_block(where, id) != NULL;
    }
-   else if (vlog_find_block(where, id) == NULL)
-      where = tree_container(where);   // Name of a top-level instance
+   else if (vlog_is_upward_call(prefix))
+      return true;   // Any error is reported later
+   else if (vlog_find_first_block(where, prefix) != NULL)
+      return true;
 
-   return vlog_find_block(where, id) != NULL;
+   // Name of a top-level instance
+   return vlog_find_first_block(tree_container(where), prefix) != NULL;
 }
 
 static vlog_node_t elab_find_enum_name(vlog_node_t body, ident_t id)

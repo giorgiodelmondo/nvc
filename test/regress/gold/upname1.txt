@@ -1,0 +1,6 @@
+** Warning: no visible declaration for 'hit', it must be declared in an enclosing instance
+8 6
+8 7
+show 6
+show 6
+9 6 3 3
