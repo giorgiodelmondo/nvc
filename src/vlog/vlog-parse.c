@@ -61,6 +61,8 @@ static ident_t          genblk_name;
 static uint64_t         time_scale;
 static uint64_t         time_precision;
 static bool             have_timescale;
+static unsigned         skipped_count;
+static loc_t            skipped_loc;
 
 static const struct {
    const char *name;
@@ -4061,219 +4063,6 @@ static void p_event_expression(vlog_node_t ctrl)
    } while (optional(tOR) || optional(tCOMMA));
 }
 
-static vlog_node_t p_expression_or_dist(void)
-{
-   // expression [ dist { dist_list } ]
-
-   BEGIN("expression or dist");
-
-   return p_expression();
-}
-
-static void p_cycle_delay_const_range_expression(void)
-{
-   // constant_expression : constant_expression | constant_expression : $
-
-   BEGIN("cycle delay constant range expression");
-
-   p_constant_expression();
-
-   consume(tCOLON);
-
-   p_constant_expression();
-}
-
-static void p_cycle_delay_range(void)
-{
-   // ## constant_primary
-   //   | ## [ cycle_delay_const_range_expression ]
-   //   | ##[*]
-   //   | ##[+]
-
-   BEGIN("cycle delay range");
-
-   consume(tCYCLEDLY);
-
-   switch (peek()) {
-   case tLSQUARE:
-      consume(tLSQUARE);
-      p_cycle_delay_const_range_expression();
-      consume(tRSQUARE);
-      break;
-   default:
-      p_primary();
-      break;
-   }
-}
-
-static vlog_node_t p_consecutive_repetition(vlog_node_t head)
-{
-   // [* const_or_range_expression ] | [*] | [+]
-
-   BEGIN("consecutive repetition");
-
-   consume(tLSQUARE);
-
-   switch (one_of(tTIMES, tPLUS)) {
-   case tTIMES:
-      if (!optional(tRSQUARE)) {
-         (void)p_constant_expression();
-         consume(tRSQUARE);
-      }
-      break;
-   case tPLUS:
-      consume(tRSQUARE);
-      break;
-   }
-
-   return head;
-}
-
-static vlog_node_t p_boolean_abbrev(vlog_node_t head)
-{
-   // consecutive_repetition | non_consecutive_repetition | goto_repetition
-
-   BEGIN("boolean abbreviation");
-
-   return p_consecutive_repetition(head);
-}
-
-static vlog_node_t p_sequence_expr(void)
-{
-   // cycle_delay_range sequence_expr { cycle_delay_range sequence_expr }
-   //   | sequence_expr cycle_delay_range sequence_expr
-   //       { cycle_delay_range sequence_expr }
-   //   | expression_or_dist [ boolean_abbrev ]
-   //   | sequence_instance [ sequence_abbrev ]
-   //   | ( sequence_expr { , sequence_match_item } ) [ sequence_abbrev ]
-   //   | sequence_expr and sequence_expr
-   //   | sequence_expr intersect sequence_expr
-   //   | sequence_expr or sequence_expr
-   //   | first_match ( sequence_expr { , sequence_match_item } )
-   //   | expression_or_dist throughout sequence_expr
-   //   | sequence_expr within sequence_expr
-   //   | clocking_event sequence_expr
-
-   BEGIN("sequence expression");
-
-   vlog_node_t head;
-   switch (peek()) {
-   case tCYCLEDLY:
-      (void)p_cycle_delay_range();
-      head = p_sequence_expr();
-      break;
-   default:
-      head = p_expression_or_dist();
-   }
-
-   if (peek() == tLSQUARE)
-      return p_boolean_abbrev(head);
-   else
-      return head;
-}
-
-static vlog_node_t p_clocking_event(void)
-{
-   // @ identifier | @ ( event_expression )
-
-   BEGIN("clocking event");
-
-   consume(tAT);
-
-   vlog_node_t v = vlog_new(V_EVENT_CONTROL);
-
-   switch (peek()) {
-   case tID:
-      (void)p_identifier();
-      break;
-   case tLPAREN:
-      consume(tLPAREN);
-      p_event_expression(v);
-      consume(tRPAREN);
-      break;
-   default:
-      one_of(tID, tLPAREN);
-   }
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static vlog_node_t p_property_expr(void)
-{
-   // sequence_expr
-   //   | strong ( sequence_expr )
-   //   | weak ( sequence_expr )
-   //   | ( property_expr )
-   //   | not property_expr
-   //   | property_expr or property_expr
-   //   | property_expr and property_expr
-   //   | sequence_expr |-> property_expr
-   //   | sequence_expr |=> property_expr
-   //   | if ( expression_or_dist ) property_expr [ else property_expr ]
-   //   | case ( expression_or_dist ) property_case_item
-   //       { property_case_item } endcase
-   //   | sequence_expr #-# property_expr
-   //   | sequence_expr #=# property_expr
-   //   | nexttime property_expr
-   //   | nexttime [ constant expression ] property_expr
-   //   | s_nexttime property_expr
-   //   | s_nexttime [ constant_expression ] property_expr
-   //   | always property_expr
-   //   | always [ cycle_delay_const_range_expression ] property_expr
-   //   | s_always [ constant_range ] property_expr
-   //   | s_eventually property_expr
-   //   | eventually [ constant_range ] property_expr
-   //   | s_eventually [ cycle_delay_const_range_expression ] property_expr
-   //   | property_expr until property_expr
-   //   | property_expr s_until property_expr
-   //   | property_expr until_with property_expr
-   //   | property_expr s_until_with property_expr
-   //   | property_expr implies property_expr
-   //   | property_expr iff property_expr
-   //   | accept_on ( expression_or_dist ) property_expr
-   //   | reject_on ( expression_or_dist ) property_expr
-   //   | sync_accept_on ( expression_or_dist ) property_expr
-   //   | sync_reject_on ( expression_or_dist ) property_expr
-   //   | property_instance
-   //   | clocking_event property_expr
-
-   BEGIN("property expression");
-
-   if (peek() == tAT) {
-      (void)p_clocking_event();
-      return p_property_expr();
-   }
-
-   vlog_node_t head;
-   if (optional(tLPAREN)) {
-      head = p_property_expr();
-      consume(tRPAREN);
-   }
-   else
-      head = p_sequence_expr();
-
-   switch (peek()) {
-   case tDBLAMP:
-   case tLOGOR:
-      consume(peek());
-      (void)p_expression();
-      break;
-   case tSUFFIXOVR:
-      consume(tSUFFIXOVR);
-      (void)p_property_expr();
-      break;
-   case tSUFFIXNON:
-      consume(tSUFFIXNON);
-      (void)p_property_expr();
-      break;
-   default:
-      break;
-   }
-
-   return head;
-}
-
 static vlog_node_t p_cond_predicate(void)
 {
    // expression_or_cond_pattern { &&& expression_or_cond_pattern }
@@ -6187,14 +5976,1400 @@ static vlog_node_t p_immediate_assertion_statement(void)
    return v;
 }
 
-static vlog_node_t p_procedural_assertion_statement(void)
+////////////////////////////////////////////////////////////////////////////////
+// Concurrent assertions
+//
+// These are parsed but not checked during simulation, see 1800-2023 section
+// 16.  The parser only finds the end of the construct: there are no nodes for
+// properties and sequences and the names are not looked up.  Words which can
+// only follow or precede an operand here are not keywords in the scanner as
+// they are common names in other code.
+
+static void p_property_expr(void);
+static void p_skipped_statement(void);
+
+static bool scan_word(int nth, const char *const *words)
+{
+   if (peek_nth(nth) != tID)
+      return false;
+
+   ident_t id = peek_ident(nth);
+   for (; *words != NULL; words++) {
+      if (icmp(id, *words))
+         return true;
+   }
+
+   return false;
+}
+
+static bool scan_property_prefix(int nth)
+{
+   static const char *const words[] = {
+      "nexttime", "s_nexttime", "s_always", "eventually", "s_eventually", NULL
+   };
+
+   return scan_word(nth, words);
+}
+
+static bool scan_property_abort(int nth)
+{
+   static const char *const words[] = {
+      "accept_on", "reject_on", "sync_accept_on", "sync_reject_on", NULL
+   };
+
+   return scan_word(nth, words);
+}
+
+static bool scan_property_infix(int nth)
+{
+   static const char *const words[] = {
+      "throughout", "within", "intersect", "until", "s_until", "until_with",
+      "s_until_with", "implies", NULL
+   };
+
+   return scan_word(nth, words);
+}
+
+static bool scan_dist(int nth)
+{
+   static const char *const words[] = { "dist", NULL };
+   return scan_word(nth, words) && peek_nth(nth + 1) == tLBRACE;
+}
+
+static bool scan_type_keyword(void)
+{
+   return scan(tREG, tLOGIC, tBIT, tBYTE, tSHORTINT, tSVINT, tLONGINT,
+               tINTEGER, tTIME, tSVREAL, tSHORTREAL, tREALTIME, tSTRINGK,
+               tEVENT, tCHANDLE, tVOID, tSIGNED, tUNSIGNED);
+}
+
+static void skip_token(void)
+{
+   const token_t tok = peek();
+   consume(tok);
+
+   if (tok == tNUMBER)
+      free(state.last_lval.str);
+   else
+      free_token(tok, &state.last_lval);
+}
+
+static void p_const_or_range_expression(void)
+{
+   // constant_expression | constant_expression : constant_expression
+   //   | constant_expression : $
+
+   BEGIN("range expression");
+
+   p_property_expr();
+
+   if (optional(tCOLON))
+      p_property_expr();
+}
+
+static void p_cycle_delay_range(void)
+{
+   // ## constant_primary
+   //   | ## [ cycle_delay_const_range_expression ]
+   //   | ##[*]
+   //   | ##[+]
+
+   BEGIN("cycle delay range");
+
+   consume(tCYCLEDLY);
+
+   switch (peek()) {
+   case tLSQUARE:
+      consume(tLSQUARE);
+      if (scan(tTIMES, tPLUS) && peek_nth(2) == tRSQUARE)
+         consume(peek());
+      else
+         p_const_or_range_expression();
+      consume(tRSQUARE);
+      break;
+   case tLPAREN:
+      consume(tLPAREN);
+      p_property_expr();
+      consume(tRPAREN);
+      break;
+   case tUNSNUM:
+   case tNUMBER:
+      skip_token();
+      break;
+   case tID:
+      p_identifier();
+      while (optional(tSCOPE))
+         p_identifier();
+      break;
+   default:
+      one_of(tLSQUARE, tLPAREN, tUNSNUM, tNUMBER, tID);
+      break;
+   }
+}
+
+static bool scan_boolean_abbrev(void)
+{
+   if (peek() != tLSQUARE)
+      return false;
+
+   switch (peek_nth(2)) {
+   case tTIMES:
+   case tEQ:
+   case tIFIMPL:
+      return true;
+   case tPLUS:
+      return peek_nth(3) == tRSQUARE;
+   default:
+      return false;
+   }
+}
+
+static void p_boolean_abbrev(void)
+{
+   // consecutive_repetition | nonconsecutive_repetition | goto_repetition
+
+   // consecutive_repetition ::= [* const_or_range_expression ] | [*] | [+]
+   // nonconsecutive_repetition ::= [= const_or_range_expression ]
+   // goto_repetition ::= [-> const_or_range_expression ]
+
+   BEGIN("repetition");
+
+   consume(tLSQUARE);
+
+   switch (one_of(tTIMES, tPLUS, tEQ, tIFIMPL)) {
+   case tTIMES:
+      if (peek() != tRSQUARE)
+         p_const_or_range_expression();
+      break;
+   case tEQ:
+   case tIFIMPL:
+      p_const_or_range_expression();
+      break;
+   }
+
+   consume(tRSQUARE);
+}
+
+static void p_clocking_event(void)
+{
+   // @ ps_identifier | @ hierarchical_identifier | @ ( event_expression )
+
+   BEGIN("clocking event");
+
+   consume(tAT);
+
+   switch (peek()) {
+   case tLPAREN:
+      consume(tLPAREN);
+      do {
+         p_property_expr();
+      } while (optional(tCOMMA));
+      consume(tRPAREN);
+      break;
+   case tSYSTASK:
+      consume(tSYSTASK);   // Only $global_clock
+      break;
+   case tID:
+      do {
+         p_identifier();
+      } while (optional(tSCOPE) || optional(tDOT));
+      break;
+   default:
+      one_of(tID, tLPAREN, tSYSTASK);
+      break;
+   }
+}
+
+static void p_sequence_match_item(void)
+{
+   // operator_assignment | inc_or_dec_expression | subroutine_call
+
+   // Also used for the actual arguments of an instance
+
+   BEGIN("sequence match item");
+
+   if (peek() == tAT) {
+      p_clocking_event();
+      if (scan(tCOMMA, tRPAREN))
+         return;
+   }
+
+   p_property_expr();
+
+   if (scan(tEQ, tPLUSEQ, tMINUSEQ, tTIMESEQ, tDIVEQ, tPERCENTEQ, tAMPEQ,
+            tBAREQ, tCARETEQ, tLSLEQ, tLSREQ, tASLEQ, tASREQ)) {
+      consume(peek());
+      p_property_expr();
+   }
+}
+
+static void p_property_list_of_arguments(void)
+{
+   // [ property_actual_arg ] { , [ property_actual_arg ] }
+   //      { , . identifier ( [ property_actual_arg ] ) }
+   //   | . identifier ( [ property_actual_arg ] )
+   //      { , . identifier ( [ property_actual_arg ] ) }
+
+   BEGIN("list of arguments");
+
+   consume(tLPAREN);
+
+   do {
+      if (scan(tCOMMA, tRPAREN))
+         continue;   // Empty argument
+      else if (optional(tDOT)) {
+         p_identifier();
+         consume(tLPAREN);
+         if (peek() != tRPAREN)
+            p_sequence_match_item();
+         consume(tRPAREN);
+      }
+      else
+         p_sequence_match_item();
+   } while (optional(tCOMMA));
+
+   consume(tRPAREN);
+}
+
+static void p_distribution_list(void)
+{
+   // { dist_item { , dist_item } }
+
+   // dist_item ::= value_range [ := expression | :/ expression ]
+   //   | default :/ expression
+
+   BEGIN("list of values");
+
+   consume(tLBRACE);
+
+   do {
+      if (optional(tDEFAULT))
+         ;
+      else if (optional(tLSQUARE)) {
+         p_const_or_range_expression();
+         consume(tRSQUARE);
+      }
+      else
+         p_property_expr();
+
+      if (optional(tCOLON)) {
+         one_of(tEQ, tOVER);
+         p_property_expr();
+      }
+   } while (optional(tCOMMA));
+
+   consume(tRBRACE);
+}
+
+static void p_property_concatenation(void)
+{
+   // concatenation | multiple_concatenation | streaming_concatenation
+   //   | assignment_pattern | empty_unpacked_array_concatenation
+
+   BEGIN("concatenation");
+
+   consume(tLBRACE);
+
+   if (scan(tSHIFTLL, tSHIFTRL)) {
+      consume(peek());
+      if (peek() != tLBRACE)
+         p_property_expr();
+      p_property_concatenation();
+   }
+   else if (peek() != tRBRACE) {
+      do {
+         if (!optional(tDEFAULT))
+            p_property_expr();
+
+         if (optional(tCOLON))
+            p_property_expr();
+         else if (peek() == tLBRACE)
+            p_property_concatenation();
+      } while (optional(tCOMMA));
+   }
+
+   consume(tRBRACE);
+}
+
+static void p_property_primary(void)
+{
+   // Any primary or sequence_instance or property_instance
+   //   | ( property_expr { , sequence_match_item } )
+
+   BEGIN("primary");
+
+   bool callable = false;
+   switch (peek()) {
+   case tID:
+      p_identifier();
+      while (optional(tSCOPE))
+         p_identifier();
+      callable = true;
+      break;
+   case tSYSTASK:
+      consume(tSYSTASK);
+      callable = true;
+      break;
+   case tLPAREN:
+      consume(tLPAREN);
+      do {
+         p_sequence_match_item();
+      } while (optional(tCOMMA));
+      consume(tRPAREN);
+      break;
+   case tLBRACE:
+      p_property_concatenation();
+      break;
+   case tTICK:
+      consume(tTICK);
+      p_property_concatenation();
+      break;
+   case tNUMBER:
+   case tUNSNUM:
+   case tREAL:
+   case tTIMELIT:
+   case tSTRING:
+   case tNULL:
+   case tDOLLAR:
+   case tTHIS:
+   case tSUPER:
+      skip_token();
+      break;
+   default:
+      if (scan_type_keyword()) {
+         do {
+            consume(peek());
+         } while (scan_type_keyword());
+      }
+      else {
+         one_of(tID, tSYSTASK, tLPAREN, tLBRACE, tNUMBER, tUNSNUM, tREAL,
+                tTIMELIT, tSTRING, tDOLLAR);
+         return;
+      }
+      break;
+   }
+
+   for (;;) {
+      switch (peek()) {
+      case tDOT:
+         consume(tDOT);
+         // The names of some methods are keywords
+         if (scan(tAND, tOR, tXOR, tUNIQUE))
+            consume(peek());
+         else
+            p_identifier();
+         callable = true;
+         continue;
+      case tLPAREN:
+         if (!callable)
+            return;
+         p_property_list_of_arguments();
+         callable = false;
+         continue;
+      case tLSQUARE:
+         if (scan_boolean_abbrev())
+            p_boolean_abbrev();
+         else {
+            consume(tLSQUARE);
+            p_property_expr();
+            if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
+               consume(peek());
+               p_property_expr();
+            }
+            consume(tRSQUARE);
+         }
+         callable = false;
+         continue;
+      case tTICK:
+         consume(tTICK);
+         if (peek() == tLBRACE)
+            p_property_concatenation();
+         else {
+            consume(tLPAREN);
+            p_property_expr();
+            consume(tRPAREN);
+         }
+         callable = false;
+         continue;
+      case tWITH:
+         consume(tWITH);
+         consume(tLPAREN);
+         p_property_expr();
+         consume(tRPAREN);
+         callable = false;
+         continue;
+      case tPLUSPLUS:
+      case tMINUSMINUS:
+         consume(peek());
+         callable = false;
+         continue;
+      default:
+         return;
+      }
+   }
+}
+
+static void p_property_case(void)
+{
+   // case ( expression_or_dist ) property_case_item
+   //   { property_case_item } endcase
+
+   // property_case_item ::=
+   //    expression_or_dist { , expression_or_dist } : property_expr ;
+   //      | default [ : ] property_expr ;
+
+   BEGIN("property case");
+
+   consume(tCASE);
+   consume(tLPAREN);
+   p_property_expr();
+   consume(tRPAREN);
+
+   do {
+      if (optional(tDEFAULT))
+         optional(tCOLON);
+      else {
+         do {
+            p_property_expr();
+         } while (optional(tCOMMA));
+
+         consume(tCOLON);
+      }
+
+      p_property_expr();
+
+      if (peek() != tENDCASE)
+         consume(tSEMI);
+   } while (not_at_token(tENDCASE, tSEMI, tRPAREN));
+
+   consume(tENDCASE);
+}
+
+static void p_property_operand(void)
+{
+   // An operand of property_expr or sequence_expr with its prefix operators
+
+   BEGIN("property expression");
+
+   for (;;) {
+      switch (peek()) {
+      case tNOT:
+      case tBANG:
+      case tTILDE:
+      case tPLUS:
+      case tMINUS:
+      case tAMP:
+      case tBAR:
+      case tCARET:
+      case tTILDEAMP:
+      case tTILDEBAR:
+      case tTILDECARET:
+      case tPLUSPLUS:
+      case tMINUSMINUS:
+      case tPOSEDGE:
+      case tNEGEDGE:
+      case tEDGE:
+         consume(peek());
+         continue;
+      case tAT:
+         p_clocking_event();
+         continue;
+      case tCYCLEDLY:
+         p_cycle_delay_range();
+         continue;
+      case tID:
+         if (scan_property_abort(1)) {
+            p_identifier();
+            consume(tLPAREN);
+            p_property_expr();
+            consume(tRPAREN);
+            continue;
+         }
+         else if (!scan_property_prefix(1)) {
+            p_property_primary();
+            return;
+         }
+         // Fall-through
+      case tALWAYS:
+         consume(peek());
+         if (optional(tLSQUARE)) {
+            p_const_or_range_expression();
+            consume(tRSQUARE);
+         }
+         continue;
+      case tIF:
+         consume(tIF);
+         consume(tLPAREN);
+         p_property_expr();
+         consume(tRPAREN);
+
+         p_property_expr();
+
+         if (optional(tELSE))
+            p_property_expr();
+         return;
+      case tCASE:
+         p_property_case();
+         return;
+      default:
+         p_property_primary();
+         return;
+      }
+   }
+}
+
+static bool p_property_operator(void)
+{
+   // Returns true if there is an operator which takes a right operand.  The
+   // precedence is not needed to find the end of the expression.
+
+   int prec;
+   switch (peek()) {
+   case tAND:
+   case tOR:
+   case tIFF:
+   case tIFIMPL:
+   case tSUFFIXOVR:
+   case tSUFFIXNON:
+      consume(peek());
+      return true;
+   case tCYCLEDLY:
+      return true;   // The delay belongs to the right operand
+   case tHASH:
+      // #-# and #=#
+      consume(tHASH);
+      one_of(tMINUS, tEQ);
+      consume(tHASH);
+      return true;
+   case tLT:
+      consume(tLT);
+      optional(tIFIMPL);   // The operator <->
+      return true;
+   case tID:
+      if (!scan_property_infix(1))
+         return false;
+      p_identifier();
+      return true;
+   default:
+      if (!peek_binary_operator(&prec))
+         return false;
+      consume(peek());
+      return true;
+   }
+}
+
+static void p_property_expr(void)
+{
+   // sequence_expr
+   //   | strong ( sequence_expr )
+   //   | weak ( sequence_expr )
+   //   | ( property_expr )
+   //   | not property_expr
+   //   | property_expr or property_expr
+   //   | property_expr and property_expr
+   //   | sequence_expr |-> property_expr
+   //   | sequence_expr |=> property_expr
+   //   | if ( expression_or_dist ) property_expr [ else property_expr ]
+   //   | case ( expression_or_dist ) property_case_item
+   //       { property_case_item } endcase
+   //   | sequence_expr #-# property_expr
+   //   | sequence_expr #=# property_expr
+   //   | nexttime property_expr
+   //   | nexttime [ constant expression ] property_expr
+   //   | s_nexttime property_expr
+   //   | s_nexttime [ constant_expression ] property_expr
+   //   | always property_expr
+   //   | always [ cycle_delay_const_range_expression ] property_expr
+   //   | s_always [ constant_range ] property_expr
+   //   | s_eventually property_expr
+   //   | eventually [ constant_range ] property_expr
+   //   | s_eventually [ cycle_delay_const_range_expression ] property_expr
+   //   | property_expr until property_expr
+   //   | property_expr s_until property_expr
+   //   | property_expr until_with property_expr
+   //   | property_expr s_until_with property_expr
+   //   | property_expr implies property_expr
+   //   | property_expr iff property_expr
+   //   | accept_on ( expression_or_dist ) property_expr
+   //   | reject_on ( expression_or_dist ) property_expr
+   //   | sync_accept_on ( expression_or_dist ) property_expr
+   //   | sync_reject_on ( expression_or_dist ) property_expr
+   //   | property_instance
+   //   | clocking_event property_expr
+
+   // sequence_expr ::=
+   //   cycle_delay_range sequence_expr { cycle_delay_range sequence_expr }
+   //   | sequence_expr cycle_delay_range sequence_expr
+   //       { cycle_delay_range sequence_expr }
+   //   | expression_or_dist [ boolean_abbrev ]
+   //   | sequence_instance [ sequence_abbrev ]
+   //   | ( sequence_expr { , sequence_match_item } ) [ sequence_abbrev ]
+   //   | sequence_expr and sequence_expr
+   //   | sequence_expr intersect sequence_expr
+   //   | sequence_expr or sequence_expr
+   //   | first_match ( sequence_expr { , sequence_match_item } )
+   //   | expression_or_dist throughout sequence_expr
+   //   | sequence_expr within sequence_expr
+   //   | clocking_event sequence_expr
+
+   BEGIN("property expression");
+
+   p_property_operand();
+
+   for (;;) {
+      if (optional(tQUESTION)) {
+         p_property_expr();
+         consume(tCOLON);
+         p_property_expr();
+      }
+      else if (optional(tINSIDE))
+         p_distribution_list();
+      else if (scan_dist(1)) {
+         p_identifier();
+         p_distribution_list();
+      }
+      else if (p_property_operator())
+         p_property_operand();
+      else
+         break;
+   }
+}
+
+static void p_property_spec(void)
+{
+   // [ clocking_event ] [ disable iff ( expression_or_dist ) ] property_expr
+
+   BEGIN("property spec");
+
+   if (peek() == tAT)
+      p_clocking_event();
+
+   if (optional(tDISABLE)) {
+      consume(tIFF);
+      consume(tLPAREN);
+      p_property_expr();
+      consume(tRPAREN);
+   }
+
+   p_property_expr();
+}
+
+static void p_property_port_item(void)
+{
+   // { attribute_instance } [ local [ property_lvar_port_direction ] ]
+   //   property_formal_type formal_port_identifier { variable_dimension }
+   //   [ = property_actual_arg ]
+
+   // Also used for assertion_variable_declaration
+
+   BEGIN("formal argument");
+
+   token_t last;
+   do {
+      while (peek() == tATTRBEGIN)
+         p_attribute_instance();
+
+      last = one_of(tID, tREG, tLOGIC, tBIT, tBYTE, tSHORTINT, tSVINT,
+                    tLONGINT, tINTEGER, tTIME, tSVREAL, tSHORTREAL, tREALTIME,
+                    tSTRINGK, tEVENT, tCHANDLE, tSIGNED, tUNSIGNED, tVAR,
+                    tINPUT, tOUTPUT, tINOUT, tPROPERTY, tSEQUENCE);
+      if (last == -1)
+         return;
+
+      while (last == tID && optional(tSCOPE))
+         p_identifier();
+
+      while (optional(tLSQUARE)) {
+         if (peek() != tRSQUARE)
+            p_const_or_range_expression();
+         consume(tRSQUARE);
+      }
+   } while (not_at_token(tCOMMA, tRPAREN, tEQ, tSEMI));
+
+   if (last != tID)
+      consume(tID);   // The name is missing
+
+   if (optional(tEQ))
+      p_sequence_match_item();
+}
+
+static void p_property_port_list(void)
+{
+   // property_port_item { , property_port_item }
+
+   BEGIN("list of formal arguments");
+
+   consume(tLPAREN);
+
+   if (peek() != tRPAREN) {
+      do {
+         p_property_port_item();
+      } while (optional(tCOMMA));
+   }
+
+   consume(tRPAREN);
+}
+
+static bool scan_assertion_variable(void)
+{
+   // True for the declaration of a local variable in the body of a property
+   // or sequence
+
+   int n = 1;
+   if (peek() == tVAR)
+      return true;
+   else if (scan_type_keyword()) {
+      do {
+         n++;
+      } while (peek_nth(n) == tSIGNED || peek_nth(n) == tUNSIGNED);
+   }
+   else if (peek() == tID && !scan_property_prefix(1)) {
+      n = 2;
+      while (peek_nth(n) == tSCOPE)
+         n += 2;
+   }
+   else
+      return false;
+
+   while (peek_nth(n) == tLSQUARE) {
+      for (int depth = 1; depth > 0;) {
+         if (++n == TOKENQ_SIZE - 2)
+            return false;
+
+         switch (peek_nth(n)) {
+         case tLSQUARE: depth++; break;
+         case tRSQUARE: depth--; break;
+         case tSEMI:
+         case tEOF:     return false;
+         }
+      }
+      n++;
+   }
+
+   return peek_nth(n) == tID && !scan_property_infix(n) && !scan_dist(n);
+}
+
+static void p_property_declaration(void)
+{
+   // property property_identifier [ ( [ property_port_list ] ) ] ;
+   //   { assertion_variable_declaration } property_spec [ ; ]
+   //   endproperty [ : property_identifier ]
+
+   // sequence sequence_identifier [ ( [ sequence_port_list ] ) ] ;
+   //   { assertion_variable_declaration } sequence_expr [ ; ]
+   //   endsequence [ : sequence_identifier ]
+
+   const bool is_sequence = peek() == tSEQUENCE;
+
+   BEGIN(is_sequence ? "sequence declaration" : "property declaration");
+
+   consume(is_sequence ? tSEQUENCE : tPROPERTY);
+
+   ident_t id = p_identifier();
+   vlog_symtab_put_skipped(symtab, id, is_sequence ? "sequence" : "property");
+
+   if (peek() == tLPAREN)
+      p_property_port_list();
+
+   consume(tSEMI);
+
+   while (scan_assertion_variable()) {
+      do {
+         p_property_port_item();
+      } while (optional(tCOMMA));
+
+      consume(tSEMI);
+   }
+
+   if (is_sequence)
+      p_property_expr();
+   else
+      p_property_spec();
+
+   optional(tSEMI);
+
+   const token_t end = is_sequence ? tENDSEQUENCE : tENDPROPERTY;
+   if (!consume(end)) {
+      while (not_at_token(end, tENDMODULE, tENDINTERFACE, tENDPROGRAM,
+                          tENDPACKAGE))
+         skip_token();
+
+      if (!optional(end))
+         return;
+   }
+
+   if (optional(tCOLON)) {
+      ident_t name = p_identifier();
+      if (name != id)
+         parse_error(&state.last_loc, "%pQ does not match %s name %pQ", name,
+                     is_sequence ? "sequence" : "property", id);
+   }
+}
+
+static bool scan_let_declaration(void)
+{
+   // The word could also be the name of a module
+
+   if (peek() != tID || !icmp(peek_ident(1), "let") || peek_nth(2) != tID)
+      return false;
+   else if (peek_nth(3) != tLPAREN)
+      return peek_nth(3) == tEQ;
+
+   int depth = 1;
+   for (int n = 4; n < TOKENQ_SIZE - 2; n++) {
+      switch (peek_nth(n)) {
+      case tLPAREN:
+         depth++;
+         break;
+      case tRPAREN:
+         if (--depth == 0)
+            return peek_nth(n + 1) == tEQ;
+         break;
+      case tSEMI:
+      case tEOF:
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static void p_let_declaration(void)
+{
+   // let let_identifier [ ( [ let_port_list ] ) ] = expression ;
+
+   BEGIN("let declaration");
+
+   consume(tID);
+
+   vlog_symtab_put_skipped(symtab, p_identifier(), "let expression");
+
+   if (peek() == tLPAREN)
+      p_property_port_list();
+
+   consume(tEQ);
+
+   p_property_expr();
+
+   consume(tSEMI);
+}
+
+static void skip_until_semi(void)
+{
+   // Drop the tokens up to a semicolon outside of brackets
+
+   int depth = 0;
+   while (not_at_token(tEND, tENDMODULE, tENDINTERFACE, tENDPROGRAM,
+                       tENDPACKAGE, tENDGENERATE, tENDCASE, tENDCLOCKING,
+                       tENDTASK, tENDFUNCTION, tELSE, tMODULE, tINITIAL,
+                       tALWAYS, tALWAYSCOMB, tALWAYSFF, tALWAYSLATCH)) {
+      switch (peek()) {
+      case tLPAREN:
+      case tLSQUARE:
+      case tLBRACE:
+         depth++;
+         break;
+      case tRPAREN:
+      case tRSQUARE:
+      case tRBRACE:
+         if (depth-- == 0) {
+            consume(tSEMI);   // Mismatched bracket
+            return;
+         }
+         break;
+      case tSEMI:
+         if (depth == 0) {
+            consume(tSEMI);
+            return;
+         }
+         break;
+      }
+
+      skip_token();
+   }
+
+   consume(depth == 0 ? tSEMI : tRPAREN);
+}
+
+static void p_skipped_parens(void)
+{
+   // The condition or header of a statement
+
+   BEGIN("statement");
+
+   if (!consume(tLPAREN))
+      return;
+
+   for (int depth = 1; depth > 0;) {
+      switch (peek()) {
+      case tLPAREN:
+         depth++;
+         break;
+      case tRPAREN:
+         depth--;
+         break;
+      case tEOF:
+      case tBEGIN:
+      case tEND:
+      case tENDMODULE:
+         consume(tRPAREN);
+         return;
+      }
+
+      skip_token();
+   }
+}
+
+static void p_skipped_timing_control(void)
+{
+   // delay_or_event_control | cycle_delay
+
+   BEGIN("timing control");
+
+   if (one_of(tAT, tHASH, tCYCLEDLY) == tAT && optional(tTIMES))
+      return;
+
+   switch (peek()) {
+   case tLPAREN:
+      p_skipped_parens();
+      break;
+   case tID:
+      do {
+         p_identifier();
+      } while (optional(tDOT) || optional(tSCOPE));
+      break;
+   case tPARENSTAR:
+   case tUNSNUM:
+   case tNUMBER:
+   case tREAL:
+   case tTIMELIT:
+   case tONESTEP:
+      skip_token();
+      break;
+   default:
+      one_of(tLPAREN, tID, tUNSNUM, tREAL, tTIMELIT);
+      break;
+   }
+}
+
+static void p_skipped_action_block(void)
+{
+   // statement_or_null | [ statement ] else statement_or_null
+
+   BEGIN("action block");
+
+   if (peek() != tELSE)
+      p_skipped_statement();
+
+   if (optional(tELSE))
+      p_skipped_statement();
+}
+
+static void p_skipped_case(void)
+{
+   // case_keyword ( case_expression ) [ matches | inside ]
+   //    case_item { case_item } endcase
+
+   BEGIN("case statement");
+
+   one_of(tCASE, tCASEX, tCASEZ);
+   p_skipped_parens();
+   optional(tINSIDE);
+
+   while (not_at_token(tENDCASE, tEND, tENDMODULE)) {
+      if (optional(tDEFAULT))
+         optional(tCOLON);
+      else {
+         do {
+            if (optional(tLSQUARE)) {
+               p_const_or_range_expression();
+               consume(tRSQUARE);
+            }
+            else
+               p_property_expr();
+         } while (optional(tCOMMA));
+
+         consume(tCOLON);
+      }
+
+      p_skipped_statement();
+   }
+
+   consume(tENDCASE);
+}
+
+static void p_skipped_statement(void)
+{
+   // statement_or_null
+
+   // Only finds the end of the statement
+
+   BEGIN("statement");
+
+   if (peek() == tID && peek_nth(2) == tCOLON) {
+      consume(tID);
+      consume(tCOLON);
+   }
+
+   while (peek() == tATTRBEGIN)
+      p_attribute_instance();
+
+   if (scan(tUNIQUE, tUNIQUE0, tPRIORITY))
+      consume(peek());
+
+   switch (peek()) {
+   case tBEGIN:
+   case tFORK:
+      {
+         const bool fork = one_of(tBEGIN, tFORK) == tFORK;
+
+         if (optional(tCOLON))
+            p_identifier();
+
+         while (not_at_token(tEND, tJOIN, tJOINANY, tJOINNONE, tENDMODULE,
+                             tENDINTERFACE, tENDPROGRAM, tENDPACKAGE))
+            p_skipped_statement();
+
+         if (fork)
+            one_of(tJOIN, tJOINANY, tJOINNONE);
+         else
+            consume(tEND);
+
+         if (optional(tCOLON))
+            p_identifier();
+      }
+      break;
+   case tIF:
+      consume(tIF);
+      p_skipped_parens();
+      p_skipped_action_block();
+      break;
+   case tCASE:
+   case tCASEX:
+   case tCASEZ:
+      p_skipped_case();
+      break;
+   case tFOR:
+   case tFOREACH:
+   case tWHILE:
+   case tREPEAT:
+      consume(peek());
+      p_skipped_parens();
+      p_skipped_statement();
+      break;
+   case tWAIT:
+      if (peek_nth(2) != tLPAREN)
+         skip_until_semi();   // Wait for the end of processes
+      else {
+         consume(tWAIT);
+         p_skipped_parens();
+         p_skipped_statement();
+      }
+      break;
+   case tFOREVER:
+      consume(tFOREVER);
+      p_skipped_statement();
+      break;
+   case tDO:
+      consume(tDO);
+      p_skipped_statement();
+      consume(tWHILE);
+      p_skipped_parens();
+      consume(tSEMI);
+      break;
+   case tAT:
+   case tHASH:
+   case tCYCLEDLY:
+      p_skipped_timing_control();
+      p_skipped_statement();
+      break;
+   case tASSERT:
+   case tASSUME:
+   case tCOVER:
+      consume(peek());
+      if (optional(tHASH))
+         consume(tUNSNUM);
+      else if (scan(tFINAL, tPROPERTY, tSEQUENCE))
+         consume(peek());
+      p_skipped_parens();
+      p_skipped_action_block();
+      break;
+   default:
+      skip_until_semi();
+      break;
+   }
+}
+
+static void add_skipped_assertion(vlog_node_t parent, vlog_node_t v)
+{
+   // The node is only used to report the assertions which are not checked
+
+   if (skipped_count++ == 0)
+      skipped_loc = *vlog_loc(v);
+
+   if (parent != NULL)
+      vlog_add_stmt(parent, v);
+}
+
+static void p_concurrent_assertion_statement(ident_t label, vlog_node_t parent)
+{
+   // assert_property_statement | assume_property_statement
+   //   | cover_property_statement | cover_sequence_statement
+   //   | restrict_property_statement
+
+   // assert property ( property_spec ) action_block
+   // assume property ( property_spec ) action_block
+   // cover property ( property_spec ) statement_or_null
+   // cover sequence ( [ clocking_event ] [ disable iff
+   //    ( expression_or_dist ) ] sequence_expr ) statement_or_null
+   // restrict property ( property_spec ) ;
+
+   BEGIN("concurrent assertion statement");
+
+   const token_t kind = one_of(tASSERT, tASSUME, tCOVER, tRESTRICT);
+
+   vlog_node_t v;
+   switch (kind) {
+   case tCOVER:  v = vlog_new(V_COVER); break;
+   case tASSUME: v = vlog_new(V_ASSUME); break;
+   default:      v = vlog_new(V_ASSERT); break;
+   }
+
+   vlog_set_ident(v, label ?: default_label("assert"));
+
+   if (kind == tCOVER)
+      one_of(tPROPERTY, tSEQUENCE);
+   else
+      consume(tPROPERTY);
+
+   consume(tLPAREN);
+
+   p_property_spec();
+
+   if (peek() != tRPAREN) {
+      const bool at_end = peek() == tSEMI;
+      consume(tRPAREN);   // Also drops the unexpected token
+      if (!at_end)
+         drop_tokens_until(&state, tSEMI);
+      return;
+   }
+
+   consume(tRPAREN);
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   switch (kind) {
+   case tRESTRICT:
+      consume(tSEMI);
+      return;   // Not checked in simulation, see 1800-2023 section 16.14.4
+   case tCOVER:
+      p_skipped_statement();
+      break;
+   default:
+      p_skipped_action_block();
+      break;
+   }
+
+   add_skipped_assertion(parent, v);
+}
+
+static void p_expect_property_statement(vlog_node_t parent)
+{
+   // expect ( property_spec ) action_block
+
+   BEGIN("expect statement");
+
+   p_identifier();
+
+   vlog_node_t v = vlog_new(V_ASSERT);
+   vlog_set_ident(v, default_label("expect"));
+
+   consume(tLPAREN);
+
+   p_property_spec();
+
+   if (peek() != tRPAREN) {
+      const bool at_end = peek() == tSEMI;
+      consume(tRPAREN);   // Also drops the unexpected token
+      if (!at_end)
+         drop_tokens_until(&state, tSEMI);
+      return;
+   }
+
+   consume(tRPAREN);
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   // This changes when the following statements are executed
+   warn_at(CURRENT_LOC, "sorry, the expect statement is not supported and "
+           "does not wait for the property");
+
+   p_skipped_action_block();
+
+   add_skipped_assertion(parent, v);
+}
+
+static bool scan_clocking_declaration(void)
+{
+   switch (peek()) {
+   case tCLOCKING:
+      return true;
+   case tDEFAULT:
+      return peek_nth(2) == tCLOCKING;
+   case tID:
+      return peek_nth(2) == tCLOCKING && icmp(peek_ident(1), "global");
+   default:
+      return false;
+   }
+}
+
+static void p_clocking_declaration(void)
+{
+   // [ default ] clocking [ clocking_identifier ] clocking_event ;
+   //      { clocking_item } endclocking [ : clocking_identifier ]
+   //   | global clocking [ clocking_identifier ] clocking_event ;
+   //      endclocking [ : clocking_identifier ]
+   //   | default clocking clocking_identifier ;
+
+   BEGIN("clocking declaration");
+
+   const bool is_default = optional(tDEFAULT);
+   if (!is_default)
+      optional(tID);   // The word global
+
+   consume(tCLOCKING);
+
+   if (peek() == tID) {
+      ident_t id = p_identifier();
+      if (is_default && optional(tSEMI))
+         return;
+
+      vlog_symtab_put_skipped(symtab, id, "clocking block");
+   }
+
+   p_clocking_event();
+   consume(tSEMI);
+
+   while (not_at_token(tENDCLOCKING, tENDMODULE, tENDINTERFACE,
+                       tENDPROGRAM)) {
+      switch (peek()) {
+      case tPROPERTY:
+      case tSEQUENCE:
+         p_property_declaration();
+         break;
+      case tDEFAULT:
+      case tINPUT:
+      case tOUTPUT:
+      case tINOUT:
+         skip_until_semi();
+         break;
+      default:
+         if (scan_let_declaration())
+            p_let_declaration();
+         else {
+            one_of(tDEFAULT, tINPUT, tOUTPUT, tINOUT, tPROPERTY, tSEQUENCE,
+                   tENDCLOCKING);
+            drop_tokens_until(&state, tSEMI);
+         }
+         break;
+      }
+   }
+
+   consume(tENDCLOCKING);
+
+   if (optional(tCOLON))
+      p_identifier();
+}
+
+static void p_default_disable(void)
+{
+   // default disable iff expression_or_dist ;
+
+   BEGIN("default disable declaration");
+
+   consume(tDEFAULT);
+   consume(tDISABLE);
+   consume(tIFF);
+
+   p_property_expr();
+
+   consume(tSEMI);
+}
+
+static const struct {
+   const char *name;
+   bool        immediate;   // Would disable immediate assertions
+} assertion_controls[] = {
+   { "$assertcontrol", true },
+   { "$asserton", false },
+   { "$assertoff", true },
+   { "$assertkill", true },
+   { "$assertpasson", false },
+   { "$assertpassoff", true },
+   { "$assertfailon", false },
+   { "$assertfailoff", true },
+   { "$assertnonvacuouson", false },
+   { "$assertvacuousoff", false },
+};
+
+static bool scan_assertion_control(void)
+{
+   if (peek() != tSYSTASK)
+      return false;
+
+   for (int i = 0; i < ARRAY_LEN(assertion_controls); i++) {
+      if (icmp(peek_ident(1), assertion_controls[i].name))
+         return true;
+   }
+
+   return false;
+}
+
+static void p_assertion_control(void)
+{
+   // assert_control_task
+
+   // The arguments may be the names of assertions
+
+   BEGIN("assertion control task");
+
+   ident_t id = p_system_tf_identifier();
+
+   for (int i = 0; i < ARRAY_LEN(assertion_controls); i++) {
+      if (assertion_controls[i].immediate
+          && icmp(id, assertion_controls[i].name))
+         warn_at(&state.last_loc, "sorry, %s has no effect on immediate "
+                 "assertions", istr(id));
+   }
+
+   if (peek() == tLPAREN)
+      p_property_list_of_arguments();
+
+   consume(tSEMI);
+}
+
+static vlog_node_t empty_statement(void)
+{
+   vlog_node_t v = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(v, &state.last_loc);
+   return v;
+}
+
+static vlog_node_t p_procedural_assertion_statement(ident_t id)
 {
    // concurrent_assertion_statement | immediate_assertion_statement
    //   | checker_instantiation
 
    BEGIN("procedural assertion statement");
 
-   return p_immediate_assertion_statement();
+   switch (peek_nth(2)) {
+   case tPROPERTY:
+   case tSEQUENCE:
+      p_concurrent_assertion_statement(id, vlog_symtab_static_scope(symtab));
+      return empty_statement();
+   default:
+      return p_immediate_assertion_statement();
+   }
 }
 
 static bool scan_unique_case(void)
@@ -6267,6 +7442,12 @@ static vlog_node_t p_statement_item(ident_t id)
 
    switch (peek()) {
    case tID:
+      if (peek_nth(2) == tLPAREN && icmp(peek_ident(1), "expect")
+          && peek_reference() == NULL) {
+         p_expect_property_statement(vlog_symtab_static_scope(symtab));
+         return empty_statement();
+      }
+
       switch (peek_nth(peek_scope() + 2)) {
       case tLPAREN:
       case tSEMI:
@@ -6338,6 +7519,11 @@ static vlog_node_t p_statement_item(ident_t id)
    case tFORK:
       return p_par_block(id);
    case tSYSTASK:
+      if (scan_assertion_control()) {
+         p_assertion_control();
+         return empty_statement();
+      }
+      // Fall-through
    case tVOID:
       return p_subroutine_call_statement();
    case tUNIQUE:
@@ -6380,7 +7566,8 @@ static vlog_node_t p_statement_item(ident_t id)
    case tASSERT:
    case tASSUME:
    case tCOVER:
-      return p_procedural_assertion_statement();
+   case tRESTRICT:
+      return p_procedural_assertion_statement(id);
    case tPLUSPLUS:
    case tMINUSMINUS:
       {
@@ -6392,7 +7579,7 @@ static vlog_node_t p_statement_item(ident_t id)
       one_of(tID, tAT, tHASH, tBEGIN, tFORK, tSYSTASK, tVOID, tIF, tFOREVER,
              tWHILE, tREPEAT, tDO, tFOR, tWAIT, tCASE, tCASEX, tCASEZ, tIFIMPL,
              tNBTRIGGER, tASSIGN, tDEASSIGN, tFORCE, tRELEASE, tRETURN, tASSERT,
-             tASSUME, tCOVER, tUNIQUE,
+             tASSUME, tCOVER, tRESTRICT, tUNIQUE,
              tUNIQUE0, tPRIORITY, tBREAK, tCONTINUE, tFOREACH, tPLUSPLUS,
              tMINUSMINUS);
       drop_tokens_until(&state, tSEMI);
@@ -8143,7 +9330,6 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
    case tREALTIME:
    case tTIME:
    case tEVENT:
-   case tID:
    case tVAR:
    case tCONST:
    case tSTATIC:
@@ -8157,6 +9343,16 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
    case tTYPE:
    case tIMPORT:
       p_data_declaration(parent, V_VAR_DECL);
+      break;
+   case tID:
+      if (scan_let_declaration())
+         p_let_declaration();
+      else
+         p_data_declaration(parent, V_VAR_DECL);
+      break;
+   case tPROPERTY:
+   case tSEQUENCE:
+      p_property_declaration();
       break;
    case tTASK:
       vlog_add_decl(parent, p_task_declaration());
@@ -8185,7 +9381,8 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
              tTYPEDEF, tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME,
              tTIME, tEVENT, tID, tVAR, tCONST, tSTATIC, tAUTOMATIC, tLOGIC,
              tBIT, tSHORTINT, tLONGINT, tBYTE, tSTRINGK, tIMPORT, tTASK,
-             tFUNCTION, tLOCALPARAM, tPARAMETER, tCLASS, tVIRTUAL);
+             tFUNCTION, tLOCALPARAM, tPARAMETER, tCLASS, tVIRTUAL, tPROPERTY,
+             tSEQUENCE);
       drop_tokens_until(&state, tSEMI);
       break;
    }
@@ -8236,6 +9433,15 @@ static void p_module_or_generate_item_declaration(vlog_node_t mod)
    switch (peek()) {
    case tGENVAR:
       p_genvar_declaration(mod);
+      break;
+   case tCLOCKING:
+      p_clocking_declaration();
+      break;
+   case tDEFAULT:
+      if (scan_clocking_declaration())
+         p_clocking_declaration();
+      else
+         p_default_disable();
       break;
    default:
       p_package_or_generate_item_declaration(mod);
@@ -8655,15 +9861,6 @@ static void p_loop_generate_construct(vlog_node_t parent)
    }
 }
 
-static vlog_node_t p_property_spec(void)
-{
-   // [ clocking_event ] [ disable iff ( expression_or_dist ) ] property_expr
-
-   BEGIN("property spec");
-
-   return p_property_expr();
-}
-
 static void p_action_block(vlog_node_t parent)
 {
    // statement_or_null | [ statement ] else statement_or_null
@@ -8696,93 +9893,7 @@ static void p_action_block(vlog_node_t parent)
    }
 }
 
-static vlog_node_t p_assert_property_statement(ident_t label)
-{
-   // assert property ( property_spec ) action_block
-
-   BEGIN("assert property statement");
-
-   consume(tASSERT);
-   consume(tPROPERTY);
-   consume(tLPAREN);
-
-   vlog_node_t v = vlog_new(V_ASSERT);
-   vlog_set_ident(v, label);
-   vlog_set_value(v, p_property_spec());
-
-   consume(tRPAREN);
-
-   p_action_block(v);
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static vlog_node_t p_assume_property_statement(ident_t label)
-{
-   // assume property ( property_spec ) action_block
-
-   BEGIN("assume property statement");
-
-   consume(tASSUME);
-   consume(tPROPERTY);
-   consume(tLPAREN);
-
-   vlog_node_t v = vlog_new(V_ASSUME);
-   vlog_set_ident(v, label);
-   vlog_set_value(v, p_property_spec());
-
-   consume(tRPAREN);
-
-   p_action_block(v);
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static vlog_node_t p_cover_property_statement(ident_t label)
-{
-   // cover property ( property_spec ) statement_or_null
-
-   BEGIN("cover property statement");
-
-   consume(tCOVER);
-   consume(tPROPERTY);
-   consume(tLPAREN);
-
-   vlog_node_t v = vlog_new(V_ASSUME);
-   vlog_set_ident(v, label);
-   vlog_set_value(v, p_property_spec());
-
-   consume(tRPAREN);
-
-   p_action_block(v);
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static vlog_node_t p_concurrent_assertion_statement(ident_t label)
-{
-   // assert_property_statement | assume_property_statement
-   //   | cover_property_statement | cover_sequence_statement
-   //   | restrict_property_statement
-
-   BEGIN("concurrent assertion statement");
-
-   switch (peek()) {
-   case tASSERT:
-      return p_assert_property_statement(label);
-   case tASSUME:
-      return p_assume_property_statement(label);
-   case tCOVER:
-      return p_cover_property_statement(label);
-   default:
-      should_not_reach_here();
-   }
-}
-
-static vlog_node_t p_concurrent_assertion_item(void)
+static void p_concurrent_assertion_item(vlog_node_t mod)
 {
    // [ block_identifier : ] concurrent_assertion_statement
    //    | checker_instantiation
@@ -8803,19 +9914,19 @@ static vlog_node_t p_concurrent_assertion_item(void)
       vlog_set_ident(v, label ?: default_label("assert"));
       vlog_add_stmt(v, p_immediate_assertion_statement());
       vlog_set_loc(v, CURRENT_LOC);
-      return v;
+      vlog_add_stmt(mod, v);
    }
-
-   return p_concurrent_assertion_statement(label);
+   else
+      p_concurrent_assertion_statement(label, mod);
 }
 
-static vlog_node_t p_assertion_item(void)
+static void p_assertion_item(vlog_node_t mod)
 {
    // concurrent_assertion_item | deferred_immediate_assertion_item
 
    BEGIN("assertion item");
 
-   return p_concurrent_assertion_item();
+   p_concurrent_assertion_item(mod);
 }
 
 static vlog_node_t p_elaboration_system_task(void)
@@ -8904,6 +10015,10 @@ static void p_module_common_item(vlog_node_t mod)
    case tSTRINGK:
    case tTYPE:
    case tIMPORT:
+   case tPROPERTY:
+   case tSEQUENCE:
+   case tDEFAULT:
+   case tCLOCKING:
       p_module_or_generate_item_declaration(mod);
       break;
    case tASSIGN:
@@ -8928,7 +10043,8 @@ static void p_module_common_item(vlog_node_t mod)
    case tASSERT:
    case tASSUME:
    case tCOVER:
-      vlog_add_stmt(mod, p_assertion_item());
+   case tRESTRICT:
+      p_assertion_item(mod);
       break;
    case tSYSTASK:
       vlog_add_stmt(mod, p_elaboration_system_task());
@@ -8938,11 +10054,12 @@ static void p_module_common_item(vlog_node_t mod)
          bool is_assert = false;
          if (peek_nth(2) == tCOLON) {
             const token_t tok3 = peek_nth(3);
-            is_assert = tok3 == tASSERT || tok3 == tASSUME || tok3 == tCOVER;
+            is_assert = tok3 == tASSERT || tok3 == tASSUME || tok3 == tCOVER
+               || tok3 == tRESTRICT;
          }
 
          if (is_assert)
-            vlog_add_stmt(mod, p_assertion_item());
+            p_assertion_item(mod);
          else
             p_module_or_generate_item_declaration(mod);
       }
@@ -8955,7 +10072,7 @@ static void p_module_common_item(vlog_node_t mod)
              tFUNCTION, tPARAMETER, tLOCALPARAM, tEVENT, tID, tGENVAR, tVAR,
              tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE, tSTRINGK, tIMPORT,
              tASSIGN, tFOR, tIF, tCASE, tFINAL, tASSERT, tASSUME, tCOVER,
-             tSYSTASK);
+             tRESTRICT, tPROPERTY, tSEQUENCE, tDEFAULT, tCLOCKING, tSYSTASK);
       drop_tokens_until(&state, tSEMI);
    }
 }
@@ -11119,6 +12236,31 @@ static bool p_unsupported_item(void)
          return false;
       }
    }
+   else if (scan_let_declaration()) {
+      p_let_declaration();
+      return true;
+   }
+   else if (scan_clocking_declaration()) {
+      p_clocking_declaration();
+      return true;
+   }
+   else if (icmp(name, "checker") && peek_nth(2) == tID
+            && (module_depth == 0 || peek_nth(3) == tSEMI)) {
+      // In a module this could also be an instance
+      p_identifier();
+      parse_error(CURRENT_LOC, "sorry, checkers are not supported");
+
+      static const char *const words[] = { "endchecker", NULL };
+      while (not_at_token(tEOF) && !scan_word(1, words))
+         skip_token();
+
+      optional(tID);
+
+      if (optional(tCOLON))
+         p_identifier();
+
+      return true;
+   }
 
    return false;
 }
@@ -11277,6 +12419,11 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tASSERT:
    case tASSUME:
    case tCOVER:
+   case tRESTRICT:
+   case tPROPERTY:
+   case tSEQUENCE:
+   case tDEFAULT:
+   case tCLOCKING:
    case tSYSTASK:
       p_module_common_item(mod);
       break;
@@ -11320,7 +12467,8 @@ static void p_module_or_generate_item(vlog_node_t mod)
       }
       break;
    case tID:
-      if (peek_nth(2) == tCOLON || scan_queue_declaration()) {
+      if (peek_nth(2) == tCOLON || scan_queue_declaration()
+          || scan_let_declaration()) {
          p_module_common_item(mod);
          break;
       }
@@ -11355,7 +12503,8 @@ static void p_module_or_generate_item(vlog_node_t mod)
              tREALTIME, tTIME, tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tIF,
              tCASE, tFOR, tEVENT, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT,
              tLONGINT, tBYTE, tSTRINGK, tIMPORT, tFINAL, tASSERT, tASSUME,
-             tCOVER, tSYSTASK, tPULLDOWN, tPULLUP, tID, tAND, tNAND, tOR, tNOR,
+             tCOVER, tRESTRICT, tPROPERTY, tSEQUENCE, tDEFAULT, tCLOCKING,
+             tSYSTASK, tPULLDOWN, tPULLUP, tID, tAND, tNAND, tOR, tNOR,
              tXOR, tXNOR, tNOT, tBUF, tBUFIF0, tBUFIF1, tNOTIF0, tNOTIF1,
              tDEFPARAM, tBIND, tID);
       drop_tokens_until(&state, tSEMI);
@@ -11582,6 +12731,11 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tASSERT:
    case tASSUME:
    case tCOVER:
+   case tRESTRICT:
+   case tPROPERTY:
+   case tSEQUENCE:
+   case tDEFAULT:
+   case tCLOCKING:
    case tSYSTASK:
    case tSEMI:
       p_module_or_generate_item(mod);
@@ -11614,6 +12768,7 @@ static void p_non_port_module_item(vlog_node_t mod)
              tTASK, tFUNCTION, tLOCALPARAM, tPARAMETER, tEVENT, tIF, tCASE,
              tFOR, tGENVAR, tVAR, tLOGIC, tBIT, tSHORTINT, tLONGINT, tBYTE,
              tSTRINGK, tIMPORT, tDEFPARAM, tBIND, tFINAL, tASSERT, tASSUME, tCOVER,
+             tRESTRICT, tPROPERTY, tSEQUENCE, tDEFAULT, tCLOCKING,
              tSYSTASK, tSPECIFY, tSPECPARAM, tGENERATE, tMODULE, tPROGRAM, tINTERFACE);
       drop_tokens_until(&state, tSEMI);
    }
@@ -12214,13 +13369,6 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
             parse_error(&state.last_loc, "a modport can only be declared in "
                         "an interface");
          p_modport_declaration(mod);
-         break;
-      case tCLOCKING:
-         parse_error(&state.last_loc, "sorry, clocking blocks are not "
-                     "supported");
-         drop_tokens_until(&state, tENDCLOCKING);
-         if (optional(tCOLON))
-            p_identifier();
          break;
       case tVIRTUAL:
          parse_error(&state.last_loc, "sorry, virtual interfaces are not "
@@ -12973,7 +14121,7 @@ static vlog_node_t p_program_declaration(void)
 static bool scan_package_item(void)
 {
    return scan(tCLASS, tTYPEDEF, tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION,
-               tTASK, tSEMI);
+               tTASK, tPROPERTY, tSEQUENCE, tSEMI);
 }
 
 static vlog_node_t p_description(void)
@@ -13006,6 +14154,8 @@ static vlog_node_t p_description(void)
    case tLOCALPARAM:
    case tFUNCTION:
    case tTASK:
+   case tPROPERTY:
+   case tSEQUENCE:
       {
          vlog_node_t v = vlog_new(V_NAMESPACE);
 
@@ -13294,6 +14444,13 @@ static vlog_node_t empty_bind_unit(void)
 
 static vlog_node_t end_of_file(void)
 {
+   if (skipped_count > 0) {
+      warn_at(&skipped_loc, "sorry, %u concurrent assertion%s in this file "
+              "%s not checked", skipped_count, skipped_count > 1 ? "s" : "",
+              skipped_count > 1 ? "are" : "is");
+      skipped_count = 0;
+   }
+
    if (opt_get_int(OPT_SINGLE_UNIT)) {
       // The declarations are visible in the files which follow
       vlog_symtab_resolve(symtab);
@@ -13387,6 +14544,7 @@ void reset_verilog_parser(void)
    fork_depth = 0;
    next_namespace = 1;
    next_bind = 1;
+   skipped_count = 0;
    file_loc = LOC_INVALID;
    record_input(NULL);
 

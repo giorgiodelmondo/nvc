@@ -616,5 +616,7 @@ void reset_sdf_parser(void);
 #define tTIMEPREC      669
 #define tBIND          670
 #define tONESTEP       671
+#define tENDPROPERTY   672
+#define tENDSEQUENCE   673
 
 #endif  // _SCAN_H

@@ -55,6 +55,7 @@ typedef struct _vlog_symtab {
 typedef struct {
    ident_t     name;
    vlog_node_t node;
+   const char *skipped;   // Declaration without a node in the syntax tree
 } vlog_symbol_t;
 
 typedef struct _vlog_scope {
@@ -206,7 +207,8 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
    }
 
    const vlog_symbol_t *sym = NULL;
-   if (block == NULL && (sym = scope_find(s, name)) == NULL)
+   if (block == NULL && ((sym = scope_find(s, name)) == NULL
+                         || sym->node == NULL))
       return false;
    else if (sym != NULL && sym->node == POISON_NODE)
       return true;
@@ -618,7 +620,13 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
       diag_emit(d);
    }
 
-   if (sym == NULL && vlog_kind(v) == V_REF && st->implicit != V_NET_NONE) {
+   if (sym != NULL && sym->node == NULL) {
+      error_at(vlog_loc(v), "sorry, %s %pQ can only be used in a concurrent "
+               "assertion", sym->skipped, name);
+      vlog_symtab_poison(st, name);
+   }
+   else if (sym == NULL && vlog_kind(v) == V_REF
+            && st->implicit != V_NET_NONE) {
       // See 1800-2017 section 6.10 "Implicit declarations"
       vlog_node_t decl = vlog_new(V_NET_DECL);
       vlog_set_ident(decl, name);
@@ -786,6 +794,14 @@ void vlog_symtab_poison(vlog_symtab_t *st, ident_t name)
 {
    vlog_symbol_t *sym = fresh_symbol_for(st, name);
    sym->node = POISON_NODE;
+}
+
+void vlog_symtab_put_skipped(vlog_symtab_t *st, ident_t name, const char *what)
+{
+   // Remember the name only to report an error where it is used
+
+   vlog_symbol_t *sym = fresh_symbol_for(st, name);
+   sym->skipped = what;
 }
 
 vlog_node_t vlog_symtab_query(vlog_symtab_t *st, ident_t name)

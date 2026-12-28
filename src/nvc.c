@@ -1011,6 +1011,54 @@ static bool contains_verilog(tree_t block)
    return false;
 }
 
+static void find_assertions(tree_t block, unsigned *count, vlog_node_t *first)
+{
+   if (tree_decls(block) > 0) {
+      tree_t hier = tree_decl(block, 0);
+      if (tree_kind(hier) == T_HIER && tree_has_ref(hier)
+          && tree_kind(tree_ref(hier)) == T_VERILOG) {
+         vlog_node_t body = tree_vlog(tree_ref(hier));
+
+         const int nstmts = vlog_stmts(body);
+         for (int i = 0; i < nstmts; i++) {
+            vlog_node_t s = vlog_stmt(body, i);
+            switch (vlog_kind(s)) {
+            case V_ASSERT:
+            case V_ASSUME:
+            case V_COVER:
+               if ((*count)++ == 0)
+                  *first = s;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      if (tree_kind(s) == T_BLOCK)
+         find_assertions(s, count, first);
+   }
+}
+
+static void warn_skipped_assertions(tree_t top)
+{
+   // Printed each time a design is loaded as an assertion which is not
+   // checked must not look like one that passes
+
+   unsigned count = 0;
+   vlog_node_t first = NULL;
+   find_assertions(tree_stmt(top, 0), &count, &first);
+
+   if (count > 0)
+      warn_at(vlog_loc(first), "sorry, %u concurrent assertion%s in the "
+              "design %s not checked", count, count > 1 ? "s" : "",
+              count > 1 ? "are" : "is");
+}
+
 static cover_data_t *load_coverage(const unit_meta_t *meta)
 {
    if (meta->cover_file == NULL)
@@ -1212,6 +1260,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    opt_set_int(OPT_NO_COLLAPSE, meta->no_collapse);
    opt_set_int(OPT_NO_TCHECKS, meta->no_tchecks);
    opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
+
+   warn_skipped_assertions(top);
 
    wave_dumper_t *dumper = NULL;
    if (wave_fname != NULL) {
@@ -1961,6 +2011,8 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       object_t *obj = lib_get_generic(state->work, ename, &meta);
       if (obj == NULL || (top = tree_from_object(obj)) == NULL)
          fatal("%s not elaborated", istr(state->top_level));
+
+      warn_skipped_assertions(top);
    }
 
    if (top != NULL && state->model == NULL) {
@@ -2078,6 +2130,8 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       object_t *obj = lib_get_generic(state->work, ename, &meta);
       if (obj == NULL || (top = tree_from_object(obj)) == NULL)
          fatal("%s not elaborated", istr(state->top_level));
+
+      warn_skipped_assertions(top);
    }
 
    if (top != NULL && state->model == NULL) {

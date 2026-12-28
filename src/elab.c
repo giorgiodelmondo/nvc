@@ -4598,6 +4598,9 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_DEFPARAM:
       case V_BIND:
       case V_NESTED:
+      case V_ASSERT:    // Concurrent assertions are not checked
+      case V_ASSUME:
+      case V_COVER:
          break;
       case V_SYS_TCALL:
          elab_verilog_message(s, ctx);

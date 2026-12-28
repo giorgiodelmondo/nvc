@@ -2139,6 +2139,55 @@ START_TEST(test_prop1)
 }
 END_TEST
 
+START_TEST(test_prop2)
+{
+   input_from_file(TESTDIR "/vlog/prop2.sv");
+
+   const error_t expect[] = {
+      {  1, "sorry, checkers are not supported" },
+      {  9, "'p2' does not match property name 'p1'" },
+      { 12, "unexpected ) while parsing primary, expecting one of " },
+      { 13, "unexpected identifier while parsing concurrent assertion "
+         "statement, expecting one of ::, ?, inside or )" },
+      { 14, "unexpected ) while parsing repetition, expecting one of ?, "
+         "inside, : or ]" },
+      { 15, "unexpected endsequence while parsing property declaration, "
+         "expecting endproperty" },
+      { 17, "sorry, sequence 's1' can only be used in a concurrent "
+         "assertion" },
+      { 18, "sorry, clocking block 'cb' can only be used in a concurrent "
+         "assertion" },
+      { 19, "sorry, let expression 'both' can only be used in a concurrent "
+         "assertion" },
+      { 23, "sorry, $assertoff has no effect on immediate assertions" },
+      { 24, "sorry, the expect statement is not supported and does not wait "
+         "for the property" },
+      { 27, "unexpected endmodule while parsing statement, expecting one of "
+         ": or end" },
+      { 14, "sorry, 5 concurrent assertions in this file are not checked" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t p3 = vlog_parse();
+   fail_if(p3 == NULL);
+   fail_unless(vlog_kind(p3) == V_MODULE);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+
+   // No implicit nets for the names in assertions
+   const int ndecls = vlog_decls(m);
+   for (int i = 0; i < ndecls; i++)
+      fail_if(icmp(vlog_ident(vlog_decl(m, i)), "undeclared"));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_always1)
 {
    input_from_file(TESTDIR "/vlog/always1.sv");
@@ -3447,6 +3496,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_pattern7);
    tcase_add_test(tc, test_nested2);
    tcase_add_test(tc, test_nettype2);
+   tcase_add_test(tc, test_prop2);
    suite_add_tcase(s, tc);
 
    return s;

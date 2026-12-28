@@ -3556,6 +3556,7 @@ void vlog_check(vlog_node_t v)
    case V_BREAK:
    case V_CONTINUE:
    case V_ASSUME:
+   case V_COVER:
    case V_BIND:
       break;
    case V_NESTED:

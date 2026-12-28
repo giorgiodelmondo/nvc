@@ -1853,3 +1853,5 @@ switch1         verilog
 pack2           verilog
 nettype3        verilog,relaxed
 vwait1          verilog
+sva1            verilog,gold
+sva2            verilog,gold

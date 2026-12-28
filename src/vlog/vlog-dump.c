@@ -1408,6 +1408,45 @@ static void vlog_dump_modport(vlog_node_t v)
    print_syntax(");\n");
 }
 
+static void vlog_dump_assert(vlog_node_t v, int indent)
+{
+   tab(indent);
+
+   const vlog_kind_t kind = vlog_kind(v);
+   print_syntax("#%s", kind == V_ASSERT ? "assert"
+                : kind == V_ASSUME ? "assume" : "cover");
+
+   if (!vlog_has_value(v)) {
+      print_syntax(" #property (...); // %s\n", istr(vlog_ident(v)));
+      return;
+   }
+
+   print_syntax(" (");
+   vlog_dump(vlog_value(v), 0);
+   print_syntax(")\n");
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (i == 1) {
+         tab(indent);
+         print_syntax("#else\n");
+      }
+
+      if (vlog_stmts(c) > 0)
+         vlog_dump(vlog_stmt(c, 0), indent + 2);
+      else {
+         tab(indent + 2);
+         print_syntax(";\n");
+      }
+   }
+
+   if (nconds == 0) {
+      tab(indent + 2);
+      print_syntax(";\n");
+   }
+}
+
 void vlog_dump(vlog_node_t v, int indent)
 {
    switch (vlog_kind(v)) {
@@ -1560,6 +1599,11 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_NESTED:
       vlog_dump(vlog_ref(v), indent);
+      break;
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      vlog_dump_assert(v, indent);
       break;
    case V_STRENGTH:
       vlog_dump_strength(v, indent);

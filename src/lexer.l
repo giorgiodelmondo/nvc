@@ -720,6 +720,9 @@ PROTECT           ?i:protect
 <VLOG>"join_none"        { return KEYWORD_2005(tJOINNONE); }
 <VLOG>"automatic"        { return KEYWORD_2001(tAUTOMATIC); }
 <VLOG>"property"         { return KEYWORD_2005(tPROPERTY); }
+<VLOG>"endproperty"      { return KEYWORD_2005(tENDPROPERTY); }
+<VLOG>"sequence"         { return KEYWORD_2005(tSEQUENCE); }
+<VLOG>"endsequence"      { return KEYWORD_2005(tENDSEQUENCE); }
 <VLOG>"`timescale"       { return tTIMESCALE; }
 <VLOG>"`default_nettype" { return tDEFNETTYPE; }
 <VLOG>"`celldefine"      { }
