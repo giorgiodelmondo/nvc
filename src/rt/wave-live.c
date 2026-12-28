@@ -179,7 +179,7 @@ void lvw_close(lvw_t *lw)
    free(lw);
 }
 
-static void lvw_end_defs(lvw_t *lw)
+void lvw_end_defs(lvw_t *lw)
 {
    if (lw->replay) {
       if (lw->replayed != lw->nhandles)
@@ -318,6 +318,14 @@ fstEnumHandle lvw_CreateEnumTable(lvw_t *lw, const char *name,
 
 void lvw_EmitEnumTableRef(lvw_t *lw, fstEnumHandle handle)
 {
+}
+
+void lvw_EmitRecording(lvw_t *lw, fstHandle first, unsigned count, bool on)
+{
+   lvw_end_defs(lw);
+   assert(first >= 1 && count >= 1 && first + count - 1 <= lw->nhandles);
+   lvw_printf(lw, "W %u %u %d", (unsigned)first + lw->base, count, on);
+   lvw_end_record(lw);
 }
 
 void lvw_EmitTimeChange(lvw_t *lw, uint64_t tim)

@@ -101,7 +101,8 @@ typedef A(fst_part_t) part_array_t;
 typedef struct _fst_data {
    wave_dumper_t *dumper;
    fst_type_t    *type;
-   rt_watch_t    *watch;
+   rt_watch_t    *watch;     // NULL if the signal is not recorded
+   unsigned       nth;       // Index into the signals of the dumper
    tree_t         decl;
    rt_signal_t   *signal;
    uint8_t       *last;
@@ -113,6 +114,15 @@ typedef struct _fst_data {
 } fst_data_t;
 
 typedef A(fst_data_t *) data_array_t;
+
+typedef struct {
+   rt_signal_t *signal;
+   fst_data_t  *data;      // NULL if there is no variable for this signal
+   bool         logged;    // Selected with the log command
+} wave_signal_t;
+
+typedef A(wave_signal_t) wave_signals_t;
+typedef A(fstHandle) handle_array_t;
 
 typedef struct {
    int64_t      length;
@@ -143,6 +153,12 @@ typedef struct _wave_dumper {
    data_array_t   dumped;
    char          *file;
    wave_format_t  format;
+   wave_signals_t signals;    // All signals of the model
+   hash_t        *sigmap;     // Position in this array plus one
+   data_array_t   stopping;   // Recorded until the end of the time step
+   bool           lognone;    // Nothing is recorded unless logged
+   bool           selected;   // The set of logged signals was changed
+   bool           begun;      // Variables have been created
 } wave_dumper_t;
 
 // Calls an fstWriter function or its lvw_ equivalent depending on the
@@ -159,6 +175,8 @@ static glob_array_t excl;
 static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
                                type_t type, text_buf_t *tb);
 static bool wave_should_dump(rt_scope_t *scope, ident_t id);
+static void wave_dumper_begin(wave_dumper_t *wd);
+static void wave_stop_logging(wave_dumper_t *wd);
 
 static bool should_dump_array(tree_t where, unsigned length)
 {
@@ -189,6 +207,11 @@ static bool should_dump_array(tree_t where, unsigned length)
 static void fst_close(rt_model_t *m, void *arg)
 {
    wave_dumper_t *wd = arg;
+
+   if (!wd->begun)
+      wave_dumper_begin(wd);   // Nothing was simulated
+
+   wave_stop_logging(wd);
 
    if (wd->live == NULL)
       fstWriterEmitTimeChange(wd->fst_ctx, model_now(m, NULL));
@@ -474,15 +497,20 @@ static void fst_fmt_parts(fst_data_t *data)
    }
 }
 
+static void fst_emit_time(wave_dumper_t *wd, uint64_t now)
+{
+   if (now != wd->last_time) {
+      WV(wd, EmitTimeChange, now);
+      wd->last_time = now;
+   }
+}
+
 static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
                          void *user)
 {
    fst_data_t *data = user;
 
-   if (now != data->dumper->last_time) {
-      WV(data->dumper, EmitTimeChange, now);
-      data->dumper->last_time = now;
-   }
+   fst_emit_time(data->dumper, now);
 
    for (; data != NULL; data = data->next) {
       if (data->parts != NULL)
@@ -496,6 +524,109 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
             signal_width(data->signal) * signal_size(data->signal);
          data->last = xmalloc(nbytes);
          memcpy(data->last, signal_value(data->signal), nbytes);
+      }
+   }
+}
+
+static unsigned wave_add_signal(wave_dumper_t *wd, rt_signal_t *s)
+{
+   const wave_signal_t ws = {
+      .signal = s,
+      .logged = !wd->lognone,
+   };
+   APUSH(wd->signals, ws);
+   hash_put(wd->sigmap, s, (void *)(uintptr_t)wd->signals.count);
+
+   return wd->signals.count - 1;
+}
+
+static void wave_find_signals(wave_dumper_t *wd, rt_scope_t *scope)
+{
+   // The order is the same for each model of the design
+   for (int i = 0; i < scope->signals.count; i++)
+      wave_add_signal(wd, scope->signals.items[i]);
+
+   for (int i = 0; i < scope->children.count; i++)
+      wave_find_signals(wd, scope->children.items[i]);
+}
+
+static wave_signal_t *wave_get_signal(wave_dumper_t *wd, rt_signal_t *s)
+{
+   if (wd->sigmap == NULL)
+      return NULL;
+
+   const uintptr_t pos = (uintptr_t)hash_get(wd->sigmap, s);
+   return pos > 0 ? &(wd->signals.items[pos - 1]) : NULL;
+}
+
+static fst_data_t *fst_get_data(wave_dumper_t *wd, rt_signal_t *s)
+{
+   wave_signal_t *ws = wave_get_signal(wd, s);
+   return ws != NULL ? ws->data : NULL;
+}
+
+static void fst_add_data(wave_dumper_t *wd, fst_data_t *data)
+{
+   wave_signal_t *ws = wave_get_signal(wd, data->signal);
+   assert(ws != NULL);
+   assert(ws->data == NULL);
+
+   ws->data  = data;
+   data->nth = ws - wd->signals.items;
+
+   APUSH(wd->dumped, data);
+}
+
+static void fst_attach(wave_dumper_t *wd, fst_data_t *data)
+{
+   assert(data->watch == NULL);
+
+   // Only the first view of the signal has a watch.  Every element is
+   // written the next time.
+   for (fst_data_t *it = data; it; it = it->next) {
+      free(it->last);
+      it->last = NULL;
+   }
+
+   data->watch = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
+   model_set_event_cb(wd->model, data->signal, 0, signal_width(data->signal),
+                      data->watch);
+}
+
+static void fst_detach(wave_dumper_t *wd, fst_data_t *data)
+{
+   watch_free(wd->model, data->watch);
+   data->watch = NULL;
+}
+
+static int fst_compare_handle(const void *a, const void *b)
+{
+   const fstHandle ha = *(const fstHandle *)a, hb = *(const fstHandle *)b;
+   return ha < hb ? -1 : ha > hb;
+}
+
+static void fst_emit_recording(wave_dumper_t *wd, const data_array_t *list,
+                               bool on)
+{
+   // One record for each range of variables
+   SCOPED_A(fstHandle) handles = AINIT;
+   for (int i = 0; i < list->count; i++) {
+      for (const fst_data_t *it = list->items[i]; it; it = it->next) {
+         for (int j = 0; j < it->count; j++)
+            APUSH(handles, it->handle[j]);
+      }
+   }
+
+   if (handles.count == 0)
+      return;
+
+   qsort(handles.items, handles.count, sizeof(fstHandle), fst_compare_handle);
+
+   for (int i = 0, first = 0; i < handles.count; i++) {
+      if (i + 1 == handles.count
+          || handles.items[i + 1] != handles.items[i] + 1) {
+         lvw_EmitRecording(wd->live, handles.items[first], i + 1 - first, on);
+         first = i + 1;
       }
    }
 }
@@ -949,17 +1080,11 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       WV0(wd, SetAttrEnd);
    }
 
-   assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
    data->decl   = d;
    data->signal = s;
    data->dumper = wd;
-   data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
 
-   const int width = signal_width(data->signal);
-   model_set_event_cb(wd->model, data->signal, 0, width, data->watch);
-
-   APUSH(wd->dumped, data);
+   fst_add_data(wd, data);
 }
 
 static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
@@ -983,16 +1108,10 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
 
    data->handle[0] = fst_create_handle(wd, data, tb_get(tb), dir, type, 0);
 
-   assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
    data->decl   = d;
    data->signal = s;
-   data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
 
-   const int width = signal_width(data->signal);
-   model_set_event_cb(wd->model, data->signal, 0, width, data->watch);
-
-   APUSH(wd->dumped, data);
+   fst_add_data(wd, data);
 
    if (wd->gtkw != NULL)
       fprintf(wd->gtkw->file, "%s.%s\n", tb_get(wd->gtkw->hier), tb_get(tb));
@@ -1119,12 +1238,10 @@ static void fst_create_record_array_var(wave_dumper_t *wd, tree_t d,
 static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
                           rt_signal_t *s, text_buf_t *tb)
 {
-   rt_watch_t *w = find_watch(&(s->nexus), fst_event_cb);
-   if (w == NULL)
+   fst_data_t *data = fst_get_data(wd, s);
+   if (data == NULL)
       return;   // Did not dump the primary signal
-
-   fst_data_t *data = w->user_data;
-   if (data->count != 1)
+   else if (data->count != 1)
       return;   // Cannot handle for now
 
    type_t type = tree_type(d);
@@ -1147,6 +1264,17 @@ static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
    gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
 
+static bool wave_in_file(wave_dumper_t *wd, rt_signal_t *s)
+{
+   // A live stream has a variable for every signal so it can be logged
+   // later, other files only for those which are logged
+   wave_signal_t *ws = wave_get_signal(wd, s);
+   if (ws == NULL)
+      ws = &(wd->signals.items[wave_add_signal(wd, s)]);
+
+   return wd->live != NULL || ws->logged;
+}
+
 static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
                                type_t type, text_buf_t *tb)
 {
@@ -1154,7 +1282,7 @@ static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
       gtkw_start_of_signal(wd->gtkw);
 
       rt_signal_t *s = find_signal(scope, d, NULL);
-      if (s == NULL)
+      if (s == NULL || !wave_in_file(wd, s))
          return;
       else if (s->where != d)
          fst_alias_var(wd, d, scope, s, tb);  // Collapsed with another signal
@@ -1482,7 +1610,7 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    gtkw_start_of_signal(wd->gtkw);
 
    rt_signal_t *s = find_signal(scope, wrap, NULL);
-   if (s == NULL)
+   if (s == NULL || !wave_in_file(wd, s))
       return;
 
    const int nunpacked = vlog_ranges(v);
@@ -1513,16 +1641,15 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    if (ctx.parts.count == 0)
       return;   // Not supported
 
-   rt_watch_t *w = NULL;
+   fst_data_t *primary = NULL;
    if (s->where != wrap) {
       // A port collapsed into the net it is connected to: an alias of the
       // variables of that net if they have the same types
-      if ((w = find_watch(&(s->nexus), fst_event_cb)) != NULL) {
-         for (const fst_data_t *it = w->user_data; it; it = it->next) {
-            if (fst_can_alias(it, &ctx.parts)) {
-               ctx.primary = it;
-               break;
-            }
+      primary = fst_get_data(wd, s);
+      for (const fst_data_t *it = primary; it; it = it->next) {
+         if (fst_can_alias(it, &ctx.parts)) {
+            ctx.primary = it;
+            break;
          }
       }
 
@@ -1561,22 +1688,13 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    if (data == NULL)
       ACLEAR(ctx.parts);
-   else if (w != NULL) {
+   else if (primary != NULL) {
       // Another view of a signal that is dumped already
-      fst_data_t *primary = w->user_data;
-      data->watch   = w;
       data->next    = primary->next;
       primary->next = data;
    }
-   else {
-      assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
-      data->watch = watch_new(wd->model, fst_event_cb, data,
-                              WATCH_POSTPONED, 1);
-      model_set_event_cb(wd->model, s, 0, width, data->watch);
-
-      APUSH(wd->dumped, data);
-   }
+   else
+      fst_add_data(wd, data);
 }
 
 static hset_t *fst_ambiguous_names(tree_t block)
@@ -1772,11 +1890,32 @@ static void fst_walk_packages(wave_dumper_t *wd)
    }
 }
 
-static void wave_dumper_begin(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
+static void wave_dumper_bind(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
 {
+   assert(wd->sigmap == NULL);
+
    wd->last_time = UINT64_MAX;
    wd->model     = m;
    wd->jit       = jit;
+   wd->begun     = false;
+   wd->sigmap    = hash_new(256);
+
+   wave_find_signals(wd, root_scope(m));
+}
+
+static void wave_dumper_unbind(wave_dumper_t *wd)
+{
+   if (wd->sigmap != NULL)
+      hash_free(wd->sigmap);
+   wd->sigmap = NULL;
+
+   ACLEAR(wd->signals);
+   ACLEAR(wd->stopping);
+}
+
+static void wave_dumper_begin(wave_dumper_t *wd)
+{
+   wd->begun = true;
 
    const int nroots = tree_stmts(wd->top);
    for (int i = 0; i < nroots; i++)
@@ -1791,32 +1930,221 @@ static void wave_dumper_begin(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       wd->gtkw = NULL;
    }
 
+   data_array_t off = AINIT;
+   for (int i = 0; i < wd->dumped.count; i++) {
+      fst_data_t *data = wd->dumped.items[i];
+      if (wd->signals.items[data->nth].logged)
+         fst_attach(wd, data);
+      else
+         APUSH(off, data);
+   }
+
+   if (off.count > 0) {
+      // Comes before the first time so nothing was recorded from the start
+      fst_emit_recording(wd, &off, false);
+      ACLEAR(off);
+   }
+
    // Emitting the initial values must happen after all FST variables
    // are created to avoid expensive mmap/munmap calls
    for (int i = 0; i < wd->dumped.count; i++) {
       fst_data_t *data = wd->dumped.items[i];
-      fst_event_cb(0, data->signal, data->watch, data);
+      if (data->watch != NULL)
+         fst_event_cb(0, data->signal, data->watch, data);
    }
 
    if (wd->live != NULL)
       lvw_flush(wd->live);
 }
 
+static void wave_begin_cb(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+   if (wd->model == m && !wd->begun)
+      wave_dumper_begin(wd);
+}
+
 void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
 {
-   wave_dumper_begin(wd, m, jit);
+   wave_dumper_bind(wd, m, jit);
+   wave_dumper_begin(wd);
    model_set_phase_cb(m, END_OF_SIMULATION, fst_close, wd);
 }
 
-void wave_dumper_start_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
+static void wave_dumper_begin_shell(wave_dumper_t *wd)
 {
    // The TCL shell may call model_run many times, each of which runs the
    // end of simulation callbacks, so the file is closed explicitly by
    // wave_dumper_finish when the shell exits instead
-   wave_dumper_begin(wd, m, jit);
+   if (wd->live != NULL) {
+      wave_dumper_begin(wd);
+      model_set_phase_cb(wd->model, END_OF_SIMULATION, live_flush, wd);
+   }
+   else {
+      // The variables in the file are the signals logged before the
+      // simulation starts
+      model_set_phase_cb(wd->model, START_OF_SIMULATION, wave_begin_cb, wd);
+   }
+}
 
-   if (wd->live != NULL)
-      model_set_phase_cb(m, END_OF_SIMULATION, live_flush, wd);
+void wave_dumper_start_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
+{
+   wave_dumper_bind(wd, m, jit);
+   wave_dumper_begin_shell(wd);
+}
+
+static void wave_stop_logging(wave_dumper_t *wd)
+{
+   // Called at the end of a time step for signals which are not logged any
+   // longer, so the values at this time are complete
+
+   data_array_t off = AINIT;
+   for (int i = 0; i < wd->stopping.count; i++) {
+      fst_data_t *data = wd->stopping.items[i];
+      if (data->watch != NULL && !wd->signals.items[data->nth].logged) {
+         fst_detach(wd, data);
+         APUSH(off, data);
+      }
+   }
+
+   ARESIZE(wd->stopping, 0);
+
+   if (off.count > 0) {
+      fst_emit_time(wd, model_stop_time(wd->model));
+      fst_emit_recording(wd, &off, false);
+      ACLEAR(off);
+   }
+}
+
+static void wave_stop_logging_cb(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+   if (wd->model == m)
+      wave_stop_logging(wd);
+}
+
+void wave_dumper_log_none(wave_dumper_t *wd)
+{
+   assert(wd->sigmap == NULL);
+   wd->lognone  = true;
+   wd->selected = true;
+}
+
+bool wave_dumper_log(wave_dumper_t *wd, rt_signal_t *const *signals,
+                     unsigned count, bool on)
+{
+   // Start or stop recording signals at the present time.  Returns false
+   // if this is not possible because the variables of an FST or VCD file
+   // cannot change once the simulation has started.
+
+   if (wd->model == NULL)
+      return true;   // Closed already
+   else if (wd->live == NULL) {
+      if (!wd->begun && on && !wd->selected && count > 0) {
+         // Everything was recorded only because nothing was selected
+         for (int i = 0; i < wd->signals.count; i++)
+            wd->signals.items[i].logged = false;
+      }
+
+      for (unsigned i = 0; i < count; i++) {
+         wave_signal_t *ws = wave_get_signal(wd, signals[i]);
+         if (ws == NULL || ws->logged == on)
+            continue;
+         else if (wd->begun)
+            return false;
+
+         ws->logged = on;
+      }
+
+      wd->selected |= count > 0;
+      return true;
+   }
+
+   const bool open = model_time_step_open(wd->model);
+
+   data_array_t list = AINIT;
+   for (unsigned i = 0; i < count; i++) {
+      wave_signal_t *ws = wave_get_signal(wd, signals[i]);
+      if (ws == NULL || ws->data == NULL || ws->logged == on)
+         continue;
+
+      ws->logged = on;
+      wd->selected = true;
+
+      if (on) {
+         if (ws->data->watch != NULL)
+            continue;   // Recording has not stopped yet
+
+         fst_attach(wd, ws->data);
+      }
+      else if (open) {
+         // More changes at this time may follow
+         if (wd->stopping.count == 0)
+            model_set_phase_cb(wd->model, END_TIME_STEP, wave_stop_logging_cb,
+                               wd);
+
+         APUSH(wd->stopping, ws->data);
+         continue;
+      }
+      else
+         fst_detach(wd, ws->data);
+
+      APUSH(list, ws->data);
+   }
+
+   if (list.count > 0) {
+      const uint64_t now = model_stop_time(wd->model);
+      fst_emit_time(wd, now);
+      fst_emit_recording(wd, &list, on);
+
+      for (int i = 0; on && i < list.count; i++) {
+         fst_data_t *data = list.items[i];
+         fst_event_cb(now, data->signal, data->watch, data);
+      }
+
+      lvw_flush(wd->live);
+      ACLEAR(list);
+   }
+
+   return true;
+}
+
+bool wave_dumper_has(wave_dumper_t *wd, rt_signal_t *s)
+{
+   // True if the signal is or could be recorded
+   const wave_signal_t *ws = wave_get_signal(wd, s);
+   return ws != NULL
+      && (ws->data != NULL || (wd->live == NULL && !(wd->begun && ws->logged)));
+}
+
+bool wave_dumper_is_logged(wave_dumper_t *wd, rt_signal_t *s)
+{
+   const wave_signal_t *ws = wave_get_signal(wd, s);
+   return ws != NULL && ws->logged && (ws->data != NULL || !wd->begun);
+}
+
+wave_log_status_t wave_dumper_log_status(wave_dumper_t *wd)
+{
+   if (!wd->selected)
+      return LOG_ALL;
+
+   unsigned on = 0, off = 0;
+   for (int i = 0; i < wd->signals.count; i++) {
+      const wave_signal_t *ws = &(wd->signals.items[i]);
+      if (wd->live != NULL && ws->data == NULL)
+         continue;
+      else if (ws->logged)
+         on++;
+      else
+         off++;
+   }
+
+   if (on > 0 && off > 0)
+      return LOG_SOME;
+   else if (on > 0 || (off == 0 && !wd->lognone))
+      return LOG_ALL;
+   else
+      return LOG_NONE;
 }
 
 void wave_dumper_flush(wave_dumper_t *wd)
@@ -1927,6 +2255,7 @@ static void fst_free_dumped(wave_dumper_t *wd)
 void wave_dumper_free(wave_dumper_t *wd)
 {
    fst_free_dumped(wd);
+   wave_dumper_unbind(wd);
 
    hash_free(wd->typecache);
    free(wd->file);
@@ -1940,17 +2269,29 @@ void wave_dumper_restart_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
    if (wd->live == NULL && wd->fst_ctx == NULL)
       return;   // Already closed
 
-   fst_free_dumped(wd);
-
    if (wd->live != NULL)
       lvw_restart(wd->live);
-   else {
+   else if (wd->begun) {
       // An FST or VCD file cannot go back in time so a new one is written
       fst_close(wd->model, wd);
       wave_dumper_open(wd, wd->file, wd->format);
    }
 
-   wave_dumper_start_shell(wd, m, jit);
+   fst_free_dumped(wd);
+
+   // The same signals are logged
+   wave_signals_t old = wd->signals;
+   wd->signals = (wave_signals_t)AINIT;
+
+   wave_dumper_unbind(wd);
+   wave_dumper_bind(wd, m, jit);
+
+   for (int i = 0; i < MIN(old.count, wd->signals.count); i++)
+      wd->signals.items[i].logged = old.items[i].logged;
+
+   ACLEAR(old);
+
+   wave_dumper_begin_shell(wd);
 }
 
 void wave_include_glob(const char *glob)

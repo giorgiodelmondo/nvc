@@ -16,17 +16,20 @@
 //
 
 #include "util.h"
+#include "array.h"
 #include "common.h"
 #include "diag.h"
 #include "hash.h"
 #include "jit/jit-ffi.h"
 #include "jit/jit-layout.h"
 #include "lib.h"
+#include "mask.h"
 #include "printf.h"
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
 #include "rt/vstring.h"
+#include "rt/wave.h"
 #include "tcl/tcl-cond.h"
 #include "tcl/tcl-priv.h"
 #include "tcl/tcl-shell.h"
@@ -4352,6 +4355,16 @@ static shell_object_t *shell_lookup(tcl_shell_t *sh, const char *name,
 
 static void shell_add_object(tcl_shell_t *sh, shell_object_t *obj)
 {
+   // Names in the root region hide those of other top-level units
+   if (((obj->kind == SHELL_REGION
+         && container_of(obj, shell_region_t, obj) - sh->regions
+         >= sh->nregions)
+        || (obj->kind == SHELL_SIGNAL
+            && container_of(obj, shell_signal_t, obj) - sh->signals
+            >= sh->nsignals))
+       && hash_get(sh->namemap, obj->path) != NULL)
+      return;
+
    hash_put(sh->namemap, obj->path, obj);
 
    // Only paths with one of several names that differ in case
@@ -6652,6 +6665,383 @@ static int shell_cmd_readmem(ClientData cd, Tcl_Interp *interp,
    return TCL_OK;
 }
 
+static const char log_help[] =
+   "Select the signals recorded in the waveform\n"
+   "\n"
+   "Syntax:\n"
+   "  log [-r] [-json] [--] <pattern>...\n"
+   "  log [-json]\n"
+   "  log -status\n"
+   "\n"
+   "Records the matching signals from the present time on and returns the "
+   "number of signals that match.  Without a pattern returns the names of the "
+   "signals which are recorded.\n"
+   "\n"
+   "Options:\n"
+   "  -r, -recursive\tInclude the regions below.\n"
+   "  -status\tReturns all, none or some.\n"
+   "  -json\t\tReply with a single line JSON object.\n"
+   "\n"
+   "In a pattern * and ? do not match the separator between two names.  The "
+   "name of a region, record or array stands for the signals in it.  An alias "
+   "is recorded together with the signal it stands for.\n"
+   "\n"
+   "The signals in an FST or VCD file must be selected before the first run.  "
+   "The file contains every signal if this command is not used.\n"
+   "\n"
+   "Examples:\n"
+   "  log -r /*\tRecord all signals in the design\n"
+   "  log /uut\tRecord the signals of UUT\n"
+   "  log /uut/x*\tAll signals in instance UUT that start with X\n";
+
+static const char nolog_help[] =
+   "Stop recording signals in the waveform\n"
+   "\n"
+   "Syntax:\n"
+   "  nolog [-r] [-json] [--] <pattern>...\n"
+   "\n"
+   "Changes up to the present time are kept.  Options and patterns are the "
+   "same as for log.\n";
+
+typedef struct {
+   const char *pattern;
+   size_t      length;
+   size_t      dir;        // Length without the last name
+   bool        recursive;
+   bit_mask_t *matched;    // One bit for each signal
+} shell_glob_t;
+
+static bool shell_glob_match(const char *p, const char *pend,
+                             const char *s, const char *send)
+{
+   // Wildcards match the names between two separators
+   const char *star = NULL, *mark = NULL;
+   while (s < send) {
+      if (p < pend && *p == '*') {
+         star = ++p;
+         mark = s;
+      }
+      else if (p < pend && (*p == *s || (*p == '?' && *s != '/')
+                            || tolower_iso88591(*p) == *s
+                            || (*p == '/' && *s == '.'))) {
+         // Paths are in lower case unless two names only differ in case.
+         // The name of a package contains a dot.
+         p++, s++;
+      }
+      else if (star != NULL && *mark != '/') {
+         p = star;
+         s = ++mark;
+      }
+      else
+         return false;
+   }
+
+   for (; p < pend && *p == '*'; p++);
+   return p == pend;
+}
+
+static bool shell_glob_path(const shell_glob_t *g, size_t length,
+                            const char *real, const char *wave, int trim)
+{
+   // Match either the path in the shell or the one in waveforms
+   const char *pend = g->pattern + length;
+   return shell_glob_match(g->pattern, pend, real, real + strlen(real) - trim)
+      || (wave != NULL && shell_glob_match(g->pattern, pend, wave,
+                                           wave + strlen(wave) - trim));
+}
+
+static void shell_glob_region(tcl_shell_t *sh, const shell_glob_t *g,
+                              shell_region_t *r, const char *wave, bool all,
+                              bool below)
+{
+   // Every signal in the region matches if ALL is true.  The last name of
+   // the pattern can match in this region and in those inside if BELOW is
+   // true.  WAVE is the path in waveforms if it is different.
+
+   const char *last = g->pattern + g->dir + 1;
+   const char *pend = g->pattern + g->length;
+   const char *path = istr(r->obj.path);
+   const size_t base = strlen(path);
+
+   for (unsigned i = r->first; i < r->first + r->count; i++) {
+      const shell_object_t *obj = &(sh->signals[i].obj);
+      const char *name = istr(obj->path);
+
+      bool match = all || shell_glob_path(g, g->length, name, NULL, 0);
+      if (!match && wave != NULL) {
+         char *full LOCAL = xasprintf("%s%s", wave, name + base);
+         match = shell_glob_path(g, g->length, full, NULL, 0);
+      }
+      if (!match && below) {
+         const char *simple = istr(obj->name);
+         match = shell_glob_match(last, pend, simple, simple + strlen(simple));
+      }
+
+      if (match)
+         mask_set(g->matched, i);
+   }
+
+   const shell_region_t *inner = shell_inner_region(sh, r);
+
+   for (unsigned i = r - sh->regions + 1; i < r->next;
+        i = sh->regions[i].next) {
+      shell_region_t *sub = &(sh->regions[i]);
+      const char *name = istr(sub->obj.path);
+
+      if (sub == inner) {
+         shell_glob_region(sh, g, sub, wave ?: path, all, below);
+         continue;
+      }
+
+      // The path of an element of an array does not start with the path of
+      // the array and a slash
+      char *full LOCAL = NULL;
+      if (wave != NULL)
+         full = xasprintf("%.*s%s", (int)strlen(wave) - 1, wave,
+                          name + base - 1);
+
+      const bool composite = is_signal_scope(sub->scope);
+      if (all && !composite && !g->recursive)
+         continue;
+
+      bool sub_all = all && (composite || g->recursive), sub_below = below;
+
+      if (!sub_all && (composite || g->recursive)) {
+         sub_all = shell_glob_path(g, g->length, name, full, 1);
+
+         if (!sub_all && below) {
+            const char *simple = istr(sub->obj.name);
+            sub_all = shell_glob_match(last, pend, simple,
+                                       simple + strlen(simple));
+         }
+      }
+
+      if (g->recursive && !below)
+         sub_below = shell_glob_path(g, g->dir, name, full, 1);
+
+      shell_glob_region(sh, g, sub, full, sub_all, sub_below);
+   }
+}
+
+static bool shell_has_members(tree_t where)
+{
+   // Verilog structures are a single signal
+   if (tree_kind(where) != T_VERILOG)
+      return false;
+
+   vlog_node_t dt = vlog_get_type(tree_vlog(where));
+   return dt != NULL
+      && (vlog_kind(dt) == V_STRUCT_DECL || vlog_kind(dt) == V_UNION_DECL);
+}
+
+static void shell_glob_signals(tcl_shell_t *sh, const char *pattern,
+                               bool recursive, bit_mask_t *matched)
+{
+   // Names without a slash at the beginning are relative to the top level
+   char *name LOCAL = *pattern == '/' || *pattern == '\0'
+      ? xstrdup(pattern) : xasprintf("/%s", *pattern == '.' ? pattern + 1
+                                     : pattern);
+   char *elem LOCAL = shell_element_path(sh, name);
+   const char *path = elem ?: name;
+
+   shell_glob_t g = {
+      .pattern   = path,
+      .length    = strlen(path),
+      .recursive = recursive,
+      .matched   = matched,
+   };
+
+   // A name which is spelled like this comes first as identifiers can
+   // contain any character
+   shell_object_t *obj = shell_find_object(sh, name);
+   if (obj != NULL && obj->kind == SHELL_SIGNAL) {
+      mask_set(matched, container_of(obj, shell_signal_t, obj) - sh->signals);
+      return;
+   }
+
+   shell_region_t *r = shell_named_region(sh, name);
+   if (r != NULL && r != sh->regions) {
+      shell_glob_region(sh, &g, r, NULL, true, false);
+      return;
+   }
+   else if (r == NULL && strpbrk(path, "*?") == NULL) {
+      // Bit or element of a signal or member of a structure
+      for (char *p = name + strlen(name) - 1; p > name; p--) {
+         const char ch = *p;
+         if (ch != '/' && ch != '.' && ch != '(' && ch != '[')
+            continue;
+
+         *p = '\0';
+
+         if ((obj = shell_find_object(sh, name)) == NULL)
+            continue;
+         else if (obj->kind == SHELL_SIGNAL) {
+            shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+            if (ch == '(' || ch == '[' || shell_has_members(ss->where))
+               mask_set(matched, ss - sh->signals);
+         }
+
+         return;
+      }
+
+      return;
+   }
+
+   while (g.length > 1 && path[g.length - 1] == '/')
+      g.length--;
+
+   for (g.dir = MAX(g.length, 1) - 1; g.dir > 0 && path[g.dir] != '/';
+        g.dir--);
+
+   // The first region after those of the design is outside of the root
+   for (unsigned i = 0; i < sh->allregions; i = sh->regions[i].next) {
+      shell_region_t *top = &(sh->regions[i]);
+      if (r != NULL)
+         shell_glob_region(sh, &g, top, NULL, i == 0 || recursive, false);
+      else if (i == 0)
+         shell_glob_region(sh, &g, top, NULL, false, recursive && g.dir == 0);
+      else {
+         // Packages are like regions inside the root region
+         const bool below = recursive
+            && (g.dir == 0 || shell_glob_path(&g, g.dir, istr(top->obj.path),
+                                              NULL, 1));
+         const bool all = recursive
+            && shell_glob_path(&g, g.length, istr(top->obj.path), NULL, 1);
+         shell_glob_region(sh, &g, top, NULL, all, below);
+      }
+   }
+}
+
+static int shell_list_logged(tcl_shell_t *sh, const char *status, bool json)
+{
+   Tcl_Obj *list = Tcl_NewListObj(0, NULL);
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   if (json) {
+      json_begin(tb);
+      json_now(sh, tb);
+      json_key(tb, "recording");
+      json_string(tb, status, strlen(status));
+      json_key(tb, "names");
+      tb_append(tb, '[');
+   }
+
+   bool first = true;
+   for (unsigned i = 0; sh->dumper != NULL && i < sh->allsignals; i++) {
+      const shell_signal_t *ss = &(sh->signals[i]);
+      if (!wave_dumper_is_logged(sh->dumper, ss->signal))
+         continue;
+      else if (json) {
+         if (!first)
+            tb_append(tb, ',');
+         json_string(tb, istr(ss->obj.path), ident_len(ss->obj.path));
+      }
+      else
+         Tcl_ListObjAppendElement(sh->interp, list,
+                                  tcl_ident_string(ss->obj.path));
+      first = false;
+   }
+
+   if (json) {
+      Tcl_DecrRefCount(list);
+      tb_append(tb, ']');
+      return json_reply(sh, tb);
+   }
+
+   Tcl_SetObjResult(sh->interp, list);
+   return TCL_OK;
+}
+
+static int shell_cmd_log(ClientData cd, Tcl_Interp *interp,
+                         int objc, Tcl_Obj *const objv[])
+{
+   tcl_shell_t *sh = cd;
+
+   if (!shell_has_model(sh))
+      return TCL_ERROR;
+
+   const bool on = strcmp(Tcl_GetString(objv[0]), "nolog") != 0;
+
+   bool json = false, recursive = false, status = false;
+   int pos = 1;
+   for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
+      if (strcmp(opt, "--") == 0)
+         break;
+      else if (strcmp(opt, "-r") == 0 || strcmp(opt, "-recursive") == 0)
+         recursive = true;
+      else if (strcmp(opt, "-json") == 0)
+         json = true;
+      else if (strcmp(opt, "-status") == 0 && on)
+         status = true;
+      else
+         return syntax_error(sh, objv);
+   }
+
+   static const char *const names[] = {
+      [LOG_NONE] = "none",
+      [LOG_SOME] = "some",
+      [LOG_ALL]  = "all",
+   };
+
+   if (pos == objc) {
+      if (!on || recursive)
+         return syntax_error(sh, objv);
+
+      const char *str = names[LOG_NONE];
+      if (sh->dumper != NULL)
+         str = names[wave_dumper_log_status(sh->dumper)];
+
+      if (!status)
+         return shell_list_logged(sh, str, json);
+      else if (json)
+         return syntax_error(sh, objv);
+
+      Tcl_SetObjResult(interp, Tcl_NewStringObj(str, -1));
+      return TCL_OK;
+   }
+   else if (status)
+      return syntax_error(sh, objv);
+
+   unsigned count = 0;
+   if (sh->dumper != NULL) {
+      bit_mask_t matched;
+      mask_init(&matched, sh->allsignals);
+
+      for (; pos < objc; pos++)
+         shell_glob_signals(sh, Tcl_GetString(objv[pos]), recursive, &matched);
+
+      rt_signal_t **signals LOCAL =
+         xmalloc_array(sh->allsignals + 1, sizeof(rt_signal_t *));
+      for (unsigned i = 0; i < sh->allsignals; i++) {
+         rt_signal_t *s = sh->signals[i].signal;
+         if (mask_test(&matched, i) && wave_dumper_has(sh->dumper, s))
+            signals[count++] = s;
+      }
+
+      mask_free(&matched);
+
+      if (!wave_dumper_log(sh->dumper, signals, count, on))
+         return tcl_error(sh, "the signals recorded in an FST or VCD file "
+                          "cannot change after the first run");
+   }
+
+   if (json) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      json_begin(tb);
+      json_now(sh, tb);
+      tb_printf(tb, ",\"count\":%u", count);
+      json_key(tb, "recording");
+      const char *str = names[LOG_NONE];
+      if (sh->dumper != NULL)
+         str = names[wave_dumper_log_status(sh->dumper)];
+      json_string(tb, str, strlen(str));
+      return json_reply(sh, tb);
+   }
+
+   Tcl_SetObjResult(interp, Tcl_NewWideIntObj(count));
+   return TCL_OK;
+}
+
 static const char coverage_help[] =
    "Write the coverage database\n"
    "\n"
@@ -7243,6 +7633,8 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    shell_add_cmd(sh, "noforce", shell_cmd_noforce, noforce_help);
    shell_add_cmd(sh, "deposit", shell_cmd_deposit, deposit_help);
    shell_add_cmd(sh, "readmem", shell_cmd_readmem, readmem_help);
+   shell_add_cmd(sh, "log", shell_cmd_log, log_help);
+   shell_add_cmd(sh, "nolog", shell_cmd_log, nolog_help);
    shell_add_cmd(sh, "echo", shell_cmd_echo, echo_help);
    shell_add_cmd(sh, "describe", shell_cmd_describe, describe_help);
    shell_add_cmd(sh, "processes", shell_cmd_processes, processes_help);
@@ -7608,7 +8000,7 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
 
 static void shell_free_objects(tcl_shell_t *sh)
 {
-   for (unsigned i = 0; i < sh->nregions; i++)
+   for (unsigned i = 0; i < sh->allregions; i++)
       free(sh->regions[i].values);
 
    hash_free(sh->namemap);
@@ -7626,9 +8018,26 @@ static void shell_create_objects(tcl_shell_t *sh)
    sh->nsignals = sh->nregions = 0;
    count_objects(sh->root, &sh->nsignals, &sh->nregions);
 
-   sh->signals = xcalloc_array(sh->nsignals, sizeof(shell_signal_t));
-   sh->regions = xcalloc_array(sh->nregions, sizeof(shell_region_t));
-   sh->namemap = hash_new(1 + sh->nsignals * 2);
+   // Packages with signals and other top-level units come at the end
+   SCOPED_A(rt_scope_t *) others = AINIT;
+   sh->allsignals = sh->nsignals;
+   sh->allregions = sh->nregions;
+
+   rt_scope_t *root = root_scope(sh->model);
+   for (int i = 0; i < root->children.count; i++) {
+      rt_scope_t *s = root->children.items[i];
+      unsigned nsignals = 0, nregions = 0;
+      count_objects(s, &nsignals, &nregions);
+      if (s != sh->root && nsignals > 0) {
+         APUSH(others, s);
+         sh->allsignals += nsignals;
+         sh->allregions += nregions;
+      }
+   }
+
+   sh->signals = xcalloc_array(sh->allsignals, sizeof(shell_signal_t));
+   sh->regions = xcalloc_array(sh->allregions, sizeof(shell_region_t));
+   sh->namemap = hash_new(1 + sh->allsignals * 2);
    sh->foldmap = NULL;
 
    text_buf_t *path = tb_new();
@@ -7639,6 +8048,16 @@ static void shell_create_objects(tcl_shell_t *sh)
                    path, &sptr, &rptr);
    assert(sptr == sh->signals + sh->nsignals);
    assert(rptr == sh->regions + sh->nregions);
+
+   for (int i = 0; i < others.count; i++) {
+      ident_t name = ident_downcase(tree_ident(others.items[i]->where));
+      tb_rewind(path);
+      tb_printf(path, "/%s/", istr(name));
+      recurse_objects(sh, others.items[i], name, path, &sptr, &rptr);
+   }
+
+   assert(sptr == sh->signals + sh->allsignals);
+   assert(rptr == sh->regions + sh->allregions);
    tb_free(path);
 }
 
@@ -7649,6 +8068,11 @@ void shell_reset(tcl_shell_t *sh)
    shell_update_status(sh);
    shell_create_objects(sh);
    shell_update_now(sh);
+}
+
+void shell_set_dumper(tcl_shell_t *sh, wave_dumper_t *wd)
+{
+   sh->dumper = wd;
 }
 
 static void shell_keep_forces(tcl_shell_t *sh)

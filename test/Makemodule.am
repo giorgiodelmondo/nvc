@@ -53,6 +53,7 @@ bin_unit_test_LDADD = \
 	lib/libnvc.a \
 	lib/libthirdparty.a \
 	$(check_LIBS) \
+	$(zlib_LIBS) \
 	$(libdw_LIBS) \
 	$(libffi_LIBS) \
 	$(capstone_LIBS) \

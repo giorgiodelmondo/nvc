@@ -1123,6 +1123,17 @@ static void enable_ieee_warnings_cb(rt_model_t *m, void *ctx)
    *ptr = 0;
 }
 
+static bool parse_log_none(const char *str)
+{
+   if (strcmp(str, "none") == 0)
+      return true;
+   else if (strcmp(str, "all") == 0)
+      return false;
+
+   fatal("invalid argument '%s' for $bold$--log$$ option, valid choices are "
+         "'all' or 'none'", str);
+}
+
 static int run_cmd(int argc, char **argv, cmd_state_t *state)
 {
    static struct option long_options[] = {
@@ -1143,9 +1154,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "vhpi-trace",    no_argument,       0, 'T' },
       { "gtkw",          optional_argument, 0, 'g' },
       { "shuffle",       no_argument,       0, 'H' },
+      { "log",           required_argument, 0, 'L' },
       { 0, 0, 0, 0 }
    };
 
+   bool            log_none = false;
    wave_format_t   wave_fmt = WAVE_FORMAT_FST;
    uint64_t        stop_time = TIME_HIGH;
    const char     *wave_fname = NULL;
@@ -1253,6 +1266,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
                "as non-deterministic behaviour");
          opt_set_int(OPT_SHUFFLE_PROCS, 1);
          break;
+      case 'L':
+         log_none = parse_log_none(optarg);
+         break;
       default:
          should_not_reach_here();
       }
@@ -1299,6 +1315,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
       wave_include_file(argv[optind]);
       dumper = wave_dumper_new(wave_fname, gtkw_fname, top, wave_fmt);
+
+      if (log_none)
+         wave_dumper_log_none(dumper);
    }
    else if (gtkw_fname != NULL)
       warnf("$bold$--gtkw$$ option has no effect without $bold$--wave$$");
@@ -1761,6 +1780,7 @@ typedef struct {
    wave_format_t  fmt;
    const char    *wave_fname;
    const char    *gtkw_fname;
+   bool           log_none;
 } shell_wave_opts_t;
 
 static struct option shell_wave_long_options[] = {
@@ -1770,6 +1790,7 @@ static struct option shell_wave_long_options[] = {
    { "dump-arrays", optional_argument, 0, 'a' },
    { "include",     required_argument, 0, 'i' },
    { "exclude",     required_argument, 0, 'e' },
+   { "log",         required_argument, 0, 'L' },
    { 0, 0, 0, 0 }
 };
 
@@ -1802,6 +1823,9 @@ static bool shell_wave_option(int c, shell_wave_opts_t *wo)
       return true;
    case 'e':
       wave_exclude_glob(optarg);
+      return true;
+   case 'L':
+      wo->log_none = parse_log_none(optarg);
       return true;
    default:
       return false;
@@ -1839,7 +1863,12 @@ static wave_dumper_t *shell_wave_new(cmd_state_t *state, tree_t top,
    }
 
    wave_include_file(state->top_level_arg);
-   return wave_dumper_new(wave_fname, gtkw_fname, top, wo->fmt);
+   wave_dumper_t *wd = wave_dumper_new(wave_fname, gtkw_fname, top, wo->fmt);
+
+   if (wo->log_none)
+      wave_dumper_log_none(wd);
+
+   return wd;
 }
 
 typedef struct {
@@ -1958,8 +1987,10 @@ static wave_dumper_t *shell_wave_attach(shell_session_t *ss, tcl_shell_t *sh,
    cmd_state_t *state = ss->state;
 
    ss->dumper = shell_wave_new(state, ss->top, wo);
-   if (ss->dumper != NULL)
+   if (ss->dumper != NULL) {
       wave_dumper_start_shell(ss->dumper, state->model, state->jit);
+      shell_set_dumper(sh, ss->dumper);
+   }
 
    // VHPI plugins are loaded once and cannot follow a new model
    const bool restart = ss->top != NULL && tb_len(state->plugins) == 0;

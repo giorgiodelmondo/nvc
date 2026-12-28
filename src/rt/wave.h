@@ -35,6 +35,19 @@ void wave_dumper_restart_shell(wave_dumper_t *wd, rt_model_t *m, jit_t *jit);
 void wave_dumper_finish(wave_dumper_t *wd);
 void wave_dumper_flush(wave_dumper_t *wd);
 
+typedef enum {
+   LOG_NONE,
+   LOG_SOME,
+   LOG_ALL
+} wave_log_status_t;
+
+void wave_dumper_log_none(wave_dumper_t *wd);
+bool wave_dumper_log(wave_dumper_t *wd, rt_signal_t *const *signals,
+                     unsigned count, bool on);
+bool wave_dumper_has(wave_dumper_t *wd, rt_signal_t *s);
+bool wave_dumper_is_logged(wave_dumper_t *wd, rt_signal_t *s);
+wave_log_status_t wave_dumper_log_status(wave_dumper_t *wd);
+
 void wave_include_glob(const char *glob);
 void wave_exclude_glob(const char *glob);
 void wave_include_file(const char *base);

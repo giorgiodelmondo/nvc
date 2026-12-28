@@ -40,11 +40,23 @@
 //   #<time>                            following values happen at this time
 //   <handle> L <bits>                  also: <handle> R <double>
 //                                      and <handle> S <text>
+//   W <handle> <count> <0|1>           from the last time record on the values
+//                                      of the variables <handle> to
+//                                      <handle> + <count> - 1 are written (1)
+//                                      or not (0).  The present values follow
+//                                      after a 1.  The changes at the time of
+//                                      a 0 are still complete.  Without a time
+//                                      record since the end of the definitions
+//                                      or the restart this holds from the
+//                                      start.  All values are written before
+//                                      the first of these records.
 //   R <base>                           restart: time goes back to zero and
 //                                      the values so far belong to an
 //                                      earlier run; the definitions stay
 //                                      and from here on a value record
-//                                      gives handle h as h + base
+//                                      gives handle h as h + base, as does a
+//                                      W record.  All values are written again
+//                                      until the next W record.
 //
 // Each run ends with a time record for the time the simulation has
 // reached, which can be later than the last value change.
@@ -58,6 +70,7 @@ lvw_t *lvw_create(const char *path);
 void lvw_flush(lvw_t *lw);
 void lvw_close(lvw_t *lw);
 void lvw_restart(lvw_t *lw);
+void lvw_end_defs(lvw_t *lw);
 
 void lvw_SetTimescale(lvw_t *lw, int exponent);
 void lvw_SetScope(lvw_t *lw, enum fstScopeType type, const char *name,
@@ -75,6 +88,7 @@ fstEnumHandle lvw_CreateEnumTable(lvw_t *lw, const char *name,
                                   const char **literal_arr,
                                   const char **val_arr);
 void lvw_EmitEnumTableRef(lvw_t *lw, fstEnumHandle handle);
+void lvw_EmitRecording(lvw_t *lw, fstHandle first, unsigned count, bool on);
 void lvw_EmitTimeChange(lvw_t *lw, uint64_t tim);
 void lvw_EmitValueChange(lvw_t *lw, fstHandle handle, const void *val);
 void lvw_EmitVariableLengthValueChange(lvw_t *lw, fstHandle handle,

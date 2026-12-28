@@ -37,6 +37,7 @@ bool shell_do(tcl_shell_t *sh, const char *file);
 void shell_interact(tcl_shell_t *sh);
 void shell_reset(tcl_shell_t *sh);
 void shell_set_handler(tcl_shell_t *sh, const shell_handler_t *h);
+void shell_set_dumper(tcl_shell_t *sh, wave_dumper_t *wd);
 void shell_print_banner(tcl_shell_t *sh);
 int shell_exit_status(tcl_shell_t *sh);
 void shell_finish(tcl_shell_t *sh);

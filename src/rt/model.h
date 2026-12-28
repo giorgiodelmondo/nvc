@@ -50,6 +50,7 @@ void model_finish(rt_model_t *m);
 bool model_step(rt_model_t *m);
 bool model_step_cycle(rt_model_t *m, bool finish_time_step);
 bool model_can_create_delta(rt_model_t *m);
+bool model_time_step_open(rt_model_t *m);
 int64_t model_now(rt_model_t *m, unsigned *deltas);
 int64_t model_stop_time(rt_model_t *m);
 int64_t model_next_time(rt_model_t *m);
@@ -128,7 +129,6 @@ void model_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
 void model_start_stimulus(rt_model_t *m, rt_stimulus_t *st);
 void model_stop_stimulus(rt_model_t *m, rt_stimulus_t *st);
 
-rt_watch_t *find_watch(rt_nexus_t *n, sig_event_fn_t fn);
 void get_forcing_value(rt_signal_t *s, uint8_t *value);
 
 void _std_standard_init(void);

@@ -164,12 +164,15 @@ typedef struct _tcl_shell {
    size_t           ncmds;
    size_t           cmdalloc;
    rt_model_t      *model;
+   wave_dumper_t   *dumper;
    tree_t           top;
    rt_scope_t      *root;
    shell_signal_t  *signals;
    unsigned         nsignals;
+   unsigned         allsignals;    // With those outside of the root region
    shell_region_t  *regions;
    unsigned         nregions;
+   unsigned         allregions;
    hash_t          *namemap;
    hash_t          *foldmap;       // Paths that are not in lower case
    jit_t           *jit;

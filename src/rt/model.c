@@ -825,36 +825,6 @@ rt_proc_t *find_proc(rt_scope_t *scope, tree_t proc)
    return NULL;
 }
 
-rt_watch_t *find_watch(rt_nexus_t *n, sig_event_fn_t fn)
-{
-   if (n->pending == NULL)
-      return NULL;
-   else if (pointer_tag(n->pending) == 1) {
-      rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
-      if (obj->kind == W_WATCH) {
-         rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
-         if (w->fn == fn)
-            return w;
-      }
-
-      return NULL;
-   }
-   else {
-      rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
-
-      for (int i = 0; i < p->count; i++) {
-         rt_wakeable_t *obj = untag_pointer(p->wake[i], rt_wakeable_t);
-         if (obj->kind == W_WATCH) {
-            rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
-            if (w->fn == fn)
-               return w;
-         }
-      }
-
-      return NULL;
-   }
-}
-
 rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
 {
    if (parent == NULL) {
@@ -5186,6 +5156,13 @@ void model_stop_stimulus(rt_model_t *m, rt_stimulus_t *st)
 bool model_can_create_delta(rt_model_t *m)
 {
    return m->can_create_delta;
+}
+
+bool model_time_step_open(rt_model_t *m)
+{
+   // True if signals can still change at the present time: a process is
+   // suspended in the middle of a cycle or another delta cycle follows
+   return m->next_is_delta || model_thread(m)->active_obj != NULL;
 }
 
 int64_t model_now(rt_model_t *m, unsigned *deltas)
