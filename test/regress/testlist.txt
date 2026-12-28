@@ -1901,3 +1901,11 @@ real19          verilog,gold
 idle3           verilog
 queue7          verilog,gold
 dynarr7         shell,tcl
+dpi1            verilog,gold,dpi
+dpi2            verilog,gold,dpi
+dpi3            verilog,gold,dpi
+dpi4            verilog,gold,dpi
+dpi5            verilog,fail,gold,dpi
+dpi6            verilog,dpi,H=1m
+chandle1        verilog,gold,dpi
+dpi7            shell,tcl

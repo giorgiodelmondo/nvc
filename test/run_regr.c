@@ -147,6 +147,7 @@ typedef struct _test {
    char      *plugin;
    unsigned   arrays;
    int        seed;
+   bool       dpi;
    double     duration;
 } test_t;
 
@@ -439,6 +440,8 @@ static bool parse_test_list(void)
             test->flags |= F_2019;
          else if (strcmp(opt, "vhpi") == 0)
             test->flags |= F_VHPI;
+         else if (strcmp(opt, "dpi") == 0)
+            test->dpi = true;
          else if (strcmp(opt, "shell") == 0)
             test->flags |= F_SHELL | F_NOTWIN;
          else if (strcmp(opt, "slow") == 0)
@@ -981,6 +984,9 @@ static bool run_test(test_t *test)
       if (test->flags & F_VHPI)
          push_arg(&args, "--load=%s/../lib/vhpi_test.so%s", bin_dir, EXEEXT);
 
+      if (test->dpi)
+         push_arg(&args, "--dpi-lib=%s/../lib/dpi_test.so%s", bin_dir, EXEEXT);
+
       if (test->plugin != NULL)
          push_arg(&args, "--load=%s", test->plugin);
 
@@ -1071,6 +1077,10 @@ static bool run_test(test_t *test)
 
          if (test->flags & F_VHPI)
             push_arg(&args, "--load=%s/../lib/vhpi_test.so%s", bin_dir, EXEEXT);
+
+         if (test->dpi)
+            push_arg(&args, "--dpi-lib=%s/../lib/dpi_test.so%s", bin_dir,
+                     EXEEXT);
 
          if (test->plugin != NULL)
             push_arg(&args, "--load=%s", test->plugin);

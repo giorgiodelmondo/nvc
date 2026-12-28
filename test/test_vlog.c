@@ -3614,6 +3614,62 @@ START_TEST(test_dynarr4)
 }
 END_TEST
 
+START_TEST(test_dpi1)
+{
+   input_from_file(TESTDIR "/vlog/dpi1.sv");
+
+   const error_t expect[] = {
+      { 3, "sorry, 'other' cannot be called from C as the export of" },
+      { 9, "argument 'a' of an imported function cannot be passed by" },
+      { 10, "expected \"DPI-C\" but found \"XYZ\"" },
+      { 11, "expected \"DPI-C\" but found \"DPI\"" },
+      { 12, "sorry, 't' cannot be called from C as the export of functions" },
+      { 15, "functions cannot be imported here" },
+      { 20, "functions cannot be imported here" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_check(do_parse_only(V_PACKAGE));
+   vlog_check(do_parse_only(V_MODULE));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_dpi2)
+{
+   input_from_file(TESTDIR "/vlog/dpi2.sv");
+
+   const error_t expect[] = {
+      { 11, "result of imported function 'bad1' cannot have this type" },
+      { 12, "argument 'a' of an imported function cannot have this type" },
+      { 16, "net 'w' cannot have chandle type" },
+      { 23, "value of type 'integral' is not compatible with 'chandle'" },
+      { 24, "value of type 'chandle' is not compatible with 'int'" },
+      { 25, "invalid operands for binary expression" },
+      { 26, "a chandle cannot be the target of an assignment operator" },
+      { 27, "ignoring result of function 'add' called as a statement" },
+      { 27, "expected 2 arguments for 'add' but have 3" },
+      { 29, "target cannot be assigned in a procedural block" },
+      { 30, "value of type 'chandle' cannot be used in a concatenation" },
+      { 30, "value of type 'chandle' cannot be used in a concatenation" },
+      { 32, "a chandle cannot be the target of a continuous assignment" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_PACKAGE);
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3751,6 +3807,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_let1);
    tcase_add_test(tc, test_randomize1);
    tcase_add_test(tc, test_dynarr4);
+   tcase_add_test(tc, test_dpi1);
+   tcase_add_test(tc, test_dpi2);
    suite_add_tcase(s, tc);
 
    return s;

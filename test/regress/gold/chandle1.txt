@@ -1,0 +1,13 @@
+1 1 1
+not null
+null
+different
+1 1
+001000
+1 1
+2 1 1 1
+1
+1
+1
+1 chandle
+0 null
