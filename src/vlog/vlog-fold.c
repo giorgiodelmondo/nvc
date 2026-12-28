@@ -1544,7 +1544,9 @@ static void fold_func_types_cb(vlog_node_t v, void *context)
 
 static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
 {
-   assert(ctx->func == v);
+   if (ctx->func != v)
+      return v;   // Method of a class used by another function
+
    ctx->func = NULL;
 
    // The types may also depend on parameters which do not have a value yet
@@ -1635,8 +1637,10 @@ static void vlog_fold_pre_cb(vlog_node_t v, void *context)
 
    switch (vlog_kind(v)) {
    case V_FUNC_DECL:
-      ctx->func = v;
-      ctx->later = 0;
+      if (ctx->func == NULL) {
+         ctx->func = v;
+         ctx->later = 0;
+      }
       break;
    case V_IF_GENERATE:
       prune_if_generate(v, ctx);
