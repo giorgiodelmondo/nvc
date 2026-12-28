@@ -3305,3 +3305,413 @@ vlog_node_t vlog_method_target(vlog_node_t v)
       return NULL;
    }
 }
+
+////////////////////////////////////////////////////////////////////////////////
+// Variables of static subroutines
+
+typedef struct {
+   vlog_node_t  tf;
+   vlog_node_t *decls;
+   unsigned     count;     // At most 64
+   uint64_t     keep;      // May be read before it is assigned
+} static_flow_t;
+
+typedef struct {
+   static_flow_t *flow;
+   uint64_t       mask;
+} static_read_t;
+
+typedef struct {
+   vlog_node_t *items;
+   unsigned     count;
+   unsigned     limit;
+} static_list_t;
+
+static uint64_t flow_stmt(static_flow_t *f, vlog_node_t v, uint64_t mask);
+
+static uint64_t flow_bit(static_flow_t *f, vlog_node_t d)
+{
+   for (unsigned i = 0; i < f->count; i++) {
+      if (f->decls[i] == d)
+         return UINT64_C(1) << i;
+   }
+
+   return 0;
+}
+
+static void flow_read_cb(vlog_node_t v, void *context)
+{
+   static_read_t *r = context;
+   if (vlog_has_ref(v))
+      r->flow->keep |= flow_bit(r->flow, vlog_ref(v)) & ~r->mask;
+}
+
+static void flow_read(static_flow_t *f, vlog_node_t v, uint64_t mask)
+{
+   static_read_t r = { .flow = f, .mask = mask };
+   vlog_visit_only(v, flow_read_cb, &r, V_REF);
+}
+
+static void flow_exit(static_flow_t *f, uint64_t mask, bool has_result)
+{
+   // The result and the output arguments are read when the subroutine
+   // returns
+
+   if (!has_result)
+      f->keep |= flow_bit(f, f->tf) & ~mask;
+
+   const int nports = vlog_ports(f->tf);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(f->tf, i);
+      if (vlog_subkind(p) != V_PORT_INPUT)
+         f->keep |= flow_bit(f, p) & ~mask;
+   }
+}
+
+static uint64_t flow_target(static_flow_t *f, vlog_node_t v, uint64_t mask)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+      return vlog_has_ref(v) ? mask | flow_bit(f, vlog_ref(v)) : mask;
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            mask = flow_target(f, vlog_param(v, i), mask);
+         return mask;
+      }
+   case V_BIT_SELECT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            flow_read(f, vlog_param(v, i), mask);
+
+         flow_target(f, vlog_value(v), mask);
+         return mask;   // The rest of the variable is not changed
+      }
+   case V_PART_SELECT:
+      flow_read(f, vlog_left(v), mask);
+      flow_read(f, vlog_right(v), mask);
+      flow_target(f, vlog_value(v), mask);
+      return mask;
+   case V_MEMBER_REF:
+      flow_target(f, vlog_value(v), mask);
+      return mask;
+   default:
+      flow_read(f, v, mask);
+      return mask;
+   }
+}
+
+static uint64_t flow_stmts(static_flow_t *f, vlog_node_t v, uint64_t mask)
+{
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++)
+      mask = flow_stmt(f, vlog_stmt(v, i), mask);
+
+   return mask;
+}
+
+static uint64_t flow_decls(static_flow_t *f, vlog_node_t v, uint64_t mask)
+{
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_LOCAL_DECL && vlog_has_value(d))
+         flow_read(f, vlog_value(d), mask);
+   }
+
+   return mask;
+}
+
+static void flow_found_cb(vlog_node_t v, void *context)
+{
+   *(bool *)context = true;
+}
+
+static bool flow_contains(vlog_node_t v, vlog_kind_t kind)
+{
+   bool found = false;
+   vlog_visit_only(v, flow_found_cb, &found, kind);
+   return found;
+}
+
+static uint64_t flow_stmt(static_flow_t *f, vlog_node_t v, uint64_t mask)
+{
+   // Returns the set of variables that are certainly assigned after the
+   // statement: everything if control never gets there
+
+   switch (vlog_kind(v)) {
+   case V_EMPTY:
+      return mask;
+
+   case V_BASSIGN:
+      if (vlog_has_delay(v))
+         flow_read(f, vlog_delay(v), mask);
+      flow_read(f, vlog_value(v), mask);
+      return flow_target(f, vlog_target(v), mask);
+
+   case V_SEQ_BLOCK:
+      {
+         const uint64_t after =
+            flow_stmts(f, v, flow_decls(f, v, mask));
+
+         // Another path to the end of the block
+         return flow_contains(v, V_DISABLE) ? mask : after;
+      }
+
+   case V_IF:
+      {
+         uint64_t after = ~UINT64_C(0), test = mask;
+         bool has_else = false;
+
+         const int nconds = vlog_conds(v);
+         for (int i = 0; i < nconds; i++) {
+            vlog_node_t c = vlog_cond(v, i);
+            if (vlog_has_value(c))
+               flow_read(f, vlog_value(c), test);
+            else
+               has_else = true;
+
+            after &= flow_stmts(f, c, test);
+         }
+
+         return has_else ? after : after & mask;
+      }
+
+   case V_CASE:
+      {
+         flow_read(f, vlog_value(v), mask);
+
+         uint64_t after = ~UINT64_C(0);
+         bool has_default = false;
+
+         const int nitems = vlog_stmts(v);
+         for (int i = 0; i < nitems; i++) {
+            vlog_node_t item = vlog_stmt(v, i);
+
+            const int nparams = vlog_params(item);
+            for (int j = 0; j < nparams; j++)
+               flow_read(f, vlog_param(item, j), mask);
+
+            has_default |= nparams == 0;
+            after &= flow_stmts(f, item, mask);
+         }
+
+         return has_default ? after : after & mask;
+      }
+
+   case V_FOR_LOOP:
+      {
+         vlog_node_t init = vlog_left(v);
+         mask = flow_stmts(f, init, flow_decls(f, init, mask));
+
+         flow_read(f, vlog_value(v), mask);
+         flow_stmts(f, v, mask);
+         flow_stmts(f, vlog_right(v), mask);
+         return mask;   // The body may not be executed
+      }
+
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_REPEAT:
+   case V_FOREACH:
+      flow_read(f, vlog_value(v), mask);
+      flow_stmts(f, v, mask);
+      return mask;
+
+   case V_FOREVER:
+      flow_stmts(f, v, mask);
+      return mask;
+
+   case V_RETURN:
+      if (vlog_has_value(v))
+         flow_read(f, vlog_value(v), mask);
+
+      flow_exit(f, mask, vlog_has_value(v));
+      return ~UINT64_C(0);
+
+   case V_DISABLE:
+      flow_exit(f, mask, false);
+      return ~UINT64_C(0);
+
+   case V_BREAK:
+   case V_CONTINUE:
+      return ~UINT64_C(0);
+
+   default:
+      // Every name in the statement is assumed to be read
+      flow_read(f, v, mask);
+
+      if (flow_contains(v, V_RETURN) || flow_contains(v, V_DISABLE))
+         flow_exit(f, mask, false);
+
+      return mask;
+   }
+}
+
+static void static_list_add(static_list_t *list, vlog_node_t d)
+{
+   if (list->count == list->limit) {
+      list->limit = MAX(16, list->limit * 2);
+      list->items =
+         xrealloc_array(list->items, list->limit, sizeof(vlog_node_t));
+   }
+
+   list->items[list->count++] = d;
+}
+
+static void static_locals_cb(vlog_node_t v, void *context)
+{
+   switch (vlog_kind(v)) {
+   case V_TASK_DECL:
+   case V_FUNC_DECL:
+   case V_SEQ_BLOCK:
+   case V_FORK:
+      {
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_kind(d) == V_LOCAL_DECL && !vlog_has_value(d)
+                && !(vlog_flags(d) & VLOG_F_AUTOMATIC))
+               static_list_add(context, d);
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void static_suspend_cb(vlog_node_t v, void *context)
+{
+   bool *suspends = context;
+
+   switch (vlog_kind(v)) {
+   case V_TIMING:
+   case V_WAIT:
+   case V_FORK:
+      *suspends = true;
+      break;
+   case V_USER_TCALL:
+      *suspends |= vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_TASK_DECL;
+      break;
+   case V_SYS_TCALL:
+      {
+         // The arguments are evaluated after the call has returned
+         const char *name = istr(vlog_ident(v));
+         *suspends |= strstr(name, "strobe") || strstr(name, "monitor");
+      }
+      break;
+   case V_BASSIGN:
+      *suspends |= vlog_has_delay(v);
+      break;
+   case V_METHOD_CALL:
+      *suspends |= vlog_is_blocking_method(v);
+      break;
+   default:
+      break;
+   }
+}
+
+static void static_calls_cb(vlog_node_t v, void *context)
+{
+   if (vlog_has_ref(v)) {
+      static_list_t *list = context;
+      vlog_node_t d = vlog_ref(v);
+
+      for (unsigned i = 0; i < list->count; i++) {
+         if (list->items[i] == d)
+            return;
+      }
+
+      static_list_add(list, d);
+   }
+}
+
+static bool vlog_may_overlap(vlog_node_t tf)
+{
+   // True if a second call may start before the first one returns
+   // or if the variables are used after the call has returned
+
+   bool suspends = false;
+   vlog_visit(tf, static_suspend_cb, &suspends);
+   if (suspends)
+      return true;
+
+   static_list_t calls = {};
+   vlog_visit_only(tf, static_calls_cb, &calls, V_USER_FCALL);
+   vlog_visit_only(tf, static_calls_cb, &calls, V_USER_TCALL);
+
+   bool found = false;
+   for (unsigned i = 0; !found && i < calls.count; i++) {
+      vlog_node_t d = calls.items[i];
+      if (!(found = d == tf)) {
+         vlog_visit_only(d, static_calls_cb, &calls, V_USER_FCALL);
+         vlog_visit_only(d, static_calls_cb, &calls, V_USER_TCALL);
+      }
+   }
+
+   free(calls.items);
+   return found;
+}
+
+unsigned vlog_static_locals(vlog_node_t tf, vlog_node_t **list)
+{
+   // Find the variables, arguments and result of a static task or function
+   // which must keep their value from one call to the next.  A variable
+   // which is always assigned before it is read does not need this unless
+   // several calls can be active at the same time.
+
+   static_list_t all = {};
+
+   *list = NULL;
+
+   if (vlog_flags(tf) & VLOG_F_AUTOMATIC)
+      return 0;
+
+   const int nports = vlog_ports(tf);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(tf, i);
+      if (!vlog_is_ref_port(p))
+         static_list_add(&all, p);
+   }
+
+   if (vlog_kind(tf) == V_FUNC_DECL && vlog_has_type(tf))
+      static_list_add(&all, tf);
+
+   vlog_visit(tf, static_locals_cb, &all);
+
+   if (vlog_may_overlap(tf)) {
+      *list = all.items;
+      return all.count;
+   }
+
+   unsigned nkeep = 0;
+   for (unsigned base = 0; base < all.count; base += 64) {
+      static_flow_t f = {
+         .tf    = tf,
+         .decls = all.items + base,
+         .count = MIN(64, all.count - base),
+      };
+
+      uint64_t mask = 0;
+      for (unsigned i = 0; i < f.count; i++) {
+         vlog_node_t d = f.decls[i];
+         if (vlog_kind(d) == V_TF_PORT_DECL
+             && vlog_subkind(d) != V_PORT_OUTPUT)
+            mask |= UINT64_C(1) << i;
+      }
+
+      mask = flow_stmts(&f, tf, flow_decls(&f, tf, mask));
+      flow_exit(&f, mask, false);
+
+      for (unsigned i = 0; i < f.count; i++) {
+         if (f.keep & (UINT64_C(1) << i))
+            all.items[nkeep++] = f.decls[i];
+      }
+   }
+
+   *list = all.items;
+   return nkeep;
+}

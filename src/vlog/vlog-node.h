@@ -559,6 +559,8 @@ void vlog_clear_flags(vlog_node_t v, vlog_flags_t mask);
 
 typedef void (*vlog_visit_fn_t)(vlog_node_t v, void *context);
 
+void vlog_change_kind(vlog_node_t v, vlog_kind_t kind);
+
 void vlog_visit(vlog_node_t v, vlog_visit_fn_t fn, void *context);
 void vlog_visit_only(vlog_node_t v, vlog_visit_fn_t fn, void *context,
                      vlog_kind_t kind);

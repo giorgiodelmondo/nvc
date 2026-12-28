@@ -2210,6 +2210,58 @@ static vlog_node_t dynamic_array_method(vlog_node_t call)
    return call;
 }
 
+static vlog_node_t static_variable_ref(vlog_node_t tf, ident_t id)
+{
+   // Hierarchical name of a variable in a static task or function: see
+   // 1800-2023 section 23.6.  The variable is stored in the enclosing
+   // module so that processes can wait for it.
+
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_loc(v, CURRENT_LOC);
+   vlog_set_ident(v, id);
+
+   const size_t len = ident_len(id);
+   const int ndecls = vlog_decls(tf);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(tf, i);
+      const vlog_kind_t kind = vlog_kind(d);
+      if (kind != V_LOCAL_DECL && kind != V_VAR_DECL)
+         continue;
+
+      ident_t name = vlog_ident(d);
+      if (name != id && !(kind == V_VAR_DECL && ident_len(name) > len
+                          && ident_starts_with(name, id)
+                          && ident_char(name, len) == '#'))
+         continue;
+
+      if (vlog_flags(d) & VLOG_F_AUTOMATIC) {
+         parse_error(CURRENT_LOC, "automatic variable %pQ cannot be "
+                     "referenced by a hierarchical name", id);
+         return v;
+      }
+
+      if (kind == V_LOCAL_DECL) {
+         vlog_node_t scope = vlog_symtab_declaring_scope(symtab, tf);
+         if (scope == NULL || vlog_has_value(d))
+            break;
+
+         const loc_t *loc = vlog_loc(d);
+         vlog_change_kind(d, V_VAR_DECL);
+         vlog_set_ident(d, ident_sprintf("%s#%d#%d", istr(id),
+                                         loc->first_line,
+                                         loc->first_column));
+         vlog_add_decl(scope, d);
+      }
+
+      vlog_set_ref(v, d);
+      return v;
+   }
+
+   parse_error(CURRENT_LOC, "sorry, cannot reference %pQ in %pQ by a "
+               "hierarchical name", id, vlog_ident(tf));
+   return v;
+}
+
 static vlog_node_t p_member_select(vlog_node_t prefix)
 {
    // { . member_identifier }
@@ -2220,6 +2272,16 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
    EXTEND("select");
 
    while (optional(tDOT)) {
+      if (vlog_kind(prefix) == V_REF && vlog_has_ref(prefix)) {
+         vlog_node_t d = vlog_ref(prefix);
+         if (vlog_kind(d) == V_TASK_DECL
+             || (vlog_kind(d) == V_FUNC_DECL
+                 && !vlog_symtab_inside(symtab, d))) {
+            prefix = static_variable_ref(d, p_identifier());
+            continue;
+         }
+      }
+
       vlog_node_t type = vlog_get_type(prefix);
 
       const bool is_event = type != NULL && vlog_kind(type) == V_DATA_TYPE
@@ -6889,7 +6951,7 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
    default:
       {
          vlog_flags_t flags = kind == V_LOCAL_DECL ? lifetime : 0;
-         bool is_static = false;
+         bool is_static = false, is_automatic = false;
 
          if (kind == V_VAR_DECL && vlog_symtab_in_package(symtab))
             flags |= VLOG_F_PACKAGE;
@@ -6903,7 +6965,8 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
             flags &= ~VLOG_F_AUTOMATIC;
             flags |= p_lifetime();
 
-            is_static = !(flags & VLOG_F_AUTOMATIC);
+            is_automatic = flags & VLOG_F_AUTOMATIC;
+            is_static = !is_automatic;
 
             if (kind == V_VAR_DECL && !is_static)
                parse_error(&state.last_loc, "automatic variables cannot be "
@@ -6917,7 +6980,7 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
          if (kind == V_LOCAL_DECL && vlog_kind(dt) == V_DATA_TYPE
              && vlog_subkind(dt) == DT_EVENT) {
             // Stored in the module as processes wait for it
-            if (flags & VLOG_F_AUTOMATIC)
+            if (is_automatic)
                parse_error(&state.last_loc, "sorry, automatic variables with "
                            "event type are not supported");
 
@@ -7213,10 +7276,15 @@ static vlog_node_t p_task_declaration(void)
 
    consume(tTASK);
 
+   const vlog_flags_t save_lifetime = lifetime;
    if (scan(tSTATIC, tAUTOMATIC))
-      p_lifetime();
+      lifetime = p_lifetime();
+
+   vlog_set_flags(v, lifetime);
 
    p_task_body_declaration(v);
+
+   lifetime = save_lifetime;
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -7351,10 +7419,15 @@ static vlog_node_t p_function_declaration(void)
 
    consume(tFUNCTION);
 
+   const vlog_flags_t save_lifetime = lifetime;
    if (scan(tSTATIC, tAUTOMATIC))
-      p_lifetime();
+      lifetime = p_lifetime();
+
+   vlog_set_flags(v, lifetime);
 
    p_function_body_declaration(v);
+
+   lifetime = save_lifetime;
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -7735,8 +7808,13 @@ static vlog_node_t p_class_declaration(void)
 
    vlog_symtab_push(symtab, v);
 
+   const vlog_flags_t save_lifetime = lifetime;
+   lifetime = VLOG_F_AUTOMATIC;
+
    while (not_at_token(tENDCLASS))
       p_class_item(v);
+
+   lifetime = save_lifetime;
 
    vlog_symtab_pop(symtab);
 

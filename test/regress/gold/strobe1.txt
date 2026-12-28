@@ -5,7 +5,7 @@ loop i=3
 loop i=3
 loop i=3
 l=5 a+l=8
-task x=8 a=3 y=123456789abcdef0123456789
+task x=9 a=3 y=123456789abcdef012345678a
 strobe strobe1.u 0 d=0011
 task x=9 a=3 y=123456789abcdef012345678a
 0 strobe1.u d=3

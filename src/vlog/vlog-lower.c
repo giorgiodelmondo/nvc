@@ -442,13 +442,23 @@ static mir_value_t vlog_get_local(vlog_gen_t *g, vlog_node_t d)
    int hops;
    mir_value_t var = mir_search_object(g->mu, d, &hops);
    assert(!mir_is_null(var));
-   assert(hops == 0);
 
-   if (mir_points_to(g->mu, var, MIR_TYPE_POINTER)
+   if (hops > 0)
+      return mir_build_var_upref(g->mu, hops, var.id);   // Static variable
+   else if (mir_points_to(g->mu, var, MIR_TYPE_POINTER)
        || mir_points_to(g->mu, var, MIR_TYPE_SIGNAL))
       return mir_build_load(g->mu, var);
    else
       return var;
+}
+
+static bool vlog_is_static_local(vlog_gen_t *g, vlog_node_t d)
+{
+   // True if a variable, argument or the result of a subroutine is stored
+   // in the instance
+
+   int hops;
+   return !mir_is_null(mir_search_object(g->mu, d, &hops)) && hops > 0;
 }
 
 static mir_value_t vlog_get_temp(vlog_gen_t *g, mir_type_t type)
@@ -9246,6 +9256,32 @@ static void vlog_lower_static_local(vlog_gen_t *g, vlog_node_t d,
       mir_set_cursor(g->mu, cur, pos);
 }
 
+static void vlog_lower_static_storage(vlog_gen_t *g, vlog_node_t tf)
+{
+   // The variables of a static task or function exist once in each instance
+   // and keep their value between calls: see 1800-2023 section 13.3.1
+
+   vlog_node_t *list LOCAL = NULL;
+   const unsigned count = vlog_static_locals(tf, &list);
+
+   for (unsigned i = 0; i < count; i++) {
+      vlog_node_t d = list[i];
+      const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+      const int nelems = vlog_kind(d) == V_LOCAL_DECL ? vlog_size(d) : 1;
+
+      mir_type_t type = ti->type;
+      if (nelems > 1)
+         type = mir_carray_type(g->mu, nelems, ti->type);
+
+      ident_t name = ident_prefix(vlog_ident(tf), vlog_ident(d), '.');
+
+      mir_value_t var = mir_add_var(g->mu, type, ti->stamp, name, 0);
+      mir_put_object(g->mu, d, var);
+
+      vlog_lower_default_init(g, var, vlog_type(d), nelems);
+   }
+}
+
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
 {
    const bool is_process = mir_get_kind(g->mu) == MIR_UNIT_PROCESS;
@@ -9340,7 +9376,11 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
          continue;
       }
 
-      locals[i] = vlog_add_local(&g, port, pti, 1, 0);
+      const bool is_static = vlog_is_static_local(&g, port);
+      if (is_static)
+         locals[i] = vlog_get_local(&g, port);
+      else
+         locals[i] = vlog_add_local(&g, port, pti, 1, 0);
 
       if (vlog_subkind(port) == V_PORT_INPUT) {
          mir_value_t param = mir_add_param(mu, pti->type, pti->stamp, name);
@@ -9349,16 +9389,17 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
       else {
          mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
          ptrs[i] = mir_add_param(mu, t_pointer, pti->stamp, name);
-         mir_build_store(mu, locals[i], mir_build_load(mu, ptrs[i]));
+
+         if (!is_static)
+            mir_build_store(mu, locals[i], mir_build_load(mu, ptrs[i]));
 
          if (mir_is_null(g.exit))
             g.exit = mir_add_block(mu);   // Copy out before returning
       }
    }
 
-   mir_value_t result = MIR_NULL_VALUE;
-   if (ti != NULL) {
-      result = mir_add_var(mu, ti->type, ti->stamp, vlog_ident(v), 0);
+   if (ti != NULL && !vlog_is_static_local(&g, v)) {
+      mir_value_t result = mir_add_var(mu, ti->type, ti->stamp, vlog_ident(v), 0);
       mir_put_object(mu, v, result);
 
       mir_build_store(mu, result, vlog_lower_type_default(&g, vlog_type(v)));
@@ -9386,7 +9427,7 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
    if (!mir_block_finished(mu, MIR_NULL_BLOCK)) {
       mir_value_t value = MIR_NULL_VALUE;
       if (ti != NULL)
-         value = mir_build_load(mu, result);
+         value = mir_build_load(mu, vlog_get_local(&g, v));
 
       mir_build_return(mu, value);
    }
@@ -9423,7 +9464,12 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
          continue;
       }
 
-      mir_value_t local = vlog_add_local(&g, port, pti, 1, 0);
+      const bool is_static = vlog_is_static_local(&g, port);
+      mir_value_t local;
+      if (is_static)
+         local = vlog_get_local(&g, port);
+      else
+         local = vlog_add_local(&g, port, pti, 1, 0);
 
       if (vlog_subkind(port) == V_PORT_INPUT) {
          mir_value_t param = mir_add_param(mu, pti->type, pti->stamp, name);
@@ -9433,8 +9479,8 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
          mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
          mir_value_t param = mir_add_param(mu, t_pointer, pti->stamp, name);
 
-         mir_value_t init = mir_build_load(mu, param);
-         mir_build_store(mu, local, init);
+         if (!is_static)
+            mir_build_store(mu, local, mir_build_load(mu, param));
 
          // The task may suspend so the pointer must be kept in a
          // variable rather than read from the parameter at the end
@@ -9712,10 +9758,12 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       case V_FUNC_DECL:
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,
                    MIR_UNIT_FUNCTION, vlog_lower_func_decl, vlog_to_object(d));
+         vlog_lower_static_storage(&g, d);
          break;
       case V_TASK_DECL:
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,
                    MIR_UNIT_PROCEDURE, vlog_lower_task_decl, vlog_to_object(d));
+         vlog_lower_static_storage(&g, d);
          break;
       case V_CLASS_DECL:
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,

@@ -426,6 +426,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
 };
 
 static const change_allowed_t change_allowed[] = {
+   { V_LOCAL_DECL, V_VAR_DECL },
    { -1, -1 }
 };
 
@@ -833,6 +834,11 @@ void vlog_set_flags(vlog_node_t v, vlog_flags_t mask)
 void vlog_clear_flags(vlog_node_t v, vlog_flags_t mask)
 {
    lookup_item(&vlog_object, v, I_FLAGS)->ival &= ~mask;
+}
+
+void vlog_change_kind(vlog_node_t v, vlog_kind_t kind)
+{
+   object_change_kind(&vlog_object, &(v->object), kind);
 }
 
 void vlog_visit(vlog_node_t v, vlog_visit_fn_t fn, void *context)

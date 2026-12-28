@@ -5855,6 +5855,17 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          vlog_node_t h =
             elab_rewrite_hier_ref_cb(is_elem ? vlog_value(base) : base, arg);
 
+         if (vlog_kind(h) == V_HIER_REF && vlog_has_ref(h)) {
+            vlog_node_t tf = vlog_ref(h);
+            const vlog_kind_t kind = vlog_kind(tf);
+            if (kind == V_TASK_DECL || kind == V_FUNC_DECL) {
+               error_at(vlog_loc(v), "sorry, variables of subroutine %pQ "
+                        "cannot be referenced from another module",
+                        vlog_ident(tf));
+               return v;
+            }
+         }
+
          if (vlog_kind(h) != V_HIER_REF || vlog_has_ref(h)) {
             if (is_elem)
                vlog_set_value(base, h);

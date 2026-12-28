@@ -772,6 +772,18 @@ vlog_node_t vlog_symtab_subr(vlog_symtab_t *st)
    return NULL;
 }
 
+bool vlog_symtab_inside(vlog_symtab_t *st, vlog_node_t v)
+{
+   // True if the declaration or statement V is not finished yet
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container == v)
+         return true;
+   }
+
+   return false;
+}
+
 vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st)
 {
    // Innermost module or generate block which stores static variables
@@ -786,6 +798,34 @@ vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st)
          default:
             break;
          }
+      }
+   }
+
+   return NULL;
+}
+
+vlog_node_t vlog_symtab_declaring_scope(vlog_symtab_t *st, vlog_node_t v)
+{
+   // Module or generate block which contains the declaration V
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container == NULL)
+         continue;
+
+      switch (vlog_kind(s->container)) {
+      case V_MODULE:
+      case V_PROGRAM:
+      case V_GEN_BLOCK:
+         {
+            const int ndecls = vlog_decls(s->container);
+            for (int i = 0; i < ndecls; i++) {
+               if (vlog_decl(s->container, i) == v)
+                  return s->container;
+            }
+         }
+         break;
+      default:
+         break;
       }
    }
 
