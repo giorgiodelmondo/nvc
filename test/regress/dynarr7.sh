@@ -59,6 +59,10 @@ expect {examine /n} "[string repeat 0 30]11"
 expect {examine [find objects -r */lq]} {'{1,-2}}
 expect {find signals -r *} /n
 expect {dict get [describe /q] type} {int [$]}
+expect {regexp -all {"kind":"variable"} [find objects -json -value /]} 9
+expect {regexp {"name":"q","path":"/q","kind":"variable","type":"int \[\$\]"} \
+            [find objects -json -value /]} 1
+expect {regexp -all {"name":} [find objects -json -value -r *]} 10
 expect_error {examine /st} {cannot display '/st'}
 expect_error {examine {/q[0]}} {cannot select an element of '/q'}
 expect_error {force /q 1} {'/q' is not a signal}

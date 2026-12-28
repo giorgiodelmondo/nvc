@@ -5380,7 +5380,8 @@ static bool shell_cond_value(tcl_shell_t *sh, const char *name,
          return true;
       }
    }
-   else if (ptr != NULL && obj->vtype != NULL && vlog_size(v) == 1) {
+   else if (ptr != NULL && obj->vtype != NULL && !vlog_is_handle_object(v)
+            && vlog_size(v) == 1) {
       vlog_node_t dt = obj->vtype;
       if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_REAL) {
          obj->type = std_type(NULL, STD_REAL);
@@ -5654,7 +5655,7 @@ static bool shell_vlog_ranges(vlog_node_t v, text_buf_t *tb)
    for (int i = 0; i < nranges; i++) {
       int64_t left, right;
       vlog_node_t r = vlog_range(v, i);
-      if ((vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_UNSIZED)
+      if ((vlog_kind(r) == V_DIMENSION && vlog_is_dynamic_dim(r))
           || !vlog_bounds(r, &left, &right))
          return false;
 
