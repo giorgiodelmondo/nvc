@@ -5327,6 +5327,10 @@ rt_watch_t *watch_new(rt_model_t *m, sig_event_fn_t fn, void *user,
    w->wakeable.pending   = false;
    w->wakeable.delayed   = false;
 
+   w->chain_prev = &m->watches;
+   if (m->watches != NULL)
+      m->watches->chain_prev = &(w->chain_all);
+
    m->watches = w;
 
    return w;
@@ -5342,20 +5346,16 @@ void watch_free(rt_model_t *m, rt_watch_t *w)
          clear_event(m, &(n->pending), &(w->wakeable));
    }
 
-   rt_watch_t **last = &m->watches;
-   for (rt_watch_t *it = *last; it;
-        last = &(it->chain_all), it = it->chain_all) {
-      if (it == w) {
-         *last = it->chain_all;
-         if (w->wakeable.pending)
-            w->wakeable.zombie = true;   // Will be freed in callback
-         else
-            free(w);
-         return;
-      }
-   }
+   assert(*w->chain_prev == w);
 
-   should_not_reach_here();
+   if (w->chain_all != NULL)
+      w->chain_all->chain_prev = w->chain_prev;
+   *w->chain_prev = w->chain_all;
+
+   if (w->wakeable.pending)
+      w->wakeable.zombie = true;   // Will be freed in callback
+   else
+      free(w);
 }
 
 void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
