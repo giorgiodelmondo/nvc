@@ -3595,7 +3595,10 @@ START_TEST(test_dynarr4)
       { 35, "sorry, a dynamic array cannot be used as a whole here" },
       { 36, "the elements of the arrays have different types" },
       { 37, "foreach loop has 2 variables but 'q' only has 1 unpacked" },
-      { 40, "target cannot be driven by continuous assignment" },
+      { 39, "sorry, dynamic arrays and queues are not supported in a" },
+      { 40, "sorry, dynamic arrays and queues are not supported in a" },
+      { 41, "sorry, dynamic arrays and queues are not supported in a" },
+      { 43, "target cannot be driven by continuous assignment" },
       { -1, NULL }
    };
    expect_errors(expect);

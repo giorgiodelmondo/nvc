@@ -2519,6 +2519,11 @@ static type_mask_t vlog_check_stream(vlog_node_t v)
       else if (!(pmask & (TM_INTEGRAL | TM_STRUCT)))
          error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
                   "streaming concatenation", type_mask_str(pmask));
+      else if (vlog_is_dynamic(p)
+               || ((pmask & TM_STRUCT)
+                   && vlog_has_handles(vlog_value_type(p))))
+         error_at(vlog_loc(p), "sorry, dynamic arrays and queues are not "
+                  "supported in a streaming concatenation");
       mask &= pmask;
    }
 
