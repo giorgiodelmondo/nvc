@@ -2188,6 +2188,33 @@ START_TEST(test_prop2)
 }
 END_TEST
 
+START_TEST(test_prop3)
+{
+   input_from_file(TESTDIR "/vlog/prop3.sv");
+
+   const error_t expect[] = {
+      {  4, "sorry, sampled value function '$past' can only be used in a "
+         "concurrent assertion" },
+      {  5, "sorry, sampled value function '$rose' can only be used in a "
+         "concurrent assertion" },
+      {  6, "sorry, sampled value function '$stable' can only be used in a "
+         "concurrent assertion" },
+      {  7, "sorry, sampled value function '$sampled' can only be used in a "
+         "concurrent assertion" },
+      {  3, "sorry, 1 concurrent assertion in this file is not checked" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_always1)
 {
    input_from_file(TESTDIR "/vlog/always1.sv");
@@ -3497,6 +3524,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_nested2);
    tcase_add_test(tc, test_nettype2);
    tcase_add_test(tc, test_prop2);
+   tcase_add_test(tc, test_prop3);
    suite_add_tcase(s, tc);
 
    return s;

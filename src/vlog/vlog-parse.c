@@ -125,6 +125,7 @@ static vlog_node_t  p_drive_strength(void);
 static vlog_strength_t p_strength0(void);
 static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
+static void p_property_list_of_arguments(void);
 static vlog_flags_t p_lifetime(void);
 static vlog_node_t p_package_scoped_identifier(void);
 static vlog_node_t p_type_identifier(void);
@@ -2677,6 +2678,25 @@ static bool scan_type_argument(void)
    }
 }
 
+static bool is_sampled_value_function(ident_t name)
+{
+   // See 1800-2023 section 16.9
+
+   static const char *const names[] = {
+      "$sampled", "$rose", "$fell", "$stable", "$changed", "$past",
+      "$past_gclk", "$rose_gclk", "$fell_gclk", "$stable_gclk",
+      "$changed_gclk", "$future_gclk", "$rising_gclk", "$falling_gclk",
+      "$steady_gclk", "$changing_gclk",
+   };
+
+   for (int i = 0; i < ARRAY_LEN(names); i++) {
+      if (icmp(name, names[i]))
+         return true;
+   }
+
+   return false;
+}
+
 static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 {
    // system_tf_identifier [ ( list_of_arguments ) ]
@@ -2684,6 +2704,19 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    BEGIN("system task or function call");
 
    ident_t id = p_system_tf_identifier();
+
+   if (is_sampled_value_function(id)) {
+      if (peek() == tLPAREN)
+         p_property_list_of_arguments();   // Can contain a clocking event
+
+      parse_error(CURRENT_LOC, "sorry, sampled value function %pQ can only be "
+                  "used in a concurrent assertion", id);
+
+      vlog_node_t v = vlog_new(kind);
+      vlog_set_ident(v, id);
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
 
    vlog_systf_t subk;
    switch (is_well_known(id)) {
