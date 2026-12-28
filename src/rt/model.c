@@ -127,6 +127,7 @@ typedef struct _rt_model {
    unsigned           n_signals;
    heap_t            *eventq_heap;
    ihash_t           *res_memo;
+   hash_t            *switches;
    rt_watch_t        *watches;
    rt_stimulus_t     *stimuli;
    unsigned           n_stimuli;
@@ -201,6 +202,7 @@ static bool __trace_on = false;
 static void *source_value(rt_nexus_t *nexus, rt_source_t *src);
 static void free_value(rt_nexus_t *n, rt_value_t v);
 static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset);
+static void defer_driving_update(rt_model_t *m, rt_nexus_t *n);
 static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value);
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value);
 static bool run_trigger(rt_model_t *m, rt_trigger_t *t);
@@ -719,6 +721,10 @@ void model_free(rt_model_t *m)
    ACLEAR(m->queues);
    ACLEAR(m->msgbuf);
    free(m->message);
+
+   if (m->switches != NULL)
+      hash_free(m->switches);
+
 
    for (int i = 0; i < MAX_THREADS; i++) {
       model_thread_t *thread = m->threads[i];
@@ -2176,8 +2182,228 @@ static rt_source_t *get_pseudo_source(rt_model_t *m, rt_nexus_t *n,
    return add_source(m, n, kind);
 }
 
+static rt_switch_t *next_switch(const rt_switch_t *s, const rt_nexus_t *n)
+{
+   return s->ends[0] == n ? s->chain[0] : s->chain[1];
+}
+
+static uint8_t pass_switch(const rt_switch_t *s, uint8_t value)
+{
+   // Reduction of the strength in 1800-2023 sections 28.13 and 28.14
+   static const uint8_t reduce[2][8] = {
+      { 0, 1, 2, 3, 4, 5, 6, 6 },
+      { 0, 1, 1, 2, 2, 3, 5, 5 },
+   };
+
+   const uint8_t *map = reduce[s->resistive];
+   return (value & 3) | map[(value >> 2) & 7] << 2 | map[value >> 5] << 5;
+}
+
+static uint8_t resolve_switch_net(rt_model_t *m, rt_nexus_t *n,
+                                  uint8_t *values, int count)
+{
+   res_memo_t *r = n->signal->resolution;
+
+   if (count == 0)
+      return 2;    // High impedance
+   else if (r == NULL)
+      return values[0];
+
+   jit_scalar_t result;
+   if (!jit_try_call(m->jit, r->closure.handle, &result,
+                     r->closure.args[0], values, count)) {
+      m->force_stop = true;
+      return values[0];
+   }
+
+   return result.integer;
+}
+
+static void put_switch_value(rt_model_t *m, rt_nexus_t *n, uint8_t value)
+{
+   if (n->flags & NET_F_EFFECTIVE) {
+      *(uint8_t *)nexus_driving(n) = value;
+      n->flags &= ~NET_F_HAS_INITIAL;
+
+      if (!(n->flags & NET_F_PENDING)) {
+         n->flags |= NET_F_PENDING;
+         heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
+         m->next_is_delta = true;
+      }
+   }
+   else
+      put_effective(m, n, &value);
+}
+
+static void calculate_switch_value(rt_model_t *m, rt_nexus_t *first)
+{
+   // The nets connected by bidirectional switches which are closed are
+   // resolved together.  The values start from the drivers of each net
+   // and pass through the switches until nothing changes, so a value
+   // cannot hold itself in a loop of switches.
+
+   typedef struct {
+      rt_nexus_t *nexus;
+      unsigned    first;      // Values of the sources of this net
+      unsigned    count;
+      unsigned    degree;
+      bool        fixed;
+      uint8_t     value[2];   // With unknown switches open and closed
+   } group_net_t;
+
+   SCOPED_A(group_net_t) nets = AINIT;
+   SCOPED_A(uint8_t) sources = AINIT;
+   ihash_t *index = ihash_new(16);
+   bool unknown = false;
+   unsigned max_values = 0;
+
+   APUSH(nets, ((group_net_t){ .nexus = first }));
+   ihash_put(index, (uintptr_t)first, (void *)(uintptr_t)1);
+
+   for (unsigned i = 0; i < nets.count; i++) {
+      rt_nexus_t *n = nets.items[i].nexus;
+      assert(n->width == 1 && n->size == 1);
+
+      group_net_t g = { .nexus = n, .first = sources.count };
+
+      if (n->n_sources > 0) {
+         for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+            if (s->disconnected)
+               continue;
+            else if (is_pseudo_source(s->tag)) {
+               // Forced or deposited value
+               if (s->tag == SOURCE_DEPOSIT)
+                  s->disconnected = 1;
+
+               const uint8_t *p =
+                  value_ptr(n, &(s->u.pseudo.waveforms.value));
+               g.fixed = true;
+               g.value[0] = g.value[1] = *p;
+               break;
+            }
+
+            const uint8_t *p = source_value(n, s);
+            if (p != NULL)
+               APUSH(sources, *p);
+         }
+      }
+
+      g.count = sources.count - g.first;
+
+      for (rt_switch_t *s = hash_get(m->switches, n); s != NULL;
+           s = next_switch(s, n)) {
+         if (s->state == SWITCH_OPEN)
+            continue;
+
+         unknown |= s->state == SWITCH_UNKNOWN;
+         g.degree++;
+
+         rt_nexus_t *other = s->ends[s->ends[0] == n];
+         if (ihash_get(index, (uintptr_t)other) == NULL) {
+            APUSH(nets, ((group_net_t){ .nexus = other }));
+            ihash_put(index, (uintptr_t)other,
+                      (void *)(uintptr_t)nets.count);
+         }
+      }
+
+      max_values = MAX(max_values, g.count + g.degree);
+      nets.items[i] = g;
+   }
+
+   uint8_t *values LOCAL = xmalloc(max_values + 1);
+
+   for (int pass = 0; pass < (unknown ? 2 : 1); pass++) {
+      for (unsigned i = 0; i < nets.count; i++) {
+         group_net_t *g = &(nets.items[i]);
+         if (!g->fixed) {
+            memcpy(values, sources.items + g->first, g->count);
+            g->value[pass] =
+               resolve_switch_net(m, g->nexus, values, g->count);
+         }
+      }
+
+      bool changed = true;
+      for (unsigned limit = 0; changed && limit < nets.count * 8 + 8;
+           limit++) {
+         changed = false;
+
+         for (unsigned i = 0; i < nets.count; i++) {
+            group_net_t *g = &(nets.items[i]);
+            if (g->fixed)
+               continue;
+
+            unsigned count = g->count;
+            memcpy(values, sources.items + g->first, count);
+
+            for (rt_switch_t *s = hash_get(m->switches, g->nexus); s != NULL;
+                 s = next_switch(s, g->nexus)) {
+               if (s->state == SWITCH_OPEN
+                   || (s->state == SWITCH_UNKNOWN && pass == 0))
+                  continue;
+
+               rt_nexus_t *other = s->ends[s->ends[0] == g->nexus];
+               const uintptr_t pos =
+                  (uintptr_t)ihash_get(index, (uintptr_t)other);
+               assert(pos > 0);
+
+               const uint8_t in = nets.items[pos - 1].value[pass];
+               if ((in & 3) != 2)
+                  values[count++] = pass_switch(s, in);
+            }
+
+            const uint8_t next =
+               resolve_switch_net(m, g->nexus, values, count);
+            if (next != g->value[pass]) {
+               g->value[pass] = next;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < nets.count; i++) {
+      group_net_t *g = &(nets.items[i]);
+      rt_nexus_t *n = g->nexus;
+
+      uint8_t value = g->value[0];
+      if (unknown && g->value[1] != value) {
+         // The value depends on the unknown state of a switch
+         const uint8_t a = value, b = g->value[1];
+         value = MAX(a & 0x1c, b & 0x1c) | MAX(a & 0xe0, b & 0xe0);
+         value |= (a & 3) == (b & 3) ? a & 3 : 3;
+      }
+
+      n->active_delta = m->iteration;
+      put_switch_value(m, n, value);
+
+      if (i == 0)
+         continue;   // The caller updates the outputs
+
+      for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+         switch (o->tag) {
+         case SOURCE_PORT:
+            defer_driving_update(m, o->u.port.output);
+            m->next_is_delta = true;
+            break;
+         case SOURCE_ACTIVE:
+            wakeup_one(m, o->u.wakeable);
+            break;
+         default:
+            should_not_reach_here();
+         }
+      }
+   }
+
+   ihash_free(index);
+}
+
 static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
 {
+   if (unlikely(n->flags & NET_F_SWITCH)) {
+      calculate_switch_value(m, n);
+      return;
+   }
+
    // Algorithm for driving values is in LRM 08 section 14.7.3.2
 
    // If S has no source, then the driving value of S is given by the
@@ -3747,6 +3973,75 @@ static void put_driver(rt_model_t *m, rt_nexus_t *n, int count,
    }
 }
 
+static void update_switch_end(rt_model_t *m, rt_nexus_t *n)
+{
+   n->active_delta = m->iteration;
+
+   calculate_driving_value(m, n);
+
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      switch (o->tag) {
+      case SOURCE_PORT:
+         defer_driving_update(m, o->u.port.output);
+         m->next_is_delta = true;
+         break;
+      case SOURCE_ACTIVE:
+         wakeup_one(m, o->u.wakeable);
+         break;
+      default:
+         should_not_reach_here();
+      }
+   }
+}
+
+static void set_switch(rt_model_t *m, rt_nexus_t *left, rt_nexus_t *right,
+                       rt_proc_t *proc, unsigned control)
+{
+   // Change the state of a bidirectional switch, which is created the
+   // first time
+
+   if (left == right)
+      return;
+
+   if (m->switches == NULL)
+      m->switches = hash_new(64);
+
+   rt_switch_t *s = hash_get(m->switches, left);
+   for (; s != NULL; s = next_switch(s, left)) {
+      if (s->proc == proc && s->ends[0] == left && s->ends[1] == right)
+         break;
+   }
+
+   const switch_state_t state = control & 3;
+
+   if (s == NULL) {
+      s = static_alloc(m, sizeof(rt_switch_t));
+      s->proc      = proc;
+      s->ends[0]   = left;
+      s->ends[1]   = right;
+      s->chain[0]  = hash_get(m->switches, left);
+      s->chain[1]  = hash_get(m->switches, right);
+      s->resistive = !!(control & 4);
+      s->state     = SWITCH_OPEN;
+
+      hash_put(m->switches, left, s);
+      hash_put(m->switches, right, s);
+
+      left->flags |= NET_F_SWITCH;
+      right->flags |= NET_F_SWITCH;
+   }
+
+   if (s->state == state)
+      return;
+
+   s->state = state;
+
+   update_switch_end(m, left);
+
+   if (state == SWITCH_OPEN)
+      update_switch_end(m, right);   // No longer connected
+}
+
 static void copy_to_driver(rt_model_t *m, rt_transfer_t *t)
 {
    // Continuous assignment of a Verilog variable or net without a delay:
@@ -4438,7 +4733,9 @@ static bool has_continuous_driver(rt_nexus_t *n)
    // The continuous assignment to a Verilog variable gives its value
    // again after a release, see 1800-2023 section 10.6.2
 
-   if (tree_kind(n->signal->where) != T_VERILOG)
+   if (n->flags & NET_F_SWITCH)
+      return true;
+   else if (tree_kind(n->signal->where) != T_VERILOG)
       return false;
 
    for (rt_source_t *s = &(n->sources); s && n->n_sources > 0;
@@ -5519,6 +5816,13 @@ void x_transfer_signal(sig_shared_t *target_ss, uint32_t toffset,
    }
 
    rt_model_t *m = get_model();
+
+   if (after == TRANSFER_SWITCH) {
+      assert(count == 1);
+      set_switch(m, split_nexus(m, target, toffset, 1),
+                 split_nexus(m, source, soffset, 1), proc, reject);
+      return;
+   }
 
    rt_transfer_t *t = static_alloc(m, sizeof(rt_transfer_t));
    t->proc   = proc;

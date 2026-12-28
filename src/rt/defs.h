@@ -56,6 +56,17 @@ typedef enum {
 #define NET_F_SHARED       0xff       // May be copied from the signal flags
 #define NET_F_NONBLOCK     (1 << 8)
 #define NET_F_SKIPPED      (1 << 9)
+#define NET_F_SWITCH       (1 << 10)
+
+// Special values for the delay when transferring a signal
+#define TRANSFER_COPY      -1    // Change the driver immediately
+#define TRANSFER_SWITCH    -2    // Set state of a bidirectional switch
+
+typedef enum {
+   SWITCH_OPEN,
+   SWITCH_CLOSED,
+   SWITCH_UNKNOWN,
+} switch_state_t;
 typedef uint16_t net_flags_t;
 
 // Unused                  (1 << 8)

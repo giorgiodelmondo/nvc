@@ -259,6 +259,16 @@ typedef struct {
    rt_nexus_t *nexus[];
 } rt_index_t;
 
+typedef struct _rt_switch rt_switch_t;
+
+typedef struct _rt_switch {
+   rt_proc_t      *proc;
+   rt_nexus_t     *ends[2];
+   rt_switch_t    *chain[2];      // Next switch connected to each end
+   switch_state_t  state;
+   bool            resistive;
+} rt_switch_t;
+
 typedef struct _rt_signal {
    tree_t        where;
    rt_scope_t   *parent;

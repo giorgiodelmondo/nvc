@@ -9197,6 +9197,9 @@ static vlog_node_t p_pass_switch_instance(vlog_gate_kind_t kind)
       vlog_set_ident(v, p_identifier());
       vlog_set_loc(v, &state.last_loc);
       vlog_symtab_put(symtab, v);
+
+      if (peek() == tLSQUARE)
+         vlog_add_range(v, p_unpacked_dimension());
    }
    else
       vlog_set_ident(v, default_label("gate"));
@@ -9219,7 +9222,64 @@ static vlog_node_t p_pass_switch_instance(vlog_gate_kind_t kind)
    return v;
 }
 
-static vlog_node_t p_pass_enable_switch_instance(vlog_gate_kind_t kind)
+static vlog_node_t add_switch_delay(vlog_node_t mod, vlog_node_t v,
+                                    vlog_node_t enable, vlog_node_t delay)
+{
+   // The control input of the switch is a new net with the delays to close
+   // and to open the switch
+
+   if (vlog_ranges(v) > 0) {
+      parse_error(vlog_loc(v), "sorry, delays of an array of bidirectional "
+                  "switches are not supported");
+      return enable;
+   }
+
+   vlog_node_t net = vlog_new(V_NET_DECL);
+   vlog_set_subkind(net, V_NET_WIRE);
+   vlog_set_ident(net, ident_prefix(vlog_ident(v), ident_new("enable"), '#'));
+   vlog_set_type(net, logic_type());
+   vlog_set_loc(net, vlog_loc(enable));
+   vlog_add_decl(mod, net);
+
+   vlog_node_t target = vlog_new(V_REF);
+   vlog_set_ident(target, vlog_ident(net));
+   vlog_set_ref(target, net);
+   vlog_set_loc(target, vlog_loc(enable));
+
+   vlog_node_t value = enable;
+   switch (vlog_subkind(v)) {
+   case V_GATE_TRANIF0:
+   case V_GATE_RTRANIF0:
+      value = vlog_new(V_UNARY);
+      vlog_set_subkind(value, V_UNARY_BITNEG);
+      vlog_set_value(value, enable);
+      vlog_set_loc(value, vlog_loc(enable));
+
+      vlog_set_subkind(v, vlog_subkind(v) == V_GATE_TRANIF0
+                       ? V_GATE_TRANIF1 : V_GATE_RTRANIF1);
+      break;
+   default:
+      break;
+   }
+
+   vlog_node_t a = vlog_new(V_ASSIGN);
+   vlog_set_ident(a, ident_prefix(vlog_ident(v), ident_new("delay"), '#'));
+   vlog_set_target(a, target);
+   vlog_set_value(a, value);
+   vlog_set_delay(a, delay);
+   vlog_set_loc(a, vlog_loc(enable));
+   vlog_add_stmt(mod, a);
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_ident(ref, vlog_ident(net));
+   vlog_set_ref(ref, net);
+   vlog_set_loc(ref, vlog_loc(enable));
+   return ref;
+}
+
+static vlog_node_t p_pass_enable_switch_instance(vlog_node_t mod,
+                                                 vlog_gate_kind_t kind,
+                                                 vlog_node_t delay)
 {
    // [ name_of_instance ] ( inout_terminal , inout_terminal ,
    //     enable_terminal )
@@ -9233,6 +9293,9 @@ static vlog_node_t p_pass_enable_switch_instance(vlog_gate_kind_t kind)
       vlog_set_ident(v, p_identifier());
       vlog_set_loc(v, &state.last_loc);
       vlog_symtab_put(symtab, v);
+
+      if (peek() == tLSQUARE)
+         vlog_add_range(v, p_unpacked_dimension());
    }
    else
       vlog_set_ident(v, default_label("gate"));
@@ -9249,7 +9312,11 @@ static vlog_node_t p_pass_enable_switch_instance(vlog_gate_kind_t kind)
 
    consume(tCOMMA);
 
-   vlog_add_param(v, p_expression());
+   vlog_node_t enable = p_expression();
+   if (delay != NULL)
+      enable = add_switch_delay(mod, v, enable, delay);
+
+   vlog_add_param(v, enable);
 
    vlog_symtab_set_implicit(symtab, V_NET_NONE);
 
@@ -9427,13 +9494,15 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tRTRANIF0:
    case tRTRANIF1:
       {
+         vlog_node_t delay = NULL;
          if (peek() == tHASH)
-            (void)p_delay2();
+            delay = p_delay2();
 
          const vlog_gate_kind_t kind = get_gate_kind(token);
 
          do {
-            vlog_add_stmt(mod, p_pass_enable_switch_instance(kind));
+            vlog_add_stmt(mod, p_pass_enable_switch_instance(mod, kind,
+                                                             delay));
          } while (optional(tCOMMA));
       }
       break;

@@ -8655,7 +8655,7 @@ static bool vlog_lower_copy_nets(vlog_gen_t *g, const vlog_select_t *target,
    mir_type_t t_time = mir_time_type(g->mu);
    mir_build_transfer_signal(g->mu, to, from, target->count,
                              mir_const(g->mu, t_time, strength),
-                             mir_const(g->mu, t_time, -1));
+                             mir_const(g->mu, t_time, TRANSFER_COPY));
    return true;
 }
 
@@ -9009,9 +9009,105 @@ static void vlog_lower_mos_switch(vlog_gen_t *g, vlog_node_t v)
    mir_build_wait(g->mu, start_bb);
 }
 
+static void vlog_lower_pass_switch(vlog_gen_t *g, vlog_node_t v)
+{
+   // The model resolves the nets on both sides of the bidirectional
+   // switches together so this process only evaluates the control input
+
+   mir_block_t start_bb = mir_add_block(g->mu);
+   assert(start_bb.id == 1);
+
+   const vlog_gate_kind_t kind = vlog_subkind(v);
+   const bool resistive = kind == V_GATE_RTRAN || kind == V_GATE_RTRANIF0
+      || kind == V_GATE_RTRANIF1;
+   const bool active_low = kind == V_GATE_TRANIF0 || kind == V_GATE_RTRANIF0;
+
+   vlog_node_t control = vlog_params(v) > 1 ? vlog_param(v, 1) : NULL;
+   if (control != NULL)
+      vlog_lower_sensitivity(g, control);
+
+   mir_build_return(g->mu, MIR_NULL_VALUE);
+
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   int ninst = 1;
+   if (vlog_ranges(v) > 0)
+      ninst = vlog_size(vlog_range(v, 0));
+
+   vlog_select_t ends[2];
+   vlog_node_t terms[2] = { vlog_target(v), vlog_param(v, 0) };
+   for (int i = 0; i < 2; i++) {
+      if (vlog_kind(terms[i]) == V_CONCAT)
+         fatal_at(vlog_loc(terms[i]), "sorry, a concatenation cannot be "
+                  "connected to a bidirectional switch");
+
+      ends[i] = vlog_lower_select(g, terms[i]);
+
+      if (ends[i].size != 1 && ends[i].size != ninst)
+         fatal_at(vlog_loc(terms[i]), "terminal width %d does not match %d "
+                  "instance%s of switch %pQ", ends[i].size, ninst,
+                  ninst > 1 ? "s" : "", vlog_ident(v));
+
+      int64_t count;
+      if (!mir_get_const(g->mu, ends[i].count, &count)
+          || count != ends[i].size)
+         fatal_at(vlog_loc(terms[i]), "the terminal of a bidirectional switch "
+                  "must have a constant index in the range of the net");
+   }
+
+   mir_value_t enable = MIR_NULL_VALUE;
+   if (control != NULL)
+      enable = vlog_lower_rvalue(g, control);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+
+   const int flags = resistive ? 4 : 0;
+   mir_value_t open = mir_const(g->mu, t_time, SWITCH_OPEN | flags);
+   mir_value_t closed = mir_const(g->mu, t_time, SWITCH_CLOSED | flags);
+   mir_value_t unknown = mir_const(g->mu, t_time, SWITCH_UNKNOWN | flags);
+
+   for (int bit = 0; bit < ninst; bit++) {
+      mir_value_t state = closed;
+      if (control != NULL) {
+         mir_value_t en = vlog_lower_gate_input(g, v, enable, ninst, bit);
+         mir_value_t tests[4];
+         vlog_lower_logic_tests(g, mir_build_unpack(g->mu, en, 0,
+                                                    MIR_NULL_VALUE), tests);
+         state = mir_build_select(g->mu, t_time, tests[active_low], open,
+                                  unknown);
+         state = mir_build_select(g->mu, t_time, tests[!active_low], closed,
+                                  state);
+      }
+
+      mir_value_t nets[2];
+      for (int i = 0; i < 2; i++) {
+         mir_value_t offset = ends[i].dst_offset;
+         if (ends[i].size > 1)
+            offset = mir_build_add(g->mu, t_offset, offset,
+                                   mir_const(g->mu, t_offset, bit));
+         nets[i] = mir_build_array_ref(g->mu, ends[i].obj, offset);
+      }
+
+      mir_build_transfer_signal(g->mu, nets[0], nets[1], one, state,
+                                mir_const(g->mu, t_time, TRANSFER_SWITCH));
+   }
+
+   mir_build_wait(g->mu, start_bb);
+}
+
 static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
 {
    switch (vlog_subkind(v)) {
+   case V_GATE_TRAN:
+   case V_GATE_RTRAN:
+   case V_GATE_TRANIF0:
+   case V_GATE_TRANIF1:
+   case V_GATE_RTRANIF0:
+   case V_GATE_RTRANIF1:
+      vlog_lower_pass_switch(g, v);
+      return;
    case V_GATE_NMOS:
    case V_GATE_PMOS:
    case V_GATE_RNMOS:
@@ -9174,11 +9270,6 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
             value = mir_build_select(g->mu, t_logic, active, cast, other);
          }
          break;
-
-      case V_GATE_TRANIF0:
-      case V_GATE_TRANIF1:
-         fatal_at(vlog_loc(v), "sorry, bidirectional switches with a control "
-                  "input are not supported");
 
       default:
          CANNOT_HANDLE(v);
