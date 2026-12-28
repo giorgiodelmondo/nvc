@@ -40,6 +40,7 @@
 #include "vhpi/vhpi-model.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 
 #include <getopt.h>
@@ -1943,9 +1944,16 @@ static void shell_create_scopes(rt_model_t *m, tree_t block,
    rt_scope_t *s = create_scope(m, block, parent);
 
    const int nstmts = tree_stmts(block);
+   for (int i = 0; parent == NULL && i < nstmts; i++) {
+      // The variables of Verilog packages are initialised first
+      tree_t stmt = tree_stmt(block, i);
+      if (vlog_is_package_block(stmt))
+         shell_create_scopes(m, stmt, s);
+   }
+
    for (int i = 0; i < nstmts; i++) {
       tree_t stmt = tree_stmt(block, i);
-      if (tree_kind(stmt) == T_BLOCK)
+      if (tree_kind(stmt) == T_BLOCK && !vlog_is_package_block(stmt))
          shell_create_scopes(m, stmt, s);
    }
 }

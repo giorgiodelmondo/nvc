@@ -94,6 +94,12 @@ typedef struct {
    hash_t      *visited;
 } elab_binds_t;
 
+typedef struct {
+   hset_t      *visited;   // Packages and modules that use these
+   hset_t      *names;     // Names of the blocks
+   tree_list_t  blocks;    // Blocks for packages with variables
+} elab_packages_t;
+
 typedef struct _bound_module bound_module_t;
 
 typedef struct _bound_module {
@@ -137,6 +143,7 @@ typedef struct _elab_ctx {
    vlog_drivers_t   *drivers;
    bool              interfaces;  // Names in interfaces can be resolved early
    elab_binds_t     *binds;
+   elab_packages_t  *packages;
    vlog_node_t       module;      // Library unit of a Verilog instance
 } elab_ctx_t;
 
@@ -2311,6 +2318,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->cscope   = parent->cscope;
    ctx->hrefs    = parent->hrefs;
    ctx->binds    = parent->binds;
+   ctx->packages = parent->packages;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -4035,6 +4043,145 @@ static void elab_check_binds(const elab_ctx_t *ctx)
    }
 }
 
+static void elab_verilog_packages(vlog_node_t v, const elab_ctx_t *ctx);
+
+static ident_t elab_package_name(vlog_node_t pack, const elab_ctx_t *ctx)
+{
+   // Name of the block that contains the variables
+
+   ident_t name;
+   if (vlog_kind(pack) == V_PACKAGE)
+      name = vlog_ident2(pack);
+   else {
+      // Compilation unit scope: use the name of the file and the position
+      // of these declarations in it if there are several groups
+      const char *file = loc_file_str(vlog_loc(pack)) ?: "";
+      for (const char *p = file; *p != '\0'; p++) {
+         if (*p == '/' || *p == '\\')
+            file = p + 1;
+      }
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (const char *p = file; *p != '\0' && *p != '.'; p++)
+         tb_append(tb, isalnum_iso88591(*p) ? *p : '_');
+      tb_cat(tb, "_unit");
+
+      const char *nth = strrchr(istr(vlog_ident(pack)), '$');
+      if (nth != NULL && strcmp(nth, "$1") != 0)
+         tb_printf(tb, "_%s", nth + 1);
+
+      name = ident_new(tb_get(tb));
+   }
+
+   bool used = hset_contains(ctx->packages->names, name);
+   for (int i = 0; !used && i < ctx->nroots; i++) {
+      tree_t vhdl = tree_from_object(ctx->roots[i]);
+      vlog_node_t vlog = vlog_from_object(ctx->roots[i]);
+      if (vhdl != NULL)
+         used = ident_rfrom(tree_ident(vhdl), '.') == name;
+      else if (vlog != NULL)
+         used = vlog_ident2(vlog) == name;
+   }
+
+   if (used) {
+      // Package with the same name in another library
+      ident_t lib = ident_until(vlog_ident(pack), '.');
+      name = ident_uniq("%s_%s", istr(name), istr(lib));
+   }
+
+   hset_insert(ctx->packages->names, name);
+   return name;
+}
+
+static void elab_verilog_package(vlog_node_t pack, const elab_ctx_t *ctx)
+{
+   // Create a block at the top of the hierarchy with the variables of a
+   // package or compilation unit scope.  The initial values may use the
+   // variables of other packages so these must be elaborated first.
+
+   if (hset_contains(ctx->packages->visited, pack))
+      return;
+
+   elab_verilog_packages(pack, ctx);
+
+   if (!vlog_has_package_vars(pack))
+      return;
+
+   while (ctx->parent != NULL)
+      ctx = ctx->parent;
+
+   ident_t label = elab_package_name(pack, ctx);
+
+   elab_ctx_t new_ctx = {
+      .dotted  = ident_prefix(ctx->dotted, label, '.'),
+      .library = lib_require(ident_until(vlog_ident(pack), '.')),
+      .cloned  = vlog_package_unit(pack),
+   };
+   elab_inherit_context(&new_ctx, ctx);
+
+   vlog_node_t body = vlog_new(V_INST_BODY);
+   vlog_set_ident(body, new_ctx.cloned);
+   vlog_set_ident2(body, label);
+   vlog_set_flags(body, VLOG_F_PACKAGE);
+   vlog_set_loc(body, vlog_loc(pack));
+
+   const int ndecls = vlog_decls(pack);
+   for (int i = 0; i < ndecls; i++)
+      vlog_add_decl(body, vlog_decl(pack, i));
+
+   tree_t wrap = tree_new(T_VERILOG);
+   tree_set_loc(wrap, vlog_loc(pack));
+   tree_set_ident(wrap, vlog_ident(pack));
+   tree_set_vlog(wrap, body);
+
+   tree_t b = tree_new(T_BLOCK);
+   tree_set_ident(b, label);
+   tree_set_loc(b, vlog_loc(pack));
+   new_ctx.out = b;
+
+   elab_push_scope(wrap, &new_ctx);
+   vlog_trans(body, b);
+   vlog_lower_instance(ctx->mir, body, NULL, b);
+   elab_lower(b, &new_ctx);
+
+   APUSH(ctx->packages->blocks, b);
+}
+
+static void elab_verilog_package_cb(vlog_node_t v, void *arg)
+{
+   switch (vlog_kind(v)) {
+   case V_IMPORT_DECL:
+      if (vlog_has_ref(v))
+         elab_verilog_package(vlog_ref(v), arg);
+      break;
+   case V_REF:
+      if (vlog_has_ref(v) && vlog_is_package_var(vlog_ref(v)))
+         elab_verilog_package(vlog_package_of(vlog_ref(v)), arg);
+      break;
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_flags(d) & VLOG_F_PACKAGE)
+            elab_verilog_package(vlog_package_of(d), arg);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void elab_verilog_packages(vlog_node_t v, const elab_ctx_t *ctx)
+{
+   // Elaborate the packages that are used by a module or another package
+
+   if (hset_contains(ctx->packages->visited, v))
+      return;
+
+   hset_insert(ctx->packages->visited, v);
+   vlog_visit(v, elab_verilog_package_cb, (void *)ctx);
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst, int nth,
                                 const elab_ctx_t *ctx)
@@ -4070,6 +4217,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    if (!nested && (mod = elab_bound_module(mod, &new_ctx)) == NULL)
       return;
+
+   elab_verilog_packages(mod, ctx);
 
    const bool has_hrefs =
       nested || mod != orig || (vlog_global_flags(orig) & VLOG_GF_HIER_REF);
@@ -6430,11 +6579,17 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    elab_binds_t binds = { .visited = hash_new(16) };
 
+   elab_packages_t packages = {
+      .visited = hset_new(16),
+      .names   = hset_new(4),
+   };
+
    elab_ctx_t ctx = {
       .out       = e,
       .roots     = top,
       .nroots    = ntop,
       .binds     = &binds,
+      .packages  = &packages,
       .cover     = cover,
       .library   = work,
       .jit       = jit,
@@ -6457,6 +6612,14 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    if (error_count() == 0)
       elab_check_binds(&ctx);
+
+   // The first block must be the top-level unit
+   for (int i = 0; i < packages.blocks.count; i++)
+      tree_add_stmt(e, packages.blocks.items[i]);
+
+   ACLEAR(packages.blocks);
+   hset_free(packages.visited);
+   hset_free(packages.names);
 
    ACLEAR(binds.list);
    hash_free(binds.visited);

@@ -87,6 +87,11 @@ ident_t vlog_mod_ref_name(vlog_node_t v);
 bool vlog_is_interface(vlog_node_t v);
 vlog_node_t vlog_block_body(tree_t where);
 vlog_node_t vlog_find_interface_port(tree_t where, ident_t id, int *nth);
+vlog_node_t vlog_package_of(vlog_node_t d);
+ident_t vlog_package_unit(vlog_node_t pack);
+bool vlog_is_package_var(vlog_node_t d);
+bool vlog_has_package_vars(vlog_node_t pack);
+bool vlog_is_package_block(tree_t block);
 
 #define CANNOT_HANDLE(v) do {                                           \
       fatal_at(vlog_loc(v), "cannot handle %pK in %s" ,                 \

@@ -52,7 +52,7 @@ static unsigned         next_namespace;
 static unsigned         next_bind;
 static loc_t            file_loc;
 static A(vlog_node_t)   namespaces;
-static ident_t          unit_scope;
+static vlog_node_t      unit_node;
 static bool             unit_open;
 static unsigned         loop_depth;
 static unsigned         fork_depth;
@@ -221,6 +221,17 @@ static vlog_node_t find_package(ident_t id)
    return find_unit(id, false);
 }
 
+static ident_t unit_scope(void)
+{
+   return unit_node != NULL ? vlog_ident(unit_node) : NULL;
+}
+
+static bool is_unit_prefix(ident_t id)
+{
+   // Prefix for the compilation unit scope
+   return icmp(id, "$unit");
+}
+
 static bool is_instance(vlog_node_t d)
 {
    // True for the declaration of a name that is only used as the prefix of
@@ -277,6 +288,10 @@ static vlog_node_t peek_reference(void)
 
    if (peek_scope() == 0)
       return vlog_symtab_query(symtab, peek_ident(1));
+
+   if (is_unit_prefix(peek_ident(1)))
+      return peek_nth(3) == tID
+         ? vlog_symtab_query_unit(symtab, peek_ident(3)) : NULL;
 
    vlog_node_t pack = NULL;
    if (peek_nth(3) == tID)
@@ -3157,6 +3172,19 @@ static vlog_node_t p_package_scoped_identifier(void)
 {
    // package_scope identifier
 
+   if (peek_scope() && is_unit_prefix(peek_ident(1))) {
+      consume(tID);
+      consume(tSCOPE);
+
+      ident_t id = p_identifier();
+      vlog_node_t v = vlog_symtab_query_unit(symtab, id);
+      if (v == NULL)
+         parse_error(&state.last_loc, "no declaration of %pQ in the "
+                     "compilation unit scope", id);
+
+      return v;
+   }
+
    vlog_node_t pack = p_package_scope();
    ident_t id = p_identifier();
 
@@ -4701,8 +4729,11 @@ static vlog_node_t p_net_lvalue(void)
       return v;
    }
    else {
-      ident_t id = p_identifier();
-      vlog_node_t v = p_constant_select(id);
+      vlog_node_t v;
+      if (peek_scope())
+         v = p_package_scoped_select();
+      else
+         v = p_constant_select(p_identifier());
 
       vlog_set_loc(v, CURRENT_LOC);
       return v;
@@ -8404,10 +8435,11 @@ static void p_list_of_static_decl_assignments(vlog_node_t dt,
 
    // The variable keeps its value between executions of the subroutine or
    // block so is stored in the enclosing module
-   vlog_node_t scope = vlog_symtab_static_scope(symtab);
-   if (scope == NULL)
-      parse_error(&state.last_loc, "sorry, static variables in the "
-                  "subroutines of a package are not supported");
+   vlog_node_t scope = vlog_symtab_static_scope(symtab) ?: unit_node;
+   assert(scope != NULL);
+
+   if (vlog_symtab_in_package(symtab))
+      flags |= VLOG_F_PACKAGE;
 
    do {
       vlog_node_t v = p_variable_decl_assignment(dt, V_VAR_DECL, false);
@@ -8422,8 +8454,7 @@ static void p_list_of_static_decl_assignments(vlog_node_t dt,
                                      loc->first_line, loc->first_column);
       vlog_set_ident(v, unique);
 
-      if (scope != NULL)
-         vlog_add_decl(scope, v);
+      vlog_add_decl(scope, v);
    } while (optional(tCOMMA));
 }
 
@@ -8699,7 +8730,7 @@ static void p_task_body_declaration(vlog_node_t task)
 
    ident_t id = p_identifier();
    vlog_set_ident(task, id);
-   vlog_set_ident2(task, vlog_symtab_qualified(symtab) ?: unit_scope);
+   vlog_set_ident2(task, vlog_symtab_qualified(symtab) ?: unit_scope());
    vlog_set_loc(task, &state.last_loc);
 
    vlog_symtab_put(symtab, task);
@@ -8854,7 +8885,7 @@ static void p_function_body_declaration(vlog_node_t func)
 
    ident_t id = p_identifier();
    vlog_set_ident(func, id);
-   vlog_set_ident2(func, vlog_symtab_qualified(symtab) ?: unit_scope);
+   vlog_set_ident2(func, vlog_symtab_qualified(symtab) ?: unit_scope());
    vlog_set_loc(func, &state.last_loc);
 
    vlog_symtab_put(symtab, func);
@@ -14215,8 +14246,51 @@ static vlog_node_t p_program_declaration(void)
 
 static bool scan_package_item(void)
 {
+   if (peek() == tID) {
+      // Declaration of a variable with a named type
+      vlog_node_t ref = peek_reference();
+      return peek_scope() || scan_queue_type()
+         || (ref != NULL && is_data_type(ref));
+   }
+
    return scan(tCLASS, tTYPEDEF, tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION,
-               tTASK, tPROPERTY, tSEQUENCE, tSEMI);
+               tTASK, tPROPERTY, tSEQUENCE, tSEMI, tREG, tSTRUCT, tUNION,
+               tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME,
+               tEVENT, tVAR, tCONST, tSTATIC, tAUTOMATIC, tLOGIC, tBIT,
+               tSHORTINT, tLONGINT, tBYTE, tSTRINGK, tTYPE, tWIRE, tUWIRE,
+               tSUPPLY0, tSUPPLY1, tTRI, tTRI0, tTRI1, tTRIAND, tTRIOR,
+               tTRIREG, tWAND, tWOR, tINTERCONNECT);
+}
+
+static vlog_node_t p_unit_scope(void)
+{
+   // Consecutive declarations in the compilation unit scope
+
+   vlog_node_t v = vlog_new(V_NAMESPACE);
+   vlog_set_loc(v, &state.last_loc);
+
+   param_kind = V_LOCALPARAM;
+
+   char hash[SHA_HEX_LEN];
+   get_hex_hash(loc_file_str(&file_loc) ?: "", hash);
+
+   ident_t name = ident_sprintf("%s$%d", hash, next_namespace++);
+   vlog_set_ident(v, ident_prefix(lib_name(lib_work()), name, '.'));
+
+   unit_node = v;
+
+   do {
+      p_package_item(v);
+   } while (scan_package_item());
+
+   unit_node = NULL;
+
+   vlog_symtab_resolve(symtab);
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   APUSH(namespaces, v);
+   return v;
 }
 
 static vlog_node_t p_description(void)
@@ -14231,6 +14305,9 @@ static vlog_node_t p_description(void)
 
    skip_over_attributes();
 
+   if (scan_package_item())
+      return p_unit_scope();
+
    switch (peek()) {
    case tMODULE:
       return p_module_declaration();
@@ -14242,41 +14319,6 @@ static vlog_node_t p_description(void)
       return p_package_declaration();
    case tPROGRAM:
       return p_program_declaration();
-   case tCLASS:
-   case tTYPEDEF:
-   case tIMPORT:
-   case tPARAMETER:
-   case tLOCALPARAM:
-   case tFUNCTION:
-   case tTASK:
-   case tPROPERTY:
-   case tSEQUENCE:
-      {
-         vlog_node_t v = vlog_new(V_NAMESPACE);
-
-         param_kind = V_LOCALPARAM;
-
-         char hash[SHA_HEX_LEN];
-         get_hex_hash(loc_file_str(&file_loc) ?: "", hash);
-
-         ident_t name = ident_sprintf("%s$%d", hash, next_namespace++);
-         vlog_set_ident(v, ident_prefix(lib_name(lib_work()), name, '.'));
-
-         unit_scope = vlog_ident(v);
-
-         do {
-            p_package_item(v);
-         } while (scan_package_item());
-
-         unit_scope = NULL;
-
-         vlog_symtab_resolve(symtab);
-
-         vlog_set_loc(v, CURRENT_LOC);
-
-         APUSH(namespaces, v);
-         return v;
-      }
    case tBIND:
       {
          vlog_node_t v = vlog_new(V_NAMESPACE);

@@ -41,6 +41,7 @@ void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v);
 void vlog_symtab_suppress(vlog_symtab_t *st);
 
 vlog_node_t vlog_symtab_query(vlog_symtab_t *st, ident_t name);
+vlog_node_t vlog_symtab_query_unit(vlog_symtab_t *st, ident_t name);
 vlog_node_t vlog_symtab_query_package(vlog_symtab_t *st, vlog_node_t pack,
                                       ident_t name);
 bool vlog_symtab_in_package(vlog_symtab_t *st);

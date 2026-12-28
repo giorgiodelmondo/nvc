@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "ident.h"
+#include "object.h"
 #include "vpi/vpi-model.h"
 #include "vpi/vpi_user.h"
 #include "vlog/vlog-node.h"
@@ -3846,4 +3847,62 @@ unsigned vlog_static_locals(vlog_node_t tf, vlog_node_t **list)
 
    *list = all.items;
    return nkeep;
+}
+
+vlog_node_t vlog_package_of(vlog_node_t d)
+{
+   // The package or compilation unit scope which contains a declaration
+
+   object_arena_t *arena = object_arena(vlog_to_object(d));
+   vlog_node_t root = vlog_from_object(arena_root(arena));
+   assert(root != NULL);
+   assert(vlog_kind(root) == V_PACKAGE || vlog_kind(root) == V_NAMESPACE);
+   return root;
+}
+
+ident_t vlog_package_unit(vlog_node_t pack)
+{
+   // Name of the generated code which stores the variables
+
+   return ident_sprintf("%s#vars", istr(vlog_ident(pack)));
+}
+
+bool vlog_is_package_var(vlog_node_t d)
+{
+   return vlog_kind(d) == V_VAR_DECL && (vlog_flags(d) & VLOG_F_PACKAGE);
+}
+
+bool vlog_has_package_vars(vlog_node_t pack)
+{
+   // True if anything declared in the package must be stored at run time
+
+   const int ndecls = vlog_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(pack, i);
+      switch (vlog_kind(d)) {
+      case V_VAR_DECL:
+         return true;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         {
+            vlog_node_t *list LOCAL = NULL;
+            if (vlog_static_locals(d, &list) > 0)
+               return true;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+bool vlog_is_package_block(tree_t block)
+{
+   // True if the block contains the variables of a Verilog package
+
+   vlog_node_t body = vlog_block_body(block);
+   return body != NULL && vlog_kind(body) == V_INST_BODY
+      && (vlog_flags(body) & VLOG_F_PACKAGE);
 }

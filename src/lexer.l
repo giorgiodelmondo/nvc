@@ -931,6 +931,7 @@ PROTECT           ?i:protect
 <VLOG>"`unconnected_drive"   { return tUNCTDRIVE; }
 <VLOG>"`nounconnected_drive" { return tNOUNCTDRIVE; }
 
+<VLOG>"$unit"            { yylval.ident = ident_new(yytext); return tID; }
 <VLOG>{SYSTASK}          { yylval.ident = ident_new(yytext); return tSYSTASK; }
 <VLOG>{VLOG_ID}          { yylval.ident = ident_new(yytext); return tID; }
 <VLOG>{VLOG_ESCAPED}     { yylval.ident = ident_new(yytext + 1); return tID; }

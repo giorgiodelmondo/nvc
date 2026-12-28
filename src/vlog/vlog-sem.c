@@ -1085,6 +1085,20 @@ static void vlog_check_package(vlog_node_t v)
 
    vlog_check_decls(v);
 
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_NET_DECL)
+         error_at(vlog_loc(d), "net %pQ cannot be declared in a package or "
+                  "outside a module", vlog_ident(d));
+      else if (vlog_kind(d) == V_VAR_DECL) {
+         vlog_node_t type = vlog_get_type(d);
+         if (type != NULL && vlog_kind(type) == V_CLASS_DECL)
+            error_at(vlog_loc(d), "sorry, variables of class %pQ are not "
+                     "supported in a package or outside a module",
+                     vlog_ident(type));
+      }
+   }
+
    for (bool changed = true; changed; ) {
       changed = false;
 
@@ -1100,40 +1114,6 @@ static void vlog_check_package(vlog_node_t v)
 
          changed |= !(vlog_flags(d) & VLOG_F_CONST);
       }
-   }
-}
-
-static void vlog_package_ref_cb(vlog_node_t v, void *ctx)
-{
-   switch (vlog_kind(v)) {
-   case V_REF:
-   case V_USER_FCALL:
-   case V_USER_TCALL:
-      break;
-   default:
-      return;
-   }
-
-   if (!vlog_has_ref(v))
-      return;
-
-   vlog_node_t d = vlog_ref(v);
-   switch (vlog_kind(d)) {
-   case V_VAR_DECL:
-      if (vlog_flags(d) & VLOG_F_PACKAGE)
-         error_at(vlog_loc(v), "sorry, variables declared in packages are "
-                  "not supported");
-      break;
-   case V_NET_DECL:
-      break;
-   case V_FUNC_DECL:
-   case V_TASK_DECL:
-      if ((vlog_flags(d) & (VLOG_F_PACKAGE | VLOG_F_CONST)) == VLOG_F_PACKAGE)
-         error_at(vlog_loc(v), "sorry, %pQ cannot be called here as it uses "
-                  "variables declared in a package", vlog_ident(d));
-      break;
-   default:
-      break;
    }
 }
 
@@ -3503,7 +3483,6 @@ void vlog_check(vlog_node_t v)
          v = vlog_copy(v, NULL, NULL);
       }
       vlog_check_module(v);
-      vlog_visit(v, vlog_package_ref_cb, NULL);
       break;
    case V_PACKAGE:
    case V_NAMESPACE:
@@ -3511,7 +3490,6 @@ void vlog_check(vlog_node_t v)
       break;
    case V_CLASS_DECL:
       vlog_check_decls(v);
-      vlog_visit(v, vlog_package_ref_cb, NULL);
       break;
    case V_NET_DECL:
       vlog_check_net_decl(v);
@@ -3565,7 +3543,6 @@ void vlog_check(vlog_node_t v)
    case V_PROGRAM:
       vlog_check_decls(v);
       vlog_check_stmts(v);
-      vlog_visit(v, vlog_package_ref_cb, NULL);
       break;
    case V_SEQ_BLOCK:
    case V_GEN_BLOCK:

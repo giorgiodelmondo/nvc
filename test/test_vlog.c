@@ -2850,14 +2850,6 @@ START_TEST(test_package3)
    const error_t expect[] = {
       { 30, "data type 't' cannot be used in an expression" },
       { 38, "'K' cannot be assigned in a procedural block" },
-      { 29, "sorry, 'next' cannot be called here as it uses variables "
-        "declared in a package" },
-      { 31, "sorry, variables declared in packages are not supported" },
-      { 33, "sorry, 'next' cannot be called here as it uses variables "
-        "declared in a package" },
-      { 35, "sorry, 'bump' cannot be called here as it uses variables "
-        "declared in a package" },
-      { 37, "sorry, variables declared in packages are not supported" },
       { -1, NULL }
    };
    expect_errors(expect);

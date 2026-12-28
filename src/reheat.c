@@ -22,7 +22,9 @@
 #include "phase.h"
 #include "rt/model.h"
 #include "tree.h"
+#include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-util.h"
 #include "vhdl/vhdl-phase.h"
 
 #include <assert.h>
@@ -109,9 +111,15 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
       .instances = hset_new(16),
    };
 
+   // The variables of Verilog packages are initialised first
    const int ntops = tree_stmts(top);
-   for (int i = 0; i < ntops; i++)
-      reheat_block(tree_stmt(top, i), &ctx);
+   for (int pass = 0; pass < 2; pass++) {
+      for (int i = 0; i < ntops; i++) {
+         tree_t b = tree_stmt(top, i);
+         if (vlog_is_package_block(b) == (pass == 0))
+            reheat_block(b, &ctx);
+      }
+   }
 
    hset_free(ctx.instances);
 }

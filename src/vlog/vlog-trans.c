@@ -319,6 +319,7 @@ void vlog_trans(vlog_node_t mod, tree_t out)
       case V_CLASS_DECL:
       case V_STRUCT_DECL:
       case V_IMPORT_DECL:
+      case V_EXPORT_DECL:
       case V_ENUM_DECL:
       case V_UNION_DECL:
       case V_INTERFACE_PORT:

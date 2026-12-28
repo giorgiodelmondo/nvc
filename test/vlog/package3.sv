@@ -28,13 +28,13 @@ module m1;
   int a, b;
   localparam int c = next();  // Error
   int d = p1::t;              // Error
-  assign a = p1::count;       // Error
+  assign a = p1::count;       // OK
   initial begin
-    b = next();               // Error
+    b = next();               // OK
     b = good(1);              // OK
-    bump();                   // Error
+    bump();                   // OK
     show();                   // OK
-    count = 5;                // Error
+    count = 5;                // OK
     p1::K = 4;                // Error
     b = p1::K;                // OK
   end

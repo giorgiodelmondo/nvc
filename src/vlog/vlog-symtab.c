@@ -813,6 +813,20 @@ vlog_node_t vlog_symtab_query(vlog_symtab_t *st, ident_t name)
    return sym->node;
 }
 
+vlog_node_t vlog_symtab_query_unit(vlog_symtab_t *st, ident_t name)
+{
+   // Search only in the compilation unit scope
+
+   vlog_scope_t *save = st->top;
+   while (st->top->parent != NULL)
+      st->top = st->top->parent;
+
+   vlog_node_t v = vlog_symtab_query(st, name);
+
+   st->top = save;
+   return v;
+}
+
 void vlog_symtab_suppress(vlog_symtab_t *st)
 {
    st->top->suppress = true;
@@ -857,6 +871,7 @@ vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st)
          case V_MODULE:
          case V_PROGRAM:
          case V_GEN_BLOCK:
+         case V_PACKAGE:
             return s->container;
          default:
             break;
