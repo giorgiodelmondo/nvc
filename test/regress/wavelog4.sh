@@ -3,6 +3,7 @@ set -xe
 # Record variables of Verilog packages and of other top-level units
 
 cat >wavelog4.sv <<'EOT'
+`timescale 1ns/1ns
 package p;
   int cnt = 1;
   int other = 5;
@@ -30,13 +31,13 @@ proc check {cmd expect} {
 check {log -status} none
 check {log /p/cnt} 1
 check {log} /p/cnt
-run 2
+run 2 ns
 check {log /top2/*} 1
 check {nolog /p/*} 2
 check {lsort [log]} /top2/b
 check {log /*} 1
 check {lsort [log]} {/a /top2/b}
-run 1
+run 1 ns
 check {log -r /*} 4
 check {log -status} all
 check {lsort [log]} {/a /p/cnt /p/other /top2/b}
@@ -50,7 +51,24 @@ EOT
 nvc --do --format=live --wave=w.lvw --log=none top1 run.tcl
 
 [ "$(grep -c '^V' w.lvw)" = 4 ]
-grep '^W' w.lvw
+# The first values are those at the time of the command
+cat >gold.txt <<'EOT'
+W 1 4 0
+#0
+W 3 1 1
+3 L 00000000000000000000000000000001
+#1000000
+3 L 00000000000000000000000000000011
+#2000000
+3 L 00000000000000000000000000000101
+W 2 1 1
+2 L 00000000000000000000000000001100
+W 3 1 0
+W 1 1 1
+1 L 00000000000000000000000000000010
+#3000000
+EOT
+sed '1,/^E/d' w.lvw | head -14 | diff -u gold.txt -
 
 # A clocked process that reads a variable of a package runs when only this
 # has changed
