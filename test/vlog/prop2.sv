@@ -8,7 +8,7 @@ module prop2(input logic clk, a, b, output logic y, output logic [1:0] z);
   sequence s1; a ##1 b; endsequence
   property p1; s1 |-> b; endproperty : p2                   // Error
   clocking cb @(posedge clk); input a; endclocking
-  let both(x, y) = x && y;
+  let both(x, y) = x && $past(y);
   assert property (a |-> );                                 // Error
   assert property (@(posedge clk) a b);                     // Error
   assert property (@(posedge clk) a |-> b [* 2) );          // Error

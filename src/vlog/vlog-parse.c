@@ -91,6 +91,11 @@ static vlog_node_t p_constant_expression(void);
 static vlog_node_t p_mintypmax_expression(vlog_node_t dt);
 static vlog_node_t p_pattern_or_expression(vlog_node_t dt);
 static vlog_node_t p_primary(void);
+static vlog_node_t p_let_expression(void);
+static void p_let_declaration(void);
+static bool scan_let_declaration(void);
+static bool is_let(vlog_node_t d);
+static void skip_token(void);
 static vlog_node_t p_nonbinary_expression(void);
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
                                        vlog_node_t dt);
@@ -663,7 +668,7 @@ static bool scan_type_declaration(void)
 
 static bool scan_block_item_declaration(void)
 {
-   if (scan_type_declaration())
+   if (scan_type_declaration() || scan_let_declaration())
       return true;
 
    return scan(tLOCALPARAM, tPARAMETER, tCONST, tVAR, tSTATIC, tAUTOMATIC,
@@ -672,7 +677,7 @@ static bool scan_block_item_declaration(void)
 
 static bool scan_tf_item_declaration(void)
 {
-   if (scan_type_declaration())
+   if (scan_type_declaration() || scan_let_declaration())
       return true;
 
    return scan(tINPUT, tOUTPUT, tINOUT, tREF, tLOCALPARAM, tPARAMETER, tCONST,
@@ -2877,6 +2882,14 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
 
    BEGIN("task or function call");
 
+   if (peek_scope() == 0 && is_let(peek_reference())) {
+      ident_t id = peek_ident(1);
+      vlog_node_t v = p_let_expression();
+      parse_error(CURRENT_LOC, "let expression %pQ cannot be used as a "
+                  "statement", id);
+      return v;
+   }
+
    vlog_node_t v = vlog_new(kind);
 
    ident_t id;
@@ -3620,6 +3633,147 @@ static vlog_node_t p_parenthesised_expression(vlog_node_t dt)
       return v;
 }
 
+typedef struct {
+   vlog_node_t  decl;
+   vlog_node_t *actuals;
+   hset_t      *body;
+} let_expand_t;
+
+static bool is_let(vlog_node_t d)
+{
+   // Stored like a function without a scope which only the parser uses
+
+   return d != NULL && vlog_kind(d) == V_FUNC_DECL && !vlog_has_ident2(d);
+}
+
+static void let_body_cb(vlog_node_t v, void *context)
+{
+   let_expand_t *le = context;
+   hset_insert(le->body, v);
+}
+
+static bool let_copy_pred(vlog_node_t v, void *context)
+{
+   let_expand_t *le = context;
+   return hset_contains(le->body, v);
+}
+
+static vlog_node_t let_rewrite_cb(vlog_node_t v, void *context)
+{
+   let_expand_t *le = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         const int nports = vlog_ports(le->decl);
+         for (int i = 0; i < nports; i++) {
+            if (vlog_port(le->decl, i) == d)
+               return le->actuals[i];
+         }
+      }
+      return v;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      switch (vlog_kind(vlog_value(v))) {
+      case V_REF:
+      case V_HIER_REF:
+      case V_MEMBER_REF:
+         return v;
+      case V_BIT_SELECT:
+         if (vlog_kind(v) == V_PART_SELECT)
+            return v;
+         // Fall-through
+      default:
+         parse_error(CURRENT_LOC, "sorry, this argument of let expression %pQ "
+                     "must be the name of an object", vlog_ident(le->decl));
+         return v;
+      }
+   default:
+      return v;
+   }
+}
+
+static vlog_node_t p_let_expression(void)
+{
+   // let_identifier [ ( [ let_list_of_arguments ] ) ]
+
+   BEGIN("let expression");
+
+   vlog_node_t decl = peek_reference();
+   ident_t id = p_identifier();
+
+   const int nports = vlog_ports(decl);
+   vlog_node_t *actuals LOCAL = xcalloc_array(nports + 1, sizeof(vlog_node_t));
+
+   if (optional(tLPAREN)) {
+      int pos = 0;
+      if (peek() != tRPAREN) {
+         do {
+            int nth = pos++;
+            if (optional(tDOT)) {
+               ident_t name = p_identifier();
+               for (nth = 0; nth < nports; nth++) {
+                  if (vlog_ident(vlog_port(decl, nth)) == name)
+                     break;
+               }
+
+               if (nth == nports)
+                  parse_error(&state.last_loc, "let expression %pQ does not "
+                              "have an argument named %pQ", id, name);
+
+               consume(tLPAREN);
+               if (peek() != tRPAREN) {
+                  vlog_node_t value = p_expression();
+                  if (nth < nports)
+                     actuals[nth] = value;
+               }
+               consume(tRPAREN);
+            }
+            else if (peek() != tCOMMA && peek() != tRPAREN) {
+               vlog_node_t value = p_expression();
+               if (nth < nports)
+                  actuals[nth] = value;
+               else if (nth == nports)
+                  parse_error(vlog_loc(value), "let expression %pQ has only %d "
+                              "arguments", id, nports);
+            }
+         } while (optional(tCOMMA));
+      }
+
+      consume(tRPAREN);
+   }
+
+   for (int i = 0; i < nports; i++) {
+      if (actuals[i] != NULL)
+         continue;
+
+      vlog_node_t p = vlog_port(decl, i);
+      if (vlog_has_value(p))
+         actuals[i] = vlog_value(p);
+      else {
+         parse_error(CURRENT_LOC, "missing argument %pQ of let expression %pQ",
+                     vlog_ident(p), id);
+         return dummy_expression();
+      }
+   }
+
+   vlog_node_t body = vlog_value(vlog_stmt(decl, 0));
+
+   let_expand_t le = {
+      .decl    = decl,
+      .actuals = actuals,
+      .body    = hset_new(64),
+   };
+   vlog_visit(body, let_body_cb, &le);
+
+   vlog_node_t copy = vlog_copy(body, let_copy_pred, &le);
+   hset_free(le.body);
+
+   return vlog_rewrite(copy, NULL, let_rewrite_cb, &le);
+}
+
 static vlog_node_t p_primary(void)
 {
    // primary_literal | empty_queue
@@ -3636,6 +3790,11 @@ static vlog_node_t p_primary(void)
    vlog_node_t head;
    switch (peek()) {
    case tID:
+      if (peek_scope() == 0 && is_let(peek_reference())) {
+         head = p_let_expression();
+         break;
+      }
+
       switch (peek_nth(peek_scope() + 2)) {
       case tLPAREN:
       case tATTRBEGIN:
@@ -6954,11 +7113,117 @@ static bool scan_let_declaration(void)
    return true;
 }
 
+static bool scan_plain_let(void)
+{
+   // True if the expression can also be used outside of assertions: the
+   // arguments do not have a type and all names are known
+
+   ident_t formals[16];
+   int nformals = 0, n = 3;
+
+   if (peek_nth(3) == tLPAREN) {
+      int depth = 1;
+      for (n = 4; depth > 0; n++) {
+         if (n >= TOKENQ_SIZE - 2)
+            return false;
+
+         const token_t before = peek_nth(n - 1), tok = peek_nth(n);
+         if (depth == 1 && (before == tCOMMA || n == 4) && tok != tRPAREN) {
+            const token_t after = peek_nth(n + 1);
+            if (tok != tID || nformals == ARRAY_LEN(formals)
+                || (after != tCOMMA && after != tRPAREN && after != tEQ))
+               return false;
+
+            formals[nformals++] = peek_ident(n);
+         }
+         else if (tok == tLPAREN || tok == tLBRACE || tok == tLSQUARE)
+            depth++;
+         else if (tok == tRPAREN || tok == tRBRACE || tok == tRSQUARE)
+            depth--;
+      }
+   }
+
+   for (; peek_nth(n) != tSEMI; n++) {
+      if (n >= TOKENQ_SIZE - 2)
+         return false;
+
+      switch (peek_nth(n)) {
+      case tEOF:
+         return false;
+      case tSYSTASK:
+         if (is_sampled_value_function(peek_ident(n)))
+            return false;
+         break;
+      case tID:
+         {
+            const token_t before = peek_nth(n - 1);
+            if (before == tDOT || before == tSCOPE)
+               break;
+
+            ident_t id = peek_ident(n);
+            bool known = peek_nth(n + 1) == tSCOPE
+               || vlog_symtab_query(symtab, id) != NULL;
+            for (int i = 0; i < nformals && !known; i++)
+               known = formals[i] == id;
+
+            if (!known)
+               return false;
+         }
+         break;
+      }
+   }
+
+   return true;
+}
+
 static void p_let_declaration(void)
 {
    // let let_identifier [ ( [ let_port_list ] ) ] = expression ;
 
    BEGIN("let declaration");
+
+   if (scan_plain_let()) {
+      consume(tID);
+
+      vlog_node_t v = vlog_new(V_FUNC_DECL);
+      vlog_set_ident(v, p_identifier());
+
+      vlog_symtab_push(symtab, v);
+
+      if (optional(tLPAREN)) {
+         if (peek() != tRPAREN) {
+            vlog_node_t dt = logic_type();
+            do {
+               vlog_node_t p = vlog_new(V_LOCAL_DECL);
+               vlog_set_ident(p, p_identifier());
+               vlog_set_type(p, dt);
+
+               if (optional(tEQ))
+                  vlog_set_value(p, p_expression());
+
+               vlog_set_loc(p, &state.last_loc);
+               vlog_symtab_put(symtab, p);
+               vlog_add_port(v, p);
+            } while (optional(tCOMMA));
+         }
+
+         consume(tRPAREN);
+      }
+
+      consume(tEQ);
+
+      vlog_node_t r = vlog_new(V_RETURN);
+      vlog_set_value(r, p_expression());
+      vlog_add_stmt(v, r);
+
+      vlog_symtab_pop(symtab);
+
+      consume(tSEMI);
+
+      vlog_set_loc(v, CURRENT_LOC);
+      vlog_symtab_put(symtab, v);
+      return;
+   }
 
    consume(tID);
 
@@ -9377,6 +9642,11 @@ static void p_block_item_declaration(vlog_node_t parent)
    BEGIN("block item declaration");
 
    optional_attributes();
+
+   if (scan_let_declaration()) {
+      p_let_declaration();
+      return;
+   }
 
    switch (peek()) {
    case tREG:

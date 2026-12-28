@@ -3542,6 +3542,34 @@ START_TEST(test_real2)
 }
 END_TEST
 
+START_TEST(test_let1)
+{
+   input_from_file(TESTDIR "/vlog/let1.sv");
+
+   const error_t expect[] = {
+      { 10, "missing argument 'b' of let expression 'mx'" },
+      { 11, "let expression 'mx' has only 2 arguments" },
+      { 12, "let expression 'mx' does not have an argument named 'c'" },
+      { 13, "sorry, this argument of let expression 'sel' must be th"
+        "e name of an object" },
+      { 14, "sorry, let expression 't' can only be used in a concurr"
+        "ent assertion" },
+      { 15, "sorry, let expression 'fw' can only be used in a concur"
+        "rent assertion" },
+      { 16, "let expression 'mx' cannot be used as a statement" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3676,6 +3704,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_struct4);
    tcase_add_test(tc, test_class5);
    tcase_add_test(tc, test_real2);
+   tcase_add_test(tc, test_let1);
    suite_add_tcase(s, tc);
 
    return s;
