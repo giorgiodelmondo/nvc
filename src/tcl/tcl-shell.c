@@ -3858,7 +3858,8 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
 {
    if (strchr(name, '*') != NULL) {
       char *elem LOCAL = shell_element_path(sh, name);
-      shell_select_region(sh, &(sh->regions[0]), sel, elem ?: name, list);
+      for (unsigned i = 0; i < sh->nregions; i = sh->regions[i].next)
+         shell_select_region(sh, &(sh->regions[i]), sel, elem ?: name, list);
       return true;
    }
 
@@ -8010,25 +8011,43 @@ static void shell_free_objects(tcl_shell_t *sh)
    free(sh->regions);
 }
 
+static bool shell_has_name(tcl_shell_t *sh, text_buf_t *path)
+{
+   // True if there is an object or region with this path
+   char *region LOCAL = xasprintf("%s/", tb_get(path));
+   return hash_get(sh->namemap, ident_new(tb_get(path))) != NULL
+      || hash_get(sh->namemap, ident_new(region)) != NULL;
+}
+
 static void shell_create_objects(tcl_shell_t *sh)
 {
    if ((sh->root = find_scope(sh->model, tree_stmt(sh->top, 0))) == NULL)
       fatal_trace("cannot find root scope");
 
+   const rt_scope_t *top = root_scope(sh->model);
+
    sh->nsignals = sh->nregions = 0;
    count_objects(sh->root, &sh->nsignals, &sh->nregions);
 
-   // Packages with signals and other top-level units come at the end
+   for (int i = 0; i < top->children.count; i++) {
+      rt_scope_t *s = top->children.items[i];
+      if (s != sh->root && s->kind == SCOPE_INSTANCE)
+         count_objects(s, &sh->nsignals, &sh->nregions);
+   }
+
+   // VHDL packages with signals come at the end
    SCOPED_A(rt_scope_t *) others = AINIT;
    sh->allsignals = sh->nsignals;
    sh->allregions = sh->nregions;
 
-   rt_scope_t *root = root_scope(sh->model);
-   for (int i = 0; i < root->children.count; i++) {
-      rt_scope_t *s = root->children.items[i];
+   for (int i = 0; i < top->children.count; i++) {
+      rt_scope_t *s = top->children.items[i];
+      if (s == sh->root || s->kind == SCOPE_INSTANCE)
+         continue;
+
       unsigned nsignals = 0, nregions = 0;
       count_objects(s, &nsignals, &nregions);
-      if (s != sh->root && nsignals > 0) {
+      if (nsignals > 0) {
          APUSH(others, s);
          sh->allsignals += nsignals;
          sh->allregions += nregions;
@@ -8046,6 +8065,24 @@ static void shell_create_objects(tcl_shell_t *sh)
    tb_cat(path, "/");
    recurse_objects(sh, sh->root, ident_downcase(tree_ident(sh->root->where)),
                    path, &sptr, &rptr);
+
+   // The other top-level units and the packages have a path that starts
+   // with their name
+   for (int i = 0; i < top->children.count; i++) {
+      rt_scope_t *s = top->children.items[i];
+      if (s == sh->root || s->kind != SCOPE_INSTANCE)
+         continue;
+
+      tb_rewind(path);
+      tb_printf(path, "/%s", istr(ident_downcase(tree_ident(s->where))));
+      while (shell_has_name(sh, path))
+         tb_append(path, '_');
+
+      ident_t name = ident_new(tb_get(path) + 1);
+      tb_append(path, '/');
+      recurse_objects(sh, s, name, path, &sptr, &rptr);
+   }
+
    assert(sptr == sh->signals + sh->nsignals);
    assert(rptr == sh->regions + sh->nregions);
 
