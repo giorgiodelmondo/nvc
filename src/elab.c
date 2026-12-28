@@ -3196,6 +3196,166 @@ static void elab_apply_defparams(vlog_node_t mod, vlog_node_t body,
    }
 }
 
+static vlog_node_t elab_parse_param_string(vlog_node_t param, const char *str)
+{
+   // Value of a parameter given on the command line: a Verilog number, a
+   // real number or otherwise a string
+
+   const loc_t *loc = vlog_loc(param);
+
+   vlog_node_t dt = vlog_get_type(param);
+   const bool is_string = dt != NULL && vlog_kind(dt) == V_DATA_TYPE
+      && vlog_subkind(dt) == DT_STRING;
+
+   char *end;
+   vlog_node_t v = NULL;
+   if (is_string || *str == '\0')
+      ;
+   else if (strchr(str, '\'') != NULL) {
+      const char *p = str + strspn(str, "0123456789_");
+      if (*p++ == '\'') {
+         if (*p == 's' || *p == 'S')
+            p++;
+
+         const char *digits = "01xXzZ_?";
+         switch (*p) {
+         case 'b': case 'B': p++; break;
+         case 'o': case 'O': p++; digits = "01234567xXzZ_?"; break;
+         case 'd': case 'D': p++; digits = "0123456789xXzZ_?"; break;
+         case 'h': case 'H':
+            p++;
+            digits = "0123456789abcdefABCDEFxXzZ_?";
+            break;
+         default:
+            if (p[-1] != '\'' || p[0] == '\0' || p[1] != '\0')
+               digits = "";
+            break;
+         }
+
+         if (*p != '\0' && *p != '_' && p[strspn(p, digits)] == '\0') {
+            v = vlog_new(V_NUMBER);
+            vlog_set_number(v, number_new(str, loc));
+         }
+      }
+   }
+   else if (str[strspn(str, "+-0123456789")] == '\0') {
+      errno = 0;
+      const long long ival = strtoll(str, &end, 10);
+      if (*end == '\0' && errno == 0) {
+         v = vlog_new(V_NUMBER);
+         if (ival >= INT32_MIN && ival <= INT32_MAX) {
+            // The same type as a number without a size in the source
+            LOCAL_TEXT_BUF tb = tb_new();
+            tb_printf(tb, "32'sh%x", (unsigned)(int32_t)ival);
+            vlog_set_number(v, number_new(tb_get(tb), loc));
+         }
+         else
+            vlog_set_number(v, number_from_int(ival));
+      }
+   }
+   else if (str[strspn(str, "+-.0123456789eE")] == '\0') {
+      const double dval = strtod(str, &end);
+      if (*end == '\0') {
+         v = vlog_new(V_REAL);
+         vlog_set_dval(v, dval);
+      }
+   }
+
+   if (v == NULL) {
+      if (dt != NULL && !is_string
+          && !(is_implicit_data_type(dt) && vlog_ranges(dt) == 0))
+         fatal("failed to parse \"%s\" as a value for parameter %pQ", str,
+               vlog_ident(param));
+
+      v = vlog_new(V_STRING);
+      vlog_set_number(v, number_from_string(str, strlen(str)));
+   }
+
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static bool elab_has_param_value(vlog_node_t list, ident_t name, int nth)
+{
+   // True if the instance assigns a value to the parameter
+
+   const int nparams = vlog_params(list);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(list, i);
+      if (vlog_has_ident(p) ? vlog_ident(p) == name : i == nth)
+         return vlog_has_value(p);
+   }
+
+   return false;
+}
+
+static bool elab_override_params(vlog_node_t mod, vlog_node_t body,
+                                 vlog_node_t list, ident_t label,
+                                 const elab_ctx_t *ctx)
+{
+   // Parameter values given on the command line as for the generics of a
+   // VHDL instance.  Returns true if any of these is only for this
+   // instance.  May be called without a body to find this out.
+
+   if (generic_override == NULL || vlog_kind(mod) != V_MODULE)
+      return false;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (ctx->parent != NULL) {
+      elab_override_path(ctx, false, tb);
+      tb_printf(tb, "%s.", istr(label));
+   }
+
+   const size_t tblen = tb_len(tb);
+
+   bool unique = false;
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0, nth = 0; i < ndecls; i++) {
+      vlog_node_t p = vlog_decl(mod, i);
+      if (vlog_kind(p) != V_PARAM_DECL)
+         continue;
+
+      ident_t name = vlog_ident(p);
+
+      tb_trim(tb, tblen);
+      tb_istr(tb, name);
+      ident_t path = ident_new(tb_get(tb));
+
+      const bool has_value = elab_has_param_value(list, name, nth++);
+
+      generic_list_t *it = elab_find_override(path, NULL, false);
+      if (it == NULL && !has_value)
+         it = elab_find_override(path, NULL, true);
+
+      if (it == NULL)
+         continue;
+
+      if (body == NULL) {
+         // The same for all instances with the pattern "*.NAME"
+         const char *str = istr(it->name);
+         unique |= !it->pattern || strncmp(str, "*.", 2) != 0
+            || strpbrk(str + 2, "*.") != NULL;
+         continue;
+      }
+
+      it->uses++;
+
+      if (vlog_ranges(p) > 0)
+         fatal("cannot override array parameter %pQ", name);
+
+      const int nbody = vlog_decls(body);
+      for (int j = 0; j < nbody; j++) {
+         vlog_node_t d = vlog_decl(body, j);
+         if (vlog_kind(d) == V_LOCALPARAM && vlog_ident(d) == name) {
+            vlog_set_value(d, elab_parse_param_string(p, it->value));
+            break;
+         }
+      }
+   }
+
+   return unique;
+}
+
 static void elab_special_hint_fn(diag_t *d, void *arg)
 {
    vlog_node_t list = arg;
@@ -3401,6 +3561,9 @@ static vlog_node_t elab_local_interface(elab_local_t *local, vlog_node_t prefix)
 
       if (defparams.count > 0)
          elab_apply_defparams(mod, model, &defparams);
+
+      elab_override_params(mod, model, list, elab_mod_ref_name(prefix),
+                           local->ctx);
 
       vlog_fold(model, local->ctx->mir, local->ctx->jit);
 
@@ -3912,7 +4075,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    // The body is specific to the interface instances it is connected to
    const bool has_ifaces = elab_has_interface_ports(mod);
    const bool shared =
-      defparams.count == 0 && ncells == 0 && !has_ifaces && !nested;
+      defparams.count == 0 && ncells == 0 && !has_ifaces && !nested
+      && !elab_override_params(mod, NULL, list, label, ctx);
 
    bool fresh = false;
    elab_instance_t *ei = NULL;
@@ -3934,6 +4098,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
       if (defparams.count > 0)
          elab_apply_defparams(mod, ei->body, &defparams);
+
+      elab_override_params(mod, ei->body, list, label, ctx);
 
       ei->wrap = tree_new(T_VERILOG);
       tree_set_loc(ei->wrap, vlog_loc(mod));
