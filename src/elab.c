@@ -2991,6 +2991,37 @@ static void elab_interface_ports(vlog_node_t mod, vlog_node_t body,
    }
 }
 
+static void elab_missing_ports(vlog_node_t *ports, int count, vlog_node_t mod,
+                               vlog_node_t inst, bool top)
+{
+   // One warning for all the ports of an instance
+
+   diag_t *d = diag_new(DIAG_WARN, vlog_loc(inst));
+
+   if (count == 1) {
+      ident_t name = vlog_ident(ports[0]);
+      diag_printf(d, "missing port connection for %pQ", name);
+      diag_hint(d, vlog_loc(ports[0]), "%pQ declared here", name);
+   }
+   else {
+      const int max = 4;
+      diag_printf(d, "missing port connections for ");
+      for (int i = 0; i < MIN(count, max); i++)
+         diag_printf(d, "%s%pQ", i == 0 ? "" :
+                     (i == count - 1 ? " and " : ", "), vlog_ident(ports[i]));
+
+      if (count > max)
+         diag_printf(d, " and %d more", count - max);
+   }
+
+   if (top)
+      diag_hint(d, vlog_loc(inst), "top-level module %pQ", vlog_ident2(mod));
+   else
+      diag_hint(d, vlog_loc(inst), "instance %pQ", vlog_ident(inst));
+
+   diag_emit(d);
+}
+
 static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
                                vlog_node_t inst, int nth, elab_instance_t *ei,
                                const elab_ctx_t *ctx)
@@ -3009,6 +3040,8 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
 
    LOCAL_BIT_MASK used;
    mask_init(&used, nparams);
+
+   SCOPED_A(vlog_node_t) missing = AINIT;
 
    ident_t star_name = ident_new("*");
    vlog_node_t star = NULL;
@@ -3067,7 +3100,12 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
          value = vlog_value(port);   // Default value
 
       if (value == NULL) {
-         diag_t *d = diag_new(star ? DIAG_ERROR : DIAG_WARN, vlog_loc(inst));
+         if (star == NULL) {
+            APUSH(missing, port);
+            continue;
+         }
+
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
          diag_printf(d, "missing port connection for %pQ", port_name);
          diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
          diag_hint(d, vlog_loc(inst), "instance %pQ", vlog_ident(inst));
@@ -3122,6 +3160,10 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
 
       tree_add_decl(ctx->out, wrap);
    }
+
+   if (missing.count > 0)
+      elab_missing_ports(missing.items, missing.count, mod, inst,
+                         ctx->parent->parent == NULL);
 
    if (mask_popcount(&used) == nparams)
       return;
