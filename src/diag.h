@@ -83,6 +83,7 @@ typedef enum {
 // Error callback for use in unit tests
 typedef void (*diag_consumer_t)(diag_t *, void *);
 void diag_set_consumer(diag_consumer_t fn, void *);
+diag_consumer_t diag_get_consumer(void **context);
 
 typedef void (*diag_hint_fn_t)(diag_t *, void *);
 void diag_add_hint_fn(diag_hint_fn_t fn, void *context);
@@ -122,6 +123,7 @@ void wrapped_vprintf(const char *fmt, va_list ap);
 diag_t *_pedantic_diag(const loc_t *loc, int *warned, bool *error);
 
 // Accessors for use in unit tests
+diag_level_t diag_get_level(diag_t *d);
 const char *diag_get_text(diag_t *d);
 const char *diag_get_hint(diag_t *d, int nth);
 const char *diag_get_trace(diag_t *d, int nth);

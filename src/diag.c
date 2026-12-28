@@ -1080,6 +1080,9 @@ void diag_emit(diag_t *d)
       fflush(d->ostream->context);
    }
 
+   if (d->suppress)
+      goto cleanup;   // Dropped by the consumer
+
    const unsigned count = relaxed_add(&n_diags[d->level], 1);
 
    if (d->level == DIAG_ERROR && count == error_limit)
@@ -1112,6 +1115,17 @@ void diag_set_consumer(diag_consumer_t fn, void *context)
 {
    consumer_fn = fn;
    consumer_ctx = context;
+}
+
+diag_consumer_t diag_get_consumer(void **context)
+{
+   *context = consumer_ctx;
+   return consumer_fn;
+}
+
+diag_level_t diag_get_level(diag_t *d)
+{
+   return d->level;
 }
 
 const char *diag_get_text(diag_t *d)
