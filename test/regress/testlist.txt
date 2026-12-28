@@ -1852,3 +1852,4 @@ nettype2        verilog
 switch1         verilog
 pack2           verilog
 nettype3        verilog,relaxed
+vwait1          verilog

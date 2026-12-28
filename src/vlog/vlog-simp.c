@@ -789,9 +789,22 @@ static vlog_node_t simp_wait(vlog_node_t v)
    vlog_set_subkind(not, V_UNARY_NOT);
    vlog_set_value(not, expr);
 
+   // An unknown value is not true so the wait goes on, see 1800-2023
+   // section 9.4.3
+
+   vlog_node_t zero = vlog_new(V_NUMBER);
+   vlog_set_loc(zero, vlog_loc(expr));
+   vlog_set_number(zero, number_new("1'b0", NULL));
+
+   vlog_node_t cmp = vlog_new(V_BINARY);
+   vlog_set_loc(cmp, vlog_loc(expr));
+   vlog_set_subkind(cmp, V_BINARY_CASE_NEQ);
+   vlog_set_left(cmp, not);
+   vlog_set_right(cmp, zero);
+
    vlog_node_t wh = vlog_new(V_WHILE);
    vlog_set_loc(wh, vlog_loc(v));
-   vlog_set_value(wh, not);
+   vlog_set_value(wh, cmp);
 
    vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
    vlog_set_loc(ctrl, vlog_loc(v));
