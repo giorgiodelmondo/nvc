@@ -593,6 +593,13 @@ command of the TCL shell, see
 .Sx TCL SCRIPTING .
 The default is
 .Cm all .
+.\" --no-idle-skip
+.It Fl \-no-idle-skip
+Always run the body of a clocked Verilog process at each clock edge.  By
+default the body is not executed if the previous execution had no effect
+and all the signals it uses still have the same value.  This does not
+change the results so the option is only useful to find problems in the
+simulator.
 .\" --shuffle
 .It Fl \-shuffle
 Run processes in random order.  The VHDL standard does not specify the
@@ -1744,6 +1751,15 @@ and
 which enables colour if stdout is connected to a terminal.
 The default is
 .Cm auto .
+.It Ev NVC_IDLE_SKIP
+Set to
+.Cm 0
+for the same effect as the
+.Fl \-no-idle-skip
+option.  With the value
+.Cm 2
+the kernel executes the processes it would not need to and stops with an
+internal error if one of them has an effect.
 .It Ev NVC_MAX_THREADS
 Limit the number of worker threads
 .Nm

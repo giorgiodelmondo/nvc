@@ -65,6 +65,7 @@ typedef enum {
    OPT_JIT_INTRINSICS,
    OPT_VECTOR_INTRINSICS,
    OPT_SHUFFLE_PROCS,
+   OPT_IDLE_SKIP,
    OPT_PLI_DEBUG,
    OPT_SERVER_PORT,
    OPT_STDERR_LEVEL,
@@ -89,6 +90,12 @@ typedef enum {
 
    OPT_LAST_NAME
 } opt_name_t;
+
+typedef enum {
+   IDLE_RUN,      // Always run
+   IDLE_SKIP,     // Skip a run which cannot have an effect
+   IDLE_CHECK,    // Run and verify that there was no effect
+} idle_skip_t;
 
 typedef enum {
    IEEE_WARNINGS_OFF,

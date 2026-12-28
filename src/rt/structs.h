@@ -36,7 +36,7 @@ typedef A(rt_proc_t *) proc_list_t;
 typedef A(rt_alias_t *) alias_list_t;
 
 typedef enum {
-   W_PROC, W_WATCH, W_PROPERTY, W_TRANSFER, W_TRIGGER,
+   W_PROC, W_WATCH, W_PROPERTY, W_TRANSFER, W_TRIGGER, W_INPUT,
 } wakeable_kind_t;
 
 typedef enum {
@@ -131,6 +131,17 @@ typedef struct {
    rt_message_t *message;   // Received while the process was suspended
 } rt_fork_t;
 
+// A process whose runs have no effect until something it uses changes
+typedef struct {
+   rt_wakeable_t  input;     // Pending if a signal used by the body changed
+   bool           started;   // Reached the event control for the first time
+   bool           quiet;     // The last run only assigned current values
+   unsigned       busy;      // Number of runs since the last idle one
+   unsigned       count;
+   unsigned       max;
+   void         **updates;   // Nexuses assigned by the last run, tagged
+} rt_idle_t;
+
 typedef struct _rt_proc {
    rt_wakeable_t  wakeable;
    tree_t         where;
@@ -139,6 +150,7 @@ typedef struct _rt_proc {
    rt_scope_t    *scope;
    mptr_t         privdata;
    rt_fork_t     *fork;
+   rt_idle_t     *idle;
    ffi_closure_t  closure;   // Has a flexible member
 } rt_proc_t;
 

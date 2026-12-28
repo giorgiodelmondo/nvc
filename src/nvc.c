@@ -1155,6 +1155,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "gtkw",          optional_argument, 0, 'g' },
       { "shuffle",       no_argument,       0, 'H' },
       { "log",           required_argument, 0, 'L' },
+      { "no-idle-skip",  no_argument,       0, 'K' },
       { 0, 0, 0, 0 }
    };
 
@@ -1268,6 +1269,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          break;
       case 'L':
          log_none = parse_log_none(optarg);
+         break;
+      case 'K':
+         opt_set_int(OPT_IDLE_SKIP, IDLE_RUN);
          break;
       default:
          should_not_reach_here();
@@ -2861,6 +2865,8 @@ static void usage(void)
              "Include signals matching GLOB in waveform dump" },
            { "--log={all,none}",
              "Record all signals or only those selected in the TCL shell" },
+           { "--no-idle-skip",
+             "Always run clocked Verilog processes with unchanged inputs" },
            { "--shuffle", "Run processes in random order" },
            { "--stats", "Print time and memory usage at end of run" },
            { "--stop-delta=N", "Stop after N delta cycles (default 10000)" },

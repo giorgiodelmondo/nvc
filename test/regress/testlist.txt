@@ -1873,3 +1873,5 @@ unique3         shell
 wavelog1        shell,tcl
 wavelog2        shell,tcl
 wavelog3        shell,tcl
+idle1           verilog
+idle2           shell

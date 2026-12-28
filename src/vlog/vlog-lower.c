@@ -131,9 +131,18 @@ typedef struct {
 
 typedef A(vlog_node_t) node_list_t;
 
+typedef struct {
+   hset_t      *seen;      // Functions, referenced and local declarations
+   node_list_t  refs;
+   node_list_t  funcs;
+   bool         in_func;
+   bool         reject;
+} find_inputs_t;
+
 #define MAX_CAPTURE 50   // Limited by the number of arguments
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
+static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v);
 
 typedef enum {
    NOEDGE = 0x0,
@@ -8583,6 +8592,193 @@ static bool vlog_has_static_sensitivity(vlog_node_t v, vlog_node_t timing)
    return vlog_stmts(v) == 1;
 }
 
+static void vlog_find_inputs_cb(vlog_node_t v, void *context)
+{
+   // Anything not listed here may have an effect other than an assignment
+   // or depend on something other than the value of a signal
+
+   find_inputs_t *fi = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v) || vlog_is_string(v))
+         fi->reject = true;
+      else {
+         switch (vlog_kind(vlog_ref(v))) {
+         case V_PORT_DECL:
+         case V_NET_DECL:
+         case V_VAR_DECL:
+         case V_LOCAL_DECL:
+            APUSH(fi->refs, v);
+            break;
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+         case V_ENUM_NAME:
+         case V_TYPE_DECL:
+         case V_TF_PORT_DECL:
+         case V_FUNC_DECL:
+            break;
+         default:
+            fi->reject = true;
+         }
+      }
+      break;
+   case V_LOCAL_DECL:
+   case V_VAR_DECL:
+      if (vlog_is_string(v) || vlog_is_dynamic_decl(v))
+         fi->reject = true;
+      else if (vlog_flags(v) & VLOG_F_STATIC)
+         fi->reject = true;
+      else if (!fi->in_func && !vlog_has_value(v)
+               && !(vlog_flags(v) & VLOG_F_AUTOMATIC))
+         fi->reject = true;   // Keeps its value until the next run
+      hset_insert(fi->seen, v);
+      break;
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v) || vlog_has_value(v)
+          || vlog_kind(vlog_ref(v)) != V_FUNC_DECL)
+         fi->reject = true;
+      else if (!hset_contains(fi->seen, vlog_ref(v))) {
+         hset_insert(fi->seen, vlog_ref(v));
+         APUSH(fi->funcs, vlog_ref(v));
+      }
+      break;
+   case V_SYS_FCALL:
+      switch (vlog_subkind(v)) {
+      case V_SYSTF_SIGNED:
+      case V_SYSTF_UNSIGNED:
+      case V_SYSTF_ISUNKNOWN:
+         break;
+      default:
+         fi->reject = true;
+      }
+      break;
+   case V_ASSERT:
+      if (vlog_subkind(v) < V_ASSERT_UNIQUE)
+         fi->reject = true;
+      break;
+   case V_BASSIGN:
+   case V_NBASSIGN:
+      if (vlog_has_delay(v))
+         fi->reject = true;
+      break;
+   case V_EMPTY:
+   case V_SEQ_BLOCK:
+   case V_IF:
+   case V_COND:
+   case V_CASE:
+   case V_CASE_ITEM:
+   case V_FOR_LOOP:
+   case V_FOR_INIT:
+   case V_FOR_STEP:
+   case V_OP_ASSIGN:
+   case V_PREFIX:
+   case V_POSTFIX:
+   case V_RETURN:
+   case V_BREAK:
+   case V_CONTINUE:
+   case V_NUMBER:
+   case V_STRING:
+   case V_REAL:
+   case V_UNARY:
+   case V_BINARY:
+   case V_COND_EXPR:
+   case V_CONCAT:
+   case V_CAST:
+   case V_INSIDE:
+   case V_VALUE_RANGE:
+   case V_PART_SELECT:
+   case V_PATTERN_EXPR:
+   case V_PATTERN_ITEM:
+   case V_LOCALPARAM:
+   case V_DATA_TYPE:
+   case V_DIMENSION:
+   case V_ENUM_DECL:
+   case V_ENUM_NAME:
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      break;
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+   case V_FUNC_DECL:
+   case V_TF_PORT_DECL:
+      if (vlog_is_string(v))
+         fi->reject = true;
+      break;
+   default:
+      fi->reject = true;
+   }
+}
+
+static void vlog_lower_inputs(vlog_gen_t *g, vlog_node_t timing)
+{
+   // The kernel does not need to run the body of a clocked process again if
+   // the last run had no effect and all signals it reads or assigns still
+   // have the same value.  This is only possible if there is no other state
+   // that the body depends on.
+
+   vlog_node_t ctrl = vlog_value(timing);
+   const int nparams = vlog_params(ctrl);
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_subkind(vlog_param(ctrl, i)) == V_EVENT_LEVEL)
+         return;   // Not woken without a change
+   }
+
+   find_inputs_t fi = { .seen = hset_new(16) };
+
+   const int nstmts = vlog_stmts(timing);
+   for (int i = 0; i < nstmts; i++)
+      vlog_visit(vlog_stmt(timing, i), vlog_find_inputs_cb, &fi);
+
+   fi.in_func = true;
+
+   for (int i = 0; i < fi.funcs.count && !fi.reject; i++) {
+      vlog_node_t func = fi.funcs.items[i];
+
+      const int nports = vlog_ports(func);
+      for (int j = 0; j < nports; j++)
+         fi.reject |= vlog_subkind(vlog_port(func, j)) != V_PORT_INPUT;
+
+      vlog_node_t *list LOCAL = NULL;
+      if (vlog_static_locals(func, &list) > 0)
+         fi.reject = true;
+
+      vlog_visit(func, vlog_find_inputs_cb, &fi);
+   }
+
+   unsigned nsignals = 0;
+   for (int i = 0; i < fi.refs.count && !fi.reject; i++) {
+      vlog_node_t d = vlog_ref(fi.refs.items[i]);
+      if (hset_contains(fi.seen, d))
+         continue;   // Local variable or the same signal
+
+      hset_insert(fi.seen, d);
+
+      int hops;
+      vlog_node_t var = vlog_kind(d) == V_PORT_DECL ? vlog_ref(d) : d;
+      mir_value_t ptr = mir_search_object(g->mu, var, &hops);
+      if (mir_is_null(ptr) || hops == 0) {
+         fi.reject = true;
+         break;
+      }
+
+      ptr = mir_build_var_upref(g->mu, hops, ptr.id);
+      if (!mir_points_to(g->mu, ptr, MIR_TYPE_SIGNAL))
+         fi.reject = true;   // Not stored in a signal
+
+      fi.refs.items[nsignals++] = fi.refs.items[i];
+   }
+
+   if (!fi.reject) {
+      for (int i = 0; i < nsignals; i++)
+         vlog_lower_sensitivity(g, fi.refs.items[i]);
+   }
+
+   hset_free(fi.seen);
+   ACLEAR(fi.refs);
+   ACLEAR(fi.funcs);
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_find_shared(g, v);
@@ -8612,6 +8808,9 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
             mir_value_t trigger = mir_build_load(g->mu, trigger_var);
             mir_build_sched_event(g->mu, trigger, MIR_NULL_VALUE);
             g->armed = ctrl;
+
+            if (s0 == vlog_stmt(v, 0))
+               vlog_lower_inputs(g, s0);
          }
       }
    }

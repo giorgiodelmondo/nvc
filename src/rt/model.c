@@ -103,6 +103,11 @@ typedef struct {
    unsigned      max;
 } deferq_t;
 
+typedef enum {
+   UPDATE_BLOCKING,
+   UPDATE_NONBLOCK,
+} update_kind_t;
+
 typedef struct {
    rt_proc_t   *proc;     // Cancelled if this process resumes
    rt_scope_t  *scope;
@@ -171,6 +176,8 @@ typedef struct _rt_model {
    model_thread_t    *threads[MAX_THREADS];
    signal_list_t      eventsigs;
    bool               shuffle;
+   idle_skip_t        idle_skip;
+   rt_idle_t         *recorder;   // Of the process which is running
    bool               liveness;
    rt_trigger_t     **triggertab;
    unsigned           triggertabsz;
@@ -193,6 +200,7 @@ typedef struct {
 #define WAVEFORM_CHUNK  256
 #define PENDING_MIN     4
 #define MAX_RANK        UINT8_MAX
+#define IDLE_RETRY      64
 
 #define TRACE(...) do {                                 \
       if (unlikely(__trace_on))                         \
@@ -218,6 +226,7 @@ static void wakeup_all(rt_model_t *m, void **pending);
 static void notify_event(rt_model_t *m, rt_nexus_t *n);
 static void reset_scope(rt_model_t *m, rt_scope_t *s);
 static void async_run_process(rt_model_t *m, void *arg);
+static void run_armed_process(rt_model_t *m, rt_proc_t *proc);
 static void async_update_property(rt_model_t *m, void *arg);
 static void async_update_driver(rt_model_t *m, void *arg);
 static void async_fast_driver(rt_model_t *m, void *arg);
@@ -651,6 +660,11 @@ static void leave_queue(rt_proc_t *proc)
 
 static void free_process(rt_model_t *m, rt_proc_t *proc)
 {
+   if (proc->idle != NULL) {
+      free(proc->idle->updates);
+      free(proc->idle);
+   }
+
    keep_violations(m, proc);
 
    if (proc->fork != NULL) {
@@ -1773,6 +1787,26 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
    }
 }
 
+static void mark_inputs(rt_nexus_t *n)
+{
+   // The processes which use this nexus must run after the next event
+
+   if (n->pending == NULL)
+      return;
+   else if (pointer_tag(n->pending) == 1) {
+      rt_wakeable_t *obj = untag_pointer(n->pending, rt_wakeable_t);
+      if (obj->kind == W_INPUT)
+         obj->pending = true;
+   }
+   else {
+      rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+      for (int i = 0; i < p->count; i++) {
+         if (p->wake[i] != NULL && p->wake[i]->kind == W_INPUT)
+            p->wake[i]->pending = true;
+      }
+   }
+}
+
 static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset)
 {
    assert(offset < old->width);
@@ -1801,6 +1835,8 @@ static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset)
 
    if (new->flags & NET_F_SKIPPED)
       deferq_do(&m->skippedq, NULL, new);
+
+   mark_inputs(old);   // The list of updates only has the first part
 
    if (old->pending == NULL)
       new->pending = NULL;
@@ -2864,6 +2900,7 @@ void model_reset(rt_model_t *m)
    // Re-read options as these may have changed
    m->stop_delta = opt_get_int(OPT_STOP_DELTA);
    m->shuffle    = opt_get_int(OPT_SHUFFLE_PROCS);
+   m->idle_skip  = m->cover == NULL ? opt_get_int(OPT_IDLE_SKIP) : IDLE_RUN;
 
    __trace_on = opt_get_int(OPT_RT_TRACE);
 
@@ -3007,7 +3044,10 @@ static void sched_event(rt_model_t *m, void **pending, rt_wakeable_t *obj)
    else {
       rt_pending_t *p = untag_pointer(*pending, rt_pending_t);
 
-      for (int i = 0; i < p->count; i++) {
+      // Inputs are never removed and there may be one for each process
+      const int nsearch = obj->kind == W_INPUT ? 0 : p->count;
+
+      for (int i = 0; i < nsearch; i++) {
          if (p->wake[i] == NULL || p->wake[i] == obj) {
             p->wake[i] = obj;
             return;
@@ -3268,7 +3308,7 @@ static void async_run_process(rt_model_t *m, void *arg)
    if (proc->wakeable.armed && proc->fork == NULL) {
       // The process is still in the list of its trigger so ignore the
       // events that happen while it runs
-      run_process(m, proc);
+      run_armed_process(m, proc);
       proc->wakeable.pending = false;
       return;
    }
@@ -3429,6 +3469,10 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
       return;   // Already scheduled
 
    switch (obj->kind) {
+   case W_INPUT:
+      obj->pending = true;
+      break;
+
    case W_PROC:
       {
          rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
@@ -3706,7 +3750,7 @@ static void queue_nonblocking(rt_model_t *m, rt_nexus_t *n, const void *value)
    deferq_do(&m->nonblockq, async_pseudo_source, src);
 }
 
-static bool can_skip_nonblocking(rt_nexus_t *n, const void *value)
+static bool is_settled(rt_nexus_t *n)
 {
    // A non-blocking assignment of the current value has no effect unless
    // another assignment to the same nexus is queued.  If the value is
@@ -3725,7 +3769,21 @@ static bool can_skip_nonblocking(rt_nexus_t *n, const void *value)
                 || n->sources.u.pseudo.waveforms.next != NULL))
       return false;
 
-   return cmp_bytes(nexus_effective(n), value, n->size * n->width);
+   return true;
+}
+
+static bool can_skip_nonblocking(rt_nexus_t *n, const void *value)
+{
+   return is_settled(n)
+      && cmp_bytes(nexus_effective(n), value, n->size * n->width);
+}
+
+static inline void skip_nonblocking(rt_model_t *m, rt_nexus_t *n)
+{
+   if (!(n->flags & NET_F_SKIPPED)) {
+      n->flags |= NET_F_SKIPPED;
+      deferq_do(&m->skippedq, NULL, n);
+   }
 }
 
 static inline void restore_skipped(rt_model_t *m, rt_nexus_t *n)
@@ -3745,6 +3803,104 @@ static void clear_skipped(rt_model_t *m)
    }
 
    m->skippedq.count = 0;
+}
+
+static bool repeat_updates(rt_model_t *m, rt_idle_t *idle)
+{
+   // The body would assign the same values to the same nexuses as in the
+   // last run.  Leave each nexus in the state that would have been the
+   // result or return false if one of the assignments has an effect now.
+
+   for (int i = 0; i < idle->count; i++) {
+      rt_nexus_t *n = untag_pointer(idle->updates[i], rt_nexus_t);
+      if (pointer_tag(idle->updates[i]) == UPDATE_NONBLOCK) {
+         if (!is_settled(n))
+            return false;
+      }
+      else if (n->flags & (NET_F_FORCED | NET_F_PENDING))
+         return false;
+   }
+
+   for (int i = 0; i < idle->count; i++) {
+      if (pointer_tag(idle->updates[i]) == UPDATE_NONBLOCK)
+         skip_nonblocking(m, untag_pointer(idle->updates[i], rt_nexus_t));
+   }
+
+   return true;
+}
+
+static void run_recorded(rt_model_t *m, rt_proc_t *proc)
+{
+   rt_idle_t *idle = proc->idle;
+   idle->input.pending = false;
+   idle->count = 0;
+
+   // The first run ends at the event control before the body
+   idle->quiet = idle->started;
+   idle->started = true;
+
+   m->recorder = idle;
+   run_process(m, proc);
+   m->recorder = NULL;
+
+   if (m->force_stop)
+      idle->quiet = false;   // May have failed
+}
+
+static void check_idle_process(rt_model_t *m, rt_proc_t *proc)
+{
+   // Run the process although it is idle to verify that nothing happens
+
+   rt_idle_t *idle = proc->idle, last = *idle;
+   idle->max = 0;
+   idle->updates = NULL;
+
+   const unsigned procq = m->procq.count, nonblockq = m->nonblockq.count;
+   const size_t events = heap_size(m->eventq_heap);
+
+   run_recorded(m, proc);
+
+   if (m->force_stop)
+      ;   // Interrupted
+   else if (!idle->quiet || idle->input.pending || idle->count != last.count
+            || m->procq.count != procq || m->nonblockq.count != nonblockq
+            || heap_size(m->eventq_heap) != events
+            || (last.count > 0
+                && memcmp(idle->updates, last.updates,
+                          last.count * sizeof(void *)) != 0))
+      fatal_trace("idle process %s has an effect at %s+%d",
+                  istr(proc->name), trace_time(m->now), m->iteration);
+
+   free(last.updates);
+}
+
+static void run_armed_process(rt_model_t *m, rt_proc_t *proc)
+{
+   // The process always waits at the same event control and has no other
+   // state, so if nothing has changed since a run that had no effect
+   // then the result will be the same again
+
+   rt_idle_t *idle = proc->idle;
+
+   if (idle == NULL)
+      run_process(m, proc);
+   else if (!idle->quiet || idle->input.pending
+            || unlikely(jit_debug_hooks > 0 || __trace_on)
+            || !repeat_updates(m, idle)) {
+      if (++(idle->busy) % IDLE_RETRY == 0 || idle->busy < IDLE_RETRY)
+         run_recorded(m, proc);
+      else {
+         // Avoid the cost of the recording if this is never idle
+         idle->input.pending = true;
+         run_process(m, proc);
+      }
+   }
+   else {
+      idle->busy = 0;
+
+      if (unlikely(m->idle_skip == IDLE_CHECK))
+         check_idle_process(m, proc);
+   }
 }
 
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value)
@@ -4834,6 +4990,31 @@ static bool heap_delete_ptr_cb(uint64_t key, void *value, void *ctx)
    return value == ctx;
 }
 
+static inline void record_effect(rt_model_t *m)
+{
+   // The running process changed something: see run_armed_process
+
+   if (m->recorder != NULL) {
+      m->recorder->quiet = false;
+      m->recorder = NULL;
+   }
+}
+
+static inline void record_update(rt_model_t *m, rt_nexus_t *n,
+                                 update_kind_t kind)
+{
+   rt_idle_t *idle = m->recorder;
+   if (idle == NULL)
+      return;
+
+   if (idle->count == idle->max) {
+      idle->max = MAX(PENDING_MIN, idle->max * 2);
+      idle->updates = xrealloc_array(idle->updates, idle->max, sizeof(void *));
+   }
+
+   idle->updates[idle->count++] = tag_pointer(n, kind);
+}
+
 void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                     int offset, size_t count)
 {
@@ -4856,11 +5037,15 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       const size_t valuesz = n->size * n->width;
 
       if (n->flags & NET_F_FORCED) {
+         record_effect(m);
          vptr += valuesz;
          continue;
       }
 
+      record_update(m, n, UPDATE_BLOCKING);
+
       if (!cmp_bytes(eff, vptr, valuesz)) {
+         record_effect(m);
          restore_skipped(m, n);
          copy2(last, eff, vptr, valuesz);
          m->trigger_epoch++;
@@ -4876,6 +5061,7 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 
       if (n->flags & NET_F_PENDING) {
          // Cancel any deferred effective value update
+         record_effect(m);
          heap_delete(m->effective_heap, heap_delete_ptr_cb, n);
          n->flags &= ~NET_F_PENDING;
       }
@@ -4902,16 +5088,20 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
       assert(count >= 0);
 
       if (nonblock && after == 0) {
-         if (!can_skip_nonblocking(n, vptr))
+         if (can_skip_nonblocking(n, vptr)) {
+            record_update(m, n, UPDATE_NONBLOCK);
+            skip_nonblocking(m, n);
+         }
+         else {
+            record_effect(m);
             queue_nonblocking(m, n, vptr);
-         else if (!(n->flags & NET_F_SKIPPED)) {
-            n->flags |= NET_F_SKIPPED;
-            deferq_do(&m->skippedq, NULL, n);
          }
 
          vptr += n->width * n->size;
          continue;
       }
+
+      record_effect(m);
 
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_DEPOSIT);
 
@@ -6034,6 +6224,22 @@ void x_sched_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    rt_wakeable_t *obj = get_active_wakeable();
 
    rt_model_t *m = get_model();
+
+   if (obj->kind == W_PROC && obj->armed) {
+      // The process only waits for its trigger: this is a signal which is
+      // used by the body, see vlog_lower_inputs
+      if (m->idle_skip == IDLE_RUN)
+         return;
+
+      rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
+      if (proc->idle == NULL) {
+         proc->idle = xcalloc(sizeof(rt_idle_t));
+         proc->idle->input.kind = W_INPUT;
+      }
+
+      obj = &(proc->idle->input);
+   }
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    for (; count > 0; n = n->chain) {
       sched_event(m, &(n->pending), obj);
@@ -6696,6 +6902,7 @@ void x_unique_fail(unique_op_t op, object_t *where)
       return;   // May be called during constant folding
 
    rt_model_t *m = get_model();
+   record_effect(m);
 
    for (unsigned i = 0; i < m->violations.count; i++) {
       const violation_t *v = &(m->violations.items[i]);
