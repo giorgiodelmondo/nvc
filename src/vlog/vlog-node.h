@@ -229,6 +229,7 @@ typedef enum {
    V_PATH_DECL,
    V_PATH_DELAY,
    V_ARRAY_METHOD,
+   V_DPI_CALL,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -250,6 +251,7 @@ typedef enum {
    DT_STRING,
    DT_SEMAPHORE,
    DT_MAILBOX,
+   DT_CHANDLE,
 } data_type_t;
 
 typedef enum {
@@ -486,6 +488,11 @@ typedef enum {
    V_CAST_CONST,
    V_CAST_PATTERN,   // String for the %p format specifier
 } vlog_cast_t;
+
+typedef enum {
+   V_DPI_CONTEXT = (1 << 0),   // May use the scope and access objects
+   V_DPI_PURE = (1 << 1),
+} vlog_dpi_flags_t;
 
 typedef enum {
    VLOG_F_SIGNED = (1 << 0),

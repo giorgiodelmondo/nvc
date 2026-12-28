@@ -136,6 +136,7 @@ typedef enum {
    ARRAY_PICK,            // Array with the elements in some positions
    ARRAY_FORMAT,          // String for the %p format specifier
    ARRAY_WATCH,           // Trigger an event after each change
+   ARRAY_BOUNDS,          // Bounds of the array of fixed size it was made of
 } array_op_t;
 
 typedef enum {

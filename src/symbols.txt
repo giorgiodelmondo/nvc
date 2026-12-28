@@ -131,6 +131,53 @@
   vpi_scan;
   vpi_vprintf;
 
+  # Exported by DPI
+  svAckDisabledState;
+  svDimensions;
+  svDpiVersion;
+  svGetArrElemPtr;
+  svGetArrElemPtr1;
+  svGetArrayPtr;
+  svGetBitArrElem;
+  svGetBitArrElem1;
+  svGetBitArrElem1VecVal;
+  svGetBitArrElemVecVal;
+  svGetBitselBit;
+  svGetBitselLogic;
+  svGetCallerInfo;
+  svGetLogicArrElem;
+  svGetLogicArrElem1;
+  svGetLogicArrElem1VecVal;
+  svGetLogicArrElemVecVal;
+  svGetNameFromScope;
+  svGetPartselBit;
+  svGetPartselLogic;
+  svGetScope;
+  svGetScopeFromName;
+  svGetUserData;
+  svHigh;
+  svIncrement;
+  svIsDisabledState;
+  svLeft;
+  svLow;
+  svPutBitArrElem;
+  svPutBitArrElem1;
+  svPutBitArrElem1VecVal;
+  svPutBitArrElemVecVal;
+  svPutBitselBit;
+  svPutBitselLogic;
+  svPutLogicArrElem;
+  svPutLogicArrElem1;
+  svPutLogicArrElem1VecVal;
+  svPutLogicArrElemVecVal;
+  svPutPartselBit;
+  svPutPartselLogic;
+  svPutUserData;
+  svRight;
+  svSetScope;
+  svSize;
+  svSizeOfArray;
+
   # Unit test
   global_func;
 };

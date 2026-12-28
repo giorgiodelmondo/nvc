@@ -116,6 +116,14 @@ command.
 .\" ------------------------------------------------------------
 .Ss Global options
 .Bl -tag -width Ds
+.\" --dpi-lib
+.It Fl \-dpi-lib= Ns Ar file
+Load the shared library
+.Ar file
+with C functions which are called from SystemVerilog.  See section
+.Sx DPI
+for details.  The extension of the file name can be left out.  This
+option may be given several times.
 .\" --help
 .It Fl h , -help
 Display usage summary.
@@ -524,6 +532,13 @@ Prints resource usage information after each elaboration step.
 .\" ------------------------------------------------------------
 .Ss Runtime options
 .Bl -tag -width Ds
+.\" --dpi-lib
+.It Fl \-dpi-lib= Ns Ar file
+Load the shared library
+.Ar file
+with C functions which are called from SystemVerilog.  See section
+.Sx DPI
+for details.  This is the same as the global option.
 .\" --dump-arrays
 .It Fl \-dump-arrays Ns Op =N
 Include memories and nested arrays in the waveform data.  This is
@@ -1729,6 +1744,94 @@ Foreign functions must not modify arrays passed as
 arguments.  Additionally foreign subprograms must not retain any
 pointers passed as arguments after the subprogram returns.  Violating
 these rules will result in unpredictable and hard to debug behaviour.
+.\" ------------------------------------------------------------
+.\" DPI
+.\" ------------------------------------------------------------
+.Sh DPI
+Functions written in C can be called from SystemVerilog after they were
+declared with
+.Ql import \(dqDPI-C\(dq :
+.Bd -literal -offset indent
+import "DPI-C" function int add(input int a, input int b);
+import "DPI-C" pure function real sin(input real x);
+import "DPI-C" context c_name = task load(input string file);
+.Ed
+.Pp
+The header file
+.In svdpi.h
+with the types and the functions which can be used in the C code is
+placed in the system include directory as part of the installation
+process.  The functions are compiled into a shared library, for example
+on Linux:
+.Bd -literal -offset indent
+$ gcc -shared -fPIC -o my_lib.so my_lib.c
+$ nvc -a my_tb.sv -e my_tb
+$ nvc -r --dpi-lib=my_lib.so my_tb
+.Ed
+.Pp
+And on Windows in a MSYS2 MinGW shell, where
+.Ar prefix
+is the installation directory:
+.Bd -literal -offset indent
+$ gcc -shared -I prefix/include -o my_lib.dll my_lib.c \e
+      -L prefix/lib/nvc -lnvcimp
+$ nvc -r --dpi-lib=my_lib.dll my_tb
+.Ed
+.Pp
+The import library
+.Ql nvcimp
+is only necessary if the C code calls functions of the simulator such as
+those in
+.In svdpi.h
+or
+.In vpi_user.h .
+Libraries which are used by
+.Pa my_lib.dll
+are searched in its own directory first and then in the directories in
+.Ev PATH .
+.Pp
+The functions are searched in the libraries given with
+.Fl \-dpi-lib
+in the order of the command line, then in the plugins given with
+.Fl \-load
+and in the simulator with its system libraries.  If one is not found then
+the simulation is not started.  The library is not needed to analyse or
+elaborate a design: a call in the initial value of a variable is made
+when the simulation starts.
+.Pp
+The types of the arguments and the result are:
+.Bl -column "chandle, string input" -offset indent
+.It Sy "SystemVerilog type" Ta Sy "C type"
+.It Li "byte, shortint" Ta Vt char , Vt "short int"
+.It Li "int, longint" Ta Vt int , Vt "long long"
+.It Li "real, shortreal" Ta Vt double , Vt float
+.It Li "string" Ta Vt "const char *"
+.It Li "chandle" Ta Vt "void *"
+.It Li "bit, logic" Ta Vt svBit , Vt svLogic
+.It Li "bit [N:0]" Ta Vt "svBitVecVal *"
+.It Li "logic [N:0]" Ta Vt "svLogicVecVal *"
+.It Li "int a[]" Ta Vt svOpenArrayHandle
+.El
+.Pp
+Arguments with direction
+.Ql output
+or
+.Ql inout
+are pointers to these types.  An imported task returns an
+.Vt int
+which should be zero.
+.Pp
+Pointers passed as arguments must not be used after the function has
+returned.  A string returned by the C function is copied at once.  Static
+variables of the C code keep their values when the simulation is
+restarted from the
+.Tn TCL
+shell.
+.Pp
+The following are not supported:
+.Ql export \(dqDPI-C\(dq ,
+arguments which are unpacked structures and open arrays with more than
+one unpacked dimension.
 .Sh ENVIRONMENT
 .Bl -tag -width "NVC_CONCURRENT_JOBS"
 .It Ev NVC_CONCURRENT_JOBS

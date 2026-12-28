@@ -5532,6 +5532,7 @@ static void shell_vlog_type_name(vlog_node_t v, text_buf_t *tb)
       case DT_REALTIME:  what = "realtime"; break;
       case DT_EVENT:     what = "event"; break;
       case DT_STRING:    what = "string"; break;
+      case DT_CHANDLE:   what = "chandle"; break;
       default:
          what = tb_len(tb) == 0 ? "logic" : NULL;
          vector = true;

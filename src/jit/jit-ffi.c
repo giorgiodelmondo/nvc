@@ -26,6 +26,7 @@
 #include "type.h"
 #include "vhpi/vhpi-model.h"
 #include "vlog/vlog-node.h"
+#include "vpi/dpi-model.h"
 #include "vpi/vpi-model.h"
 
 #include <assert.h>
@@ -577,7 +578,11 @@ void jit_do_syscall(vlog_node_t where, jit_anchor_t *caller, jit_scalar_t *args,
                     tlab_t *tlab)
 {
    const vlog_kind_t kind = vlog_kind(where);
-   if (kind != V_SYS_TCALL && kind != V_SYS_FCALL) {
+   if (kind == V_DPI_CALL) {
+      dpi_call_foreign(where, args);
+      return;
+   }
+   else if (kind != V_SYS_TCALL && kind != V_SYS_FCALL) {
       vpi_fetch_output(where, args);
       return;
    }

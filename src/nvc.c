@@ -41,6 +41,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
+#include "vpi/dpi-model.h"
 #include "vpi/vpi-model.h"
 
 #include <getopt.h>
@@ -1135,6 +1136,49 @@ static bool parse_log_none(const char *str)
          "'all' or 'none'", str);
 }
 
+static void create_scopes(rt_model_t *m, tree_t block, rt_scope_t *parent)
+{
+   // The same scopes in the same order as reheat() but the code for
+   // them has already been generated
+   rt_scope_t *s = create_scope(m, block, parent);
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; parent == NULL && i < nstmts; i++) {
+      // The variables of Verilog packages are initialised first
+      tree_t stmt = tree_stmt(block, i);
+      if (vlog_is_package_block(stmt))
+         create_scopes(m, stmt, s);
+   }
+
+   for (int i = 0; i < nstmts; i++) {
+      tree_t stmt = tree_stmt(block, i);
+      if (tree_kind(stmt) == T_BLOCK && !vlog_is_package_block(stmt))
+         create_scopes(m, stmt, s);
+   }
+}
+
+static bool prepare_foreign(tree_t top, cmd_state_t *state, bool check)
+{
+   // Functions written in C are not called while the design is elaborated:
+   // if one was used for the initial value of a variable then this must be
+   // evaluated again
+
+   const bool found = dpi_find_imports(top);
+
+   if (check)
+      dpi_check_imports();
+
+   if (dpi_calls_skipped() && state->model != NULL) {
+      model_free(state->model);
+      jit_reset(state->jit);
+
+      state->model = model_new(state->jit, state->cover);
+      create_scopes(state->model, top, NULL);
+   }
+
+   return found;
+}
+
 static int run_cmd(int argc, char **argv, cmd_state_t *state)
 {
    static struct option long_options[] = {
@@ -1151,6 +1195,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "exit-severity", required_argument, 0, 'x' },
       { "dump-arrays",   optional_argument, 0, 'a' },
       { "load",          required_argument, 0, 'l' },
+      { "dpi-lib",       required_argument, 0, 'C' },
       { "vhpi-debug",    no_argument,       0, 'D' },
       { "vhpi-trace",    no_argument,       0, 'T' },
       { "gtkw",          optional_argument, 0, 'g' },
@@ -1239,6 +1284,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       case 'l':
          tb_append(pli_plugins, ',');
          tb_cat(pli_plugins, optarg);
+         break;
+      case 'C':
+         dpi_load_library(optarg);
          break;
       case 'x':
          parse_exit_severity(optarg);
@@ -1342,6 +1390,10 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    if (state->jit == NULL)
       state->jit = get_jit(state);
 
+   // The functions may also be in a plugin which is loaded later
+   const bool have_dpi =
+      prepare_foreign(top, state, tb_len(pli_plugins) == 0);
+
    if (state->model == NULL) {
       state->model = model_new(state->jit, state->cover);
       reheat(top, state->registry, state->mir, state->cover, state->model);
@@ -1349,7 +1401,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    pli_context_new(state, nglobal);
 
-   if (tb_len(pli_plugins) > 0 || tb_len(state->plugins) > 0) {
+   const bool pli_init = tb_len(pli_plugins) > 0 || tb_len(state->plugins) > 0;
+   if (pli_init) {
       vhpi_context_initialise(state->vhpi, top, state->model, state->jit);
       vpi_context_initialise(state->vpi, top, state->model, state->jit,
                              state->plusargs.count, state->plusargs.items);
@@ -1357,8 +1410,14 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    else if (state->plusargs.count > 0 && !contains_verilog(top))
       warnf("found plusargs on command line but no VHPI plugin was loaded");
 
-   if (tb_len(pli_plugins) > 0)
+   if (tb_len(pli_plugins) > 0) {
       vhpi_load_plugins(tb_get(pli_plugins));
+      dpi_check_imports();
+   }
+
+   if (have_dpi && !pli_init)
+      vpi_context_initialise(state->vpi, top, state->model, state->jit,
+                             state->plusargs.count, state->plusargs.items);
 
    set_ctrl_c_handler(ctrl_c_handler, state->model);
 
@@ -1936,28 +1995,6 @@ static void shell_wave_stopped(void *ctx)
       wave_dumper_flush(ss->dumper);
 }
 
-static void shell_create_scopes(rt_model_t *m, tree_t block,
-                                rt_scope_t *parent)
-{
-   // The same scopes in the same order as reheat() but the code for
-   // them has already been generated
-   rt_scope_t *s = create_scope(m, block, parent);
-
-   const int nstmts = tree_stmts(block);
-   for (int i = 0; parent == NULL && i < nstmts; i++) {
-      // The variables of Verilog packages are initialised first
-      tree_t stmt = tree_stmt(block, i);
-      if (vlog_is_package_block(stmt))
-         shell_create_scopes(m, stmt, s);
-   }
-
-   for (int i = 0; i < nstmts; i++) {
-      tree_t stmt = tree_stmt(block, i);
-      if (tree_kind(stmt) == T_BLOCK && !vlog_is_package_block(stmt))
-         shell_create_scopes(m, stmt, s);
-   }
-}
-
 static rt_model_t *shell_restart_model(void *ctx)
 {
    shell_session_t *ss = ctx;
@@ -1975,7 +2012,7 @@ static rt_model_t *shell_restart_model(void *ctx)
 
    // Coverage counts of all runs are added up
    rt_model_t *m = model_new(state->jit, state->cover);
-   shell_create_scopes(m, ss->top, NULL);
+   create_scopes(m, ss->top, NULL);
 
    state->vhpi = NULL;
    state->vpi = NULL;
@@ -2074,6 +2111,9 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
 
       warn_skipped_assertions(top, meta);
    }
+
+   if (top != NULL)
+      prepare_foreign(top, state, true);
 
    if (top != NULL && state->model == NULL) {
       if (state->cover == NULL)
@@ -2193,6 +2233,9 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
 
       warn_skipped_assertions(top, meta);
    }
+
+   if (top != NULL)
+      prepare_foreign(top, state, true);
 
    if (top != NULL && state->model == NULL) {
       if (state->cover == NULL)
@@ -2758,7 +2801,7 @@ static void usage(void)
       struct {
          const char *args;
          const char *usage;
-      } options[16];
+      } options[17];
    } groups[] = {
       { "Commands",
         {
@@ -2787,6 +2830,8 @@ static void usage(void)
       },
       { "Global options",
         {
+           { "--dpi-lib=FILE", "Load library with functions which are imported "
+             "in Verilog" },
            { "-h, --help", "Display this message and exit" },
            { "-H SIZE", "Set the maximum heap size to SIZE bytes" },
            { "--ieee-warnings={on,off,off-at-0}",
@@ -3149,6 +3194,7 @@ int main(int argc, char **argv)
       { "force-init",    no_argument,       0, 'f' }, // DEPRECATED 1.7
       { "stderr",        required_argument, 0, 'E' },
       { "load",          required_argument, 0, 'l' },
+      { "dpi-lib",       required_argument, 0, 'C' },
       { "vhpi-debug",    no_argument,       0, 'D' },
       { "vhpi-trace",    no_argument,       0, 'T' },
       { "seed",          required_argument, 0, 'S' },
@@ -3213,6 +3259,9 @@ int main(int argc, char **argv)
       case 'l':
          tb_append(state.plugins, ',');
          tb_cat(state.plugins, optarg);
+         break;
+      case 'C':
+         dpi_load_library(optarg);
          break;
       case 'T':
          opt_set_str(OPT_PLI_TRACE, "1");

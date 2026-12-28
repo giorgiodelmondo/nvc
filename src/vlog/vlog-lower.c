@@ -30,6 +30,7 @@
 #include "type.h"
 #include "option.h"
 #include "vlog/vlog-defs.h"
+#include "vlog/vlog-dpi.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
@@ -302,6 +303,7 @@ static bool vlog_is_vector_type(vlog_node_t v)
       case DT_STRING:
       case DT_SEMAPHORE:
       case DT_MAILBOX:
+      case DT_CHANDLE:
       case DT_REAL:
       case DT_SHORTREAL:
          return true;
@@ -442,6 +444,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_EVENT:   // Changes value when triggered
    case DT_SEMAPHORE:   // Number of the object
    case DT_MAILBOX:
+   case DT_CHANDLE:     // Address
       ti->twostate = true;
       ti->size = vlog_size(v);
       ti->type = vlog_twostate_type(g, ti->size, issigned);
@@ -5485,6 +5488,9 @@ static void vlog_describe_type(vlog_gen_t *g, vlog_shape_t shape,
                    mir_get_signed(g->mu, info.ti->type) ? 'i' : 'u',
                    info.ti->size);
          return;
+      case DT_CHANDLE:
+         tb_append(tb, 'h');
+         return;
       default:
          break;
       }
@@ -7197,6 +7203,58 @@ static void vlog_lower_ref_port(vlog_gen_t *g, vlog_node_t decl, int nth)
    mir_put_object(g->mu, port, var);
 }
 
+static mir_value_t vlog_lower_dpi_bounds(vlog_gen_t *g, vlog_node_t port,
+                                         vlog_node_t arg, mir_value_t handle)
+{
+   // The bounds of the actual are visible through an open array argument,
+   // those of a dynamic array are the default
+
+   if (!vlog_is_dynamic(port) || vlog_is_dynamic(arg))
+      return handle;
+
+   vlog_node_t dim = NULL;
+   if (vlog_kind(arg) == V_PART_SELECT) {
+      if (vlog_subkind(arg) != V_RANGE_CONST)
+         fatal_at(vlog_loc(arg), "sorry, a part of an array with a variable "
+                  "position is not supported as an open array argument");
+
+      dim = arg;
+   }
+   else {
+      const vlog_shape_t s = vlog_shape_of(arg);
+      if (s.decl != NULL && vlog_shape_unpacked(s) > 0)
+         dim = vlog_shape_dim(s, 0);
+   }
+
+   int64_t left, right;
+   if (dim == NULL || !vlog_bounds(dim, &left, &right))
+      return handle;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   return vlog_string_op(g, ARRAY_BOUNDS, vlog_handle_type(g), 3, handle,
+                         mir_const(g->mu, t_offset, left),
+                         mir_const(g->mu, t_offset, right));
+}
+
+static void vlog_lower_dpi_args(vlog_gen_t *g, vlog_node_t v,
+                                mir_value_t *args)
+{
+   vlog_node_t decl = vlog_ref(v);
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t port = vlog_port(decl, i), arg = vlog_param(v, i);
+      if (!vlog_is_dynamic(port))
+         continue;
+      else if (vlog_subkind(port) == V_PORT_INPUT)
+         args[i] = vlog_lower_dpi_bounds(g, port, arg, args[i]);
+      else {
+         mir_value_t handle = mir_build_load(g->mu, args[i]);
+         mir_build_store(g->mu, args[i],
+                         vlog_lower_dpi_bounds(g, port, arg, handle));
+      }
+   }
+}
+
 static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
                                         const ref_arg_t *refs)
 {
@@ -7247,6 +7305,9 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
       else
          args[pos++] = vlog_lower_output_arg(g, port, vlog_param(v, i));
    }
+
+   if (vlog_dpi_call(decl) != NULL)
+      vlog_lower_dpi_args(g, v, args + first);
 
    mir_type_t type = MIR_NULL_TYPE;
    if (vlog_has_type(decl))
@@ -8358,7 +8419,7 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          fatal_at(vlog_loc(v), "sorry, null cannot be used here");
       else {
          const type_info_t *ti = vlog_type_info(g, vlog_type(v));
-         if (vlog_is_queue(v))
+         if (vlog_is_queue(v) || vlog_is_chandle(v))
             return mir_const_vec(g->mu, ti->type, 0, 0);
 
          return mir_build_null(g->mu, ti->type);
@@ -10674,6 +10735,36 @@ static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
+static void vlog_lower_dpi_call(vlog_gen_t *g, vlog_node_t v)
+{
+   // Call a function implemented in C with pointers to the variables which
+   // have the arguments and the result
+
+   vlog_node_t decl = vlog_ref(v);
+   const bool has_result =
+      vlog_kind(decl) == V_FUNC_DECL && vlog_has_type(decl);
+   const int nports = vlog_ports(decl);
+
+   mir_value_t *args LOCAL = xmalloc_array(nports + 2, sizeof(mir_value_t));
+
+   if (nports > DPI_MAX_ARGS)
+      fatal_at(vlog_loc(decl), "sorry, imported functions with more than %d "
+               "arguments are not supported", DPI_MAX_ARGS);
+
+   int nargs = 0;
+   args[nargs++] = vlog_lower_systf_context(g);
+
+   for (int i = 0; i < nports; i++)
+      args[nargs++] = vlog_get_local(g, vlog_port(decl, i));
+
+   if (has_result)
+      args[nargs++] = vlog_get_local(g, decl);
+
+   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_build_syscall(g->mu, vlog_ident(v), MIR_NULL_TYPE, MIR_NULL_STAMP,
+                     locus, args, nargs);
+}
+
 static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
                                  const ref_arg_t *refs)
 {
@@ -10723,6 +10814,9 @@ static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
       else
          args[i + 1] = vlog_lower_as_decl(g, port, vlog_param(v, i), ti);
    }
+
+   if (vlog_dpi_call(decl) != NULL)
+      vlog_lower_dpi_args(g, v, args + 1);
 
    vlog_pin_arrays(g, refs, nparams, 1);
 
@@ -11383,6 +11477,9 @@ static void vlog_lower_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       break;
    case V_ASSERT:
       vlog_lower_assert(g, s, gs);
+      break;
+   case V_DPI_CALL:
+      vlog_lower_dpi_call(g, s);
       break;
    default:
       CANNOT_HANDLE(s);

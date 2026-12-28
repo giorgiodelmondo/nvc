@@ -182,8 +182,9 @@ unsigned vlog_size(vlog_node_t v)
             size *= 32;   // Number of an entry in the table of strings
          else if (vlog_kind(v) == V_DATA_TYPE
                   && (vlog_subkind(v) == DT_SEMAPHORE
-                      || vlog_subkind(v) == DT_MAILBOX))
-            size *= 64;   // Number of the object
+                      || vlog_subkind(v) == DT_MAILBOX
+                      || vlog_subkind(v) == DT_CHANDLE))
+            size *= 64;   // Number of the object or a pointer
          else if (vlog_kind(v) == V_DATA_TYPE
                   && (vlog_subkind(v) == DT_REAL
                       || vlog_subkind(v) == DT_SHORTREAL))
@@ -531,6 +532,7 @@ int64_t vlog_bits(vlog_node_t v)
       case DT_EVENT:
       case DT_SEMAPHORE:
       case DT_MAILBOX:
+      case DT_CHANDLE:
          return 0;
       default:
          return vlog_size(v);
@@ -692,6 +694,7 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
          case DT_EVENT:
          case DT_SEMAPHORE:
          case DT_MAILBOX:
+         case DT_CHANDLE:
             return false;
          case DT_REAL:
          case DT_SHORTREAL:
@@ -1729,7 +1732,7 @@ unsigned vlog_shape_width(vlog_shape_t s)
    case V_DATA_TYPE:
       if (vlog_subkind(base) == DT_STRING)
          return part ? 8 : width * 32;
-      else if (vlog_is_queue(base))
+      else if (vlog_is_queue(base) || vlog_is_chandle(base))
          return width * 64;
       else
          return width;
@@ -1822,7 +1825,7 @@ bool vlog_has_type_params(vlog_node_t v)
    return false;
 }
 
-static bool is_twostate_type(vlog_node_t dt)
+bool is_twostate_type(vlog_node_t dt)
 {
    switch (vlog_kind(dt)) {
    case V_TYPE_DECL:
@@ -1848,6 +1851,7 @@ static bool is_twostate_type(vlog_node_t dt)
       case DT_BYTE:
       case DT_SEMAPHORE:
       case DT_MAILBOX:
+      case DT_CHANDLE:
          return true;
       default:
          return false;
@@ -3541,6 +3545,10 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
       if (vlog_subkind(a) != vlog_subkind(b))
          return false;
    }
+   else if (vlog_is_chandle(a) || vlog_is_chandle(b)) {
+      if (vlog_subkind(a) != vlog_subkind(b))
+         return false;
+   }
    else if (vlog_is_queue(a) || vlog_is_queue(b)) {
       if (vlog_subkind(a) != vlog_subkind(b)
           || vlog_has_value(a) != vlog_has_value(b))
@@ -3722,9 +3730,11 @@ static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type)
    switch (akind) {
    case DT_STRING:
    case DT_EVENT:
+   case DT_CHANDLE:
       return akind == bkind;
    default:
-      if (bkind == DT_STRING || bkind == DT_EVENT || vlog_is_queue(abase)
+      if (bkind == DT_STRING || bkind == DT_EVENT || bkind == DT_CHANDLE
+          || vlog_is_queue(abase)
           || vlog_is_queue(bbase))
          return false;
    }
@@ -3859,6 +3869,7 @@ static void format_packed_type(vlog_node_t v, text_buf_t *tb)
             [DT_EVENT]     = { "event", false, false },
             [DT_SEMAPHORE] = { "semaphore", false, false },
             [DT_MAILBOX]   = { "mailbox", false, false },
+            [DT_CHANDLE]   = { "chandle", false, false },
          };
 
          const data_type_t dt = vlog_subkind(v);
@@ -3959,6 +3970,34 @@ bool vlog_is_queue(vlog_node_t v)
 
    const data_type_t dt = vlog_subkind(type);
    return dt == DT_SEMAPHORE || dt == DT_MAILBOX;
+}
+
+bool vlog_is_chandle(vlog_node_t v)
+{
+   // True for a pointer which is only used by foreign functions, see
+   // 1800-2023 section 6.14
+
+   vlog_node_t type = vlog_get_type(v);
+   return type != NULL && vlog_kind(type) == V_DATA_TYPE
+      && !vlog_has_type(type) && vlog_subkind(type) == DT_CHANDLE;
+}
+
+vlog_node_t vlog_dpi_call(vlog_node_t v)
+{
+   // The body of a function or task that is implemented in C or NULL
+
+   switch (vlog_kind(v)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      if (vlog_stmts(v) == 1) {
+         vlog_node_t s = vlog_stmt(v, 0);
+         if (vlog_kind(s) == V_DPI_CALL)
+            return s;
+      }
+      return NULL;
+   default:
+      return NULL;
+   }
 }
 
 bool vlog_is_queue_method(vlog_node_t v)

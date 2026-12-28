@@ -141,6 +141,8 @@ static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
 static void p_property_list_of_arguments(void);
 static vlog_flags_t p_lifetime(void);
+static vlog_node_t p_dpi_import(bool allowed);
+static void p_dpi_export(void);
 static vlog_node_t p_package_scoped_identifier(void);
 static vlog_node_t p_type_identifier(void);
 static ident_t p_identifier(void);
@@ -661,7 +663,7 @@ static bool scan_type_declaration(void)
    case tENUM:      case tSVINT:    case tINTEGER: case tSVREAL:
    case tSHORTREAL: case tREALTIME: case tBIT:     case tLOGIC:
    case tSHORTINT:  case tTIME:     case tLONGINT: case tBYTE:
-   case tSTRINGK:   case tTYPE:
+   case tSTRINGK:   case tTYPE:     case tCHANDLE:
       return true;
    case tID:
       if (scan_queue_type())
@@ -1662,6 +1664,17 @@ static vlog_node_t p_data_type(void)
          return v;
       }
 
+   case tCHANDLE:
+      {
+         consume(tCHANDLE);
+
+         vlog_node_t v = vlog_new(V_DATA_TYPE);
+         vlog_set_subkind(v, DT_CHANDLE);
+         vlog_set_loc(v, &state.last_loc);
+
+         return v;
+      }
+
    default:
       one_of(tBIT, tLOGIC, tREG, tBYTE, tSHORTINT, tSVINT, tLONGINT, tINTEGER,
              tTIME, tSVREAL, tREALTIME, tSHORTREAL, tSTRUCT, tUNION, tENUM,
@@ -1719,6 +1732,7 @@ static vlog_node_t p_data_type_or_implicit(void)
    case tBYTE:
    case tEVENT:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
       return p_data_type();
    default:
@@ -3101,6 +3115,7 @@ static bool scan_type_argument(void)
    case tSHORTREAL:
    case tREALTIME:
    case tSTRINGK:
+   case tCHANDLE:
       return peek_nth(2) != tTICK;
    case tSTRUCT:
    case tUNION:
@@ -9533,7 +9548,14 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
       }
       break;
    case tIMPORT:
-      p_package_import_declaration(parent);
+      if (peek_nth(2) == tSTRING) {
+         vlog_node_t v = p_dpi_import(kind == V_VAR_DECL
+                                      && vlog_kind(parent) != V_CLASS_DECL);
+         if (v != NULL)
+            vlog_add_decl(parent, v);
+      }
+      else
+         p_package_import_declaration(parent);
       break;
    default:
       {
@@ -9646,7 +9668,28 @@ static void p_tf_port_dimensions(vlog_node_t port)
    check_array_elements(vlog_type(port), "arguments");
 }
 
-static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
+static bool scan_unnamed_type(void)
+{
+   // True if the next tokens are the name of a type that is not followed
+   // by the name of the argument
+
+   if (peek() != tID)
+      return false;
+
+   switch (peek_nth(peek_scope() + 2)) {
+   case tCOMMA:
+   case tRPAREN:
+      {
+         vlog_node_t dt = peek_reference();
+         return dt != NULL && is_data_type(dt);
+      }
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt,
+                                  bool foreign)
 {
    // { attribute_instance } [ tf_port_direction ] [ var ]
    //    data_type_or_implicit [ port_identifier { variable_dimension }
@@ -9661,8 +9704,11 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt)
    if (scan(tINPUT, tOUTPUT, tINOUT, tREF, tCONST)) {
       *kind = p_tf_port_direction();
       optional(tVAR);
-      *dt = p_data_type_or_implicit();
+      *dt = foreign && scan_unnamed_type()
+         ? p_data_type() : p_data_type_or_implicit();
    }
+   else if (foreign && scan_unnamed_type())
+      *dt = p_data_type();
    else if (optional(tVAR) || peek() != tID || scan_type_identifier())
       *dt = p_data_type_or_implicit();
    else if (*dt == NULL)
@@ -9690,10 +9736,13 @@ static void p_tf_port_list(vlog_node_t tf)
 
    BEGIN("task or function port list");
 
+   // The arguments of an imported function may not have a name
+   const bool foreign = vlog_dpi_call(tf) != NULL;
+
    v_port_kind_t kind = V_PORT_INPUT;
    vlog_node_t dt = NULL;
    do {
-      vlog_node_t v = p_tf_port_item(&kind, &dt);
+      vlog_node_t v = p_tf_port_item(&kind, &dt, foreign);
       vlog_add_port(tf, v);
 
       if (vlog_has_ident(v))  // Ignore unnamed ports
@@ -9898,6 +9947,7 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tLONGINT:
    case tTIME:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
    case tEVENT:
    case tVOID:
@@ -10016,6 +10066,211 @@ static vlog_node_t p_function_declaration(void)
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
+}
+
+static bool p_dpi_spec_string(void)
+{
+   // "DPI-C" | "DPI"
+
+   BEGIN("DPI specification string");
+
+   if (!consume(tSTRING))
+      return false;
+
+   text_buf_t *tb = state.last_lval.text;
+   const bool ok = strcmp(tb_get(tb), "DPI-C") == 0;
+   if (!ok) {
+      diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
+      diag_printf(d, "expected \"DPI-C\" but found \"%s\"", tb_get(tb));
+      if (strcmp(tb_get(tb), "DPI") == 0)
+         diag_hint(d, &state.last_loc, "sorry, the interface with this name "
+                   "is not supported, it has a different representation of "
+                   "vectors");
+      diag_emit(d);
+   }
+
+   tb_free(tb);
+   return ok;
+}
+
+static ident_t p_dpi_c_identifier(void)
+{
+   // [ c_identifier = ]
+
+   BEGIN("C identifier");
+
+   ident_t id = p_identifier();
+   consume(tEQ);
+   return id;
+}
+
+static void check_c_identifier(ident_t id, const loc_t *loc)
+{
+   const char *str = istr(id);
+   bool valid = *str != '\0' && !isdigit_iso88591(*str);
+   for (const char *p = str; valid && *p != '\0'; p++)
+      valid = (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z')
+         || (*p >= 'A' && *p <= 'Z') || *p == '_';
+
+   if (!valid) {
+      diag_t *d = diag_new(DIAG_ERROR, loc);
+      diag_printf(d, "%pQ cannot be the name of a function in C", id);
+      diag_hint(d, loc, "give another one before the prototype as in "
+                "\"DPI-C\" c_name = function");
+      diag_emit(d);
+   }
+}
+
+static void check_dpi_port(vlog_node_t port, int nth)
+{
+   // The arguments of an imported function may not have a name
+
+   if (!vlog_has_ident(port)) {
+      vlog_set_ident(port, ident_sprintf("arg%d", nth + 1));
+      p_tf_port_dimensions(port);   // From a named type
+   }
+
+   if (vlog_is_ref_port(port)) {
+      parse_error(vlog_loc(port), "argument %pQ of an imported function "
+                  "cannot be passed by reference", vlog_ident(port));
+      vlog_set_subkind(port, V_PORT_INPUT);
+   }
+
+   // The function writes to the elements of the array given in the call and
+   // cannot change its size
+   if (vlog_subkind(port) == V_PORT_OUTPUT
+       && vlog_has_dynamic_dims(vlog_type(port)))
+      vlog_set_subkind(port, V_PORT_INOUT);
+}
+
+static vlog_node_t p_dpi_import(bool allowed)
+{
+   // import dpi_spec_string [ context | pure ] [ c_identifier = ]
+   //     function data_type_or_void function_identifier
+   //     [ ( [ tf_port_list ] ) ] ;
+   //   | import dpi_spec_string [ context ] [ c_identifier = ]
+   //     task task_identifier [ ( [ tf_port_list ] ) ] ;
+
+   BEGIN("DPI import declaration");
+
+   consume(tIMPORT);
+
+   if (!p_dpi_spec_string()) {
+      drop_tokens_until(&state, tSEMI);
+      return NULL;
+   }
+
+   if (!allowed)
+      parse_error(CURRENT_LOC, "functions cannot be imported here");
+
+   int flags = 0;
+   if (peek() == tID && peek_nth(2) != tEQ) {
+      if (icmp(peek_ident(1), "context"))
+         flags |= V_DPI_CONTEXT;
+      else if (icmp(peek_ident(1), "pure"))
+         flags |= V_DPI_PURE;
+
+      if (flags != 0)
+         consume(tID);
+   }
+
+   ident_t cname = NULL;
+   if (peek() == tID) {
+      cname = p_dpi_c_identifier();
+      check_c_identifier(cname, &state.last_loc);
+   }
+
+   vlog_node_t v;
+   if (peek() == tTASK) {
+      consume(tTASK);
+
+      if (flags & V_DPI_PURE)
+         parse_error(&state.last_loc, "an imported task cannot be pure");
+
+      v = vlog_new(V_TASK_DECL);
+   }
+   else {
+      if (!consume(tFUNCTION)) {
+         drop_tokens_until(&state, tSEMI);
+         return NULL;
+      }
+
+      v = vlog_new(V_FUNC_DECL);
+
+      vlog_node_t dt = p_function_data_type_or_implicit();
+      if (dt != NULL)
+         vlog_set_type(v, dt);
+   }
+
+   vlog_flags_t vflags = VLOG_F_AUTOMATIC;
+   if (vlog_symtab_in_package(symtab))
+      vflags |= VLOG_F_PACKAGE;
+   vlog_set_flags(v, vflags);
+
+   ident_t id = p_identifier();
+   vlog_set_ident(v, id);
+   vlog_set_loc(v, &state.last_loc);
+
+   // The block may not have a name if this is not allowed here
+   ident_t qual = allowed ? vlog_symtab_qualified(symtab) : NULL;
+   vlog_set_ident2(v, qual ?: unit_scope());
+
+   if (cname == NULL) {
+      cname = id;
+      check_c_identifier(cname, &state.last_loc);
+   }
+
+   vlog_node_t call = vlog_new(V_DPI_CALL);
+   vlog_set_loc(call, &state.last_loc);
+   vlog_set_ident(call, cname);
+   vlog_set_ival(call, flags);
+   vlog_set_ref(call, v);
+   vlog_add_stmt(v, call);
+
+   vlog_symtab_put(symtab, v);
+   vlog_symtab_push(symtab, v);
+
+   if (optional(tLPAREN)) {
+      if (peek() != tRPAREN)
+         p_tf_port_list(v);
+      consume(tRPAREN);
+   }
+
+   vlog_symtab_pop(symtab);
+
+   const int nports = vlog_ports(v);
+   for (int i = 0; i < nports; i++)
+      check_dpi_port(vlog_port(v, i), i);
+
+   consume(tSEMI);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static void p_dpi_export(void)
+{
+   // export dpi_spec_string [ c_identifier = ] function function_identifier ;
+   //   | export dpi_spec_string [ c_identifier = ] task task_identifier ;
+
+   BEGIN("DPI export declaration");
+
+   consume(tEXPORT);
+
+   if (!p_dpi_spec_string()) {
+      drop_tokens_until(&state, tSEMI);
+      return;
+   }
+
+   if (peek() == tID)
+      (void)p_dpi_c_identifier();
+
+   one_of(tFUNCTION, tTASK);
+   ident_t id = p_identifier();
+   consume(tSEMI);
+
+   parse_error(CURRENT_LOC, "sorry, %pQ cannot be called from C as the export "
+               "of functions and tasks is not supported", id);
 }
 
 static vlog_node_t p_constant_param_expression(void)
@@ -10218,7 +10473,7 @@ static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,
 
    BEGIN("class constructor argument");
 
-   vlog_node_t v = p_tf_port_item(kind, dt);
+   vlog_node_t v = p_tf_port_item(kind, dt, false);
    vlog_symtab_put(symtab, v);
    vlog_add_param(parent, v);
 }
@@ -10460,6 +10715,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
    case tTIME:
    case tCONST:
@@ -10533,6 +10789,7 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
    case tIMPORT:
       p_data_declaration(parent, V_VAR_DECL);
@@ -10552,6 +10809,9 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       break;
    case tFUNCTION:
       vlog_add_decl(parent, p_function_declaration());
+      break;
+   case tEXPORT:
+      p_dpi_export();
       break;
    case tLOCALPARAM:
       p_local_parameter_declaration(parent);
@@ -11206,8 +11466,10 @@ static void p_module_common_item(vlog_node_t mod)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
    case tIMPORT:
+   case tEXPORT:
    case tPROPERTY:
    case tSEQUENCE:
    case tDEFAULT:
@@ -13606,8 +13868,10 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
    case tIMPORT:
+   case tEXPORT:
    case tFINAL:
    case tASSERT:
    case tASSUME:
@@ -13916,8 +14180,10 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tLONGINT:
    case tBYTE:
    case tSTRINGK:
+   case tCHANDLE:
    case tTYPE:
    case tIMPORT:
+   case tEXPORT:
    case tBIND:
    case tDEFPARAM:
    case tFINAL:
@@ -15232,7 +15498,7 @@ static void p_package_item(vlog_node_t parent)
 
    BEGIN("package item");
 
-   if (peek() == tEXPORT)
+   if (peek() == tEXPORT && peek_nth(2) != tSTRING)
       p_package_export_declaration(parent);
    else if (scan(tTIMEUNIT, tTIMEPREC))
       p_timeunits_declaration(parent);
@@ -15320,7 +15586,8 @@ static bool scan_package_item(void)
          || (ref != NULL && is_data_type(ref));
    }
 
-   return scan(tCLASS, tTYPEDEF, tIMPORT, tPARAMETER, tLOCALPARAM, tFUNCTION,
+   return scan(tCLASS, tTYPEDEF, tIMPORT, tEXPORT, tCHANDLE, tPARAMETER,
+               tLOCALPARAM, tFUNCTION,
                tTASK, tPROPERTY, tSEQUENCE, tSEMI, tREG, tSTRUCT, tUNION,
                tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME,
                tEVENT, tVAR, tCONST, tSTATIC, tAUTOMATIC, tLOGIC, tBIT,

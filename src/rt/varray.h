@@ -43,9 +43,15 @@ struct _varray {
    sig_shared_t  *watch;     // Event which is triggered by a change
    uint32_t       pins;      // Number of references to elements
    bool           shared;
+   bool           fixed;     // The bounds below are valid
+   int32_t        left;      // Of the array an argument was copied from
+   int32_t        right;
 };
 
 // Implementation of the array operations in the intermediate code
 void x_array_op(array_op_t op, jit_scalar_t *args);
+
+// Returns a copy if the object may be used by more than one variable
+varray_t *varray_own(varray_t *a);
 
 #endif  // _RT_VARRAY_H

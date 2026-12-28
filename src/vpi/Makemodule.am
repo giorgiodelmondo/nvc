@@ -1,4 +1,7 @@
 lib_libnvc_a_SOURCES += \
+	src/vpi/dpi-model.h \
+	src/vpi/dpi-model.c \
+	src/vpi/svdpi.h \
 	src/vpi/vpi_user.h \
 	src/vpi/vpi-model.h \
 	src/vpi/vpi-model.c \
@@ -9,4 +12,6 @@ lib_libnvc_a_SOURCES += \
 	src/vpi/vpi-systf.c \
 	src/vpi/vpi-macros.h
 
-include_HEADERS += src/vpi/vpi_user.h
+include_HEADERS += \
+	src/vpi/svdpi.h \
+	src/vpi/vpi_user.h

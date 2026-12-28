@@ -533,6 +533,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_DISABLE:
    case V_BREAK:
    case V_CONTINUE:
+   case V_DPI_CALL:   // The arguments are part of the call
       break;
    case V_CAST:
    case V_VOID_CALL:

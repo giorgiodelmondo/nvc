@@ -16,6 +16,8 @@ lib_libnvc_a_SOURCES += \
 	src/vlog/vlog-udp.c \
 	src/vlog/vlog-inst.c \
 	src/vlog/vlog-driver.c \
+	src/vlog/vlog-dpi.h \
+	src/vlog/vlog-dpi.c \
 	src/vlog/vlog-symtab.h \
 	src/vlog/vlog-symtab.c \
 	src/vlog/vlog-pp.c \

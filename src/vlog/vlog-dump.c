@@ -790,6 +790,7 @@ static void vlog_dump_data_type(vlog_node_t v, int indent)
    case DT_STRING: print_syntax("#string"); break;
    case DT_SEMAPHORE: print_syntax("semaphore"); break;
    case DT_MAILBOX: print_syntax("mailbox"); break;
+   case DT_CHANDLE: print_syntax("#chandle"); break;
    default: should_not_reach_here();
    }
 
@@ -1126,6 +1127,18 @@ static void vlog_dump_func_decl(vlog_node_t v, int indent)
 
    tab(indent);
    print_syntax("#endfunction\n");
+}
+
+static void vlog_dump_dpi_call(vlog_node_t v)
+{
+   print_syntax("-- #import \"DPI-C\" ");
+
+   if (vlog_ival(v) & V_DPI_CONTEXT)
+      print_syntax("#context ");
+   else if (vlog_ival(v) & V_DPI_PURE)
+      print_syntax("#pure ");
+
+   print_syntax("%s", istr(vlog_ident(v)));
 }
 
 static void vlog_dump_stream(vlog_node_t v)
@@ -1727,6 +1740,9 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_WAIT:
       vlog_dump_wait(v, indent);
+      break;
+   case V_DPI_CALL:
+      vlog_dump_dpi_call(v);
       break;
    case V_FORK:
       vlog_dump_fork(v, indent);

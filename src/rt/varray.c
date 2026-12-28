@@ -211,6 +211,11 @@ static varray_t *own_array(varray_t *a)
    return a->shared ? clone_array(a) : a;
 }
 
+varray_t *varray_own(varray_t *a)
+{
+   return own_array(a);
+}
+
 static void check_pins(const varray_t *a)
 {
    if (a->pins > 0)
@@ -628,6 +633,16 @@ static const char *format_value(text_buf_t *tb, const char *desc,
       }
       return desc + 1;
 
+   case 'h':
+      if (src != NULL) {
+         const uint64_t ptr = read_bits(src, 0, pos, 64);
+         if (ptr == 0)
+            tb_cat(tb, "null");
+         else
+            tb_printf(tb, "0x%"PRIx64, ptr);
+      }
+      return desc;
+
    case 'r':
       if (src != NULL) {
          const jit_scalar_t value = { .integer = read_bits(src, 0, pos, 64) };
@@ -1028,6 +1043,16 @@ void x_array_op(array_op_t op, jit_scalar_t *args)
 
    case ARRAY_PICK:
       result = get_handle(pick_elems(a, get_array(arg1)));
+      break;
+
+   case ARRAY_BOUNDS:
+      if (a != NULL) {
+         a = own_array(a);
+         a->fixed = true;
+         a->left  = arg1;
+         a->right = args[3].integer;
+         result = get_handle(a);
+      }
       break;
 
    default:

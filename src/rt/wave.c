@@ -149,7 +149,7 @@ typedef struct _wave_dumper {
    uint64_t       last_time;
    jit_t         *jit;
    hash_t        *typecache;
-   fst_type_t    *datatypes[DT_MAILBOX + 1];
+   fst_type_t    *datatypes[DT_CHANDLE + 1];
    fst_type_t    *realbits;
    data_array_t   dumped;
    char          *file;

@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "mask.h"
+#include "vlog/vlog-dpi.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
@@ -44,7 +45,8 @@ typedef uint32_t type_mask_t;
     | TM(DT_INT) | TM(DT_LONGINT) | TM(DT_TIME) | TM(DT_BIT) | TM_ENUM \
     | TM(DT_IMPLICIT))
 #define TM_REAL (TM(DT_REAL) | TM(DT_SHORTREAL))
-#define TM_QUEUE (TM(DT_SEMAPHORE) | TM(DT_MAILBOX))
+#define TM_CHANDLE TM(DT_CHANDLE)
+#define TM_QUEUE (TM(DT_SEMAPHORE) | TM(DT_MAILBOX) | TM_CHANDLE)
 #define TM_STRICT (TM_STRUCT | TM_UNION | TM_CLASS | TM_QUEUE)
 #define TM_STRING TM(DT_STRING)
 
@@ -153,6 +155,7 @@ static const char *type_mask_str(type_mask_t tm)
    case TM(DT_EVENT): return "event";
    case TM(DT_SEMAPHORE): return "semaphore";
    case TM(DT_MAILBOX): return "mailbox";
+   case TM_CHANDLE: return "chandle";
    default: return (tm & TM_INTEGRAL) ? "integral" : "unknown";
    }
 }
@@ -704,6 +707,9 @@ static void vlog_check_assign_op_target(vlog_node_t v)
    if (vlog_is_string(target))
       error_at(vlog_loc(target), "a string cannot be the target of an "
                "assignment operator");
+   else if (vlog_is_chandle(target))
+      error_at(vlog_loc(target), "a chandle cannot be the target of an "
+               "assignment operator");
 }
 
 static void vlog_check_assign(vlog_node_t v)
@@ -720,6 +726,10 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_check_no_heap_objects(value, "a continuous assignment which waits");
 
    vlog_check_same_type(target, lmask, value, rmask);
+
+   if (lmask != TM_ERROR && (lmask & TM_CHANDLE))
+      error_at(vlog_loc(target), "a chandle cannot be the target of a "
+               "continuous assignment");
 }
 
 static void vlog_check_force(vlog_node_t v)
@@ -836,6 +846,10 @@ static void vlog_check_port_decl(vlog_node_t v)
        && get_type_mask(vlog_type(v)) == TM(DT_EVENT))
       error_at(vlog_loc(v), "sorry, arguments with event type are not "
                "supported");
+   else if (vlog_kind(v) == V_PORT_DECL
+            && get_type_mask(vlog_type(v)) == TM_CHANDLE)
+      error_at(vlog_loc(v), "port %pQ cannot have chandle type",
+               vlog_ident(v));
 
    vlog_check_initial_value(v);
 }
@@ -848,6 +862,9 @@ static void vlog_check_net_decl(vlog_node_t v)
       error_at(vlog_loc(v), "net %pQ cannot have string type", vlog_ident(v));
    else if (vlog_is_real(v))
       error_at(vlog_loc(v), "net %pQ cannot have a real type", vlog_ident(v));
+   else if (get_type_mask(vlog_type(v)) == TM_CHANDLE)
+      error_at(vlog_loc(v), "net %pQ cannot have chandle type",
+               vlog_ident(v));
 
    vlog_check_ranges(v);
    vlog_check_initial_value(v);
@@ -892,7 +909,8 @@ static void vlog_check_param_value(vlog_node_t v, vlog_node_t value,
       return;
 
    const type_mask_t pmask = get_type_mask(dt);
-   if (only_string(pmask) || only_string(mask))
+   if (only_string(pmask) || only_string(mask)
+       || ((pmask | mask) & TM_CHANDLE))
       vlog_check_same_type(v, pmask, value, mask);
 }
 
@@ -963,6 +981,9 @@ static void vlog_check_struct_decl(vlog_node_t v)
          if (get_type_mask(vlog_type(d)) == TM_STRING)
             error_at(vlog_loc(d), "member %pQ of a packed structure cannot "
                      "have string type", vlog_ident(d));
+         else if (get_type_mask(vlog_type(d)) == TM_CHANDLE)
+            error_at(vlog_loc(d), "member %pQ of a packed structure cannot "
+                     "have chandle type", vlog_ident(d));
          if (vlog_has_value(d))
             error_at(vlog_loc(vlog_value(d)), "member %pQ of a packed "
                      "structure cannot have an initial value", vlog_ident(d));
@@ -1050,6 +1071,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
          vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    case V_HIER_REF:
+   case V_DPI_CALL:
       vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    default:
@@ -1065,6 +1087,36 @@ static void vlog_check_const_func(vlog_node_t v)
 
    if (ctx.keys != NULL)
       hset_free(ctx.keys);
+}
+
+static void vlog_check_dpi_call(vlog_node_t v)
+{
+   // The types which have a representation in C, see 1800-2023 section
+   // 35.5.6
+
+   vlog_node_t decl = vlog_ref(v);
+   dpi_type_t dt;
+
+   if (vlog_kind(decl) == V_FUNC_DECL && vlog_has_type(decl)
+       && !is_dependent_type(vlog_type(decl))) {
+      vlog_node_t type = vlog_type(decl);
+      const char *error = vlog_dpi_result(type, &dt);
+      if (error != NULL)
+         error_at(vlog_loc(v), "result of imported function %pQ cannot "
+                  "have this type: %s", vlog_ident(decl), error);
+   }
+
+   const int nports = vlog_ports(decl);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t port = vlog_port(decl, i);
+      if (is_dependent_type(vlog_type(port)))
+         continue;   // Checked again during elaboration
+
+      const char *error = vlog_dpi_type(vlog_type(port), &dt);
+      if (error != NULL)
+         error_at(vlog_loc(port), "argument %pQ of an imported function "
+                  "cannot have this type: %s", vlog_ident(port), error);
+   }
 }
 
 static void vlog_check_func_decl(vlog_node_t v)
@@ -2483,7 +2535,8 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
       vlog_node_t p = vlog_param(v, i);
       type_mask_t pmask = vlog_check_expr(p);
       is_string |= only_string(pmask);
-      if (pmask != TM_ERROR && (pmask & (TM_STRUCT | TM_UNION | TM_REAL)))
+      if (pmask != TM_ERROR
+          && (pmask & (TM_STRUCT | TM_UNION | TM_REAL | TM_CHANDLE)))
          error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
                   "concatenation", type_mask_str(pmask));
       vlog_check_no_stream(p);
@@ -2541,6 +2594,9 @@ static type_mask_t vlog_check_event(vlog_node_t v)
       const type_mask_t mask = vlog_check_expr(value);
       if (vlog_subkind(v) != V_EVENT_LEVEL && only_string(mask))
          error_at(vlog_loc(value), "a string does not have edges");
+      else if (mask != TM_ERROR && (mask & TM_CHANDLE))
+         error_at(vlog_loc(value), "a chandle cannot be used in an event "
+                  "expression");
    }
 
    vlog_check_no_inc_dec(value);
@@ -2637,9 +2693,9 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_LOG_OR:
    case V_BINARY_LOG_AND:
       // An object handle is true if it is not null
-      if (lmask & TM_CLASS)
+      if (lmask & (TM_CLASS | TM_CHANDLE))
          lmask |= TM_INTEGRAL;
-      if (rmask & TM_CLASS)
+      if (rmask & (TM_CLASS | TM_CHANDLE))
          rmask |= TM_INTEGRAL;
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
       result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
@@ -2648,7 +2704,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_LEQ:
    case V_BINARY_GT:
    case V_BINARY_GEQ:
-      allow = TM_ANY & ~(TM_STRUCT | TM_UNION | TM_CLASS);
+      allow = TM_ANY & ~(TM_STRUCT | TM_UNION | TM_CLASS | TM_CHANDLE);
       // Fall-through
    case V_BINARY_LOG_EQ:
    case V_BINARY_LOG_NEQ:
@@ -2760,8 +2816,8 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
       break;
    case V_UNARY_NOT:
-      allow = TM_INTEGRAL | TM_REAL | TM_CLASS | TM_CONST;
-      if (tmask & (TM_REAL | TM_CLASS))
+      allow = TM_INTEGRAL | TM_REAL | TM_CLASS | TM_CHANDLE | TM_CONST;
+      if (tmask & (TM_REAL | TM_CLASS | TM_CHANDLE))
          result = TM(DT_LOGIC) | (tmask & TM_CONST);
       break;
    }
@@ -2793,7 +2849,8 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
       if (vlog_is_array(v))
          return TM_ERROR;
    }
-   else if (vlog_is_array(v) || ((lmask | rmask) & (TM_STRUCT | TM_CLASS))
+   else if (vlog_is_array(v)
+            || ((lmask | rmask) & (TM_STRUCT | TM_CLASS | TM_CHANDLE))
             || vlog_is_dynamic(left) || vlog_is_dynamic(right)) {
       vlog_check_same_type(left, lmask, right, rmask);
       return lmask & (rmask | ~TM_CONST) & (vmask | ~TM_CONST);
@@ -3897,6 +3954,9 @@ void vlog_check(vlog_node_t v)
       break;
    case V_MODPORT:
       vlog_check_modport(v);
+      break;
+   case V_DPI_CALL:
+      vlog_check_dpi_call(v);
       break;
    case V_INTERFACE_PORT:
       vlog_check_ranges(v);
