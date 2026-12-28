@@ -3442,8 +3442,14 @@ static bool vlog_has_dynamic_select(vlog_node_t v)
       case V_BIT_SELECT:
          {
             const vlog_shape_t shape = vlog_shape_of(vlog_value(v));
-            if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl))
-               return true;
+            if (shape.decl != NULL && vlog_has_dynamic_dims(shape.decl)) {
+               const int nunpacked = vlog_shape_unpacked(shape);
+               const int nparams = vlog_params(v);
+               for (int i = 0; i < nparams && i < nunpacked; i++) {
+                  if (vlog_is_dynamic_dim(vlog_shape_dim(shape, i)))
+                     return true;
+               }
+            }
          }
          // Fall-through
       case V_PART_SELECT:
