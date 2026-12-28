@@ -1880,3 +1880,4 @@ genvar1         verilog
 vinit1          verilog
 vpkg3           verilog
 vpkg4           verilog
+vpkg5           shell

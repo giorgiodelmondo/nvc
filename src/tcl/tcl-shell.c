@@ -1258,6 +1258,7 @@ typedef struct {
    unsigned    line;
    unsigned    found;
    bool        known;
+   hset_t     *subrs;   // Verilog subroutines that were already searched
 } shell_line_search_t;
 
 static void shell_search_loc(const loc_t *loc, bool stmt,
@@ -1273,9 +1274,37 @@ static void shell_search_loc(const loc_t *loc, bool stmt,
       search->found = loc->first_line;
 }
 
+static void shell_search_vlog_cb(vlog_node_t v, void *ctx);
+
+static void shell_search_call_cb(vlog_node_t v, void *ctx)
+{
+   // The subroutine may be declared in a package or in another instance
+   shell_line_search_t *search = ctx;
+
+   switch (vlog_kind(v)) {
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      if (search->subrs != NULL && vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if (hset_contains(search->subrs, d))
+            break;
+
+         hset_insert(search->subrs, d);
+
+         const int nstmts = vlog_stmts(d);
+         for (int i = 0; i < nstmts; i++)
+            vlog_visit(vlog_stmt(d, i), shell_search_vlog_cb, ctx);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static void shell_search_vlog_cb(vlog_node_t v, void *ctx)
 {
    shell_search_loc(vlog_loc(v), true, ctx);
+   shell_search_call_cb(v, ctx);
 }
 
 static void shell_search_tree_cb(tree_t t, void *ctx)
@@ -1314,6 +1343,9 @@ static void shell_search_tree_cb(tree_t t, void *ctx)
       case V_FINAL:
          vlog_visit(tree_vlog(t), shell_search_vlog_cb, ctx);
          break;
+      case V_ASSIGN:
+         vlog_visit(tree_vlog(t), shell_search_call_cb, ctx);
+         break;
       default:
          break;
       }
@@ -1334,6 +1366,7 @@ static bool shell_find_line(tcl_shell_t *sh, const char *file,
       .file  = file,
       .line  = *line,
       .found = LINE_INVALID,
+      .subrs = hset_new(16),
    };
 
    tree_visit(sh->top, shell_search_tree_cb, &search);
@@ -1350,6 +1383,8 @@ static bool shell_find_line(tcl_shell_t *sh, const char *file,
       if (body != NULL)
          tree_visit(body, shell_search_tree_cb, &search);
    }
+
+   hset_free(search.subrs);
 
    if (!search.known) {
       tcl_error(sh, "no source file of the design matches '%s'", file);
