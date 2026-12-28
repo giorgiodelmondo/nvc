@@ -312,7 +312,7 @@ static void format_strength(ostream_t *out, vpiHandle arg)
 
    if (vpi_chk_error(NULL)) {
       jit_msg(NULL, DIAG_WARN, "argument of format specifier '%%v' must be "
-              "a net or variable");
+              "a net, a variable or a single bit of a net");
       return;
    }
 
@@ -340,6 +340,35 @@ static void format_strength(ostream_t *out, vpiHandle arg)
       else
          nvc_fprintf(out, "%d%dX", st->s0, st->s1);
       break;
+   }
+}
+
+static void format_binary(ostream_t *out, vpiHandle arg, char conv)
+{
+   // Unformatted words of 32 bits in the byte order of the machine, see
+   // 1800-2023 section 21.2.1.1
+
+   if (vpi_is_real(arg)) {
+      jit_msg(NULL, DIAG_WARN, "argument of format specifier '%%%c' cannot be "
+              "a real number", conv);
+      return;
+   }
+
+   s_vpi_value argval = { .format = vpiVectorVal };
+   vpi_get_value(arg, &argval);
+
+   if (vpi_chk_error(NULL))
+      return;
+
+   const int nwords = (vpi_get(vpiSize, arg) + 31) / 32;
+   for (int i = 0; i < nwords; i++) {
+      const s_vpi_vecval *v = &(argval.value.vector[i]);
+      if (conv == 'z')
+         ostream_write(out, (const char *)v, sizeof(s_vpi_vecval));
+      else {
+         const PLI_UINT32 known = v->aval & ~v->bval;
+         ostream_write(out, (const char *)&known, sizeof(known));
+      }
    }
 }
 
@@ -388,6 +417,10 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix,
       break;
    case 'v':
       format_strength(out, arg);
+      break;
+   case 'u':
+   case 'z':
+      format_binary(out, arg, radix);
       break;
    }
 }
@@ -465,6 +498,8 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
          case 'f':
          case 'g':
          case 'v':
+         case 'u':
+         case 'z':
             format_number(out, it, conv, &spec);
             break;
          case 'c':
@@ -484,8 +519,6 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
             ostream_putc(out, '%');
             break;
          case 'p':
-         case 'u':
-         case 'z':
             {
                jit_msg(NULL, DIAG_WARN, "format specifier '%%%c' is not "
                        "supported", *p);
@@ -1335,6 +1368,42 @@ static bool scan_assign(vpiHandle arg, char conv, const char *tok)
    return !vpi_chk_error(NULL);
 }
 
+static bool scan_binary(scan_src_t *src, vpiHandle arg, char conv)
+{
+   // Unformatted words of 32 bits as written by '%u' or '%z'
+
+   if (arg != NULL && vpi_is_real(arg)) {
+      jit_msg(NULL, DIAG_WARN, "argument of format specifier '%%%c' cannot be "
+              "a real number", conv);
+      return false;
+   }
+
+   const int nwords = arg == NULL ? 1 : (vpi_get(vpiSize, arg) + 31) / 32;
+   const int nbytes = conv == 'z' ? sizeof(s_vpi_vecval) : sizeof(PLI_UINT32);
+   s_vpi_vecval *vec LOCAL = xcalloc_array(nwords, sizeof(s_vpi_vecval));
+
+   for (int i = 0; i < nwords; i++) {
+      unsigned char *bytes = (unsigned char *)&(vec[i]);
+      for (int j = 0; j < nbytes; j++) {
+         const int ch = scan_getc(src);
+         if (ch == EOF)
+            return false;
+
+         bytes[j] = ch;
+      }
+   }
+
+   if (arg != NULL) {
+      s_vpi_value value = {
+         .format = vpiVectorVal,
+         .value = { .vector = vec },
+      };
+      vpi_put_value(arg, &value, NULL, vpiNoDelay);
+   }
+
+   return true;
+}
+
 static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
 {
    LOCAL_TEXT_BUF tb = tb_new();
@@ -1375,6 +1444,24 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
       tb_rewind(tb);
 
       char conv = tolower_iso88591(*p);
+      if (conv == 'u' || conv == 'z') {
+         vpiHandle arg =
+            argv != NULL && !suppress ? vpi_scan(argv) : NULL;
+         const bool ok = scan_binary(src, arg, conv);
+
+         if (arg != NULL)
+            vpi_release_handle(arg);
+         else if (!suppress)
+            return assigned;
+
+         if (!ok)
+            break;
+
+         converted = true;
+         assigned += !suppress;
+         continue;
+      }
+
       bool ok = false;
       switch (conv) {
       case 'c':

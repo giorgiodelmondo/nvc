@@ -1884,3 +1884,4 @@ vpkg5           shell
 real16          verilog,gold
 real17          wave,verilog,gold,dump-arrays
 real18          verilog,gold
+display19       verilog,gold

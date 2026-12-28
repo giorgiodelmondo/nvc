@@ -212,6 +212,19 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
       val->value.str = (PLI_BYTE8 *)tb_get(tb);
       break;
 
+   case vpiVectorVal:
+      for (int i = 0; i < size; i += 32) {
+         const uint32_t mask =
+            size - i < 32 ? (UINT32_C(1) << (size - i)) - 1 : UINT32_MAX;
+         const s_vpi_vecval vec = {
+            .aval = (abits[i / 64] >> (i % 64)) & mask,
+            .bval = (bbits[i / 64] >> (i % 64)) & mask,
+         };
+         tb_catn(tb, (const char *)&vec, sizeof(vec));
+      }
+      val->value.vector = (s_vpi_vecval *)tb_get(tb);
+      break;
+
    case vpiIntVal:
       if (is_defined) {
          uint32_t bits = abits[0];

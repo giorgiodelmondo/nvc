@@ -3383,6 +3383,24 @@ static bool vlog_lower_systf_param(vlog_gen_t *g, vlog_node_t v,
       }
    }
 
+   if (!capture && vlog_kind(v) == V_BIT_SELECT && vlog_is_net(v)) {
+      // The value of a net includes the strength
+      vlog_select_t select = vlog_lower_select(g, v);
+      if (select.size == 1 && mir_is_signal(g->mu, select.obj)) {
+         mir_value_t in_range =
+            mir_build_cmp(g->mu, MIR_CMP_NEQ, select.count,
+                          mir_const(g->mu, t_offset, 0));
+         mir_value_t offset =
+            mir_build_select(g->mu, t_offset, in_range, select.dst_offset,
+                             mir_const(g->mu, t_offset, 0));
+         args[0] = mir_build_select(g->mu, t_offset, in_range,
+                                    mir_const(g->mu, t_offset, VPI_ARG_SIGNAL),
+                                    mir_const(g->mu, t_offset, VPI_ARG_RANGE));
+         args[1] = mir_build_array_ref(g->mu, select.obj, offset);
+         return true;
+      }
+   }
+
    // TODO: these should not be evaluated until vpi_get_value is called
    mir_value_t value = vlog_lower_rvalue(g, v);
 

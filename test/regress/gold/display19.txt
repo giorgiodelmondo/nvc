@@ -1,0 +1,19 @@
+We1 HiZ St0 We1
+Pu0 Pu1
+-1 StX x x x
+0 We1 1 1 1
+1 HiZ z z z
+2 St0 0 0 0
+3 We1 1 1 1
+4 StX x x x
+z1 10
+strobe We1 1
+monitor 1 1
+sub We1 We1
+01 02 03 04 10 00 00 00 
+01 02 03 04 f0 00 00 00 
+1f 00 00 00 0f 00 00 00 
+7f 00 00 00 
+28 bytes
+3 1004030201 1x040302z1 0000007f
+-1

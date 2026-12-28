@@ -105,8 +105,5 @@ module display5;
     u1.tsk;
     U2.tsk;
     i = U2.fn(1);
-
-    // Not supported: the argument is skipped
-    $display("%u|%0d", 1, 2);
   end
 endmodule

@@ -27,5 +27,3 @@ display5.Gen[0].l.Named.inner
 display5.u1.tsk.blk
 display5.U2.tsk.blk
 display5.U2.fn
-6ns+0: format specifier '%u' is not supported
-|2

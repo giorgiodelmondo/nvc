@@ -1346,6 +1346,8 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
          width = reg->size;
       else if (net != NULL)
          width = net->size;
+      else if (op != NULL)
+         width = 1;   // Bit select of a net
       else
          goto fail;
 
@@ -1359,6 +1361,14 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    }
    else if (in[0].integer == VPI_ARG_REAL)
       vpi_format_real(in[1].real, value_p, c->valuestr);
+   else if (in[0].integer == VPI_ARG_RANGE) {
+      const uint64_t unknown = 1;
+      if (value_p->format == vpiStrengthVal)
+         vpi_format_strength(3, value_p);
+      else
+         vpi_format_number(1, false, &unknown, &unknown, value_p,
+                           c->valuestr);
+   }
    else if (in[0].integer < 0)
       goto fail;
    else if (in[0].integer <= 64) {

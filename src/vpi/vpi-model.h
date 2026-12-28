@@ -33,6 +33,7 @@ typedef enum {
    VPI_ARG_SIGNAL = -2,   // Followed by the signal and the offset into it
    VPI_ARG_NONE   = -3,   // Not evaluated by this call
    VPI_ARG_DEFER  = -4,   // Followed by a closure which makes the call again
+   VPI_ARG_RANGE  = -5,   // A bit select with an index that is out of range
 } vpi_arg_kind_t;
 
 // Tasks such as $strobe which run at the end of the time step are called
