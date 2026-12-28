@@ -2951,6 +2951,7 @@ typedef struct {
    unsigned        offset;   // First scalar sub-element
    unsigned        width;    // Number of scalar sub-elements
    bool            isstring; // Verilog string or array of these
+   bool            isreal;   // Array of real numbers in Verilog
 } shell_target_t;
 
 static bool shell_array_bounds(type_t type, vlog_node_t v, int dim,
@@ -3128,6 +3129,8 @@ static bool shell_get_target(tcl_shell_t *sh, const char *name,
 
    t->isstring = v != NULL && shell_vlog_has_strings(v)
       && t->width % 32 == 0;
+   t->isreal = v != NULL && t->type == NULL && vlog_is_real(v)
+      && t->width % 64 == 0;
 
    for (int dim = 0; *index != '\0'; dim++) {
       const char close = *index == '(' ? ')' : *index == '[' ? ']' : '\0';
@@ -3320,6 +3323,23 @@ static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
       uint8_t *buf = xmalloc(32);
       for (int i = 0; i < 32; i++)
          buf[i] = (id >> (31 - i)) & 1;
+
+      return buf;
+   }
+   else if (t->isreal && t->width == 64) {
+      // Stored as the bits of the number
+      parsed_value_t real;
+      if (!parse_value(std_type(NULL, STD_REAL), str, &real)) {
+         tcl_error(sh, "value '%s' is not valid for %s", str, name);
+         return NULL;
+      }
+
+      uint64_t bits;
+      memcpy(&bits, &(real.real), sizeof(bits));
+
+      uint8_t *buf = xmalloc(64);
+      for (int i = 0; i < 64; i++)
+         buf[i] = (bits >> (63 - i)) & 1;
 
       return buf;
    }
@@ -3598,6 +3618,24 @@ static bool shell_print_target(tcl_shell_t *sh, const shell_target_t *t,
          tb_catn(tb, str, len);
          if (count > 1)
             tb_append(tb, '"');
+      }
+      return true;
+   }
+   else if (t->isreal) {
+      print_func_t *fn = printer_for(sh->printer, std_type(NULL, STD_REAL));
+      const unsigned count = t->width / 64;
+      for (unsigned i = 0; i < count; i++) {
+         const uint8_t *ptr = value + t->offset + i * 64;
+         uint64_t bits = 0;
+         for (int j = 0; j < 64; j++)
+            bits = (bits << 1) | (ptr[j] & 1);
+
+         double real;
+         memcpy(&real, &bits, sizeof(real));
+
+         if (i > 0)
+            tb_append(tb, ' ');
+         tb_cat(tb, print_raw(fn, &real, sizeof(double), 0));
       }
       return true;
    }
@@ -5232,6 +5270,11 @@ static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
    shell_target_t t;
    if (!shell_get_target(sh, name, &t))
       return false;
+
+   if (t.isreal) {
+      tcl_error(sh, "cannot use '%s' in a condition", name);
+      return false;
+   }
 
    rt_signal_t *s = t.ss->signal;
    *obj = (cond_object_t){

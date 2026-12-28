@@ -150,6 +150,7 @@ typedef struct _wave_dumper {
    jit_t         *jit;
    hash_t        *typecache;
    fst_type_t    *datatypes[DT_MAILBOX + 1];
+   fst_type_t    *realbits;
    data_array_t   dumped;
    char          *file;
    wave_format_t  format;
@@ -437,6 +438,18 @@ static void fst_part_logic(fst_data_t *data, int nth, const void *value)
 static void fst_part_real(fst_data_t *data, int nth, const void *value)
 {
    WV(data->dumper, EmitValueChange, data->handle[nth], value);
+}
+
+static void fst_part_real_bits(fst_data_t *data, int nth, const void *value)
+{
+   // Real number in an array or structure
+
+   const uint8_t *p = value;
+   union { uint64_t bits; double real; } u = {};
+   for (int i = 0; i < 64; i++)
+      u.bits = (u.bits << 1) | (p[i] & 1);
+
+   WV(data->dumper, EmitValueChange, data->handle[nth], &(u.real));
 }
 
 static void fst_part_enum(fst_data_t *data, int nth, const void *value)
@@ -1362,6 +1375,20 @@ static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
    return NULL;
 }
 
+static fst_type_t *fst_get_real_bits(wave_dumper_t *wd)
+{
+   if (wd->realbits == NULL) {
+      fst_type_t *ft = xcalloc(sizeof(fst_type_t));
+      ft->sdt     = FST_SDT_NONE;
+      ft->vartype = FST_VT_VCD_REAL;
+      ft->partfn  = fst_part_real_bits;
+      ft->size    = 0;
+      wd->realbits = ft;
+   }
+
+   return wd->realbits;
+}
+
 static fst_type_t *fst_get_enum_type(wave_dumper_t *wd, vlog_node_t v)
 {
    fst_type_t *ft = hash_get(wd->typecache, v);
@@ -1410,6 +1437,7 @@ typedef struct {
    const fst_data_t *primary;   // Variables are aliases of these
    part_array_t      parts;
    unsigned          pos;
+   bool              scalar;    // Real number which is not part of a vector
    enum fstVarDir    dir;
    text_buf_t       *tb;
    gtkw_writer_t    *gtkw;
@@ -1540,7 +1568,12 @@ static void fst_verilog_value(fst_vlog_t *ctx, vlog_node_t v, int dim,
                vlog_bounds(vlog_range(type, dim), &left, &right);
                tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
             }
-            fst_verilog_part(ctx, fst_get_data_type(wd, dt), offset, size);
+
+            if ((dt == DT_REAL || dt == DT_SHORTREAL) && !ctx->scalar)
+               fst_verilog_part(ctx, fst_get_real_bits(wd), offset, 64);
+            else
+               fst_verilog_part(ctx, fst_get_data_type(wd, dt), offset,
+                                ctx->scalar ? 1 : size);
          }
       }
       break;
@@ -1633,6 +1666,7 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    fst_vlog_t ctx = { .wd = wd, .where = wrap, .dir = dir, .tb = tb };
 
    const unsigned width = signal_width(s);
+   ctx.scalar = signal_size(s) == sizeof(double);
 
    tb_rewind(tb);
    tb_istr(tb, vlog_ident(v));

@@ -385,6 +385,10 @@ int64_t x_string_op(vstring_op_t op, const jit_scalar_t *args)
          const jit_scalar_t result = { .real = (float)args[0].real };
          return result.integer;
       }
+
+   case VSTRING_REAL_TO_BITS:
+   case VSTRING_BITS_TO_REAL:
+      return args[0].integer;
    }
 
    should_not_reach_here();

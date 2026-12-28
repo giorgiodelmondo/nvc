@@ -2086,6 +2086,9 @@ bool vpi_open_memory(vpiHandle handle, vpi_memory_t *mem)
 
    mem->decl = arr->decl.where;
 
+   if (vlog_is_real(mem->decl))
+      return false;
+
    int64_t left, right;
    vlog_node_t dim = vlog_range(mem->decl, 0);
    vlog_bounds(dim, &left, &right);

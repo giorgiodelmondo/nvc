@@ -1130,7 +1130,7 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
       }
    }
 
-   if (width != 1) {
+   if (width != 1 && kind != V_REAL) {
       vlog_node_t left = vlog_new(V_NUMBER);
       vlog_set_number(left, number_from_int(width - 1));
 

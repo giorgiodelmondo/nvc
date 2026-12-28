@@ -5,7 +5,7 @@ module concat1;
   reg        q;
 
   assign a1 = {x, y};   // OK
-  assign a2 = {r1, x};  // Error
+  assign a2 = {q, x};   // OK
   assign {z[0], z[4]} = {x, y};   // OK
   assign {x, q} = 2'b11;  // OK (in System Verilog)
   assign a3 = {5{x}};   // OK

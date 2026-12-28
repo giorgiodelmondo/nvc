@@ -3515,6 +3515,33 @@ START_TEST(test_class5)
 }
 END_TEST
 
+START_TEST(test_real2)
+{
+   input_from_file(TESTDIR "/vlog/real2.sv");
+
+   const error_t expect[] = {
+      {  8, "value of type 'real' cannot be used in a concatenation" },
+      {  9, "array with 3 elements is not compatible with an array with 2" },
+      { 10, "the elements of the arrays have different types" },
+      { 11, "an unpacked array is not compatible with a value which is not" },
+      { 12, "too many index expressions for 'a' which has 1 dimension" },
+      { 13, "value of type 'struct' is not compatible with 'real'" },
+      { 14, "invalid operands for binary expression" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3648,6 +3675,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_heap1);
    tcase_add_test(tc, test_struct4);
    tcase_add_test(tc, test_class5);
+   tcase_add_test(tc, test_real2);
    suite_add_tcase(s, tc);
 
    return s;

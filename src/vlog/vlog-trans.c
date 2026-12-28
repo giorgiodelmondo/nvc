@@ -229,7 +229,10 @@ static type_t trans_type(trans_gen_t *g, vlog_node_t decl,
 static type_t trans_var_type(trans_gen_t *g, vlog_node_t v)
 {
    vlog_node_t type = vlog_type(v);
-   return trans_type(g, type, VERILOG_LOGIC, VERILOG_LOGIC_ARRAY);
+   if (vlog_ranges(v) > 0 && vlog_is_real(type))
+      return trans_sized_type(type, VERILOG_LOGIC_ARRAY, 64);
+   else
+      return trans_type(g, type, VERILOG_LOGIC, VERILOG_LOGIC_ARRAY);
 }
 
 static type_t trans_net_type(trans_gen_t *g, vlog_node_t v)

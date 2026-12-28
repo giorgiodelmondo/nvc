@@ -6,7 +6,7 @@ module func5;
   task t1(input arr_t x);       // OK
   endtask
   task t2;
-    input real x [4];           // Error
+    input string x [4];         // Error
     output [7:0] y [0:3];       // OK
   endtask
 endmodule

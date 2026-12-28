@@ -1152,6 +1152,8 @@ static void check_array_elements(vlog_node_t dt, const char *what)
    switch (vlog_subkind(dt)) {
    case DT_LOGIC:
    case DT_BIT:
+   case DT_REAL:
+   case DT_SHORTREAL:
       break;
    default:
       parse_error(&state.last_loc, "sorry, unpacked arrays with elements of "

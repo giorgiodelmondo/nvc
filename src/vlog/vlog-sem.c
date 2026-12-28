@@ -481,7 +481,7 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
    const type_mask_t rmask =
       relem != NULL ? get_type_mask(relem) : TM(vlog_subkind(rtype));
 
-   if (((lmask | rmask) & TM_STRING) != 0) {
+   if (((lmask | rmask) & (TM_STRING | TM_REAL)) != 0) {
       if (lmask != rmask)
          error_at(loc, "the elements of the arrays have different types");
    }
@@ -683,18 +683,6 @@ static void vlog_check_force(vlog_node_t v)
 
    vlog_check_net_lvalue(target, target);
 
-   if (vlog_is_array(target) && vlog_is_real(target)) {
-      // Only one value for all the elements or the current value
-      if (vlog_kind(value) == V_PATTERN_EXPR && vlog_params(value) == 1
-          && !vlog_has_left(vlog_param(value, 0))) {
-         vlog_check_expr(vlog_right(vlog_param(value, 0)));
-         return;
-      }
-      else if (vlog_kind(value) == V_REF && vlog_kind(target) == V_REF
-               && vlog_has_ref(value) && vlog_ref(value) == vlog_ref(target))
-         return;
-   }
-
    type_mask_t rmask = vlog_check_expr_or_array(value);
    vlog_check_same_type(target, lmask, value, rmask);
 }
@@ -876,11 +864,14 @@ static void vlog_check_array_param(vlog_node_t v, vlog_node_t value)
       return;
    }
 
+   if (vlog_kind(value) == V_CONCAT) {
+      vlog_check_params(value);   // List of elements
+      return;
+   }
+
    type_mask_t mask = vlog_check_expr_or_array(value);
    if (mask == TM_ERROR)
       return;
-   else if (vlog_kind(value) == V_CONCAT)
-      return;   // List of elements
    else if (!vlog_is_array(value)) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(value));
       diag_printf(d, "the value of array parameter %pQ must be an assignment "
@@ -2276,7 +2267,7 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    if (tmask == TM_ERROR)
       return TM_ERROR;
    else if (!(tmask & TM_INTEGRAL)
-            && !((tmask & (TM_STRUCT | TM_STRING | TM_QUEUE))
+            && !((tmask & (TM_STRUCT | TM_STRING | TM_QUEUE | TM_REAL))
                  && vlog_is_array(vlog_value(v)))) {
       error_at(vlog_loc(v), "value of type '%s' cannot be indexed",
                type_mask_str(tmask));
@@ -2408,7 +2399,7 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
       vlog_node_t p = vlog_param(v, i);
       type_mask_t pmask = vlog_check_expr(p);
       is_string |= only_string(pmask);
-      if (pmask != TM_ERROR && (pmask & (TM_STRUCT | TM_UNION)))
+      if (pmask != TM_ERROR && (pmask & (TM_STRUCT | TM_UNION | TM_REAL)))
          error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
                   "concatenation", type_mask_str(pmask));
       vlog_check_no_stream(p);
@@ -3020,7 +3011,7 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
       vlog_check_expr(vlog_value(v));   // Number of replications
 
    if (vlog_is_array(v) && !vlog_has_type(dt)
-       && !(TM(vlog_subkind(dt)) & (TM_INTEGRAL | TM_STRING))) {
+       && !(TM(vlog_subkind(dt)) & (TM_INTEGRAL | TM_STRING | TM_REAL))) {
       error_at(vlog_loc(v), "sorry, assignment patterns for arrays with "
                "elements of this type are not supported");
       return TM_ERROR;

@@ -171,6 +171,10 @@ unsigned vlog_size(vlog_node_t v)
                   && (vlog_subkind(v) == DT_SEMAPHORE
                       || vlog_subkind(v) == DT_MAILBOX))
             size *= 64;   // Number of the object
+         else if (vlog_kind(v) == V_DATA_TYPE
+                  && (vlog_subkind(v) == DT_REAL
+                      || vlog_subkind(v) == DT_SHORTREAL))
+            size *= 64;   // In an array or structure
 
          return size;
       }

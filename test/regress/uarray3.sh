@@ -66,7 +66,7 @@ END
 
 cat >bad5.sv <<'END'
 module bad5;
-  typedef struct { real r; int i; } s_t;
+  typedef struct { event r; int i; } s_t;
   s_t s;
   initial s.i = 1;
 endmodule
@@ -75,13 +75,6 @@ END
 cat >bad6.sv <<'END'
 module bad6;
   typedef struct packed { logic v [2]; } p_t;
-endmodule
-END
-
-cat >bad7.sv <<'END'
-module bad7;
-  real a [2], b [2];
-  initial a = b;
 endmodule
 END
 
@@ -94,7 +87,6 @@ nvc -a bad4.sv
 nvc -a bad5.sv
 ! nvc -e bad5 2>err5.txt
 ! nvc -a bad6.sv 2>err6.txt
-! nvc -a bad7.sv 2>err7.txt
 cat err?.txt
 
 grep "array with 3 elements is not compatible with an array with 4" err1.txt
@@ -113,4 +105,3 @@ grep "total of 32 bits is not compatible with an array with a total of 24" err3.
 grep "expected 3 elements in assignment pattern but have 2" err4.txt
 grep "member 'r' of an unpacked structure cannot have this type" err5.txt
 grep "member 'v' of a packed structure cannot be an unpacked array" err6.txt
-grep "with elements of this type cannot be used as a whole" err7.txt

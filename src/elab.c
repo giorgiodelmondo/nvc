@@ -6191,7 +6191,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          // The type may not have been known when this was checked
          vlog_node_t value = vlog_value(v);
          if (!early && vlog_kind(value) == V_HIER_REF && vlog_has_ref(value)
-             && vlog_is_real(value))
+             && vlog_is_real(value)
+             && vlog_params(v) > vlog_unpacked_dims(value))
             error_at(vlog_loc(v), "value of type 'real' cannot be indexed");
       }
       return v;

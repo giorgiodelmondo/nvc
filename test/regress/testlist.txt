@@ -1881,3 +1881,6 @@ vinit1          verilog
 vpkg3           verilog
 vpkg4           verilog
 vpkg5           shell
+real16          verilog,gold
+real17          wave,verilog,gold,dump-arrays
+real18          verilog,gold
