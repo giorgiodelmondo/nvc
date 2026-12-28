@@ -962,6 +962,9 @@ static mir_value_t vlog_lower_test(vlog_gen_t *g, mir_value_t value)
    mir_type_t type = mir_get_type(g->mu, value);
    if (mir_equals(type, mir_bool_type(g->mu)))
       return value;
+   else if (mir_get_class(g->mu, type) == MIR_TYPE_CONTEXT)
+      return mir_build_cmp(g->mu, MIR_CMP_NEQ, value,
+                           mir_build_null(g->mu, type));
    else {
       mir_value_t zero = vlog_lower_zero(g, type);
       mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_EQ, value, zero);
@@ -1073,6 +1076,49 @@ static bool vlog_is_table(vlog_gen_t *g, mir_value_t obj)
 {
    // True for the result of vlog_lower_array_param
    return mir_points_to(g->mu, obj, MIR_TYPE_INT);
+}
+
+static bool vlog_is_class_member(vlog_node_t v)
+{
+   if (vlog_kind(v) != V_MEMBER_REF)
+      return false;
+
+   vlog_node_t type = vlog_get_type(vlog_value(v));
+   return type != NULL && vlog_kind(type) == V_CLASS_DECL;
+}
+
+static vlog_select_t vlog_lower_property(vlog_gen_t *g, vlog_node_t decl,
+                                         mir_value_t ptr)
+{
+   const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
+   const unsigned nelems = vlog_total_elements(decl);
+   const unsigned size = ti->size * nelems;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   vlog_select_t result = {
+      .obj        = ptr,
+      .dst_offset = zero,
+      .count      = mir_const(g->mu, t_offset, size),
+      .src_offset = zero,
+      .type       = vlog_object_type(g, ti, nelems),
+      .size       = size,
+      .nelems     = nelems,
+   };
+   return result;
+}
+
+static vlog_select_t vlog_lower_static_member(vlog_gen_t *g, vlog_node_t decl)
+{
+   int hops;
+   mir_value_t ptr = mir_search_object(g->mu, decl, &hops);
+   assert(!mir_is_null(ptr));
+
+   if (hops > 0)
+      ptr = mir_build_var_upref(g->mu, hops, ptr.id);
+
+   return vlog_lower_property(g, decl, ptr);
 }
 
 static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
@@ -1200,8 +1246,9 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             fatal_at(vlog_loc(v), "sorry, selecting an element of a dynamic "
                      "array is not supported");
 
-         const int nunpacked =
-            vlog_kind(decl) == V_LOCAL_DECL ? vlog_ranges(decl) : 0;
+         const bool in_class = vlog_is_class_member(value);
+         const int nunpacked = vlog_kind(decl) == V_LOCAL_DECL || in_class
+            ? vlog_ranges(decl) : 0;
          const int nparams = vlog_params(v);
 
          const bool unpacked_var =
@@ -1217,7 +1264,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          // The elements keep the type in the declaration
          mir_type_t base_type = prefix.type;
          unsigned elems = 1, size = prefix.size, elem_size = prefix.size;
-         if (vlog_kind(value) != V_MEMBER_REF && vlog_is_array(value)) {
+         if ((vlog_kind(value) != V_MEMBER_REF || in_class)
+             && vlog_is_array(value)) {
             const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
             elem_size = ti->size;
 
@@ -1388,26 +1436,23 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
       }
    case V_MEMBER_REF:
       {
-         vlog_select_t prefix = vlog_lower_select(g, vlog_value(v));
          vlog_node_t decl = vlog_ref(v);
+         if (vlog_kind(decl) == V_VAR_DECL
+             && (vlog_flags(decl) & VLOG_F_STATIC))
+            return vlog_lower_static_member(g, decl);
+
+         vlog_select_t prefix = vlog_lower_select(g, vlog_value(v));
          const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
 
          if (mir_points_to(g->mu, prefix.obj, MIR_TYPE_CONTEXT)) {
             mir_value_t context = mir_build_load(g->mu, prefix.obj);
+            mir_value_t locus =
+               mir_build_debug_locus(g->mu, vlog_to_object(v));
+            mir_build_null_check(g->mu, context, locus);
+
             mir_value_t link = mir_build_link_var(g->mu, context,
                                                   vlog_ident(v), ti->type);
-            mir_type_t t_offset = mir_offset_type(g->mu);
-            mir_value_t zero = mir_const(g->mu, t_offset, 0);
-
-            vlog_select_t result = {
-               .obj        = link,
-               .dst_offset = zero,
-               .count      = mir_const(g->mu, t_offset, ti->size),
-               .src_offset = zero,
-               .type       = ti->type,
-               .size       = ti->size,
-            };
-            return result;
+            return vlog_lower_property(g, decl, link);
          }
 
          vlog_node_t type = vlog_get_type(vlog_value(v));
@@ -3765,7 +3810,7 @@ static mir_value_t vlog_lower_rvalue_select(vlog_gen_t *g, vlog_node_t v)
          mir_value_t value = vlog_lower_full_select(g, &select);
          if (vlog_is_string(v))
             return mir_build_cast(g->mu, mir_vstring_type(g->mu), value);
-         else if (vlog_kind(v) != V_MEMBER_REF)
+         else if (vlog_kind(v) != V_MEMBER_REF || vlog_is_class_member(v))
             return value;
 
          // A two-state member of a four-state struct is converted
@@ -5527,14 +5572,18 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          return vlog_lower_queue_new(g, v);
       else {
          const type_info_t *ti = vlog_type_info(g, vlog_type(v));
-         mir_value_t context = mir_build_context_upref(g->mu, 0);  // XXX
+         ident_t scope = vlog_ident2(vlog_type(v));
+         const int hops = mir_find_parent(g->mu, scope);
+         mir_value_t context = mir_build_context_upref(g->mu, MAX(hops, 0));
          return mir_build_protected_init(g->mu, ti->type, context,
                                          MIR_NULL_VALUE, MIR_NULL_VALUE);
       }
    case V_DYNAMIC_NEW:
       fatal_at(vlog_loc(v), "sorry, a dynamic array cannot be created here");
    case V_NULL:
-      {
+      if (!vlog_has_type(v))
+         fatal_at(vlog_loc(v), "sorry, null cannot be used here");
+      else {
          const type_info_t *ti = vlog_type_info(g, vlog_type(v));
          if (vlog_is_queue(v))
             return mir_const_vec(g->mu, ti->type, 0, 0);
@@ -6505,6 +6554,8 @@ static mir_value_t vlog_lower_default_value(vlog_gen_t *g,
          return vlog_lower_x(g, ti->type);
    case MIR_TYPE_REAL:
       return mir_const_real(g->mu, ti->type, 0.0);
+   case MIR_TYPE_CONTEXT:
+      return mir_build_null(g->mu, ti->type);
    default:
       should_not_reach_here();
    }
@@ -10284,10 +10335,15 @@ static void vlog_lower_var_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
 
    if (mir_get_class(g->mu, ti->type) == MIR_TYPE_CONTEXT) {
       // Class variable
-      mir_value_t null = mir_build_null(g->mu, ti->type);
+      mir_value_t init;
+      if (vlog_has_value(v))
+         init = vlog_lower_rvalue(g, vlog_value(v));
+      else
+         init = mir_build_null(g->mu, ti->type);
+
       mir_value_t var = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
                                     vlog_ident(v), 0);
-      mir_build_store(g->mu, var, null);
+      mir_build_store(g->mu, var, init);
 
       mir_put_object(g->mu, v, var);
       return;
@@ -10477,6 +10533,38 @@ static void vlog_lower_static_storage(vlog_gen_t *g, vlog_node_t tf)
    }
 }
 
+static void vlog_lower_static_members(vlog_gen_t *g, vlog_node_t class)
+{
+   // There is one copy of a static member for all objects of the class,
+   // see 1800-2023 section 8.9
+
+   const int ndecls = vlog_decls(class);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(class, i);
+      if (vlog_kind(d) != V_VAR_DECL || !(vlog_flags(d) & VLOG_F_STATIC))
+         continue;
+
+      const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+      const int nelems = vlog_size(d);
+
+      mir_type_t type = vlog_storage_type(g, d, ti);
+      if (nelems > 1)
+         type = mir_carray_type(g->mu, nelems, ti->type);
+
+      ident_t name = ident_prefix(vlog_ident(class), vlog_ident(d), '.');
+
+      mir_value_t var = mir_add_var(g->mu, type, ti->stamp, name, 0);
+      mir_put_object(g->mu, d, var);
+
+      if (vlog_has_value(d) && !vlog_is_unsized(d)) {
+         mir_value_t init = vlog_lower_initial_value(g, d, vlog_value(d), ti);
+         vlog_store_object(g, var, nelems, init);
+      }
+      else
+         vlog_lower_default_init(g, var, d, nelems);
+   }
+}
+
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
 {
    const bool is_process = mir_get_kind(g->mu) == MIR_UNIT_PROCESS;
@@ -10488,6 +10576,9 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
       case V_LOCAL_DECL:
       case V_VAR_DECL:
          {
+            if (vlog_flags(d) & VLOG_F_STATIC)
+               break;   // Shared by all objects of the class
+
             int hops;
             if (!mir_is_null(mir_search_object(g->mu, d, &hops)))
                break;   // Static variable declared inside a fork
@@ -10529,7 +10620,13 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
          break;
       case V_TYPE_DECL:
       case V_IMPORT_DECL:
+      case V_ENUM_DECL:
+      case V_STRUCT_DECL:
+      case V_UNION_DECL:
          break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         break;   // Calling a method of a class is an error
       default:
          CANNOT_HANDLE(d);
       }
@@ -10970,6 +11067,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,
                    MIR_UNIT_PROTECTED, vlog_lower_class_decl,
                    vlog_to_object(d));
+         vlog_lower_static_members(&g, d);
          break;
       case V_TYPE_DECL:
       case V_IMPORT_DECL:

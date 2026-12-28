@@ -8181,7 +8181,7 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
    if (optional(tEQ)) {
       if (peek() == tNEW && peek_nth(2) == tLSQUARE)
          vlog_set_value(v, p_dynamic_array_new(vlog_get_type(v)));
-      else if (peek() == tNEW && vlog_is_queue(v))
+      else if (peek() == tNEW)
          vlog_set_value(v, p_class_new(vlog_get_type(v)));
       else
          vlog_set_value(v, p_pattern_or_expression(v));
@@ -8436,6 +8436,9 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
             p_list_of_static_decl_assignments(dt, flags);
          else {
             p_list_of_variable_decl_assignments(parent, dt, kind);
+
+            if (is_static && vlog_kind(parent) == V_CLASS_DECL)
+               flags |= VLOG_F_STATIC;
 
             const int ndecls = vlog_decls(parent);
             for (int i = first; i < ndecls; i++) {

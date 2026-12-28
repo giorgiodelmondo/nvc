@@ -836,6 +836,12 @@ static void vlog_check_var_decl(vlog_node_t v)
       return;
    }
 
+   if (vlog_ranges(v) > 0 && get_type_mask(vlog_type(v)) == TM_CLASS) {
+      error_at(vlog_loc(v), "sorry, arrays of objects of a class are not "
+               "supported");
+      return;
+   }
+
    if (get_type_mask(vlog_type(v)) == TM(DT_EVENT) && vlog_has_value(v)) {
       error_at(vlog_loc(v), "sorry, assignments to named events are not "
                "supported");
@@ -2568,6 +2574,11 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
       break;
    case V_BINARY_LOG_OR:
    case V_BINARY_LOG_AND:
+      // An object handle is true if it is not null
+      if (lmask & TM_CLASS)
+         lmask |= TM_INTEGRAL;
+      if (rmask & TM_CLASS)
+         rmask |= TM_INTEGRAL;
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
       result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
       break;
@@ -2575,7 +2586,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_LEQ:
    case V_BINARY_GT:
    case V_BINARY_GEQ:
-      allow = TM_ANY & ~(TM_STRUCT | TM_UNION);
+      allow = TM_ANY & ~(TM_STRUCT | TM_UNION | TM_CLASS);
       // Fall-through
    case V_BINARY_LOG_EQ:
    case V_BINARY_LOG_NEQ:
@@ -2607,7 +2618,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    }
 
    if (lmask & rmask & allow) {
-      if (vlog_kind(left) != V_NULL)
+      if (vlog_kind(left) != V_NULL || (rmask & TM_CLASS))
          vlog_check_same_type(left, lmask, right, rmask);
       return result;
    }
@@ -2702,8 +2713,8 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
       break;
    case V_UNARY_NOT:
-      allow = TM_INTEGRAL | TM_REAL | TM_CONST;
-      if (tmask & TM_REAL)
+      allow = TM_INTEGRAL | TM_REAL | TM_CLASS | TM_CONST;
+      if (tmask & (TM_REAL | TM_CLASS))
          result = TM(DT_LOGIC) | (tmask & TM_CONST);
       break;
    }
@@ -3246,7 +3257,9 @@ static type_mask_t vlog_check_queue_method(vlog_node_t v, bool is_stmt)
    vlog_node_t type = vlog_get_type(vlog_value(v));
    if (type != NULL && vlog_has_value(type)) {
       vlog_node_t message = vlog_value(type);
-      vlog_check_same_type(message, get_type_mask(message), p, mask);
+      type_mask_t message_mask = get_type_mask(message);
+      if (mask == TM_ERROR || vlog_check_message(p, message_mask))
+         vlog_check_same_type(message, message_mask, p, mask);
    }
    else
       vlog_check_message(p, mask);

@@ -467,6 +467,7 @@ typedef enum {
    VLOG_F_PROGRAM = (1 << 8),
    VLOG_F_GENERATE = (1 << 9),
    VLOG_F_NESTED = (1 << 10),
+   VLOG_F_STATIC = (1 << 11),
 } vlog_flags_t;
 
 typedef enum {

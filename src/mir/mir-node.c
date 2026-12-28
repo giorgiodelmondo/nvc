@@ -2456,8 +2456,9 @@ void mir_build_null_check(mir_unit_t *mu, mir_value_t ptr, mir_value_t locus)
    mir_build_2(mu, MIR_OP_NULL_CHECK, MIR_NULL_TYPE, MIR_NULL_STAMP,
                ptr, locus);
 
-   MIR_ASSERT(mir_is(mu, ptr, MIR_TYPE_ACCESS),
-              "null check argument must be an access");
+   MIR_ASSERT(mir_is(mu, ptr, MIR_TYPE_ACCESS)
+              || mir_is(mu, ptr, MIR_TYPE_CONTEXT),
+              "null check argument must be an access or context");
    MIR_ASSERT(mir_is(mu, locus, MIR_TYPE_LOCUS),
               "locus argument to null check must be a debug locus");
 }

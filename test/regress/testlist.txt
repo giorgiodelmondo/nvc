@@ -1865,3 +1865,6 @@ putdrv2         mixed
 dynarr3         verilog
 dynarr4         verilog,fail,gold
 vstruct3        verilog
+class1          verilog
+class2          verilog,fail,gold
+class3          verilog,fail,gold

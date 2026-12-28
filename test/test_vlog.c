@@ -3498,6 +3498,31 @@ START_TEST(test_struct4)
 }
 END_TEST
 
+START_TEST(test_class5)
+{
+   input_from_file(TESTDIR "/vlog/class5.sv");
+
+   const error_t expect[] = {
+      { 11, "sorry, arrays of objects of a class are not supported" },
+      { 12, "sorry, arrays of objects of a class are not supported" },
+      { 18, "invalid operands for binary expression" },
+      { 19, "value of type 'b' is not compatible with 'c'" },
+      { 20, "value of type 'b' is not compatible with 'c'" },
+      { 21, "value of type 'integral' is not compatible with 'class'" },
+      { 22, "sorry, members which are dynamic arrays are not supported" },
+      { 23, "sorry, messages with this type are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -3630,6 +3655,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_dynarr3);
    tcase_add_test(tc, test_heap1);
    tcase_add_test(tc, test_struct4);
+   tcase_add_test(tc, test_class5);
    suite_add_tcase(s, tc);
 
    return s;

@@ -273,6 +273,11 @@ unsigned vlog_width(vlog_node_t v)
          return vlog_width(decl) * vlog_total_elements(decl);
       }
    case V_MEMBER_REF:
+      {
+         // Only the member of a class can have unpacked dimensions here
+         vlog_node_t decl = vlog_ref(v);
+         return vlog_width(decl) * vlog_total_elements(decl);
+      }
    case V_USER_FCALL:
       return vlog_width(vlog_ref(v));
    case V_PORT_DECL:

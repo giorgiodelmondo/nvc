@@ -56,7 +56,7 @@ void x_range_fail(int64_t value, int64_t left, int64_t right, int8_t dir,
                   tree_t where, tree_t hint);
 void x_exponent_fail(int64_t value, tree_t where);
 void x_overflow(int64_t lhs, int64_t rhs, tree_t where);
-void x_null_deref(tree_t where);
+void x_null_deref(object_t *where);
 void x_div_zero(tree_t where);
 void x_assert_fail(const uint8_t *msg, int32_t msg_len, int8_t severity,
                    int64_t hint_left, int64_t hint_right, int8_t hint_valid,

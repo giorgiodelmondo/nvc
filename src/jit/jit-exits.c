@@ -30,6 +30,7 @@
 #include "rt/structs.h"
 #include "rt/vstring.h"
 #include "type.h"
+#include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 
 #include <assert.h>
@@ -238,9 +239,12 @@ void x_overflow(int64_t lhs, int64_t rhs, tree_t where)
            tb_get(tb), tree_type(where));
 }
 
-void x_null_deref(tree_t where)
+void x_null_deref(object_t *where)
 {
-   jit_msg(tree_loc(where), DIAG_FATAL, "null access dereference");
+   if (vlog_from_object(where) != NULL)
+      jit_msg(&where->loc, DIAG_FATAL, "member of a null object handle used");
+   else
+      jit_msg(&where->loc, DIAG_FATAL, "null access dereference");
 }
 
 void x_div_zero(tree_t where)
@@ -829,7 +833,7 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
 
    case JIT_EXIT_NULL_DEREF:
       {
-         tree_t where = args[0].pointer;
+         object_t *where = args[0].pointer;
          x_null_deref(where);
       }
       break;
