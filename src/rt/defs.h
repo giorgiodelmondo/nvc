@@ -57,6 +57,7 @@ typedef enum {
 #define NET_F_NONBLOCK     (1 << 8)
 #define NET_F_SKIPPED      (1 << 9)
 #define NET_F_SWITCH       (1 << 10)
+#define NET_F_SAMPLED      (1 << 11)  // Used in a concurrent assertion
 
 // Special values for the delay when transferring a signal
 #define TRANSFER_COPY      -1    // Change the driver immediately
@@ -195,6 +196,68 @@ typedef enum {
 #define ASSOC_KEY_KIND(flags)  ((flags) & 0xff)
 #define ASSOC_KEY_DIR(flags)   (((flags) >> ASSOC_DIR_SHIFT) & 0xf)
 #define ASSOC_KEY_WIDTH(flags) ((flags) >> 16)
+
+// Operations on concurrent assertions, see 1800-2023 section 16.  These
+// use the string_op exit and come after the constants of array_op_t.
+typedef enum {
+   SVA_NEW = 0x200,       // Start to build a property
+   SVA_RANGE,             // Bounds of the next node
+   SVA_PUSH,              // Add a node in postfix order
+   SVA_FINISH,            // True if the property can be checked
+   SVA_WATCH,             // Keep the sampled value of a signal
+   SVA_SAMPLE,            // Address of the sampled value
+   SVA_VALUES,            // Set the values of SVA_WORD_BITS expressions
+   SVA_STEP,              // Next tick, true if the process must wait
+   SVA_WAIT,              // End of this wait, true if there are actions
+   SVA_NEXT,              // Statement of the action block to execute
+   SVA_DISABLE,           // Set the value of the disable condition
+   SVA_NOW,               // Current simulation time
+   SVA_CONTROL,           // Assertion control system tasks
+} sva_op_t;
+
+typedef enum {
+   SVA_BOOL,              // Expression, the first bound is its number
+   SVA_DELAY,             // Sequences with ## between them
+   SVA_START_DELAY,       // Sequence after ## at the start
+   SVA_REPEAT,
+   SVA_SEQ_AND,
+   SVA_SEQ_OR,
+   SVA_SEQUENCE,          // Sequence used as a property
+   SVA_NOT,
+   SVA_AND,
+   SVA_OR,
+   SVA_OVERLAP,           // Operator |->
+   SVA_NEXT_TICK,         // Operator |=>
+} sva_node_t;
+
+typedef enum {
+   SVA_ASSERT,
+   SVA_ASSUME,
+   SVA_COVER,
+} sva_kind_t;
+
+typedef enum {
+   SVA_NONE,
+   SVA_PASS,
+   SVA_FAIL,
+} sva_action_t;
+
+#define SVA_HAS_PASS 0x10     // Has a statement for this result
+#define SVA_HAS_FAIL 0x20
+#define SVA_KIND(flags) ((flags) & 0xf)
+
+typedef enum {
+   SVA_CONTROL_ON,
+   SVA_CONTROL_OFF,
+   SVA_CONTROL_KILL,
+   SVA_CONTROL_PASS_ON,
+   SVA_CONTROL_PASS_OFF,
+   SVA_CONTROL_FAIL_ON,
+   SVA_CONTROL_FAIL_OFF,
+} sva_control_t;
+
+#define SVA_UNBOUNDED (-1)
+#define SVA_WORD_BITS 32      // Expressions in each word of values
 
 typedef enum {
    VSTRING_ADD_BITS,      // Append characters to the string being built

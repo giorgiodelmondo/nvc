@@ -27,6 +27,8 @@ lib_libnvc_a_SOURCES += \
 	src/rt/copy.c \
 	src/rt/random.h \
 	src/rt/random.c \
+	src/rt/sva.h \
+	src/rt/sva.c \
 	src/rt/varray.h \
 	src/rt/vassoc.c \
 	src/rt/vassoc.h \

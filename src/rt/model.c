@@ -35,6 +35,7 @@
 #include "rt/model.h"
 #include "rt/random.h"
 #include "rt/structs.h"
+#include "rt/sva.h"
 #include "thread.h"
 #include "tree.h"
 #include "type.h"
@@ -115,6 +116,44 @@ typedef struct {
    unique_op_t  op;
 } violation_t;
 
+// Values of a signal before the current time step
+typedef struct _rt_samples rt_samples_t;
+
+struct _rt_samples {
+   rt_samples_t *chain;
+   uint8_t       values[];
+};
+
+typedef enum {
+   CHECK_IDLE,
+   CHECK_LATE,       // Disabled at the tick of the clock
+   CHECK_RESULTS,    // Waiting for the observed region
+} check_stage_t;
+
+// A concurrent assertion
+typedef struct _rt_check rt_check_t;
+
+struct _rt_check {
+   rt_check_t   *chain;
+   rt_check_t   *next;       // In the same scope
+   sva_prop_t   *prop;
+   rt_proc_t    *proc;
+   rt_scope_t   *scope;
+   vlog_node_t   where;
+   unsigned      flags;
+   check_stage_t stage;
+   bool          disabled;   // Value of the disable condition
+   bool          off;        // Turned off with a system task
+   bool          no_pass;
+   bool          no_fail;
+   bool          dead;
+   int64_t       min;        // Bounds of the next node
+   int64_t       max;
+   unsigned      n_pass;     // Statements still to execute
+   unsigned      n_fail;
+   uint64_t      matches;
+};
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -187,6 +226,10 @@ typedef struct _rt_model {
    A(violation_t)     violations; // Not reported yet
    A(uint64_t)        msgbuf;     // Message being built
    rt_message_t      *message;    // Last message received
+   rt_check_t        *checks;
+   hash_t            *check_map;  // First one in each scope
+   hash_t            *samples;
+   rt_samples_t      *all_samples;
 } rt_model_t;
 
 typedef struct {
@@ -201,6 +244,7 @@ typedef struct {
 #define PENDING_MIN     4
 #define MAX_RANK        UINT8_MAX
 #define IDLE_RETRY      64
+#define MAX_COVER_LINES 50
 
 #define TRACE(...) do {                                 \
       if (unlikely(__trace_on))                         \
@@ -217,6 +261,8 @@ static bool __trace_on = false;
 
 static void *source_value(rt_nexus_t *nexus, rt_source_t *src);
 static void free_value(rt_nexus_t *n, rt_value_t v);
+static void free_checks(rt_model_t *m);
+static void report_covers(rt_model_t *m);
 static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset);
 static void defer_driving_update(rt_model_t *m, rt_nexus_t *n);
 static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value);
@@ -747,6 +793,7 @@ void model_free(rt_model_t *m)
    ACLEAR(m->msgbuf);
    ACLEAR(m->violations);
    free(m->message);
+   free_checks(m);
 
    if (m->switches != NULL)
       hash_free(m->switches);
@@ -1192,7 +1239,9 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
    if (unlikely(m->violations.count > 0))
       cancel_violations(m, proc);
 
-   if (obj->trigger != NULL) {
+   if (unlikely(obj->resumed))
+      obj->resumed = false;   // Not woken by the trigger
+   else if (obj->trigger != NULL) {
       if (unlikely(jit_debug_hooks > 0))
          debug_process(m, proc);
 
@@ -3310,7 +3359,7 @@ static void async_run_process(rt_model_t *m, void *arg)
       // The process is still in the list of its trigger so ignore the
       // events that happen while it runs
       run_armed_process(m, proc);
-      proc->wakeable.pending = false;
+      proc->wakeable.pending = proc->wakeable.resumed;
       return;
    }
 
@@ -3904,6 +3953,451 @@ static void run_armed_process(rt_model_t *m, rt_proc_t *proc)
    }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Concurrent assertions
+
+static void save_samples(rt_model_t *m, rt_nexus_t *n)
+{
+   // Called before the first change of a signal in this time step
+
+   rt_samples_t *sm = hash_get(m->samples, n->signal);
+   assert(sm != NULL);
+
+   memcpy(sm->values + n->offset, nexus_effective(n), n->size * n->width);
+}
+
+static inline void keep_samples(rt_model_t *m, rt_nexus_t *n)
+{
+   // The default sampled value is used at time zero
+
+   if (unlikely(n->flags & NET_F_SAMPLED) && n->last_event != m->now
+       && m->now > 0)
+      save_samples(m, n);
+}
+
+static void watch_samples(rt_model_t *m, sig_shared_t *ss, bool is_net)
+{
+   // The expressions of a concurrent assertion use the values from before
+   // the current time step, see 1800-2023 section 16.5.1
+
+   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+
+   if (m->samples == NULL)
+      m->samples = hash_new(64);
+   else if (hash_get(m->samples, s) != NULL)
+      return;
+
+   rt_samples_t *sm = xmalloc_flex(sizeof(rt_samples_t), ss->size, 1);
+   sm->chain = m->all_samples;
+   m->all_samples = sm;
+
+   if (is_net)
+      memset(sm->values, LOGIC_X, ss->size);
+   else
+      memcpy(sm->values, ss->data, ss->size);
+
+   rt_nexus_t *n = &(s->nexus);
+   for (unsigned i = 0; i < s->n_nexus; i++, n = n->chain)
+      n->flags |= NET_F_SAMPLED;
+
+   hash_put(m->samples, s, sm);
+}
+
+static uint8_t *get_samples(rt_model_t *m, sig_shared_t *ss,
+                            uint8_t *data, int64_t count)
+{
+   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+   assert(s->nexus.flags & NET_F_SAMPLED);
+
+   const size_t first = data - ss->data, last = first + count * s->nexus.size;
+
+   bool changed = m->now == 0;
+   rt_nexus_t *n = &(s->nexus);
+   for (unsigned i = 0; i < s->n_nexus && !changed; i++, n = n->chain) {
+      if (n->offset >= last)
+         break;
+      else if (n->offset + n->size * n->width > first)
+         changed = n->last_event == m->now;
+   }
+
+   if (!changed)
+      return data;
+
+   rt_samples_t *sm = hash_get(m->samples, s);
+   assert(sm != NULL);
+
+   if (m->now > 0) {
+      n = &(s->nexus);
+      for (unsigned i = 0; i < s->n_nexus; i++, n = n->chain) {
+         if (n->offset >= last)
+            break;
+         else if (n->last_event != m->now)
+            save_samples(m, n);
+      }
+   }
+
+   return sm->values + first;
+}
+
+static const char *check_name(rt_check_t *c)
+{
+   static __thread char buf[128];
+
+   const char *what = "assertion";
+   switch (SVA_KIND(c->flags)) {
+   case SVA_ASSUME: what = "assumption"; break;
+   case SVA_COVER:  what = "cover property"; break;
+   }
+
+   // The name is generated if there is no label
+   const char *name = istr(vlog_ident(c->where));
+   if (strchr(name, '#') == NULL)
+      checked_sprintf(buf, sizeof(buf), "%s %.80s", what, name);
+   else
+      checked_sprintf(buf, sizeof(buf), "%s", what);
+
+   return buf;
+}
+
+static rt_check_t *new_check(rt_model_t *m, object_t *where, unsigned flags)
+{
+   rt_check_t *c = xcalloc(sizeof(rt_check_t));
+   c->prop  = sva_new();
+   c->where = vlog_from_object(where);
+   c->scope = get_active_scope(m);
+   c->proc  = get_active_proc();
+   c->flags = flags;
+
+   if (m->checks == NULL)
+      m->check_map = hash_new(64);
+   else
+      c->chain = m->checks;
+   m->checks = c;
+
+   c->next = hash_get(m->check_map, c->scope);
+   hash_put(m->check_map, c->scope, c);
+
+   return c;
+}
+
+static void resume_check(rt_model_t *m, rt_check_t *c, deferq_t *dq)
+{
+   // Run the process again in a later region of this time step.  It may
+   // still be in the list of its trigger so must not test for the event.
+
+   c->proc->wakeable.resumed = true;
+   c->proc->wakeable.pending = true;
+   deferq_do(dq, async_run_process, c->proc);
+}
+
+static bool start_step(rt_model_t *m, rt_check_t *c)
+{
+   if (!sva_step(c->prop, m->now, !c->off)) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      get_instance_name(c->scope, tb);
+
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(c->where));
+      diag_printf(d, "%s in instance %s has too many states and is not "
+                  "checked any more", check_name(c), tb_get(tb));
+      emit_vhdl_diag(d, SEVERITY_ERROR);
+
+      sva_kill(c->prop);
+      c->dead = true;
+      return false;
+   }
+
+   const sva_result_t *list;
+   const unsigned count = sva_results(c->prop, &list);
+   for (unsigned i = 0; i < count; i++) {
+      if (!list[i].pass || SVA_KIND(c->flags) == SVA_COVER
+          || (c->flags & SVA_HAS_PASS))
+         return true;
+   }
+
+   return false;
+}
+
+static bool step_check(rt_model_t *m, rt_check_t *c)
+{
+   // The disable condition is tested in the observed region but nothing
+   // else depends on the time as the values are sampled: only wait for
+   // this region if there is a result
+
+   if (c->dead)
+      return false;
+   else if (c->disabled)
+      c->stage = CHECK_LATE;
+   else if (start_step(m, c))
+      c->stage = CHECK_RESULTS;
+   else
+      return false;
+
+   resume_check(m, c, &m->observedq);
+   return true;
+}
+
+static void report_failure(rt_model_t *m, rt_check_t *c,
+                           const sva_result_t *r)
+{
+   if (SVA_KIND(c->flags) == SVA_COVER)
+      return;   // The property could not be covered
+
+   const loc_t *loc = vlog_loc(c->where);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s failed in instance ", check_name(c));
+   get_instance_name(c->scope, tb);
+   tb_printf(tb, " at %s:%d", loc_file_str(loc), loc->first_line);
+
+   if (r->start != m->now) {
+      char buf[64];
+      fmt_time_r(buf, sizeof(buf), r->start, "");
+      tb_printf(tb, ", started at %s", buf);
+   }
+
+   if (r->count > 1)
+      tb_printf(tb, " (%u attempts)", r->count);
+
+   x_assert_fail((const uint8_t *)tb_get(tb), tb_len(tb), SEVERITY_ERROR,
+                 0, 0, 0, vlog_to_object(c->where));
+}
+
+static bool commit_check(rt_model_t *m, rt_check_t *c)
+{
+   // Called in the observed region, true if the process must execute
+   // statements of the action block in the reactive region
+
+   const check_stage_t stage = c->stage;
+   c->stage = CHECK_IDLE;
+   c->n_pass = c->n_fail = 0;
+
+   if (c->disabled || (stage == CHECK_LATE && !start_step(m, c)))
+      return false;
+
+   const sva_result_t *list;
+   const unsigned count = sva_results(c->prop, &list);
+   for (unsigned i = 0; i < count; i++) {
+      if (list[i].pass) {
+         c->matches += list[i].count;
+         if ((c->flags & SVA_HAS_PASS) && !c->no_pass)
+            c->n_pass = list[i].count;
+      }
+      else if (c->no_fail)
+         continue;
+      else if (c->flags & SVA_HAS_FAIL)
+         c->n_fail = list[i].count;
+      else
+         report_failure(m, c, &(list[i]));
+   }
+
+   if (c->n_pass == 0 && c->n_fail == 0)
+      return false;
+
+   resume_check(m, c, &m->reactiveq);
+   return true;
+}
+
+static sva_action_t next_action(rt_check_t *c)
+{
+   if (c->n_fail > 0) {
+      c->n_fail--;
+      return SVA_FAIL;
+   }
+   else if (c->n_pass > 0) {
+      c->n_pass--;
+      return SVA_PASS;
+   }
+   else
+      return SVA_NONE;
+}
+
+static void disable_check(rt_model_t *m, object_t *where, bool disable)
+{
+   vlog_node_t v = vlog_from_object(where);
+   rt_check_t *c = NULL;
+   if (m->checks != NULL)
+      c = hash_get(m->check_map, get_active_scope(m));
+
+   while (c != NULL && vlog_ident(c->where) != vlog_ident(v))
+      c = c->next;
+
+   if (c == NULL)
+      return;   // There was a warning that it is not checked
+
+   // This also discards results from the same time step unless the
+   // observed region has started
+   if ((c->disabled = disable))
+      sva_kill(c->prop);
+}
+
+static bool in_scope(rt_scope_t *s, ident_t name, const char *path, size_t len,
+                     int64_t levels)
+{
+   // True if the path is the name of an assertion in this scope or of a
+   // scope around it which is not further away than the number of levels
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (name != NULL) {
+      tb_istr(tb, s->name);
+      tb_append(tb, '.');
+      tb_istr(tb, name);
+
+      if (tb_len(tb) == len && strncasecmp(tb_get(tb), path, len) == 0)
+         return true;
+   }
+
+   for (int64_t i = 1; s != NULL && s->kind == SCOPE_INSTANCE;
+        s = s->parent, i++) {
+      if (levels != 0 && i > levels)
+         break;
+
+      const char *str = istr(s->name);
+      if (strlen(str) == len && strncasecmp(str, path, len) == 0)
+         return true;
+   }
+
+   return false;
+}
+
+static bool control_scope(rt_model_t *m, int64_t op, int64_t levels,
+                          const char *path, size_t len)
+{
+   bool found = false;
+   for (rt_check_t *c = m->checks; c != NULL; c = c->chain) {
+      if (path != NULL
+          && !in_scope(c->scope, vlog_ident(c->where), path, len, levels))
+         continue;
+
+      found = true;
+
+      switch (op) {
+      case SVA_CONTROL_KILL:
+         sva_kill(c->prop);
+         // Fall-through
+      case SVA_CONTROL_OFF:      c->off = true; break;
+      case SVA_CONTROL_ON:       c->off = false; break;
+      case SVA_CONTROL_PASS_ON:  c->no_pass = false; break;
+      case SVA_CONTROL_PASS_OFF: c->no_pass = true; break;
+      case SVA_CONTROL_FAIL_ON:  c->no_fail = false; break;
+      case SVA_CONTROL_FAIL_OFF: c->no_fail = true; break;
+      }
+   }
+
+   return found;
+}
+
+static bool control_name(rt_model_t *m, int64_t op, int64_t levels,
+                         const char *name)
+{
+   // The name is that of a scope or an assertion and is searched upwards
+
+   for (rt_scope_t *s = get_active_scope(m); s != NULL; s = s->parent) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      tb_istr(tb, s->name);
+      tb_append(tb, '.');
+      tb_cat(tb, name);
+
+      if (control_scope(m, op, levels, tb_get(tb), tb_len(tb)))
+         return true;
+   }
+
+   return false;
+}
+
+static void control_checks(rt_model_t *m, vlog_node_t v)
+{
+   // Assertion control tasks, see 1800-2023 section 20.11
+
+   if (m->checks == NULL)
+      return;
+
+   int64_t arg = 0;
+   vlog_get_const(vlog_param(v, 0), &arg);
+
+   const int64_t op = arg & 0xff, levels = arg >> 8;
+
+   const int nparams = vlog_params(v);
+   if (nparams == 1)
+      control_scope(m, op, levels, NULL, 0);
+
+   for (int i = 1; i < nparams; i++) {
+      number_t n = vlog_number(vlog_param(v, i));
+
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (int j = number_width(n) / 8 - 1; j >= 0; j--)
+         tb_append(tb, number_byte(n, j));
+
+      if (!control_name(m, op, levels, tb_get(tb)))
+         jit_msg(vlog_loc(v), DIAG_WARN, "no concurrent assertion which is "
+                 "checked in %s", tb_get(tb));
+   }
+}
+
+static void report_covers(rt_model_t *m)
+{
+   // Print the number of matches of the cover properties at the end of the
+   // simulation
+
+   unsigned total = 0, matched = 0;
+   LOCAL_TEXT_BUF tb = tb_new();
+   for (rt_check_t *c = m->checks; c != NULL; c = c->chain) {
+      if (SVA_KIND(c->flags) != SVA_COVER || c->dead)
+         continue;
+
+      total++;
+      if (c->matches > 0)
+         matched++;
+   }
+
+   if (total == 0)
+      return;
+
+   diag_t *d = diag_new(DIAG_NOTE, NULL);
+   diag_printf(d, "%u of %u cover properties matched", matched, total);
+
+   // The list starts with the last one
+   rt_check_t **order LOCAL = xmalloc_array(total, sizeof(rt_check_t *));
+   unsigned pos = total;
+   for (rt_check_t *c = m->checks; c != NULL; c = c->chain) {
+      if (SVA_KIND(c->flags) == SVA_COVER && !c->dead)
+         order[--pos] = c;
+   }
+
+   for (unsigned i = 0; i < total && i < MAX_COVER_LINES; i++) {
+      rt_check_t *c = order[i];
+      tb_rewind(tb);
+      get_instance_name(c->scope, tb);
+      diag_printf(d, "\n%s at %s:%d in instance %s: %"PRIu64, check_name(c),
+                  loc_file_str(vlog_loc(c->where)),
+                  vlog_loc(c->where)->first_line, tb_get(tb), c->matches);
+   }
+
+   if (total > MAX_COVER_LINES)
+      diag_printf(d, "\nand %u others", total - MAX_COVER_LINES);
+
+   diag_emit(d);
+}
+
+static void free_checks(rt_model_t *m)
+{
+   for (rt_check_t *c = m->checks, *tmp; c != NULL; c = tmp) {
+      tmp = c->chain;
+      sva_free(c->prop);
+      free(c);
+   }
+
+   if (m->check_map != NULL)
+      hash_free(m->check_map);
+
+   for (rt_samples_t *sm = m->all_samples, *tmp; sm != NULL; sm = tmp) {
+      tmp = sm->chain;
+      free(sm);
+   }
+
+   if (m->samples != NULL)
+      hash_free(m->samples);
+}
+
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value)
 {
    TRACE("update %s effective value %s", trace_nexus(n), fmt_nexus(n, value));
@@ -3917,6 +4411,7 @@ static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value)
 
    if (!cmp_bytes(eff, value, valuesz)) {
       restore_skipped(m, n);
+      keep_samples(m, n);
       copy2(last, eff, value, valuesz);
       notify_event(m, n);
    }
@@ -4709,6 +5204,7 @@ void model_finish(rt_model_t *m)
 
    m->finished = true;
    run_final_procs(m, m->root);
+   report_covers(m);
 }
 
 void model_run(rt_model_t *m, uint64_t stop_time)
@@ -5048,6 +5544,7 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       if (!cmp_bytes(eff, vptr, valuesz)) {
          record_effect(m);
          restore_skipped(m, n);
+         keep_samples(m, n);
          copy2(last, eff, vptr, valuesz);
          m->trigger_epoch++;
 
@@ -6926,6 +7423,78 @@ void x_unique_fail(unique_op_t op, object_t *where)
       .op    = op,
    };
    APUSH(m->violations, new);
+}
+
+void x_sva_op(sva_op_t op, jit_scalar_t *args)
+{
+   // The first element of the array is the operation and the result is
+   // returned in its place
+
+   rt_model_t *m = get_model();
+   rt_check_t *c = args[1].pointer;
+   int64_t result = 0;
+
+   switch (op) {
+   case SVA_NEW:
+      args[0].pointer = new_check(m, args[1].pointer, args[2].integer);
+      return;
+
+   case SVA_RANGE:
+      c->min = args[2].integer;
+      c->max = args[3].integer;
+      break;
+
+   case SVA_PUSH:
+      sva_push(c->prop, args[2].integer, c->min, c->max);
+      break;
+
+   case SVA_FINISH:
+      if (!sva_finish(c->prop)) {
+         c->dead = true;
+         warn_at(vlog_loc(c->where), "sorry, %s is not checked as it does "
+                 "not need a tick of the clock", check_name(c));
+      }
+      break;
+
+   case SVA_WATCH:
+      watch_samples(m, args[1].pointer, args[2].integer);
+      break;
+
+   case SVA_SAMPLE:
+      args[0].pointer = get_samples(m, args[1].pointer, args[2].pointer,
+                                    args[3].integer);
+      return;
+
+   case SVA_VALUES:
+      sva_set_values(c->prop, args[2].integer, args[3].integer);
+      break;
+
+   case SVA_STEP:
+      result = step_check(m, c);
+      break;
+
+   case SVA_WAIT:
+      result = commit_check(m, c);
+      break;
+
+   case SVA_NEXT:
+      result = next_action(c);
+      break;
+
+   case SVA_DISABLE:
+      disable_check(m, args[1].pointer, args[2].integer != 0);
+      break;
+
+   case SVA_NOW:
+      result = m->now;
+      break;
+
+   case SVA_CONTROL:
+      control_checks(m, vlog_from_object(args[1].pointer));
+      break;
+   }
+
+   args[0].integer = result;
 }
 
 void x_queue_op(queue_op_t op, jit_scalar_t *args)

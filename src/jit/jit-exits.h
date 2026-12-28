@@ -100,6 +100,7 @@ void x_fork_process(const ffi_closure_t *closure);
 int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1);
 void x_queue_op(queue_op_t op, jit_scalar_t *args);
 void x_unique_fail(unique_op_t op, object_t *where);
+void x_sva_op(sva_op_t op, jit_scalar_t *args);
 int32_t x_trigger_count(rt_trigger_t *trigger);
 void x_trigger_event(sig_shared_t *ss, uint32_t offset, int64_t after);
 void x_clear_event(sig_shared_t *ss, uint32_t offset, int32_t count);

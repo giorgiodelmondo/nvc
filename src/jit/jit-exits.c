@@ -994,7 +994,9 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
 
    case JIT_EXIT_STRING_OP:
       {
-         if (args[0].integer >= ARRAY_NEW)
+         if (args[0].integer >= SVA_NEW)
+            x_sva_op(args[0].integer, args);
+         else if (args[0].integer >= ARRAY_NEW)
             x_array_op(args[0].integer, args);
          else if (args[0].integer >= UNIQUE_NO_MATCH)
             x_unique_fail(args[0].integer, args[1].pointer);
