@@ -645,6 +645,11 @@ static void vlog_dump_gate_inst(vlog_node_t v, int indent)
    case V_GATE_PULLDOWN: print_syntax("#pulldown "); break;
    }
 
+   if (vlog_has_delay(v)) {
+      vlog_dump(vlog_delay(v), 0);
+      print_syntax(" ");
+   }
+
    const int nparams = vlog_params(v);
    if (nparams > 0) {
       print_syntax("(");

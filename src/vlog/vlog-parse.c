@@ -4398,7 +4398,7 @@ static vlog_node_t p_delay3(void)
    return v;
 }
 
-static void p_delay2(void)
+static vlog_node_t p_delay2(void)
 {
    // # delay_value | # ( mintypmax_expression [ , mintypmax_expression ] )
 
@@ -4406,18 +4406,23 @@ static void p_delay2(void)
 
    consume(tHASH);
 
+   vlog_node_t v = vlog_new(V_DELAY_CONTROL);
+
    if (peek() != tLPAREN)
-      p_delay_value();
+      vlog_set_value(v, p_delay_value());
    else {
       consume(tLPAREN);
 
-      (void)p_mintypmax_expression(NULL);
+      vlog_set_value(v, scale_delay(p_mintypmax_expression(NULL)));
 
       if (optional(tCOMMA))
-         (void)p_mintypmax_expression(NULL);
+         vlog_add_param(v, scale_delay(p_mintypmax_expression(NULL)));
 
       consume(tRPAREN);
    }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 static vlog_node_t wait_statement(vlog_node_t ctrl)
@@ -8687,11 +8692,14 @@ static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
 {
    // [ name_of_instance ] ( output_terminal , input_terminal
    //     { , input_terminal } )
+   //   | [ name_of_instance ] ( output_terminal { , output_terminal } ,
+   //     input_terminal )
 
    BEGIN("N-terminal gate instance");
 
    vlog_node_t v = vlog_new(V_GATE_INST);
    vlog_set_subkind(v, kind);
+   vlog_add_param(v, st);
 
    if (peek() == tID) {
       vlog_set_ident(v, p_identifier());
@@ -8844,6 +8852,31 @@ static vlog_node_t p_pass_enable_switch_instance(vlog_gate_kind_t kind)
    return v;
 }
 
+static void add_output_terminals(vlog_node_t mod, vlog_node_t g)
+{
+   // Only the last terminal of these gates is an input: add a gate for each
+   // output after the first, see 1800-2023 section 28.5
+
+   const int nparams = vlog_params(g);
+   for (int i = 1; i < nparams - 1; i++) {
+      vlog_node_t v = vlog_new(V_GATE_INST);
+      vlog_set_loc(v, vlog_loc(g));
+      vlog_set_ident(v, ident_sprintf("%s#%d", istr(vlog_ident(g)), i));
+      vlog_set_subkind(v, vlog_subkind(g));
+      vlog_set_target(v, vlog_param(g, i));
+      vlog_add_param(v, vlog_param(g, 0));
+      vlog_add_param(v, vlog_param(g, nparams - 1));
+
+      if (vlog_has_delay(g))
+         vlog_set_delay(v, vlog_delay(g));
+
+      if (vlog_ranges(g) > 0)
+         vlog_add_range(v, vlog_range(g, 0));
+
+      vlog_add_stmt(mod, v);
+   }
+}
+
 static void p_gate_instantiation(vlog_node_t mod)
 {
    // cmos_switchtype [ delay3 ] cmos_switch_instance
@@ -8925,11 +8958,19 @@ static void p_gate_instantiation(vlog_node_t mod)
 
          const vlog_gate_kind_t kind = get_gate_kind(token);
 
+         vlog_node_t delay = NULL;
          if (peek() == tHASH)
-            p_delay2();
+            delay = p_delay2();
 
          do {
-            vlog_add_stmt(mod, p_n_terminal_gate_instance(kind, st));
+            vlog_node_t g = p_n_terminal_gate_instance(kind, st);
+            if (delay != NULL)
+               vlog_set_delay(g, delay);
+
+            vlog_add_stmt(mod, g);
+
+            if (kind == V_GATE_BUF || kind == V_GATE_NOT)
+               add_output_terminals(mod, g);
          } while (optional(tCOMMA));
       }
       break;
@@ -8947,13 +8988,18 @@ static void p_gate_instantiation(vlog_node_t mod)
             vlog_set_subkind(st, ST_STRONG);
          }
 
+         vlog_node_t delay = NULL;
          if (peek() == tHASH)
-            p_delay3();
+            delay = p_delay3();
 
          const vlog_gate_kind_t kind = get_gate_kind(token);
 
          do {
-            vlog_add_stmt(mod, p_enable_gate_instance(kind, st));
+            vlog_node_t g = p_enable_gate_instance(kind, st);
+            if (delay != NULL)
+               vlog_set_delay(g, delay);
+
+            vlog_add_stmt(mod, g);
          } while (optional(tCOMMA));
       }
       break;
@@ -8975,7 +9021,7 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tRTRANIF1:
       {
          if (peek() == tHASH)
-            p_delay2();
+            (void)p_delay2();
 
          const vlog_gate_kind_t kind = get_gate_kind(token);
 
@@ -10026,7 +10072,7 @@ static vlog_node_t p_param_expression(void)
       return v;
    }
    else
-      return p_expression();   // TODO
+      return p_mintypmax_expression(NULL);
 }
 
 static vlog_node_t p_named_parameter_assignment(void)
@@ -10086,12 +10132,55 @@ static void p_parameter_value_assignment(vlog_node_t inst)
    BEGIN("parameter value assignment");
 
    consume(tHASH);
-   consume(tLPAREN);
 
-   if (peek() != tRPAREN)
-      p_list_of_parameter_assignments(inst);
+   if (peek() == tLPAREN) {
+      consume(tLPAREN);
 
-   consume(tRPAREN);
+      if (peek() != tRPAREN)
+         p_list_of_parameter_assignments(inst);
+
+      consume(tRPAREN);
+   }
+   else {
+      // A single delay for a primitive, also accepted by other simulators
+      // as the value of the first parameter of a module
+      vlog_node_t value;
+      if (peek() == tID) {
+         value = vlog_new(V_REF);
+         vlog_set_ident(value, p_identifier());
+         vlog_set_loc(value, &state.last_loc);
+         vlog_symtab_lookup(symtab, value);
+      }
+      else if (scan(tUNSNUM, tREAL, tTIMELIT))
+         value = p_primary();
+      else {
+         one_of(tLPAREN, tID, tUNSNUM, tREAL, tTIMELIT);
+         return;
+      }
+
+      vlog_node_t v = vlog_new(V_PARAM_ASSIGN);
+      vlog_set_value(v, value);
+      vlog_set_loc(v, CURRENT_LOC);
+
+      vlog_add_param(inst, v);
+   }
+
+   if (time_scale > 1) {
+      // The values are delays if this is an instance of a primitive: save
+      // the time unit and the precision, see elab_primitive_list
+      vlog_node_t unit = vlog_new(V_NUMBER);
+      vlog_set_number(unit, number_from_int(time_scale));
+
+      vlog_node_t prec = vlog_new(V_NUMBER);
+      vlog_set_number(prec, number_from_int(get_time_precision()));
+
+      vlog_node_t scale = vlog_new(V_DELAY_CONTROL);
+      vlog_set_value(scale, unit);
+      vlog_add_param(scale, prec);
+      vlog_set_loc(scale, CURRENT_LOC);
+
+      vlog_set_delay(inst, scale);
+   }
 }
 
 static void p_module_or_udp_instantiation(vlog_node_t mod)

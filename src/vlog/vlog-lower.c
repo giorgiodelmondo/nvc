@@ -8102,6 +8102,17 @@ static mir_value_t vlog_lower_transition_delay(vlog_gen_t *g,
    return mir_build_select(g->mu, t_time, is_zero, fall, other);
 }
 
+static mir_value_t vlog_lower_delay3(vlog_gen_t *g, vlog_node_t delay,
+                                     mir_value_t value)
+{
+   assert(vlog_kind(delay) == V_DELAY_CONTROL);
+
+   if (vlog_params(delay) > 0)
+      return vlog_lower_transition_delay(g, delay, value);
+   else
+      return vlog_lower_time(g, vlog_value(delay));
+}
+
 static uint8_t vlog_target_strength(vlog_node_t v)
 {
    // The value of a variable does not include the strength
@@ -8119,6 +8130,61 @@ static uint8_t vlog_target_strength(vlog_node_t v)
       return vlog_is_net(v) ? ST_STRONG : 0;
 }
 
+static mir_block_t vlog_lower_initial_driver(vlog_gen_t *g, vlog_node_t target,
+                                             uint8_t strength)
+{
+   // The value of a driver is unknown until the first delay has expired.
+   // Returns the block where the process continues.
+
+   unsigned nlvalues = 1, targetsz = 0;
+   vlog_select_t lvalue1, *lvalues = &lvalue1;
+   if (vlog_kind(target) == V_CONCAT) {
+      nlvalues = vlog_count_lvalues(target);
+      lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+
+      unsigned index = 0;
+      vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+      assert(index == nlvalues);
+   }
+   else
+      lvalue1 = vlog_lower_select(g, target);
+
+   for (int i = 0; i < nlvalues; i++)
+      targetsz = MAX(targetsz, lvalues[i].size);
+
+   if (vlog_is_net(target) && !vlog_is_real(target)) {
+      // Sign extension copies a single X bit into every bit
+      mir_type_t t_x1 = mir_vec4_type(g->mu, 1, true);
+      mir_type_t t_xn = mir_vec4_type(g->mu, targetsz, true);
+      mir_value_t x1 = mir_const_vec(g->mu, t_x1, 1, 1);
+
+      mir_value_t tmp = MIR_NULL_VALUE;
+      if (targetsz != 1) {
+         mir_type_t t_elem = mir_logic_type(g->mu);
+         mir_type_t t_array = mir_carray_type(g->mu, targetsz, t_elem);
+         tmp = vlog_get_temp(g, t_array);
+      }
+
+      mir_value_t unpacked =
+         mir_build_unpack(g->mu, mir_build_cast(g->mu, t_xn, x1),
+                          strength, tmp);
+
+      for (int i = 0; i < nlvalues; i++) {
+         mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
+                                                lvalues[i].dst_offset);
+         mir_build_put_driver(g->mu, nets, lvalues[i].count, unpacked);
+      }
+   }
+
+   if (lvalues != &lvalue1)
+      free(lvalues);
+
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_build_jump(g->mu, next_bb);
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+   return next_bb;
+}
+
 static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
@@ -8133,6 +8199,16 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
    vlog_node_t target = vlog_target(v);
+
+   uint8_t strength = vlog_target_strength(target);
+   if (strength != 0 && vlog_params(v) > 0) {
+      vlog_node_t p = vlog_param(v, 0);
+      assert(vlog_kind(p) == V_STRENGTH);
+      strength = vlog_subkind(p);
+   }
+
+   if (vlog_has_delay(v))
+      start_bb = vlog_lower_initial_driver(g, target, strength);
 
    mir_type_t type;
    unsigned nlvalues = 1, targetsz = 0;
@@ -8171,27 +8247,13 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   uint8_t strength = vlog_target_strength(target);
-   if (strength != 0 && vlog_params(v) > 0) {
-      vlog_node_t p = vlog_param(v, 0);
-      assert(vlog_kind(p) == V_STRENGTH);
-      strength = vlog_subkind(p);
-   }
-
    mir_value_t unpacked = resize;
    if (mir_is_vector(g->mu, resize))
       unpacked = mir_build_unpack(g->mu, resize, strength, tmp);
 
    mir_value_t after = MIR_NULL_VALUE;
-   if (vlog_has_delay(v)) {
-      vlog_node_t delay = vlog_delay(v);
-      assert(vlog_kind(delay) == V_DELAY_CONTROL);
-
-      if (vlog_params(delay) > 0)
-         after = vlog_lower_transition_delay(g, delay, resize);
-      else
-         after = vlog_lower_time(g, vlog_value(delay));
-   }
+   if (vlog_has_delay(v))
+      after = vlog_lower_delay3(g, vlog_delay(v), resize);
 
    for (int i = 0, offset = 0; i < nlvalues; offset += lvalues[i].size, i++) {
       mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
@@ -8307,10 +8369,13 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
 
    const int nparams = vlog_params(v);
    int first_term = 0;
+   uint8_t strength = ST_STRONG;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
-      if (vlog_kind(p) == V_STRENGTH)
+      if (vlog_kind(p) == V_STRENGTH) {
          first_term = i + 1;
+         strength = vlog_subkind(p);
+      }
       else
          vlog_lower_sensitivity(g, p);
    }
@@ -8318,6 +8383,9 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    mir_build_return(g->mu, MIR_NULL_VALUE);
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   if (vlog_has_delay(v))
+      start_bb = vlog_lower_initial_driver(g, vlog_target(v), strength);
 
    mir_value_t *inputs LOCAL = xmalloc_array(nparams, sizeof(mir_value_t));
    for (int i = first_term; i < nparams; i++)
@@ -8330,7 +8398,6 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_vec = mir_vec4_type(g->mu, ninst, false);
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   uint8_t strength = ST_STRONG;
    mir_value_t result = MIR_NULL_VALUE;
    if (ninst > 1) {
       mir_value_t zero = mir_const_vec(g->mu, t_logic, 0, 0);
@@ -8344,7 +8411,6 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
       switch (kind) {
       case V_GATE_PULLUP:
       case V_GATE_PULLDOWN:
-         strength = vlog_subkind(vlog_param(v, 0));
          value = mir_const_vec(g->mu, t_logic, kind == V_GATE_PULLUP, 0);
          break;
 
@@ -8462,7 +8528,26 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    mir_value_t nets =
       mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
 
-   mir_build_put_driver(g->mu, nets, lvalue.count, unpacked);
+   if (!vlog_has_delay(v))
+      mir_build_put_driver(g->mu, nets, lvalue.count, unpacked);
+   else if (ninst == 1) {
+      mir_value_t after = vlog_lower_delay3(g, vlog_delay(v), result);
+      mir_build_sched_waveform(g->mu, nets, lvalue.count, unpacked, after,
+                               after);
+   }
+   else {
+      // Each gate has its own delay and pulse rejection
+      mir_value_t one = mir_const(g->mu, t_offset, 1);
+      for (int bit = 0; bit < ninst; bit++) {
+         mir_value_t pos = mir_const(g->mu, t_offset, bit);
+         mir_value_t value = mir_build_extract(g->mu, t_logic, result, pos);
+         mir_value_t after = vlog_lower_delay3(g, vlog_delay(v), value);
+         mir_build_sched_waveform(g->mu, mir_build_array_ref(g->mu, nets, pos),
+                                  one, mir_build_array_ref(g->mu, unpacked, pos),
+                                  after, after);
+      }
+   }
+
    mir_build_wait(g->mu, start_bb);
 }
 
@@ -8518,6 +8603,9 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    }
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   if (vlog_has_delay(v))
+      start_bb = vlog_lower_initial_driver(g, vlog_value(v), ST_STRONG);
 
    unsigned nlvalues = 1, targetsz = 0;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
@@ -8598,6 +8686,10 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    if (mir_is_vector(g->mu, resize))
       unpacked = mir_build_unpack(g->mu, resize, strength, tmp);
 
+   mir_value_t after = MIR_NULL_VALUE;
+   if (vlog_has_delay(v))
+      after = vlog_lower_delay3(g, vlog_delay(v), resize);
+
    for (int i = 0, offset = 0; i < nlvalues; offset += lvalues[i].size, i++) {
       mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
                                              lvalues[i].dst_offset);
@@ -8607,7 +8699,11 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
                                       lvalues[i].src_offset);
       mir_value_t src = mir_build_array_ref(g->mu, unpacked, pos);
 
-      mir_build_put_driver(g->mu, nets, lvalues[i].count, src);
+      if (mir_is_null(after))
+         mir_build_put_driver(g->mu, nets, lvalues[i].count, src);
+      else
+         mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, after,
+                                  after);
    }
 
    if (lvalues != &lvalue1)
@@ -9805,7 +9901,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       case V_BIT_SELECT:
       case V_PART_SELECT:
          {
-            if (vlog_is_event_type(port))
+            if (vlog_has_delay(v))
+               break;   // Output of a primitive
+            else if (vlog_is_event_type(port))
                ;   // Must be triggered in both modules
             else if (vlog_is_pulled_net(vlog_ref(port)) && !vlog_is_net(value))
                break;   // Pull driver cannot be added to a variable

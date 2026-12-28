@@ -1823,3 +1823,5 @@ sens1           verilog
 reject1         normal
 modname1        verilog
 unit1           shell
+gate3           verilog
+udp5            verilog

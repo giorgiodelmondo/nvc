@@ -94,7 +94,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_SUBKIND),
 
    // V_GATE_INST
-   (I_SUBKIND | I_PARAMS | I_IDENT | I_REF | I_TARGET | I_RANGES),
+   (I_SUBKIND | I_PARAMS | I_IDENT | I_REF | I_TARGET | I_RANGES | I_DELAY),
 
    // V_STRENGTH
    (I_SUBKIND),
@@ -202,7 +202,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_PARAMS | I_STMTS),
 
    // V_INST_LIST
-   (I_PARAMS | I_STMTS | I_IDENT),
+   (I_PARAMS | I_STMTS | I_IDENT | I_DELAY),
 
    // V_PARAM_ASSIGN
    (I_IDENT | I_VALUE),
@@ -316,7 +316,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_TARGET | I_VALUE),
 
    // V_PORT_MAP
-   (I_IDENT | I_REF | I_VALUE),
+   (I_IDENT | I_REF | I_VALUE | I_DELAY),
 
    // V_FINAL
    (I_IDENT | I_STMTS),

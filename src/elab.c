@@ -2982,8 +2982,9 @@ static void elab_interface_ports(vlog_node_t mod, vlog_node_t body,
    }
 }
 
-static void elab_verilog_ports(vlog_node_t mod, vlog_node_t inst, int nth,
-                               elab_instance_t *ei, const elab_ctx_t *ctx)
+static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
+                               vlog_node_t inst, int nth, elab_instance_t *ei,
+                               const elab_ctx_t *ctx)
 {
    assert(vlog_kind(inst) == V_MOD_INST);
 
@@ -3092,6 +3093,10 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t inst, int nth,
       vlog_set_ref(map, port);
       vlog_set_value(map, value);
       vlog_set_loc(map, loc);
+
+      if (kind == V_PORT_OUTPUT && vlog_kind(mod) == V_PRIMITIVE
+          && vlog_has_delay(list))
+         vlog_set_delay(map, vlog_delay(list));
 
       if (kind != V_PORT_INPUT) {
          const elab_rewrite_t rw = { .ctx = ctx->parent };
@@ -3980,7 +3985,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          elab_ports(ei->block, bind, &new_ctx);
    }
    else
-      elab_verilog_ports(mod, inst, nth, ei, &new_ctx);
+      elab_verilog_ports(mod, list, inst, nth, ei, &new_ctx);
 
    if (elab_new_errors(&new_ctx) == 0) {
       elab_decls(ei->block, &new_ctx);
@@ -4021,6 +4026,59 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    ACLEAR(defparams);
 }
 
+static vlog_node_t elab_primitive_list(vlog_node_t v)
+{
+   // The syntax does not tell the delays of a primitive from the parameters
+   // of a module: convert these now that the kind of the unit is known
+
+   const int nparams = vlog_params(v);
+   if (nparams == 0)
+      return v;
+
+   vlog_node_t list = vlog_new(V_INST_LIST);
+   vlog_set_loc(list, vlog_loc(v));
+   vlog_set_ident(list, vlog_ident(v));
+
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++)
+      vlog_add_stmt(list, vlog_stmt(v, i));
+
+   if (nparams > 2) {
+      error_at(vlog_loc(v), "an instance of primitive %pQ can have at most two "
+               "delays", vlog_ident(v));
+      return list;
+   }
+
+   int64_t unit = 1, prec = 1;
+   if (vlog_has_delay(v)) {
+      vlog_node_t scale = vlog_delay(v);
+      vlog_get_const(vlog_value(scale), &unit);
+      vlog_get_const(vlog_param(scale, 0), &prec);
+   }
+
+   vlog_node_t delay = vlog_new(V_DELAY_CONTROL);
+   vlog_set_loc(delay, vlog_loc(v));
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_has_ident(p) || !vlog_has_value(p)
+          || is_data_type(vlog_value(p))) {
+         error_at(vlog_loc(p), "primitive %pQ does not have parameters",
+                  vlog_ident(v));
+         return list;
+      }
+
+      vlog_node_t value = vlog_scale_delay(vlog_value(p), unit, prec);
+      if (i == 0)
+         vlog_set_value(delay, value);
+      else
+         vlog_add_param(delay, value);
+   }
+
+   vlog_set_delay(list, delay);
+   return list;
+}
+
 static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
 {
    ident_t modname = vlog_ident(v);
@@ -4049,6 +4107,9 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
       diag_emit(d);
       return;
    }
+
+   if (vlog_kind(mod) == V_PRIMITIVE)
+      v = elab_primitive_list(v);
 
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++) {

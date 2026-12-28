@@ -1687,6 +1687,9 @@ static void vlog_check_gate_inst(vlog_node_t v)
 {
    vlog_check_ranges(v);
 
+   if (vlog_has_delay(v))
+      vlog_check(vlog_delay(v));
+
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++)
       vlog_check_expr(vlog_param(v, i));

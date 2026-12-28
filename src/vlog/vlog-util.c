@@ -2024,6 +2024,60 @@ uint32_t vlog_hash_node(vlog_node_t v)
    }
 }
 
+vlog_node_t vlog_scale_delay(vlog_node_t v, uint64_t unit, uint64_t prec)
+{
+   // Convert a delay in units of UNIT femtoseconds to femtoseconds where
+   // the value is only known during elaboration.  Conversion to an integer
+   // rounds the delay to the precision.
+
+   if (unit == 1)
+      return v;
+
+   assert(prec > 0 && unit % prec == 0);
+
+   vlog_node_t left = vlog_new(V_NUMBER);
+   vlog_set_number(left, number_from_int(63));
+
+   vlog_node_t right = vlog_new(V_NUMBER);
+   vlog_set_number(right, number_from_int(0));
+
+   vlog_node_t r = vlog_new(V_DIMENSION);
+   vlog_set_subkind(r, V_DIM_PACKED);
+   vlog_set_left(r, left);
+   vlog_set_right(r, right);
+
+   vlog_node_t type = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(type, DT_LONGINT);
+   vlog_add_range(type, r);
+   vlog_set_loc(type, vlog_loc(v));
+
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_type(cast, type);
+   vlog_set_loc(cast, vlog_loc(v));
+
+   const uint64_t factors[] = { unit / prec, prec };
+   for (int i = 0; i < ARRAY_LEN(factors); i++) {
+      vlog_node_t k = vlog_new(V_NUMBER);
+      vlog_set_number(k, number_from_int(factors[i]));
+      vlog_set_loc(k, vlog_loc(v));
+
+      vlog_node_t mul = vlog_new(V_BINARY);
+      vlog_set_subkind(mul, V_BINARY_TIMES);
+      vlog_set_left(mul, v);
+      vlog_set_right(mul, k);
+      vlog_set_loc(mul, vlog_loc(v));
+
+      if (i == 0) {
+         vlog_set_value(cast, mul);
+         v = cast;
+      }
+      else
+         v = mul;
+   }
+
+   return v;
+}
+
 vlog_node_t vlog_get_type(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
