@@ -583,6 +583,16 @@ are included in or excluded from the waveform dump.  See section
 .Sx SELECTING SIGNALS
 for details on how to select particular signals.  These options can be
 given multiple times.
+.\" --log
+.It Fl \-log= Ns Ar all | Ar none
+With
+.Cm none
+no signal is recorded in the waveform until it is selected with the
+.Cm log
+command of the TCL shell, see
+.Sx TCL SCRIPTING .
+The default is
+.Cm all .
 .\" --shuffle
 .It Fl \-shuffle
 Run processes in random order.  The VHDL standard does not specify the
@@ -853,6 +863,31 @@ prints them and are checked at the end of each delta cycle.
 deletes a condition.  In the condition of a source line breakpoint names
 without a slash are first looked up in the process that executes the
 line.
+.Pp
+The
+.Cm log
+command starts recording signals in the waveform and
+.Cm nolog
+stops it.  The rest of the design does not slow down the simulation:
+.Bd -literal -offset indent
+log /clk /uut/count*
+log -r /uut
+nolog /uut/mem
+.Ed
+.Pp
+A wildcard matches names in one region only.  The name of a region or a
+record stands for the signals in it, with
+.Fl r
+also for those in the regions below.  A file in FST or VCD format
+contains the signals selected before the first run, or all signals if
+.Cm log
+is not used.  The live stream written with
+.Fl \-format= Ns Cm live
+has every signal in the design and the selection can change at any time:
+values are recorded from the time of the command.  Pass
+.Fl \-log= Ns Cm none
+to start with nothing selected.  The selection is kept by
+.Cm restart .
 .Pp
 The
 .Cm run

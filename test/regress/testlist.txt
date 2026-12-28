@@ -1870,3 +1870,6 @@ class2          verilog,fail,gold
 class3          verilog,fail,gold
 unique2         verilog,gold
 unique3         shell
+wavelog1        shell,tcl
+wavelog2        shell,tcl
+wavelog3        shell,tcl
