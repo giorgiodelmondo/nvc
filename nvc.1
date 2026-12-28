@@ -305,6 +305,13 @@ extension, and
 for files with a
 .Ql .sv
 extension.
+.\" --no-assertions
+.It Fl \-no\-assertions
+Leave the concurrent assertions of System Verilog out of the analysed
+design units.  These assertions are parsed but not checked during
+simulation: without this option there is a warning with the number of
+assertions for each file and each time a design which contains them is
+loaded.
 .\" --no-save
 .It Fl \-no\-save
 Do not save analysed design units to the working library.  This can be
@@ -415,6 +422,10 @@ were the default value of the generic.
 A
 .Fl g
 override takes precedence.
+.\" --no-assertions
+.It Fl \-no\-assertions
+Do not print a warning when the design is loaded if it contains System
+Verilog concurrent assertions, which are not checked during simulation.
 .\" --no-collapse
 .It Fl \-no-collapse
 Do not collapse ports into a single signal.  Normally if a signal at one

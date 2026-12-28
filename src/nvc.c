@@ -338,6 +338,7 @@ static int analyse(int argc, char **argv, cmd_state_t *state)
       { "keywords",        required_argument, 0, 'k' },
       { "relative",        required_argument, 0, 'r' },
       { "warn",            required_argument, 0, 'W' },
+      { "no-assertions",   no_argument,       0, 'A' },
       { 0, 0, 0, 0 }
    };
 
@@ -411,6 +412,9 @@ static int analyse(int argc, char **argv, cmd_state_t *state)
          break;
       case 'W':
          werror = parse_warn_option(optarg);
+         break;
+      case 'A':
+         opt_set_int(OPT_NO_ASSERTIONS, 1);
          break;
       default:
          should_not_reach_here();
@@ -647,6 +651,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "trace",            no_argument,       0, 't' },
       { "no-timing-checks", no_argument,       0, 'n' },
       { "no-specify",       no_argument,       0, 'Y' },
+      { "no-assertions",    no_argument,       0, 'A' },
       { "generic-default",  required_argument, 0, 'D' },
       { 0, 0, 0, 0 }
    };
@@ -722,6 +727,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          opt_set_int(OPT_NO_TCHECKS, 1);
          opt_set_int(OPT_NO_SPECIFY, 1);
          meta.no_tchecks = meta.no_specify = true;
+         break;
+      case 'A':
+         meta.no_assertions = true;
          break;
       case 0:
          // Set a flag
@@ -1044,10 +1052,13 @@ static void find_assertions(tree_t block, unsigned *count, vlog_node_t *first)
    }
 }
 
-static void warn_skipped_assertions(tree_t top)
+static void warn_skipped_assertions(tree_t top, const unit_meta_t *meta)
 {
    // Printed each time a design is loaded as an assertion which is not
    // checked must not look like one that passes
+
+   if (meta->no_assertions)
+      return;
 
    unsigned count = 0;
    vlog_node_t first = NULL;
@@ -1261,7 +1272,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    opt_set_int(OPT_NO_TCHECKS, meta->no_tchecks);
    opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
 
-   warn_skipped_assertions(top);
+   warn_skipped_assertions(top, meta);
 
    wave_dumper_t *dumper = NULL;
    if (wave_fname != NULL) {
@@ -2012,7 +2023,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       if (obj == NULL || (top = tree_from_object(obj)) == NULL)
          fatal("%s not elaborated", istr(state->top_level));
 
-      warn_skipped_assertions(top);
+      warn_skipped_assertions(top, meta);
    }
 
    if (top != NULL && state->model == NULL) {
@@ -2131,7 +2142,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       if (obj == NULL || (top = tree_from_object(obj)) == NULL)
          fatal("%s not elaborated", istr(state->top_level));
 
-      warn_skipped_assertions(top);
+      warn_skipped_assertions(top, meta);
    }
 
    if (top != NULL && state->model == NULL) {
@@ -2759,6 +2770,8 @@ static void usage(void)
            { "-I DIR", "Add DIR to list of Verilog include directories" },
            { "--keywords=VERSION",
              "Use keywords from specified Verilog version" },
+           { "--no-assertions",
+             "Ignore Verilog concurrent assertions without a warning" },
            { "--no-save", "Do not save analysed design units" },
            { "--preserve-case",
              "Preserve the original case of VHDL identifiers" },
@@ -2784,6 +2797,8 @@ static void usage(void)
              "Set generic NAME to VALUE where no generic map gives one" },
            { "-j, --jit", "Enable just-in-time compilation during simulation" },
            { "-O0, -O1, -O2, -O3", "Set optimisation level (default is -O2)" },
+           { "--no-assertions",
+             "Do not warn about concurrent assertions which are not checked" },
            { "--no-collapse", "Do not collapse multiple signals into one" },
            { "--no-save", "Do not save the elaborated design to disk" },
            { "--no-specify",

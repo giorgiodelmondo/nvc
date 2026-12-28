@@ -7137,6 +7137,9 @@ static void add_skipped_assertion(vlog_node_t parent, vlog_node_t v)
 {
    // The node is only used to report the assertions which are not checked
 
+   if (opt_get_int(OPT_NO_ASSERTIONS))
+      return;
+
    if (skipped_count++ == 0)
       skipped_loc = *vlog_loc(v);
 
