@@ -3757,8 +3757,8 @@ START_TEST(test_assoc2)
    };
    expect_errors(expect);
 
-   vlog_check(do_parse_only(V_MODULE));
-   vlog_check(do_parse_only(V_MODULE));
+   do_parse_only(V_MODULE);
+   do_parse_only(V_MODULE);
 
    check_expected_errors();
 }
