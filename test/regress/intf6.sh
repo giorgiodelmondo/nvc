@@ -85,8 +85,8 @@ check "a generic interface port can only be declared in the list of ports" \
       "b" "interface b;" ""
 check "sorry, virtual interfaces are not supported" "input a" "" \
       "virtual bus v;"
-check "sorry, clocking blocks are not supported" "input a" \
-      "clocking cb @(posedge a); endclocking" ""
+check "sorry, clocking block 'cb' can only be used in a concurrent assertion" \
+      "input a" "clocking cb @(posedge a); endclocking initial @(cb);" ""
 
 # A module with an interface port cannot be the top level
 cat >bad.sv <<'END'
