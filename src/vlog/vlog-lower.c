@@ -3875,9 +3875,11 @@ static mir_value_t vlog_context_for_call(vlog_gen_t *g, vlog_node_t v)
    }
 
    // The call may be in a generate block nested inside the scope that
-   // declares the task or function
+   // declares the task or function or in the initial value of a variable
+   // in that scope
    const int hops = mir_find_parent(g->mu, vlog_ident2(vlog_ref(v)));
-   return mir_build_context_upref(g->mu, MAX(hops, 1));
+   const int min = mir_get_kind(g->mu) == MIR_UNIT_INSTANCE ? 0 : 1;
+   return mir_build_context_upref(g->mu, MAX(hops, min));
 }
 
 static mir_value_t vlog_lower_string_part(vlog_gen_t *g, vlog_node_t v,

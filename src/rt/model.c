@@ -5050,6 +5050,11 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
          copy2(last, eff, vptr, valuesz);
          m->trigger_epoch++;
 
+         // Assigned by a function called from the initial value of a
+         // variable
+         if (m->iteration < 0 && (n->flags & NET_F_HAS_INITIAL))
+            memcpy(nexus_initial(n), vptr, valuesz);
+
          n->last_event = m->now;
          n->event_delta = m->iteration;
 

@@ -1877,3 +1877,4 @@ idle1           verilog
 idle2           shell
 libsave1        shell
 genvar1         verilog
+vinit1          verilog
