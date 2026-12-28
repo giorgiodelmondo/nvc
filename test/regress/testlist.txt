@@ -1856,3 +1856,5 @@ vwait1          verilog
 sva1            verilog,gold
 sva2            verilog,gold
 sva3            shell
+live3           shell
+live4           shell

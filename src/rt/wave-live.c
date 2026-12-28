@@ -19,9 +19,20 @@
 #include "rt/wave-live.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+// Records are collected in a buffer which is written at the end of a
+// record once it contains at least LVW_WRITE_MIN bytes.  A larger value
+// saves little time but the values of a slow simulation would then appear
+// later in a reader that shows the file while it grows.
+#define LVW_BUFFER_SZ 65536
+#define LVW_WRITE_MIN 4096
 
 typedef struct {
    char     kind;   // 'L', 'R' or 'S'
@@ -29,7 +40,9 @@ typedef struct {
 } lvw_handle_t;
 
 typedef struct _lvw {
-   FILE         *file;
+   FILE         *file;       // Not written with stdio, see lvw_write
+   char         *path;
+   lvw_t        *next;       // List of all open files
    lvw_handle_t *handles;   // indexed by handle - 1
    unsigned      nhandles;
    unsigned      maxhandles;
@@ -37,7 +50,90 @@ typedef struct _lvw {
    unsigned      base;       // Added to handles in value records
    unsigned      replayed;   // Variables created again after a restart
    bool          replay;
+   bool          failed;     // Could not write to the file
+   unsigned      wptr;
+   char          buffer[LVW_BUFFER_SZ];
 } lvw_t;
+
+static lvw_t *open_files = NULL;
+
+static void lvw_write(lvw_t *lw, const char *data, size_t size)
+{
+   while (size > 0 && !lw->failed) {
+      const ssize_t nbytes =
+         write(fileno(lw->file), data, MIN(size, 0x10000000));
+      if (nbytes > 0) {
+         data += nbytes;
+         size -= nbytes;
+      }
+      else if (nbytes == 0 || errno != EINTR) {
+         // Nothing is written after this so the file has no gaps
+         lw->failed = true;
+         errorf("the waveform in %s is not complete: %s", lw->path,
+                strerror(nbytes == 0 ? ENOSPC : errno));
+      }
+   }
+}
+
+static void lvw_put_bytes(lvw_t *lw, const char *data, size_t size)
+{
+   if (size > LVW_BUFFER_SZ - lw->wptr) {
+      lvw_flush(lw);
+
+      if (size > LVW_BUFFER_SZ) {
+         lvw_write(lw, data, size);
+         return;
+      }
+   }
+
+   memcpy(lw->buffer + lw->wptr, data, size);
+   lw->wptr += size;
+}
+
+static inline void lvw_put_char(lvw_t *lw, char ch)
+{
+   if (lw->wptr == LVW_BUFFER_SZ)
+      lvw_flush(lw);
+
+   lw->buffer[lw->wptr++] = ch;
+}
+
+static void lvw_put_number(lvw_t *lw, uint64_t value)
+{
+   char tmp[20], *p = tmp + sizeof(tmp);
+   do {
+      *--p = '0' + value % 10;
+      value /= 10;
+   } while (value > 0);
+
+   lvw_put_bytes(lw, p, tmp + sizeof(tmp) - p);
+}
+
+__attribute__((format(printf, 2, 3)))
+static void lvw_printf(lvw_t *lw, const char *fmt, ...)
+{
+   va_list ap;
+   va_start(ap, fmt);
+   char *str LOCAL = xvasprintf(fmt, ap);
+   va_end(ap);
+
+   lvw_put_bytes(lw, str, strlen(str));
+}
+
+static void lvw_end_record(lvw_t *lw)
+{
+   lvw_put_char(lw, '\n');
+
+   if (lw->wptr >= LVW_WRITE_MIN)
+      lvw_flush(lw);
+}
+
+static void lvw_atexit(void)
+{
+   // The simulation may end without a call of lvw_close
+   for (lvw_t *it = open_files; it; it = it->next)
+      lvw_flush(it);
+}
 
 lvw_t *lvw_create(const char *path)
 {
@@ -46,18 +142,39 @@ lvw_t *lvw_create(const char *path)
    if (lw->file == NULL)
       fatal_errno("%s", path);
 
-   fputs("LVW 1\n", lw->file);
+   lw->path = xstrdup(path);
+
+   static bool registered = false;
+   if (!registered) {
+      atexit(lvw_atexit);
+      registered = true;
+   }
+
+   lw->next = open_files;
+   open_files = lw;
+
+   lvw_printf(lw, "LVW 1");
+   lvw_end_record(lw);
    return lw;
 }
 
 void lvw_flush(lvw_t *lw)
 {
-   fflush(lw->file);
+   lvw_write(lw, lw->buffer, lw->wptr);
+   lw->wptr = 0;
 }
 
 void lvw_close(lvw_t *lw)
 {
+   lvw_flush(lw);
    fclose(lw->file);
+
+   lvw_t **p = &open_files;
+   for (; *p != lw; p = &((*p)->next))
+      ;
+   *p = lw->next;
+
+   free(lw->path);
    free(lw->handles);
    free(lw);
 }
@@ -73,7 +190,8 @@ static void lvw_end_defs(lvw_t *lw)
    }
 
    if (!lw->defs_ended) {
-      fputs("E\n", lw->file);
+      lvw_put_char(lw, 'E');
+      lvw_end_record(lw);
       lw->defs_ended = true;
    }
 }
@@ -88,12 +206,14 @@ void lvw_restart(lvw_t *lw)
    lw->replayed = 0;
    lw->replay = true;
 
-   fprintf(lw->file, "R %u\n", lw->base);
+   lvw_printf(lw, "R %u", lw->base);
+   lvw_end_record(lw);
 }
 
 void lvw_SetTimescale(lvw_t *lw, int exponent)
 {
-   fprintf(lw->file, "TS %d\n", exponent);
+   lvw_printf(lw, "TS %d", exponent);
+   lvw_end_record(lw);
 }
 
 void lvw_SetScope(lvw_t *lw, enum fstScopeType type, const char *name,
@@ -102,7 +222,8 @@ void lvw_SetScope(lvw_t *lw, enum fstScopeType type, const char *name,
    if (lw->replay)
       return;
 
-   fprintf(lw->file, "S %d %s\n", (int)type, name);
+   lvw_printf(lw, "S %d %s", (int)type, name);
+   lvw_end_record(lw);
 }
 
 void lvw_SetUpscope(lvw_t *lw)
@@ -110,7 +231,8 @@ void lvw_SetUpscope(lvw_t *lw)
    if (lw->replay)
       return;
 
-   fputs("U\n", lw->file);
+   lvw_put_char(lw, 'U');
+   lvw_end_record(lw);
 }
 
 void lvw_SetAttrEnd(lvw_t *lw)
@@ -167,8 +289,9 @@ fstHandle lvw_CreateVar2(lvw_t *lw, enum fstVarType vt, enum fstVarDir vd,
       lw->handles[h - 1].width = len;
    }
 
-   fprintf(lw->file, "V %u %d %u %c %s\n", (unsigned)h, (int)vt,
-           (unsigned)len, kind, name);
+   lvw_printf(lw, "V %u %d %u %c %s", (unsigned)h, (int)vt, (unsigned)len,
+              kind, name);
+   lvw_end_record(lw);
 
    static const char *const dirs[] = {
       [FST_VD_IMPLICIT] = "internal",
@@ -179,7 +302,8 @@ fstHandle lvw_CreateVar2(lvw_t *lw, enum fstVarType vt, enum fstVarDir vd,
       [FST_VD_LINKAGE]  = "linkage",
    };
    assert(vd < ARRAY_LEN(dirs));
-   fprintf(lw->file, "D %s\n", dirs[vd]);
+   lvw_printf(lw, "D %s", dirs[vd]);
+   lvw_end_record(lw);
 
    return h;
 }
@@ -199,7 +323,9 @@ void lvw_EmitEnumTableRef(lvw_t *lw, fstEnumHandle handle)
 void lvw_EmitTimeChange(lvw_t *lw, uint64_t tim)
 {
    lvw_end_defs(lw);
-   fprintf(lw->file, "#%" PRIu64 "\n", tim);
+   lvw_put_char(lw, '#');
+   lvw_put_number(lw, tim);
+   lvw_end_record(lw);
 }
 
 void lvw_EmitValueChange(lvw_t *lw, fstHandle handle, const void *val)
@@ -208,18 +334,23 @@ void lvw_EmitValueChange(lvw_t *lw, fstHandle handle, const void *val)
    assert(handle >= 1 && handle <= lw->nhandles);
    const lvw_handle_t *h = &(lw->handles[handle - 1]);
 
+   lvw_put_number(lw, (unsigned)handle + lw->base);
+
    if (h->kind == 'R') {
       double d;
       memcpy(&d, val, sizeof(d));
-      fprintf(lw->file, "%u R %.17g\n", (unsigned)handle + lw->base, d);
+
+      char tmp[32];
+      lvw_put_bytes(lw, tmp, checked_sprintf(tmp, sizeof(tmp), " R %.17g", d));
    }
    else {
       // The value is exactly 'width' characters and is not always
       // NUL terminated
-      fprintf(lw->file, "%u L ", (unsigned)handle + lw->base);
-      fwrite(val, 1, h->width, lw->file);
-      fputc('\n', lw->file);
+      lvw_put_bytes(lw, " L ", 3);
+      lvw_put_bytes(lw, val, h->width);
    }
+
+   lvw_end_record(lw);
 }
 
 void lvw_EmitVariableLengthValueChange(lvw_t *lw, fstHandle handle,
@@ -228,15 +359,17 @@ void lvw_EmitVariableLengthValueChange(lvw_t *lw, fstHandle handle,
    lvw_end_defs(lw);
    assert(handle >= 1 && handle <= lw->nhandles);
 
-   fprintf(lw->file, "%u S ", (unsigned)handle + lw->base);
+   lvw_put_number(lw, (unsigned)handle + lw->base);
+   lvw_put_bytes(lw, " S ", 3);
+
    const char *p = val;
    for (uint32_t i = 0; i < len; i++) {
       switch (p[i]) {
-      case '\n': fputs("\\n", lw->file); break;
-      case '\r': fputs("\\r", lw->file); break;
-      case '\\': fputs("\\\\", lw->file); break;
-      default: fputc(p[i], lw->file); break;
+      case '\n': lvw_put_bytes(lw, "\\n", 2); break;
+      case '\r': lvw_put_bytes(lw, "\\r", 2); break;
+      case '\\': lvw_put_bytes(lw, "\\\\", 2); break;
+      default: lvw_put_char(lw, p[i]); break;
       }
    }
-   fputc('\n', lw->file);
+   lvw_end_record(lw);
 }
