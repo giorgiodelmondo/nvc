@@ -2590,9 +2590,16 @@ typedef struct {
    const elab_ctx_t *ctx;      // Scope for names resolved early or NULL
    rt_scope_t       *scope;
    vlog_node_t       defparam;
+   hset_t           *bound;    // Names from the expressions of modports
 } elab_rewrite_t;
 
+typedef struct {
+   vlog_node_t  prefix;
+   hset_t      *bound;
+} modport_name_t;
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg);
+static vlog_node_t elab_fold_index_cb(vlog_node_t v, void *arg);
 static void elab_check_modport_target(vlog_node_t v, const elab_rewrite_t *rw);
 
 static void elab_rewrite_pre_cb(vlog_node_t v, void *arg)
@@ -2607,6 +2614,8 @@ static void elab_early_names(vlog_node_t v, const elab_ctx_t *ctx)
 {
    // Bind the names in interfaces which are already elaborated so the types
    // and parameter values are known when this part of the module is lowered
+
+   vlog_rewrite(v, NULL, elab_fold_index_cb, (void *)ctx);
 
    elab_rewrite_t rw = { .ctx = ctx };
    vlog_rewrite(v, elab_rewrite_pre_cb, elab_rewrite_hier_ref_cb, &rw);
@@ -5585,6 +5594,8 @@ static vlog_node_t elab_modport_name_cb(vlog_node_t v, void *arg)
 {
    // Names in the expression of a modport are relative to the interface
 
+   modport_name_t *mn = arg;
+
    if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
       return v;
 
@@ -5599,8 +5610,9 @@ static vlog_node_t elab_modport_name_cb(vlog_node_t v, void *arg)
          vlog_node_t h = vlog_new(V_HIER_REF);
          vlog_set_loc(h, vlog_loc(v));
          vlog_set_ident(h, vlog_ident(v));
-         vlog_set_value(h, arg);
+         vlog_set_value(h, mn->prefix);
          vlog_set_ref(h, d);
+         hset_insert(mn->bound, h);
          return h;
       }
    default:
@@ -5746,6 +5758,34 @@ static vlog_node_t elab_find_enum_name(vlog_node_t body, ident_t id)
    return NULL;
 }
 
+static vlog_node_t elab_fold_index_cb(vlog_node_t v, void *arg)
+{
+   // The index of a generate block or of an instance in an array may be
+   // an expression of genvars and parameters such as "g[i - 1]"
+
+   const elab_ctx_t *ctx = arg;
+
+   int64_t index;
+   if (vlog_kind(v) != V_MOD_REF || vlog_params(v) == 0
+       || vlog_get_const(vlog_param(v, 0), &index))
+      return v;
+   else if (!vlog_fold_value(vlog_param(v, 0), ctx->mir, ctx->jit, &index))
+      return v;   // Error is reported later
+
+   vlog_node_t num = vlog_new(V_NUMBER);
+   vlog_set_loc(num, vlog_loc(vlog_param(v, 0)));
+   vlog_set_number(num, number_from_int(index));
+
+   vlog_node_t new = vlog_new(V_MOD_REF);
+   vlog_set_loc(new, vlog_loc(v));
+   vlog_set_ident(new, vlog_ident(v));
+   vlog_add_param(new, num);
+   if (vlog_has_value(v))
+      vlog_set_value(new, vlog_value(v));
+
+   return new;
+}
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 {
    const elab_rewrite_t *rw = arg;
@@ -5793,6 +5833,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    case V_HIER_REF:
       if (v == rw->defparam)
          return v;
+      else if (rw->bound != NULL && hset_contains(rw->bound, v))
+         return v;   // Not the name of an item in the modport
       break;
    default:
       return v;
@@ -5852,7 +5894,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       else if (vlog_kind(value) != V_REF || vlog_ident(value) != id) {
          // Expression with a different name
          vlog_node_t copy = vlog_copy(value, NULL, NULL);
-         return vlog_rewrite(copy, NULL, elab_modport_name_cb, prefix);
+         modport_name_t mn = { .prefix = prefix, .bound = rw->bound };
+         return vlog_rewrite(copy, NULL, elab_modport_name_cb, &mn);
       }
    }
 
@@ -6025,7 +6068,7 @@ static void elab_modport_target_cb(vlog_node_t v, void *arg)
 
 static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
 {
-   elab_rewrite_t rw = { .scope = href->scope };
+   elab_rewrite_t rw = { .scope = href->scope, .bound = hset_new(4) };
 
    // Generate blocks were copied for elaboration and are resolved
    // separately
@@ -6041,6 +6084,7 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
       case V_NESTED:
          break;
       default:
+         vlog_rewrite(s, NULL, elab_fold_index_cb, (void *)ctx);
          vlog_visit(s, elab_modport_target_cb, &rw);
          vlog_rewrite(s, NULL, elab_rewrite_hier_ref_cb, &rw);
          break;
@@ -6050,9 +6094,12 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
    const int ndecls = vlog_decls(href->body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(href->body, i);
+      vlog_rewrite(d, NULL, elab_fold_index_cb, (void *)ctx);
       vlog_visit(d, elab_modport_target_cb, &rw);
       vlog_rewrite(d, NULL, elab_rewrite_hier_ref_cb, &rw);
    }
+
+   hset_free(rw.bound);
 
    vlog_fold(href->body, ctx->mir, ctx->jit);
 }

@@ -1828,3 +1828,4 @@ udp5            verilog
 specparam1      verilog
 zeroedge1       verilog
 macro6          verilog
+genindex1       verilog
