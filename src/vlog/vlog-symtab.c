@@ -645,15 +645,35 @@ static void report_duplicate(vlog_symtab_t *st, vlog_node_t v,
    diag_emit(d);
 }
 
+ident_t vlog_symtab_block_name(vlog_symtab_t *st, unsigned nth)
+{
+   // Name of a generate block without a label: leading zeros are added if
+   // it is already used in the scope, see 1800-2023 section 27.6
+
+   vlog_scope_t *s = st->top;
+   ident_t name = ident_sprintf("genblk%u", nth);
+
+   for (int zeros = 1;; zeros++) {
+      const vlog_symbol_t *sym = scope_find(s, name);
+      bool used = sym != NULL && sym->node != NULL;
+
+      for (int i = 0; !used && i < s->blocks.count; i++)
+         used = vlog_ident(s->blocks.items[i].node) == name;
+
+      if (!used)
+         return name;
+
+      name = ident_sprintf("genblk%0*u", zeros + snprintf(NULL, 0, "%u", nth),
+                           nth);
+   }
+}
+
 void vlog_symtab_put_block(vlog_symtab_t *st, vlog_node_t b, vlog_node_t group)
 {
    // The name of a block is in the same name space as the variables and
    // nets of the scope, see 1800-2023 section 3.13
 
    ident_t name = vlog_ident(b);
-   if (ident_starts_with(name, ident_new("genblk")))
-      return;   // Not in the source
-
    vlog_scope_t *s = st->top;
    const vlog_symbol_t *sym = scope_find(s, name);
    if (sym != NULL && sym->node != NULL && sym->node != POISON_NODE

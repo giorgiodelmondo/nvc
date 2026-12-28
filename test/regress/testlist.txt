@@ -1834,3 +1834,4 @@ small31         verilog
 intf9           shell
 macro7          verilog
 static1         verilog
+genblk4         verilog,gold

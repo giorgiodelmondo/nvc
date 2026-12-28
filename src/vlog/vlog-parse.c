@@ -56,6 +56,8 @@ static ident_t          unit_scope;
 static bool             unit_open;
 static unsigned         loop_depth;
 static unsigned         fork_depth;
+static unsigned         genblk_count;
+static ident_t          genblk_name;
 static uint64_t         time_scale;
 static uint64_t         time_precision;
 static bool             have_timescale;
@@ -80,6 +82,7 @@ extern loc_t yylloc;
 
 #define BEGIN(s)  BEGIN_WITH_HEAD(s, NULL)
 
+static vlog_node_t p_conditional_generate_construct(void);
 static vlog_node_t p_statement_or_null(void);
 static vlog_node_t p_expression(void);
 static vlog_node_t p_constant_expression(void);
@@ -111,7 +114,7 @@ static void p_directive_list(void);
 static vlog_node_t p_module_declaration(void);
 static vlog_node_t p_program_declaration(void);
 static vlog_node_t p_interface_declaration(void);
-static vlog_node_t p_generate_block(void);
+static vlog_node_t p_generate_block(bool conditional);
 static void p_block_item_declaration(vlog_node_t parent);
 static vlog_node_t p_attribute_instance(void);
 static vlog_node_t  p_drive_strength(void);
@@ -8024,6 +8027,15 @@ static void p_module_or_generate_item_declaration(vlog_node_t mod)
    }
 }
 
+static void begin_generate_construct(void)
+{
+   // The generate constructs in a scope are numbered from one and the
+   // number is the name of the blocks without a label: see 1800-2023
+   // section 27.6
+
+   genblk_name = vlog_symtab_block_name(symtab, ++genblk_count);
+}
+
 static void p_generate_item(vlog_node_t parent)
 {
    // module_or_generate_item | interface_or_generate_item
@@ -8036,14 +8048,15 @@ static void p_generate_item(vlog_node_t parent)
       // block or region is a generate block in IEEE 1364-2001 (removed in
       // 1364-2005); Xilinx simulation models use it and other simulators
       // accept it
-      vlog_add_stmt(parent, p_generate_block());
+      begin_generate_construct();
+      vlog_add_stmt(parent, p_generate_block(false));
       return;
    }
 
    p_module_or_generate_item(parent);
 }
 
-static void put_generate_blocks(vlog_node_t v)
+static void put_generate_blocks(vlog_node_t v, vlog_node_t group)
 {
    // The branches of a conditional construct may have the same name, see
    // 1800-2023 section 27.5
@@ -8051,12 +8064,18 @@ static void put_generate_blocks(vlog_node_t v)
    const int nconds = vlog_conds(v);
    for (int i = 0; i < nconds; i++) {
       vlog_node_t c = vlog_cond(v, i);
-      if (vlog_stmts(c) > 0)
-         vlog_symtab_put_block(symtab, vlog_stmt(c, 0), v);
+      if (vlog_stmts(c) == 0)
+         continue;
+
+      vlog_node_t s = vlog_stmt(c, 0);
+      if (vlog_kind(s) == V_IF_GENERATE)
+         put_generate_blocks(s, group);   // Belongs to the same construct
+      else
+         vlog_symtab_put_block(symtab, s, group);
    }
 }
 
-static vlog_node_t p_generate_block(void)
+static vlog_node_t p_generate_block(bool conditional)
 {
    // generate_item
    //   | [ generate_block_identifier : ] begin [ : generate_block_identifier ]
@@ -8064,7 +8083,15 @@ static vlog_node_t p_generate_block(void)
 
    BEGIN("generate block");
 
+   if (conditional && (peek() == tIF || peek() == tCASE)) {
+      // The blocks of a directly nested conditional construct belong to
+      // the outer construct: see 1800-2023 section 27.5
+      return p_conditional_generate_construct();
+   }
+
    vlog_node_t b = vlog_new(V_GEN_BLOCK);
+
+   const unsigned save_count = genblk_count;
 
    if (peek() == tBEGIN || (peek() == tID && peek_nth(2) == tCOLON)) {
       ident_t label = NULL;
@@ -8085,7 +8112,10 @@ static vlog_node_t p_generate_block(void)
       }
 
       if (!vlog_has_ident(b))
-         vlog_set_ident(b, default_label("genblk"));
+         vlog_set_ident(b, genblk_name);
+
+      ident_t save_name = genblk_name;
+      genblk_count = 0;
 
       vlog_symtab_push(symtab, b);
 
@@ -8093,6 +8123,8 @@ static vlog_node_t p_generate_block(void)
          p_generate_item(b);
 
       vlog_symtab_pop(symtab);
+
+      genblk_name = save_name;
 
       consume(tEND);
 
@@ -8106,12 +8138,19 @@ static vlog_node_t p_generate_block(void)
       }
    }
    else {
-      vlog_set_ident(b, default_label("genblk"));
+      vlog_set_ident(b, genblk_name);
+
+      ident_t save_name = genblk_name;
+      genblk_count = 0;
 
       vlog_symtab_push(symtab, b);
       p_generate_item(b);
       vlog_symtab_pop(symtab);
+
+      genblk_name = save_name;
    }
+
+   genblk_count = save_count;
 
    vlog_set_loc(b, CURRENT_LOC);
    return b;
@@ -8136,7 +8175,7 @@ static vlog_node_t p_if_generate_construct(void)
    consume(tRPAREN);
 
    vlog_set_loc(c0, CURRENT_LOC);
-   vlog_add_stmt(c0, p_generate_block());
+   vlog_add_stmt(c0, p_generate_block(true));
 
    vlog_add_cond(v, c0);
 
@@ -8152,7 +8191,7 @@ static vlog_node_t p_if_generate_construct(void)
          consume(tRPAREN);
 
          vlog_set_loc(cn, CURRENT_LOC);
-         vlog_add_stmt(cn, p_generate_block());
+         vlog_add_stmt(cn, p_generate_block(true));
 
          vlog_add_cond(v, cn);
       }
@@ -8160,14 +8199,12 @@ static vlog_node_t p_if_generate_construct(void)
          // else generate_block (no condition = default branch)
          vlog_node_t ce = vlog_new(V_COND);
          vlog_set_loc(ce, &state.last_loc);
-         vlog_add_stmt(ce, p_generate_block());
+         vlog_add_stmt(ce, p_generate_block(true));
 
          vlog_add_cond(v, ce);
          break;
       }
    }
-
-   put_generate_blocks(v);
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -8239,13 +8276,11 @@ static vlog_node_t p_case_generate_construct(void)
       }
 
       vlog_set_loc(cn, CURRENT_LOC);
-      vlog_add_stmt(cn, p_generate_block());
+      vlog_add_stmt(cn, p_generate_block(true));
       vlog_add_cond(v, cn);
    }
 
    consume(tENDCASE);
-
-   put_generate_blocks(v);
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -8370,6 +8405,8 @@ static void p_loop_generate_construct(vlog_node_t parent)
 
    vlog_node_t v = vlog_new(V_FOR_GENERATE);
 
+   begin_generate_construct();
+
    vlog_symtab_push(symtab, NULL);
 
    vlog_node_t var = NULL;
@@ -8385,7 +8422,7 @@ static void p_loop_generate_construct(vlog_node_t parent)
 
    consume(tRPAREN);
 
-   vlog_node_t b = p_generate_block();
+   vlog_node_t b = p_generate_block(false);
    vlog_add_stmt(v, b);
 
    vlog_symtab_pop(symtab);
@@ -8661,7 +8698,13 @@ static void p_module_common_item(vlog_node_t mod)
       break;
    case tIF:
    case tCASE:
-      vlog_add_stmt(mod, p_conditional_generate_construct());
+      {
+         begin_generate_construct();
+
+         vlog_node_t v = p_conditional_generate_construct();
+         put_generate_blocks(v, v);
+         vlog_add_stmt(mod, v);
+      }
       break;
    case tFINAL:
       vlog_add_stmt(mod, p_final_construct());
@@ -11638,6 +11681,9 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
 
    vlog_symtab_push(symtab, mod);
 
+   const unsigned save_count = genblk_count;
+   genblk_count = 0;
+
    while (peek() == tIMPORT)
       p_package_import_declaration(mod);
 
@@ -11694,6 +11740,8 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    in_program = false;
 
    add_implicit_instances(mod);
+
+   genblk_count = save_count;
 
    vlog_symtab_pop(symtab);
 
