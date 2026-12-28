@@ -1773,7 +1773,10 @@ static void add_default_port_net(vlog_node_t mod, vlog_node_t port)
          add_port_net(mod, port, implicit_kind);
    }
    else {
-      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(port));
+      diag_t *d = pedantic_diag(vlog_loc(port));
+      if (d == NULL)
+         return;
+
       diag_printf(d, "port %pQ must have an explicit net type or data type "
                   "with `default_nettype none", vlog_ident(port));
       diag_hint(d, vlog_loc(port), "write %s wire %s",

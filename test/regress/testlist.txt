@@ -1851,3 +1851,4 @@ notify1         verilog,fail,gold
 nettype2        verilog
 switch1         verilog
 pack2           verilog
+nettype3        verilog,relaxed
