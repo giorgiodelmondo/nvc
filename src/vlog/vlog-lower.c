@@ -8360,9 +8360,8 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
       }
 
       mir_value_t key = vlog_lower_as_type(g, vlog_value(d), t_cur);
-      mir_type_t t_bit = mir_vec4_type(g->mu, 1, false);
       mir_value_t eq =
-         mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_bit, cur, key);
+         mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_cur, cur, key);
 
       result = mir_build_select(g->mu, type, vlog_lower_test(g, eq), match,
                                 result);

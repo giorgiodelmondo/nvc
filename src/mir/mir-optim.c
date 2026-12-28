@@ -1140,7 +1140,6 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
    for (int i = 0; i < mu->blocks.count; i++) {
       if (opt->cfg[i].entry) {
          mir_block_t this = { .tag = MIR_TAG_BLOCK, .id = i };
-         assert(!mask_test(&visited, i));
          ra_compute_postorder(opt, this, &visited, &tailp);
       }
    }
@@ -1162,7 +1161,6 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
    for (int i = 0; i < mu->blocks.count; i++) {
       if (opt->cfg[i].entry) {
          mir_block_t this = { .tag = MIR_TAG_BLOCK, .id = i };
-         assert(!mask_test(&visited, i));
          ra_build_lrg(mu, opt, this, &visited);
       }
    }
