@@ -2355,8 +2355,6 @@ START_TEST(test_unsupp1)
    const error_t expect[] = {
       {  1, "sorry, extern declarations are not supported" },
       {  3, "sorry, configurations are not supported" },
-      { 11, "sorry, the switch primitive 'nmos' is not supported" },
-      { 12, "sorry, the switch primitive 'rcmos' is not supported" },
       { 14, "sorry, the delay 1step is not supported" },
       { 20, "sorry, extern declarations are not supported" },
       { -1, NULL }

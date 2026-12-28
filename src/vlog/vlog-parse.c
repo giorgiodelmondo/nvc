@@ -9138,6 +9138,12 @@ static vlog_node_t p_enable_gate_instance(vlog_gate_kind_t kind,
 
    vlog_add_param(v, p_expression());
 
+   if (kind == V_GATE_NMOS || kind == V_GATE_RNMOS) {
+      // Second control input of a CMOS switch
+      if (optional(tCOMMA))
+         vlog_add_param(v, p_expression());
+   }
+
    vlog_symtab_set_implicit(symtab, V_NET_NONE);
 
    consume(tRPAREN);
@@ -10849,10 +10855,6 @@ static bool p_unsupported_item(void)
    // Reserved words of constructs which are not implemented and would
    // otherwise be taken for the name of a module
 
-   static const char *const switches[] = {
-      "nmos", "pmos", "cmos", "rnmos", "rpmos", "rcmos"
-   };
-
    ident_t name = peek_ident(1);
 
    if (icmp(name, "extern")) {
@@ -10874,17 +10876,93 @@ static bool p_unsupported_item(void)
       }
    }
 
-   for (int i = 0; i < ARRAY_LEN(switches); i++) {
-      if (icmp(name, switches[i])) {
-         p_identifier();
-         parse_error(CURRENT_LOC, "sorry, the switch primitive %pQ is not "
-                     "supported", name);
-         drop_tokens_until(&state, tSEMI);
-         return true;
-      }
+   return false;
+}
+
+static bool p_mos_switch_instantiation(vlog_node_t mod)
+{
+   // mos_switchtype [ delay3 ] mos_switch_instance
+   //     { , mos_switch_instance } ;
+   //  | cmos_switchtype [ delay3 ] cmos_switch_instance
+   //     { , cmos_switch_instance } ;
+
+   static const struct {
+      const char      *name;
+      vlog_gate_kind_t kinds[2];
+      int              count;
+   } switches[] = {
+      { "nmos", { V_GATE_NMOS }, 1 },
+      { "pmos", { V_GATE_PMOS }, 1 },
+      { "cmos", { V_GATE_NMOS, V_GATE_PMOS }, 2 },
+      { "rnmos", { V_GATE_RNMOS }, 1 },
+      { "rpmos", { V_GATE_RPMOS }, 1 },
+      { "rcmos", { V_GATE_RNMOS, V_GATE_RPMOS }, 2 },
+   };
+
+   ident_t name = peek_ident(1);
+
+   int pos = 0;
+   for (; pos < ARRAY_LEN(switches); pos++) {
+      if (ident_compare(name, ident_new(switches[pos].name)) == 0)
+         break;
    }
 
-   return false;
+   if (pos == ARRAY_LEN(switches))
+      return false;
+
+   BEGIN("gate instantiation");
+
+   p_identifier();
+
+   vlog_node_t st = vlog_new(V_STRENGTH);
+   vlog_set_subkind(st, ST_STRONG);
+
+   vlog_node_t delay = NULL;
+   if (peek() == tHASH)
+      delay = p_delay3();
+
+   do {
+      const int count = switches[pos].count;
+      vlog_node_t first = p_enable_gate_instance(switches[pos].kinds[0], st);
+      if (delay != NULL)
+         vlog_set_delay(first, delay);
+
+      if (count == 1) {
+         vlog_add_stmt(mod, first);
+         continue;
+      }
+
+      // A CMOS switch is an NMOS and a PMOS switch in parallel
+      const int nparams = vlog_params(first);
+      if (nparams != 4) {
+         parse_error(CURRENT_LOC, "switch primitive %pQ must have an output, "
+                     "a data input and two control inputs", name);
+         continue;
+      }
+
+      for (int i = 0; i < count; i++) {
+         vlog_node_t g = vlog_new(V_GATE_INST);
+         vlog_set_subkind(g, switches[pos].kinds[i]);
+         vlog_set_ident(g, i == 0 ? vlog_ident(first) :
+                        ident_sprintf("%s#p", istr(vlog_ident(first))));
+         vlog_set_loc(g, vlog_loc(first));
+         vlog_set_target(g, vlog_target(first));
+         vlog_add_param(g, st);
+         vlog_add_param(g, vlog_param(first, 1));
+         vlog_add_param(g, vlog_param(first, 2 + i));
+
+         if (vlog_ranges(first) > 0)
+            vlog_add_range(g, vlog_range(first, 0));
+
+         if (delay != NULL)
+            vlog_set_delay(g, delay);
+
+         vlog_add_stmt(mod, g);
+      }
+   } while (optional(tCOMMA));
+
+   consume(tSEMI);
+   return true;
 }
 
 static void p_module_or_generate_item(vlog_node_t mod)
@@ -11002,6 +11080,8 @@ static void p_module_or_generate_item(vlog_node_t mod)
          p_module_common_item(mod);
          break;
       }
+      else if (peek_reference() == NULL && p_mos_switch_instantiation(mod))
+         break;
       else if (peek_reference() == NULL && p_unsupported_item())
          break;
       else {

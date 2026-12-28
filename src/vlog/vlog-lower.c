@@ -8384,8 +8384,169 @@ static mir_value_t vlog_lower_gate_input(vlog_gen_t *g, vlog_node_t v,
    return vlog_lower_cast(g, t_logic, value);
 }
 
+static uint8_t vlog_switch_output(vlog_gate_kind_t kind, vlog_logic_t control,
+                                  uint8_t net)
+{
+   // Truth table of the MOS switches in 1800-2023 section 28.7 and the
+   // reduction of the strength in sections 28.13 and 28.14
+
+   const bool active_high = kind == V_GATE_NMOS || kind == V_GATE_RNMOS;
+   const bool resistive = kind == V_GATE_RNMOS || kind == V_GATE_RPMOS;
+
+   static const vlog_strength_t reduce[2][8] = {
+      { V_STRENGTH_HIGHZ, V_STRENGTH_SMALL, V_STRENGTH_MEDIUM,
+        V_STRENGTH_WEAK, V_STRENGTH_LARGE, V_STRENGTH_PULL,
+        V_STRENGTH_STRONG, V_STRENGTH_STRONG },
+      { V_STRENGTH_HIGHZ, V_STRENGTH_SMALL, V_STRENGTH_SMALL,
+        V_STRENGTH_MEDIUM, V_STRENGTH_MEDIUM, V_STRENGTH_WEAK,
+        V_STRENGTH_PULL, V_STRENGTH_PULL },
+   };
+
+   const vlog_logic_t data = net & 3;
+   const vlog_strength_t s0 = reduce[resistive][STRENGTH0(net)];
+   const vlog_strength_t s1 = reduce[resistive][STRENGTH1(net)];
+
+   if (data == LOGIC_Z || control == (active_high ? LOGIC_0 : LOGIC_1))
+      return LOGIC_Z;
+   else if (control == (active_high ? LOGIC_1 : LOGIC_0))
+      return data | MAKE_STRENGTH(s0, s1);
+   else {
+      // The output is either the input or not driven
+      const vlog_strength_t st =
+         data == LOGIC_0 ? s0 : (data == LOGIC_1 ? s1 : MAX(s0, s1));
+      return LOGIC_X | MAKE_STRENGTH(st, st);
+   }
+}
+
+static void vlog_lower_mos_switch(vlog_gen_t *g, vlog_node_t v)
+{
+   mir_block_t start_bb = mir_add_block(g->mu);
+   assert(start_bb.id == 1);
+
+   assert(vlog_params(v) == 3);
+   vlog_node_t target = vlog_target(v);
+   vlog_node_t data = vlog_param(v, 1), control = vlog_param(v, 2);
+
+   vlog_lower_driver(g, target);
+   vlog_lower_sensitivity(g, data);
+   vlog_lower_sensitivity(g, control);
+
+   mir_build_return(g->mu, MIR_NULL_VALUE);
+
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   if (vlog_has_delay(v))
+      start_bb = vlog_lower_initial_driver(g, target, ST_STRONG);
+
+   int ninst = 1;
+   if (vlog_ranges(v) > 0)
+      ninst = vlog_size(vlog_range(v, 0));
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_uint8 = mir_int_type(g->mu, 0, UINT8_MAX);
+   mir_type_t t_vec1 = mir_vec4_type(g->mu, 1, false);
+   mir_type_t t_out = mir_carray_type(g->mu, ninst, t_uint8);
+   mir_type_t t_table = mir_carray_type(g->mu, 1024, t_uint8);
+
+   mir_value_t *entries LOCAL = xmalloc_array(1024, sizeof(mir_value_t));
+   for (int i = 0; i < 1024; i++)
+      entries[i] = mir_const(g->mu, t_uint8,
+                             vlog_switch_output(vlog_subkind(v), i >> 8, i));
+
+   mir_value_t table =
+      mir_build_address_of(g->mu, mir_const_array(g->mu, t_table, entries,
+                                                  1024));
+   mir_value_t stride = mir_const(g->mu, t_offset, 256);
+
+   // The strength of a net is passed to the output
+   mir_value_t nets = MIR_NULL_VALUE, value = MIR_NULL_VALUE;
+   unsigned width = 0;
+   if (vlog_is_net(data) && vlog_kind(data) != V_CONCAT) {
+      vlog_select_t s = vlog_lower_select(g, data);
+      int64_t count;
+      if (mir_get_const(g->mu, s.count, &count) && count == s.size) {
+         width = s.size;
+         nets = mir_build_resolved(g->mu, mir_build_array_ref(g->mu, s.obj,
+                                                              s.dst_offset));
+      }
+   }
+
+   if (mir_is_null(nets))
+      value = vlog_lower_rvalue(g, data);
+   else if (ninst == 1 && width > 1) {
+      nets = mir_build_array_ref(g->mu, nets,
+                                 mir_const(g->mu, t_offset, width - 1));
+      width = 1;
+   }
+   else if (width != 1 && width != ninst)
+      fatal_at(vlog_loc(v), "terminal width %d does not match %d "
+               "instances in array of gates %pQ", width, ninst,
+               vlog_ident(v));
+
+   mir_value_t enable = vlog_lower_rvalue(g, control);
+   mir_value_t out = vlog_get_temp(g, t_out);
+
+   for (int bit = 0; bit < ninst; bit++) {
+      mir_value_t pos = mir_const(g->mu, t_offset, bit), byte;
+      if (mir_is_null(nets)) {
+         mir_value_t in = vlog_lower_gate_input(g, v, value, ninst, bit);
+         byte = mir_build_unpack(g->mu, in, ST_STRONG, MIR_NULL_VALUE);
+      }
+      else
+         byte = mir_build_load(g->mu, width == 1 ? nets
+                               : mir_build_array_ref(g->mu, nets, pos));
+
+      mir_value_t en = vlog_lower_gate_input(g, v, enable, ninst, bit);
+      mir_value_t args[] = {
+         mir_build_unpack(g->mu, en, 0, MIR_NULL_VALUE), byte
+      };
+      mir_value_t ptr = mir_build_table_ref(g->mu, table, stride, args, 2);
+      mir_build_store(g->mu, mir_build_array_ref(g->mu, out, pos),
+                      mir_build_load(g->mu, ptr));
+   }
+
+   vlog_select_t lvalue = vlog_lower_select(g, target);
+
+   if (lvalue.size != ninst)
+      fatal_at(vlog_loc(v), "output terminal width %d does not match %d "
+               "instance%s of switch %pQ", lvalue.size, ninst,
+               ninst > 1 ? "s" : "", vlog_ident(v));
+
+   mir_value_t dst = mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
+   mir_value_t src = mir_build_array_ref(g->mu, out,
+                                         mir_const(g->mu, t_offset, 0));
+
+   if (!vlog_has_delay(v))
+      mir_build_put_driver(g->mu, dst, lvalue.count, src);
+   else {
+      mir_value_t one = mir_const(g->mu, t_offset, 1);
+      for (int bit = 0; bit < ninst; bit++) {
+         mir_value_t pos = mir_const(g->mu, t_offset, bit);
+         mir_value_t ptr = mir_build_array_ref(g->mu, src, pos);
+         mir_value_t byte = mir_build_load(g->mu, ptr);
+         mir_value_t packed = mir_build_pack(g->mu, t_vec1, byte);
+         mir_value_t after = vlog_lower_delay3(g, vlog_delay(v), packed);
+         mir_build_sched_waveform(g->mu, mir_build_array_ref(g->mu, dst, pos),
+                                  one, ptr, after, after);
+      }
+   }
+
+   mir_build_wait(g->mu, start_bb);
+}
+
 static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
 {
+   switch (vlog_subkind(v)) {
+   case V_GATE_NMOS:
+   case V_GATE_PMOS:
+   case V_GATE_RNMOS:
+   case V_GATE_RPMOS:
+      vlog_lower_mos_switch(g, v);
+      return;
+   default:
+      break;
+   }
+
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
 

@@ -1,0 +1,28 @@
+a=0 b=0 nand=1 inv=1
+a=0 b=1 nand=1 inv=1
+a=1 b=0 nand=1 inv=0
+a=1 b=1 nand=0 inv=0
+d=0 c=0 n=z p=0 cmos=z r=1 rd=x
+d=1 c=0 n=z p=1 cmos=z r=1 rd=1
+d=x c=0 n=z p=x cmos=z r=1 rd=x
+d=z c=0 n=z p=z cmos=z r=1 rd=1
+d=0 c=1 n=0 p=z cmos=0 r=0 rd=x
+d=1 c=1 n=1 p=z cmos=1 r=1 rd=1
+d=x c=1 n=x p=z cmos=x r=x rd=x
+d=z c=1 n=z p=z cmos=z r=z rd=1
+d=0 c=x n=x p=x cmos=x r=x rd=x
+d=1 c=x n=x p=x cmos=x r=x rd=1
+d=x c=x n=x p=x cmos=x r=x rd=x
+d=z c=x n=z p=z cmos=z r=x rd=1
+d=0 c=z n=x p=x cmos=x r=x rd=x
+d=1 c=z n=x p=x cmos=x r=x rd=1
+d=x c=z n=x p=x cmos=x r=x rd=x
+d=z c=z n=z p=z cmos=z r=x rd=1
+01zz 10xx
+01xz
+z
+1
+1
+0
+0
+z
