@@ -28,6 +28,7 @@
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "rt/varray.h"
 #include "rt/vstring.h"
 #include "rt/wave.h"
 #include "tcl/tcl-cond.h"
@@ -4516,8 +4517,11 @@ static void shell_object_names(rt_scope_t *scope, shell_names_t *names)
    *names = (shell_names_t){};
 
    do {
-      for (int i = 0; i < scope->signals.count; i++)
-         shell_add_name(names, tree_ident(scope->signals.items[i]->where));
+      for (int i = 0; i < scope->signals.count; i++) {
+         rt_signal_t *s = scope->signals.items[i];
+         if (!(s->shared.flags & SIG_F_HIDDEN))
+            shell_add_name(names, tree_ident(s->where));
+      }
 
       for (int i = 0; i < scope->aliases.count; i++)
          shell_add_name(names, tree_ident(scope->aliases.items[i]->where));
@@ -4530,7 +4534,8 @@ static void shell_object_names(rt_scope_t *scope, shell_names_t *names)
          tree_t d = tree_decl(scope->where, i);
          switch (tree_kind(d)) {
          case T_VERILOG:
-            if (vlog_kind(tree_vlog(d)) == V_LOCALPARAM)
+            if (vlog_kind(tree_vlog(d)) == V_LOCALPARAM
+                || vlog_is_handle_object(tree_vlog(d)))
                shell_add_name(names, vlog_ident(tree_vlog(d)));
             break;
          case T_CONST_DECL:
@@ -4698,13 +4703,16 @@ static void shell_scan_decls(tcl_shell_t *sh, shell_region_t *r,
       case T_VERILOG:
          {
             vlog_node_t v = tree_vlog(d);
-            if (vlog_kind(v) != V_LOCALPARAM)
+            shell_kind_t kind;
+            if (vlog_is_handle_object(v))
+               kind = KIND_VARIABLE;
+            else if (vlog_kind(v) != V_LOCALPARAM)
                break;
+            else
+               kind = shell_is_localparam(container, v)
+                  ? KIND_LOCALPARAM : KIND_PARAMETER;
 
             const char *name = istr(shell_unique_name(names, vlog_ident(v)));
-            const shell_kind_t kind =
-               shell_is_localparam(container, v)
-               ? KIND_LOCALPARAM : KIND_PARAMETER;
             shell_add_value(r, proc, name, kind)->vlog = v;
          }
          break;
@@ -4802,6 +4810,8 @@ static void shell_find_offsets(tcl_shell_t *sh, shell_value_t *values,
    for (unsigned i = 0; i < count; i++) {
       if (values[i].decl != NULL)
          hash_put(map, tree_ident(values[i].decl), &(values[i]));
+      else if (values[i].kind == KIND_VARIABLE)
+         hash_put(map, vlog_ident(values[i].vlog), &(values[i]));
    }
 
    ident_t name;
@@ -4846,11 +4856,18 @@ static void shell_scan_region(tcl_shell_t *sh, shell_region_t *r)
 
    bool stored = false;
    for (unsigned i = 0; i < r->nvalues; i++)
-      stored |= r->values[i].decl != NULL;
+      stored |= r->values[i].decl != NULL
+         || r->values[i].kind == KIND_VARIABLE;
 
-   if (stored)
+   if (stored) {
+      ident_t name = r->scope->name;
+      tree_t hier = tree_decl(block, 0);
+      if (tree_kind(hier) == T_HIER && tree_kind(tree_ref(hier)) == T_VERILOG)
+         name = vlog_ident(tree_vlog(tree_ref(hier)));
+
       shell_find_offsets(sh, r->values, r->nvalues,
-                         jit_lazy_compile(sh->jit, r->scope->name));
+                         jit_lazy_compile(sh->jit, name));
+   }
 
    for (int i = 0; i < r->scope->procs.count; i++) {
       rt_proc_t *proc = r->scope->procs.items[i];
@@ -5155,6 +5172,120 @@ static bool shell_print_param(vlog_node_t v, vlog_node_t value,
    return true;
 }
 
+static bool shell_print_element(tcl_shell_t *sh, vlog_node_t type,
+                                const uint64_t *ptr, bool fourstate,
+                                const shell_format_t *fmt, text_buf_t *tb)
+{
+   // Element of a dynamic array
+
+   if (vlog_is_string(type)) {
+      size_t len;
+      const char *str = vstring_get(*ptr, &len);
+      tb_append(tb, '"');
+      tb_catn(tb, str, len);
+      tb_append(tb, '"');
+      return true;
+   }
+   else if (vlog_is_real(type)) {
+      print_func_t *fn = printer_for(sh->printer, std_type(NULL, STD_REAL));
+      tb_cat(tb, print_raw(fn, ptr, sizeof(double), 0));
+      return true;
+   }
+   else if (vlog_is_array(type) || vlog_has_handles(type))
+      return false;
+
+   const unsigned width = vlog_size(type);
+   const print_flags_t radix = fmt->flags & PRINT_F_RADIX;
+
+   if (width <= 64 && radix != PRINT_F_BIN
+       && (!fourstate || ptr[1] == 0)) {
+      if (radix == PRINT_F_HEX)
+         tb_printf(tb, "0x%"PRIx64, ptr[0]);
+      else if (vlog_is_signed(type) && ((ptr[0] >> (width - 1)) & 1))
+         tb_printf(tb, "%"PRIi64,
+                   (int64_t)(ptr[0] | ~(UINT64_MAX >> (64 - width))));
+      else
+         tb_printf(tb, "%"PRIu64, ptr[0]);
+
+      return true;
+   }
+
+   const uint64_t *planes[2] = { ptr, fourstate ? ptr + 1 : NULL };
+   if (width > 64) {
+      for (int i = 0; i < 2; i++) {
+         if (planes[i] != NULL)
+            planes[i] = (const uint64_t *)(uintptr_t)*planes[i];
+      }
+   }
+
+   for (int i = width - 1; i >= 0; i--) {
+      int bit = 0;
+      for (int j = 0; j < 2; j++) {
+         if (planes[j] != NULL)
+            bit |= ((planes[j][i / 64] >> (i % 64)) & 1) << j;
+      }
+
+      tb_append(tb, "01zx"[bit]);
+   }
+
+   return true;
+}
+
+static bool shell_print_array(tcl_shell_t *sh, vlog_shape_t shape,
+                              const void *ptr, bool fourstate,
+                              const shell_format_t *fmt, text_buf_t *tb)
+{
+   // Dynamic arrays and queues are not stored in signals
+
+   if (vlog_shape_unpacked(shape) == 0)
+      return shell_print_element(sh, vlog_shape_leaf(shape), ptr, fourstate,
+                                 fmt, tb);
+
+   vlog_node_t dim = vlog_shape_dim(shape, 0);
+   const vlog_shape_t elem = vlog_shape_elem(shape);
+
+   int64_t count;
+   size_t stride;
+   if (vlog_is_dynamic_dim(dim)) {
+      const varray_t *a = *(const varray_t **)ptr;
+      if (a == NULL)
+         count = stride = 0;
+      else {
+         fourstate = !!(a->layout & ARRAY_FOUR_STATE);
+         count  = a->count;
+         stride = ARRAY_SCALARS(a->layout) * (fourstate ? 16 : 8);
+         ptr    = a->data;
+      }
+   }
+   else {
+      count  = vlog_size(dim);
+      stride = fourstate ? 16 : 8;
+
+      const int nunpacked = vlog_shape_unpacked(elem);
+      for (int i = 0; i < nunpacked; i++) {
+         vlog_node_t next = vlog_shape_dim(elem, i);
+         if (vlog_is_dynamic_dim(next))
+            break;
+
+         stride *= vlog_size(next);
+      }
+   }
+
+   tb_cat(tb, "'{");
+   for (int64_t i = 0; i < count; i++) {
+      if (i > 0)
+         tb_append(tb, ',');
+
+      if (shell_cut_value(fmt, tb))
+         return true;
+      else if (!shell_print_array(sh, elem, ptr + i * stride, fourstate,
+                                  fmt, tb))
+         return false;
+   }
+   tb_append(tb, '}');
+   return true;
+}
+
 static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
                               type_t type, const void *ptr,
                               const shell_format_t *fmt, text_buf_t *tb)
@@ -5163,7 +5294,11 @@ static bool shell_print_value(tcl_shell_t *sh, const shell_value_t *sv,
       return ptr != NULL && shell_format_value(sh, type, ptr, fmt, tb);
    else if (sv->kind != KIND_VARIABLE)
       return shell_print_param(sv->vlog, vlog_value(sv->vlog), fmt, tb);
-   else if (ptr == NULL || vlog_size(sv->vlog) != 1)
+   else if (ptr != NULL && vlog_has_dynamic_dims(sv->vlog))
+      return shell_print_array(sh, vlog_shape_of(sv->vlog), ptr, false,
+                               fmt, tb);
+   else if (ptr == NULL || vlog_is_handle_object(sv->vlog)
+            || vlog_size(sv->vlog) != 1)
       return false;
 
    vlog_node_t dt = vlog_get_type(vlog_type(sv->vlog));
@@ -5337,6 +5472,8 @@ static void shell_vlog_dims(vlog_node_t v, text_buf_t *tb)
       vlog_node_t r = vlog_range(v, i);
       if (vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_UNSIZED)
          tb_cat(tb, " []");
+      else if (vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_QUEUE)
+         tb_cat(tb, " [$]");
       else if (vlog_bounds(r, &left, &right))
          tb_printf(tb, " [%"PRIi64":%"PRIi64"]", left, right);
       else
@@ -7793,8 +7930,13 @@ bool shell_eval(tcl_shell_t *sh, const char *script, const char **result)
 static void count_objects(rt_scope_t *scope, unsigned *nsignals,
                           unsigned *nregions)
 {
-   *nsignals += scope->signals.count + scope->aliases.count;
+   *nsignals += scope->aliases.count;
    *nregions += 1;
+
+   for (int i = 0; i < scope->signals.count; i++) {
+      if (!(scope->signals.items[i]->shared.flags & SIG_F_HIDDEN))
+         *nsignals += 1;
+   }
 
    for (int i = 0; i < scope->children.count;i ++)
       count_objects(scope->children.items[i], nsignals, nregions);
@@ -7984,7 +8126,6 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
    shell_region_t *r = (*rptr)++;
    r->scope = scope;
    r->first = *sptr - sh->signals;
-   r->count = scope->signals.count + scope->aliases.count;
    r->obj.kind = SHELL_REGION;
    r->obj.name = name;
    r->obj.path = ident_new(tb_get(path));
@@ -7995,6 +8136,9 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
    shell_object_names(scope, &names);
 
    for (int i = 0; i < scope->signals.count; i++) {
+      if (scope->signals.items[i]->shared.flags & SIG_F_HIDDEN)
+         continue;
+
       shell_signal_t *ss = (*sptr)++;
       ss->signal = scope->signals.items[i];
       ss->where = shell_port_net(scope, ss->signal->where);
@@ -8034,6 +8178,8 @@ static void recurse_objects(tcl_shell_t *sh, rt_scope_t *scope, ident_t name,
    }
 
    shell_free_names(&names);
+
+   r->count = *sptr - sh->signals - r->first;
 
    if (scope->kind == SCOPE_ARRAY) {
       dim_list_t dims = AINIT;

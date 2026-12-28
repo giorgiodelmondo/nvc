@@ -1900,3 +1900,4 @@ display20       verilog,gold
 real19          verilog,gold
 idle3           verilog
 queue7          verilog,gold
+dynarr7         shell,tcl
