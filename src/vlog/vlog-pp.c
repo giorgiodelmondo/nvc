@@ -70,6 +70,7 @@ static parse_state_t  state;
 static hash_t        *macro_args = NULL;
 static loc_stack_t    macro_locs;
 static int            line_delta;     // Changed by `line
+static int            arg_newlines;   // In the arguments of a macro usage
 static char          *line_file;
 
 extern loc_t yylloc;
@@ -518,6 +519,17 @@ static macro_t *p_text_macro_name(void)
    return m;
 }
 
+static bool is_continued_comment(void)
+{
+   // A one line comment in the text of a macro is not part of the text
+   // but the backslash at the end of it continues the definition, see
+   // 1800-2023 section 22.5.1
+
+   const scan_buf_t span = state.last_lval.span;
+   return mode != PP_C_COMMENT && span.len > 2 && span.ptr[1] == '/'
+      && span.ptr[span.len - 1] == '\\';
+}
+
 static void p_text_macro_definition(void)
 {
    // `define text_macro_name macro_text
@@ -569,6 +581,11 @@ static void p_text_macro_definition(void)
                     state.last_lval.span.len);
             in_block_comment = mode == PP_C_COMMENT;
          }
+         else if (is_continued_comment()) {
+            consume(tNEWLINE);
+            tb_append(m->text, '\n');
+            tb_append(output, '\n');
+         }
          break;
       case tNEWLINE:
          assert(in_block_comment);
@@ -606,6 +623,13 @@ static void p_inactive_text_macro_definition(void)
          if (mode != PP_C_COMMENT)
             return;
          break;
+      case tCOMMENT:
+         consume(tok);
+         if (is_continued_comment()) {
+            consume(tNEWLINE);
+            tb_append(output, '\n');
+         }
+         break;
       default:
          consume(tok);
          break;
@@ -624,6 +648,37 @@ static void p_inactive_include_directive(void)
       tb_append(output, '\n');
 }
 
+static bool p_argument_space(text_buf_t *tb)
+{
+   // Comments and new lines between the tokens of an argument are the
+   // same as white space
+
+   switch (peek()) {
+   case tNEWLINE:
+      consume(tNEWLINE);
+      arg_newlines++;
+      break;
+   case tCOMMENT:
+      consume(tCOMMENT);
+      while (mode == PP_C_COMMENT && not_at_token(tEOF)) {
+         const token_t tok = peek();
+         consume(tok);
+         arg_newlines += tok == tNEWLINE;
+      }
+      break;
+   default:
+      return false;
+   }
+
+   optional(tWHITESPACE);
+
+   const size_t len = tb_len(tb);
+   if (len > 0 && tb_get(tb)[len - 1] != ' ')
+      tb_append(tb, ' ');
+
+   return true;
+}
+
 static void p_expression(text_buf_t *tb)
 {
    BEGIN("expression");
@@ -633,6 +688,9 @@ static void p_expression(text_buf_t *tb)
    // pairs of left and right parentheses (), square brackets [], braces
    // {}, double quotes " ", triple quotes """ """, or an escaped
    // identifier.
+
+   if (p_argument_space(tb))
+      return;
 
    switch (one_of(tTEXT, tLPAREN, tLBRACE, tLSQUARE, tWHITESPACE, tID,
                   tSTRING, tMACROUSAGE, tCOMMA, tEQ, tMACROQUOTE,
@@ -859,6 +917,9 @@ static void p_text_macro_usage(void)
       return;
    }
 
+   const int saved_newlines = arg_newlines;
+   arg_newlines = 0;
+
    ident_t name = ident_new_n(span.ptr + 1, span.len - 1);
 
    macro_t *m = hash_get(macros, name);
@@ -876,6 +937,7 @@ static void p_text_macro_usage(void)
    }
 
    hash_t *old_args = macro_args;
+   loc_t loc = state.last_loc;
 
    if (!m->has_args)
       macro_args = NULL;
@@ -904,6 +966,7 @@ static void p_text_macro_usage(void)
          macro_args = hash_new(16);
          p_list_of_actual_arguments(m);
          consume(tRPAREN);
+         loc = state.last_loc;   // Changed by the expansion of the arguments
          expand_actual_arguments(m, macro_args, old_args);
       }
       else {
@@ -921,7 +984,6 @@ static void p_text_macro_usage(void)
    const char last = outlen > 0 ? tb_get(output)[outlen - 1] : '\0';
    const bool at_boundary = last == '\0' || last == ' '
       || last == '\t' || last == '\n';
-   loc_t loc = state.last_loc;
    if (loc_invalid_p(&loc) && macro_locs.count > 0)
       loc = ATOP(macro_locs);
 
@@ -955,6 +1017,44 @@ static void p_text_macro_usage(void)
 
    if (emit_loc)
       tb_printf(output, "\n`__nvc_pop\n");
+
+   // Keep the line numbers of the text after the usage
+   if (macro_locs.count == 0) {
+      for (; arg_newlines > 0; arg_newlines--)
+         tb_append(output, '\n');
+   }
+
+   arg_newlines = saved_newlines;
+}
+
+static char *p_include_macro(void)
+{
+   // `include text_macro_usage
+
+   text_buf_t *saved_output = output;
+   const bool saved_emit_locs = emit_locs;
+
+   LOCAL_TEXT_BUF tb = output = tb_new();
+   emit_locs = false;
+
+   p_text_macro_usage();
+
+   output = saved_output;
+   emit_locs = saved_emit_locs;
+
+   const char *begin = tb_get(tb), *end = begin + tb_len(tb);
+   while (begin < end && isspace_iso88591(*begin))
+      begin++;
+   while (end > begin && isspace_iso88591(end[-1]))
+      end--;
+
+   if (end - begin < 3 || *begin != '"' || end[-1] != '"') {
+      parse_error(&state.last_loc, "the text of the macro after `include must "
+                  "be a file name in quotes");
+      return NULL;
+   }
+
+   return xstrndup(begin + 1, end - begin - 2);
 }
 
 static bool p_ifdef_condition(void)
@@ -1060,9 +1160,18 @@ static void p_include_compiler_directive(void)
 
    optional(tWHITESPACE);
 
+   loc_t loc = LOC_INVALID;
+   char *file_name;
    switch (peek()) {
    case tSTRING:
       consume(tSTRING);
+      file_name = xstrndup(state.last_lval.span.ptr + 1,
+                           state.last_lval.span.len - 2);
+      break;
+   case tMACROUSAGE:
+      loc = yylloc;
+      if ((file_name = p_include_macro()) == NULL)
+         return;
       break;
    case tERROR:
       // Already printed an error
@@ -1073,9 +1182,8 @@ static void p_include_compiler_directive(void)
       return;
    }
 
-   const loc_t loc = state.last_loc;
-   char *file_name = xstrndup(state.last_lval.span.ptr + 1,
-                              state.last_lval.span.len - 2);
+   if (loc_invalid_p(&loc))
+      loc = state.last_loc;
 
    bool saw_newline = false;
    while (!saw_newline && not_at_token(tEOF)) {
