@@ -460,8 +460,16 @@ static void mspace_gc(mspace_t *m)
          f->ptr  = m->space + line * LINE_SIZE;
          f->size = clear * LINE_SIZE;
 
-         *tail = f;
-         tail = &(f->next);
+         // Put the largest fragment first so an allocation does not walk
+         // past all the small ones
+         if (m->free_list != NULL && f->size > m->free_list->size) {
+            f->next = m->free_list;
+            m->free_list = f;
+         }
+         else {
+            *tail = f;
+            tail = &(f->next);
+         }
 
          mask_set_range(&(m->headmask), line, clear);
 
