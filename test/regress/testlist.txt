@@ -1930,3 +1930,4 @@ sva5            verilog,gold
 sva6            verilog,gold
 sva7            verilog,gold,fail
 sva8            shell
+sva9            shell,tcl

@@ -4730,7 +4730,9 @@ static void shell_vlog_local_cb(vlog_node_t v, void *ctx)
    switch (vlog_kind(v)) {
    case V_LOCAL_DECL:
    case V_VAR_DECL:
-      APUSH(*list, v);
+      // The parser adds variables for sampled value functions
+      if (strncmp(istr(vlog_ident(v)), "past#", 5) != 0)
+         APUSH(*list, v);
       break;
    default:
       break;
