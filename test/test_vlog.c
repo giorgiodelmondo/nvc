@@ -2306,6 +2306,7 @@ START_TEST(test_fname1)
    vlog_node_t p = vlog_parse();
    fail_if(p == NULL);
    fail_unless(vlog_kind(p) == V_PACKAGE);
+   lib_put_vlog(lib_work(), p);
 
    vlog_node_t m = vlog_parse();
    fail_if(m == NULL);
