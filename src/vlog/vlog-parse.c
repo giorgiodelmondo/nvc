@@ -996,10 +996,11 @@ static void p_time_literal(uint64_t *value, uint64_t *scale)
 
    BEGIN("time literal");
 
-   consume(tTIMELIT);
-
    *value = 0;
    *scale = 1;
+
+   if (!consume(tTIMELIT))
+      return;
 
    int ndigits = 0;
    bool fraction = false;
@@ -2979,8 +2980,8 @@ static vlog_node_t p_iterator_index(vlog_node_t prefix)
 
 static vlog_node_t static_variable_ref(vlog_node_t tf, ident_t id)
 {
-   // Hierarchical name of a variable in a static task or function: see
-   // 1800-2023 section 23.6.  The variable is stored in the enclosing
+   // Hierarchical name of a variable in a static task or function or in a
+   // named block: see 1800-2023 section 23.6.  The variable is stored in the enclosing
    // module so that processes can wait for it.
 
    vlog_node_t v = vlog_new(V_REF);
@@ -3041,7 +3042,8 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
    while (optional(tDOT)) {
       if (vlog_kind(prefix) == V_REF && vlog_has_ref(prefix)) {
          vlog_node_t d = vlog_ref(prefix);
-         if (vlog_kind(d) == V_TASK_DECL
+         if (vlog_kind(d) == V_TASK_DECL || vlog_kind(d) == V_SEQ_BLOCK
+             || vlog_kind(d) == V_FORK
              || (vlog_kind(d) == V_FUNC_DECL
                  && !vlog_symtab_inside(symtab, d))) {
             prefix = static_variable_ref(d, p_identifier());
@@ -3274,6 +3276,8 @@ static vlog_node_t call_target(vlog_node_t call)
    vlog_node_t d = NULL;
    if (vlog_has_ref(call))
       d = vlog_ref(call);
+   else if (!vlog_has_ident(call))
+      return NULL;   // Constructor of a base class with an error
    else if (!vlog_has_value(call))
       d = vlog_symtab_query(symtab, vlog_ident(call));
    else {
@@ -12560,6 +12564,25 @@ static bool scan_unnamed_type(void)
    }
 }
 
+static void default_argument_cb(vlog_node_t v, void *context)
+{
+   if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_TF_PORT_DECL) {
+      parse_error(vlog_loc(v), "argument %pQ cannot be used in the default "
+                  "value of another argument", vlog_ident(v));
+      vlog_set_ref(v, NULL);
+   }
+}
+
+static void p_tf_port_default(vlog_node_t port)
+{
+   // The value belongs to the scope that contains the declaration of the
+   // subroutine: see 1800-2023 section 13.5.3
+
+   vlog_node_t value = p_pattern_or_expression(port);
+   vlog_visit_only(value, default_argument_cb, NULL, V_REF);
+   vlog_set_value(port, value);
+}
+
 static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt,
                                   bool foreign)
 {
@@ -12595,7 +12618,7 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt,
       p_tf_port_dimensions(v);
 
       if (optional(tEQ))
-         vlog_set_value(v, p_pattern_or_expression(v));
+         p_tf_port_default(v);
    }
 
    vlog_set_loc(v, CURRENT_LOC);
@@ -12641,7 +12664,7 @@ static void p_list_of_tf_variable_identifiers(vlog_node_t tf,
       p_tf_port_dimensions(v);
 
       if (optional(tEQ))
-         vlog_set_value(v, p_pattern_or_expression(v));
+         p_tf_port_default(v);
 
       vlog_add_port(tf, v);
       vlog_symtab_put(symtab, v);

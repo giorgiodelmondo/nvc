@@ -2985,9 +2985,11 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_GENVAR_DECL:
-   case V_FUNC_DECL:
+   case V_ENUM_NAME:
    case V_CAST:
       return vlog_get_type(vlog_type(v));
+   case V_FUNC_DECL:
+      return vlog_has_type(v) ? vlog_get_type(vlog_type(v)) : NULL;
    case V_ARRAY_METHOD:
       return vlog_has_type(v) ? vlog_get_type(vlog_type(v)) : NULL;
    case V_MEMBER_REF:
@@ -3006,6 +3008,10 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_OP_ASSIGN:
       return vlog_get_type(vlog_target(v));
    case V_MOD_INST:
+   case V_MOD_REF:
+   case V_TASK_DECL:
+   case V_USER_TCALL:
+   case V_SYS_FCALL:
    case V_PART_SELECT:
    case V_CONCAT:
    case V_STREAM:

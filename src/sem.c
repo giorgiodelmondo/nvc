@@ -5467,7 +5467,10 @@ static bool sem_static_subtype(type_t type, static_fn_t fn)
       {
          const int ndims = dimension_of(type);
          for (int i = 0; i < ndims; i++) {
-            if (!(*fn)(range_of(type, i)))
+            tree_t r = range_of(type, i);
+            if (r == NULL)
+               return true;   // Was an earlier error
+            else if (!(*fn)(r))
                return false;
          }
 

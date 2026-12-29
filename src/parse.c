@@ -10468,7 +10468,8 @@ static tree_t p_procedure_call_statement(ident_t label, tree_t name)
    tree_t call = resolve_pcall(nametab, name);
    if (call == NULL) {
       // Only print an error if name is a valid expression
-      if (!type_is_none(tree_type(solve_types(nametab, name, NULL))))
+      name = solve_types(nametab, name, NULL);
+      if (!tree_has_type(name) || !type_is_none(tree_type(name)))
          parse_error(CURRENT_LOC, "invalid procedure call statement");
 
       call = tree_new(T_PCALL);

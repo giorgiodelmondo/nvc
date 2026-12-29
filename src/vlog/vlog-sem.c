@@ -2521,6 +2521,9 @@ static bool vlog_check_named_event(vlog_node_t v)
 
 static type_mask_t vlog_check_ref(vlog_node_t v)
 {
+   if (!vlog_has_ref(v))
+      return TM_ERROR;   // Was an earlier error
+
    vlog_node_t decl = vlog_ref(v);
    if (vlog_kind(decl) == V_FUNC_DECL && !vlog_has_type(decl)) {
       error_at(vlog_loc(v), "void function %pQ does not have a result",
