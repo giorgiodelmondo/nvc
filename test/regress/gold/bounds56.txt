@@ -1,0 +1,2 @@
+0ms+0: v=1
+value 2 outside of INTEGER range 0 to 1

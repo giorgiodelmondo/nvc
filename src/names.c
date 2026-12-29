@@ -5187,8 +5187,135 @@ static tree_t solve_attr_ref(nametab_t *tab, tree_t t)
    }
 }
 
+static tree_t clone_aggregate(tree_t t)
+{
+   // Copy the structure of an aggregate which does not have a type yet
+
+   if (tree_kind(t) != T_AGGREGATE)
+      return t;
+
+   tree_t new = tree_new(T_AGGREGATE);
+   tree_set_loc(new, tree_loc(t));
+
+   const int nassocs = tree_assocs(t);
+   for (int i = 0; i < nassocs; i++) {
+      tree_t from = tree_assoc(t, i);
+      const assoc_kind_t kind = tree_subkind(from);
+
+      tree_t to = tree_new(T_ASSOC);
+      tree_set_loc(to, tree_loc(from));
+      tree_set_subkind(to, kind);
+
+      switch (kind) {
+      case A_POS:
+      case A_CONCAT:
+         tree_set_pos(to, tree_pos(from));
+         break;
+      case A_NAMED:
+         tree_set_name(to, tree_name(from));
+         break;
+      case A_RANGE:
+      case A_SLICE:
+         tree_add_range(to, tree_range(from, 0));
+         break;
+      case A_OTHERS:
+         break;
+      }
+
+      tree_set_value(to, clone_aggregate(tree_value(from)));
+      tree_add_assoc(new, to);
+   }
+
+   return new;
+}
+
+static void split_record_others(tree_t t, type_t type)
+{
+   // The elements represented by an others choice may have different
+   // subtypes: if the value is an aggregate its bounds depend on the
+   // element so there must be a different aggregate for each one
+
+   const int nassocs = tree_assocs(t);
+   if (nassocs == 0)
+      return;
+
+   tree_t others = tree_assoc(t, nassocs - 1);
+   if (tree_subkind(others) != A_OTHERS)
+      return;
+
+   tree_t value = tree_value(others);
+   if (tree_kind(value) != T_AGGREGATE || tree_has_type(value))
+      return;
+
+   const int nfields = type_fields(type);
+
+   LOCAL_BIT_MASK have;
+   mask_init(&have, nfields);
+
+   for (int i = 0; i < nassocs - 1; i++) {
+      tree_t a = tree_assoc(t, i);
+      int pos = -1;
+      switch (tree_subkind(a)) {
+      case A_POS:
+         pos = tree_pos(a);
+         break;
+      case A_NAMED:
+         {
+            tree_t name = tree_name(a);
+            if (tree_kind(name) != T_REF)
+               return;   // Will be an error later
+
+            for (int j = 0; j < nfields; j++) {
+               if (ident_casecmp(tree_ident(type_field(type, j)),
+                                 tree_ident(name))) {
+                  pos = j;
+                  break;
+               }
+            }
+         }
+         break;
+      default:
+         return;   // Will be an error later
+      }
+
+      if (pos < 0 || pos >= nfields)
+         return;   // Will be an error later
+
+      mask_set(&have, pos);
+   }
+
+   if (nfields - mask_popcount(&have) < 2)
+      return;
+
+   bool first = true;
+   for (int i = 0; i < nfields; i++) {
+      if (mask_test(&have, i))
+         continue;
+
+      tree_t f = type_field(type, i);
+
+      tree_t ref = tree_new(T_REF);
+      tree_set_loc(ref, tree_loc(others));
+      tree_set_ident(ref, tree_ident(f));
+
+      tree_t a = others;
+      if (!first) {
+         a = tree_new(T_ASSOC);
+         tree_set_loc(a, tree_loc(others));
+         tree_set_value(a, clone_aggregate(value));
+         tree_add_assoc(t, a);
+      }
+
+      tree_set_subkind(a, A_NAMED);
+      tree_set_name(a, ref);
+      first = false;
+   }
+}
+
 static tree_t solve_record_aggregate(nametab_t *tab, tree_t t, type_t type)
 {
+   split_record_others(t, type);
+
    const int nfields = type_fields(type);
    const int nassocs = tree_assocs(t);
 
@@ -5248,7 +5375,7 @@ static tree_t solve_record_aggregate(nametab_t *tab, tree_t t, type_t type)
          for (int i = 0; i < MIN(nfields, 64); i++) {
             if (!mask_test(&fmask, i)) {
                tree_t f = type_field(type, i);
-               type_set_add(tab, tree_type(f), f);
+               type_set_add(tab, solve_field_subtype(type, f), f);
             }
          }
          break;

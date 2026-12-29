@@ -5082,9 +5082,37 @@ static tree_t p_expression_with_head(tree_t head)
    }
 
    tree_t expr = p_relation(head);
+   token_t first_op = tEOF;
 
    for (;;) {
       const token_t tok = peek();
+
+      switch (tok) {
+      case tAND:
+      case tOR:
+      case tXOR:
+      case tXNOR:
+      case tNAND:
+      case tNOR:
+         if (first_op == tEOF)
+            first_op = tok;
+         else if (tok != first_op) {
+            // LRM 08 section 9.1
+            diag_t *d = pedantic_diag(&state.last_loc);
+            if (d != NULL) {
+               diag_printf(d, "parentheses are required between the different "
+                           "logical operators %s and %s",
+                           token_str(first_op), token_str(tok));
+               diag_lrm(d, STD_08, "9.1");
+               diag_emit(d);
+            }
+            first_op = tok;
+         }
+         break;
+      default:
+         break;
+      }
+
       if (tok == tUNION) {
          psl_node_t un = p_psl_union(expr);
          tree_t new = tree_new(T_PSL_UNION);

@@ -1185,6 +1185,62 @@ static vcode_reg_t lower_signal_array_aggregate(lower_unit_t *lu, tree_t expr)
       return a0_reg;
 }
 
+static bool lower_may_alias_variable(tree_t value, tree_t callee)
+{
+   // The result of a function may be a pointer to one of its parameters or
+   // to a variable declared outside it.  This is not safe if the callee can
+   // modify that variable while it uses the value.
+
+   if (tree_kind(callee) == T_FUNC_DECL || tree_kind(callee) == T_FUNC_BODY) {
+      if (!(tree_flags(callee) & TREE_F_IMPURE))
+         return false;
+   }
+
+   for (;;) {
+      switch (tree_kind(value)) {
+      case T_QUALIFIED:
+      case T_TYPE_CONV:
+         value = tree_value(value);
+         break;
+      case T_FCALL:
+      case T_PROT_FCALL:
+         return !is_open_coded_builtin(tree_subkind(tree_ref(value)));
+      default:
+         return false;
+      }
+   }
+}
+
+static vcode_reg_t lower_private_copy(lower_unit_t *lu, type_t type,
+                                      vcode_reg_t reg)
+{
+   if (!lower_trivially_copyable(type))
+      return reg;
+
+   vcode_type_t vtype;
+   vcode_stamp_t vbounds = VCODE_INVALID_STAMP;
+   vcode_reg_t count_reg, src_reg = reg;
+   if (type_is_array(type)) {
+      type_t elem = type_elem_recur(type);
+      vtype = lower_type(elem);
+      vbounds = lower_bounds(elem);
+      count_reg = lower_array_total_len(lu, type, reg);
+      src_reg = lower_array_data(reg);
+   }
+   else {
+      vtype = lower_type(type);
+      count_reg = emit_const(vtype_offset(), 1);
+   }
+
+   vcode_reg_t mem_reg = emit_alloc(vtype, vbounds, count_reg);
+   emit_copy(mem_reg, src_reg, count_reg);
+
+   if (vcode_reg_kind(reg) == VCODE_TYPE_UARRAY)
+      return lower_rewrap(mem_reg, reg);
+   else
+      return mem_reg;
+}
+
 static vcode_reg_t lower_subprogram_arg(lower_unit_t *lu, tree_t fcall,
                                         unsigned nth, vcode_reg_t context_reg)
 {
@@ -1234,8 +1290,13 @@ static vcode_reg_t lower_subprogram_arg(lower_unit_t *lu, tree_t fcall,
          reg = emit_fcall(func, vtype, vbounds, args, 1);
       }
    }
-   else
+   else {
       reg = lower_rvalue(lu, value);
+
+      if ((type_is_array(value_type) || type_is_record(value_type))
+          && lower_may_alias_variable(value, decl))
+         reg = lower_private_copy(lu, value_type, reg);
+   }
 
    if (type_is_array(value_type)) {
       if (!type_is_unconstrained(port_type)) {
@@ -6796,7 +6857,7 @@ static void lower_return(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
       value_reg = lower_rvalue(lu, value);
 
       if (type_is_scalar(type))
-         lower_check_scalar_bounds(lu, value_reg, type, value, NULL);
+         lower_check_scalar_bounds(lu, value_reg, tree_type(stmt), value, NULL);
       else if (type_is_access(type))
          value_reg = lower_incomplete_access(value_reg, type_designated(type));
       else if (type_is_array(type))
@@ -8708,10 +8769,12 @@ static void lower_implicit_decl(lower_unit_t *parent, tree_t decl)
 
    case IMPLICIT_DELAYED:
       {
-         vcode_reg_t init_reg =
-            lower_default_value(parent, type, VCODE_INVALID_REG);
+         // The initial value is that of the prefix
+         tree_t prefix = tree_value(tree_value(decl));
+         vcode_reg_t init_reg = lower_rvalue(parent, prefix);
 
-         lower_sub_signals(parent, type, type, type, decl, NULL, var,
+         lower_sub_signals(parent, type, type, tree_type(prefix), decl,
+                           NULL, var,
                            VCODE_INVALID_REG, init_reg, VCODE_INVALID_REG,
                            VCODE_INVALID_REG, 0, VCODE_INVALID_REG);
 
@@ -11974,7 +12037,13 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
       vcode_reg_t bounds_reg = VCODE_INVALID_REG;
       if (map_regs[i] != VCODE_INVALID_REG)
          bounds_reg = map_regs[i];
-      else if (tree_kind(value) != T_TYPE_CONV) {
+      else if (tree_kind(value) == T_TYPE_CONV) {
+         // The subtype is constrained if the formal is not
+         type_t type = tree_type(value);
+         if (!type_is_unconstrained(type))
+            bounds_reg = lower_get_type_bounds(lu, type);
+      }
+      else {
          // Has conversion function or inertial expression
          if (tree_kind(value) == T_INERTIAL)
             value = tree_value(value);
@@ -12180,6 +12249,33 @@ static void lower_ports(lower_unit_t *lu, tree_t block, tree_t src,
       for (int i = 0; i < nparams; i++)
          lower_direct_mapped_port(lu, block, tree_param(block, i), direct,
                                   &poison, map_regs[i]);
+
+      // A record port must have its own signals if there are elements
+      // without an actual
+      for (int i = 0; i < nports; i++) {
+         tree_t port = tree_port(block, i);
+         if (!hset_contains(direct, port) || !type_is_record(tree_type(port)))
+            continue;
+
+         int nmapped = 0;
+         for (int j = 0; j < nparams; j++) {
+            tree_t map = tree_param(block, j);
+            if (tree_subkind(map) != P_NAMED)
+               continue;
+
+            tree_t name = tree_name(map);
+            if (tree_kind(name) == T_RECORD_REF
+                && tree_kind(tree_value(name)) == T_REF
+                && tree_ref(tree_value(name)) == port)
+               nmapped++;
+         }
+
+         if (nmapped > 0 && nmapped < type_fields(tree_type(port))) {
+            if (poison == NULL)
+               poison = hset_new(32);
+            hset_insert(poison, port);
+         }
+      }
    }
 
    for (int i = 0; i < nports; i++) {

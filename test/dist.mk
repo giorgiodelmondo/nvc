@@ -579,6 +579,7 @@ EXTRA_DIST += \
 	test/parse/lcs2016_i03.vhd \
 	test/parse/literal.vhd \
 	test/parse/loc.vhd \
+	test/parse/mixlogic.vhd \
 	test/parse/names2.vhd \
 	test/parse/names3.vhd \
 	test/parse/names4.vhd \
@@ -682,6 +683,7 @@ EXTRA_DIST += \
 	test/regress/agg13.vhd \
 	test/regress/agg14.vhd \
 	test/regress/agg1.vhd \
+	test/regress/agg15.vhd \
 	test/regress/agg2.vhd \
 	test/regress/agg3.vhd \
 	test/regress/agg4.vhd \
@@ -776,6 +778,7 @@ EXTRA_DIST += \
 	test/regress/attr21.vhd \
 	test/regress/attr2.vhd \
 	test/regress/attr25.vhd \
+	test/regress/attr26.vhd \
 	test/regress/attr3.vhd \
 	test/regress/attr4.vhd \
 	test/regress/attr5.vhd \
@@ -836,6 +839,7 @@ EXTRA_DIST += \
 	test/regress/bounds45.vhd \
 	test/regress/bounds4.vhd \
 	test/regress/bounds5.vhd \
+	test/regress/bounds56.vhd \
 	test/regress/bounds6.vhd \
 	test/regress/bounds7.vhd \
 	test/regress/bounds8.vhd \
@@ -929,6 +933,7 @@ EXTRA_DIST += \
 	test/regress/conv20.vhd \
 	test/regress/conv21.vhd \
 	test/regress/conv2.vhd \
+	test/regress/conv22.vhd \
 	test/regress/conv3.vhd \
 	test/regress/conv4.vhd \
 	test/regress/conv5.vhd \
@@ -1003,6 +1008,7 @@ EXTRA_DIST += \
 	test/regress/delay1.vhd \
 	test/regress/delay2.vhd \
 	test/regress/delay3.vhd \
+	test/regress/delayed5.vhd \
 	test/regress/display1.v \
 	test/regress/display2.v \
 	test/regress/display3.v \
@@ -1068,6 +1074,7 @@ EXTRA_DIST += \
 	test/regress/elab41.vhd \
 	test/regress/elab42.vhd \
 	test/regress/elab4.vhd \
+	test/regress/elab43.vhd \
 	test/regress/elab5.vhd \
 	test/regress/elab6.vhd \
 	test/regress/elab7.vhd \
@@ -1138,6 +1145,7 @@ EXTRA_DIST += \
 	test/regress/func25.vhd \
 	test/regress/func2.vhd \
 	test/regress/func3.vhd \
+	test/regress/func31.vhd \
 	test/regress/func4.vhd \
 	test/regress/func5.vhd \
 	test/regress/func6.vhd \
@@ -1177,6 +1185,7 @@ EXTRA_DIST += \
 	test/regress/gensub5.vhd \
 	test/regress/gensub6.vhd \
 	test/regress/gensub7.vhd \
+	test/regress/gensub8.vhd \
 	test/regress/gentype1.vhd \
 	test/regress/gentype2.vhd \
 	test/regress/gentype3.vhd \
@@ -1254,6 +1263,7 @@ EXTRA_DIST += \
 	test/regress/gold/bounds45.txt \
 	test/regress/gold/bounds4.txt \
 	test/regress/gold/bounds5.txt \
+	test/regress/gold/bounds56.txt \
 	test/regress/gold/bounds6.txt \
 	test/regress/gold/bounds7.txt \
 	test/regress/gold/bounds8.txt \
@@ -2233,6 +2243,7 @@ EXTRA_DIST += \
 	test/regress/record39.vhd \
 	test/regress/record3.vhd \
 	test/regress/record4.vhd \
+	test/regress/record41.vhd \
 	test/regress/record5.vhd \
 	test/regress/record6.vhd \
 	test/regress/record7.vhd \
@@ -2793,6 +2804,7 @@ EXTRA_DIST += \
 	test/sem/osvvm3.vhd \
 	test/sem/osvvm4.vhd \
 	test/sem/osvvm5.vhd \
+	test/sem/partport.vhd \
 	test/sem/physical.vhd \
 	test/sem/ports.vhd \
 	test/sem/procedure.vhd \

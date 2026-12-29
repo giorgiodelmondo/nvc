@@ -36,6 +36,7 @@ typedef A(type_t) type_list_t;
 typedef struct {
    tree_list_t copied_subs;
    type_list_t copied_types;
+   bool        copy_ports;
 } copy_ctx_t;
 
 static void collect_decls(tree_t t, object_copy_ctx_t *ctx);
@@ -88,15 +89,20 @@ static void rename_mangled(copy_ctx_t *ctx, ident_t dotted,
       ident_t orig = tree_ident2(decl);
       for (int j = 0; j < nprefix; j++) {
          if (ident_starts_with(orig, prefixes[j])) {
-            ident_t prefix = ident_runtil(orig, '(');
+            type_t type = tree_type(decl);
+            const bool is_func = type_has_result(type);
+            const int nports = tree_ports(decl);
+
+            // The name of a procedure without parameters has no signature:
+            // any '(' is part of the name of an enclosing subprogram
+            ident_t prefix = orig;
+            if (nports > 0 || is_func)
+               prefix = ident_runtil(orig, '(');
 
             LOCAL_TEXT_BUF tb = tb_new();
             tb_cat(tb, istr(dotted));
             tb_cat(tb, istr(prefix) + ident_len(prefixes[j]));
 
-            type_t type = tree_type(decl);
-            const bool is_func = type_has_result(type);
-            const int nports = tree_ports(decl);
             if (nports > 0 || is_func)
                tb_append(tb, '(');
 
@@ -319,9 +325,13 @@ tree_t vhdl_component_instance(tree_t comp, tree_t inst, ident_t dotted)
    return b;
 }
 
-static bool arch_copy_tree_pred(tree_t t, void *ctx)
+static bool arch_copy_tree_pred(tree_t t, void *__ctx)
 {
+   copy_ctx_t *ctx = __ctx;
+
    switch (tree_kind(t)) {
+   case T_PORT_DECL:
+      return ctx->copy_ports;
    case T_INSTANCE:
       return true;
    case T_FCALL:
@@ -348,6 +358,47 @@ static bool arch_copy_tree_pred(tree_t t, void *ctx)
    }
 }
 
+typedef struct {
+   tree_t entity;
+   bool   found;
+} port_search_t;
+
+static void find_port_cb(tree_t t, void *ctx)
+{
+   port_search_t *ps = ctx;
+
+   if (ps->found || !tree_has_ref(t))
+      return;
+
+   tree_t decl = tree_ref(t);
+   if (tree_kind(decl) != T_PORT_DECL)
+      return;
+
+   const int nports = tree_ports(ps->entity);
+   for (int i = 0; i < nports; i++) {
+      if (tree_port(ps->entity, i) == decl) {
+         ps->found = true;
+         break;
+      }
+   }
+}
+
+static bool ports_used_in_actuals(tree_t entity, tree_t bind)
+{
+   // If an architecture instantiates its own entity then the ports in the
+   // actuals are those of the outer instance, which must be different
+   // objects from the ports of the new instance
+
+   port_search_t ps = { .entity = entity };
+
+   const int nparams = tree_params(bind);
+   for (int i = 0; i < nparams && !ps.found; i++)
+      tree_visit_only(tree_value(tree_param(bind, i)), find_port_cb, &ps,
+                      T_REF);
+
+   return ps.found;
+}
+
 tree_t vhdl_architecture_instance(tree_t arch, tree_t bind, ident_t dotted)
 {
    assert(tree_kind(arch) == T_ARCH);
@@ -365,11 +416,13 @@ tree_t vhdl_architecture_instance(tree_t arch, tree_t bind, ident_t dotted)
    // prefixed with the entity
    ident_t prefix[] = { tree_ident(arch), tree_ident(tree_primary(arch)) };
 
-   copy_ctx_t copy_ctx = {};
+   copy_ctx_t copy_ctx = {
+      .copy_ports = ports_used_in_actuals(entity, bind),
+   };
 
    object_copy_ctx_t *ctx = tree_copy_begin(roots, ARRAY_LEN(roots),
                                             arch_copy_tree_pred, NULL,
-                                            NULL, tree_copy_cb, type_copy_cb,
+                                            &copy_ctx, tree_copy_cb, type_copy_cb,
                                             &copy_ctx);
 
    collect_generics(entity, ctx);

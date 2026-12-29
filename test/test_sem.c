@@ -4134,6 +4134,22 @@ START_TEST(test_vital2)
 }
 END_TEST
 
+START_TEST(test_partport)
+{
+   input_from_file(TESTDIR "/sem/partport.vhd");
+
+   const error_t expect[] = {
+      { 31, "missing actual for element B of port R of mode IN without a default expression" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_ENTITY, T_ARCH, T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4328,6 +4344,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_issue1683);
    tcase_add_test(tc_core, test_issue1686);
    tcase_add_test(tc_core, test_vital2);
+   tcase_add_test(tc_core, test_partport);
    suite_add_tcase(s, tc_core);
 
    return s;

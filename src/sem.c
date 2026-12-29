@@ -4935,6 +4935,65 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
    return true;
 }
 
+static void sem_check_partial_record(tree_t t, tree_t port)
+{
+   // LRM 08 section 6.5.7.1: every subelement of a formal which is
+   // associated individually must be associated
+
+   type_t type = tree_type(port);
+   if (!type_is_record(type))
+      return;
+
+   const int nfields = type_fields(type);
+
+   LOCAL_BIT_MASK have;
+   mask_init(&have, nfields);
+
+   const int nparams = tree_params(t);
+   for (int i = 0; i < nparams; i++) {
+      tree_t p = tree_param(t, i);
+      if (tree_subkind(p) != P_NAMED)
+         continue;
+
+      tree_t name = tree_name(p), field = NULL;
+      for (;;) {
+         const tree_kind_t kind = tree_kind(name);
+         if (kind == T_RECORD_REF)
+            name = tree_value((field = name));
+         else if (kind == T_ARRAY_REF || kind == T_ARRAY_SLICE) {
+            name = tree_value(name);
+            field = NULL;
+         }
+         else
+            break;
+      }
+
+      if (tree_kind(name) != T_REF || !tree_has_ref(name))
+         return;   // Has a conversion
+      else if (tree_ref(name) != port)
+         continue;
+      else if (field == NULL || !tree_has_ref(field))
+         return;
+
+      mask_set(&have, tree_pos(tree_ref(field)));
+   }
+
+   for (int i = 0; i < nfields; i++) {
+      if (mask_test(&have, i))
+         continue;
+
+      diag_t *d = pedantic_diag(tree_loc(t));
+      if (d != NULL) {
+         diag_printf(d, "missing actual for element %pI of port %pI of "
+                     "mode IN without a default expression",
+                     tree_ident(type_field(type, i)), tree_ident(port));
+         diag_lrm(d, STD_08, "6.5.7.1");
+         diag_emit(d);
+      }
+      return;
+   }
+}
+
 static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab)
 {
    // Check there is an actual for each formal port generic
@@ -5007,6 +5066,10 @@ static bool sem_check_port_map(tree_t t, tree_t unit, nametab_t *tab)
             error_at(tree_loc(t), "missing actual for port %pI with "
                      "unconstrained array type", tree_ident(formals[i].decl));
       }
+      else if (formals[i].state == MAP_PARTIAL
+               && tree_subkind(formals[i].decl) == PORT_IN
+               && !tree_has_value(formals[i].decl))
+         sem_check_partial_record(t, formals[i].decl);
    }
 
    return ok;

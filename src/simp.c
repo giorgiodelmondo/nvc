@@ -542,11 +542,26 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
                {
                   tree_t prefix = tree_name(name);
 
+                  // The direction of X'REVERSE_RANGE is the opposite of
+                  // the direction of X
+                  const bool reverse =
+                     tree_subkind(name) == ATTR_REVERSE_RANGE;
+                  attr_kind_t kind = predef;
+                  ident_t id = tree_ident(t);
+                  if (reverse && predef == ATTR_LEFT) {
+                     kind = ATTR_RIGHT;
+                     id = ident_new("RIGHT");
+                  }
+                  else if (reverse && predef == ATTR_RIGHT) {
+                     kind = ATTR_LEFT;
+                     id = ident_new("LEFT");
+                  }
+
                   tree_t new = tree_new(T_ATTR_REF);
                   tree_set_loc(new, tree_loc(t));
                   tree_set_name(new, prefix);
-                  tree_set_ident(new, tree_ident(t));
-                  tree_set_subkind(new, predef);
+                  tree_set_ident(new, id);
+                  tree_set_subkind(new, kind);
                   tree_set_type(new, tree_type(t));
 
                   const int nparams = tree_params(name);
@@ -564,6 +579,20 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
                   }
                   else
                      assert(nparams == 0);
+
+                  if (reverse && predef == ATTR_ASCENDING) {
+                     tree_t not = std_func(
+                        ident_new("STD.STANDARD.\"not\"(B)B$predef"));
+                     assert(not != NULL);
+
+                     tree_t call = tree_new(T_FCALL);
+                     tree_set_loc(call, tree_loc(t));
+                     tree_set_ident(call, tree_ident(not));
+                     tree_set_ref(call, not);
+                     tree_set_type(call, tree_type(t));
+                     add_param(call, new, P_POS, NULL);
+                     return call;
+                  }
 
                   return new;
                }
