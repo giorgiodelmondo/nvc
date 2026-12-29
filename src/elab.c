@@ -4656,6 +4656,7 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
    assert(vlog_kind(genvar) == V_GENVAR_DECL);
 
    vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_ident(ref, vlog_ident(genvar));
    vlog_set_ref(ref, genvar);
    vlog_set_loc(ref, vlog_loc(genvar));
 

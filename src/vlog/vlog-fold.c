@@ -57,6 +57,7 @@ typedef enum {
 static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx);
 static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context);
 static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx);
+static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx);
 static bool format_message(text_buf_t *tb, vlog_node_t call, int first,
                            fold_ctx_t *ctx);
 
@@ -261,7 +262,16 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
             else if (!vlog_has_value(d))
                return FOLD_CONST;   // Not yet passed to vlog_simp
 
-            return get_fold_state(vlog_value(d), ctx);
+            fold_state_t state = get_fold_state(vlog_value(d), ctx);
+            if (state == FOLD_POSSIBLE && vlog_kind(d) == V_LOCALPARAM
+                && vlog_ranges(d) == 0) {
+               // The value was not known when the declaration was visited,
+               // for example it calls a function which is declared later
+               fold_localparam(d, ctx);
+               state = get_fold_state(vlog_value(d), ctx);
+            }
+
+            return state;
          case V_PARAM_DECL:
          case V_GENVAR_DECL:
             ctx->later++;
