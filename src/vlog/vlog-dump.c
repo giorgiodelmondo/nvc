@@ -75,6 +75,45 @@ static void vlog_dump_paren(vlog_node_t v, int indent)
    }
 }
 
+static void vlog_dump_type_decl(vlog_node_t v, int indent);
+
+static void vlog_dump_decl(vlog_node_t v, int indent)
+{
+   switch (vlog_kind(v)) {
+   case V_CLASS_DECL:
+      break;
+   case V_TYPE_DECL:
+      vlog_dump_type_decl(v, indent);
+      return;
+   default:
+      vlog_dump(v, indent);
+      return;
+   }
+
+   if (vlog_flags(v) & VLOG_F_ABSTRACT)
+      print_syntax("#virtual ");
+   print_syntax("#class %pi", vlog_ident(v));
+
+   vlog_node_t base = vlog_base_class(v);
+   if (base != NULL)
+      print_syntax(" #extends %pi", vlog_ident(base));
+
+   print_syntax(";\n");
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      tab(indent + 2);
+      if (vlog_kind(d) == V_REF)
+         print_syntax("-- %pi\n", vlog_ident(vlog_ref(d)));
+      else
+         vlog_dump_decl(d, indent + 2);
+   }
+
+   tab(indent);
+   print_syntax("#endclass\n");
+}
+
 static void vlog_dump_module(vlog_node_t v, int indent)
 {
    vlog_dump_address(v);
@@ -96,7 +135,7 @@ static void vlog_dump_module(vlog_node_t v, int indent)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       tab(indent + 2);
-      vlog_dump(vlog_decl(v, i), indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
    }
 
    const int nstmts = vlog_stmts(v);
@@ -128,7 +167,7 @@ static void vlog_dump_primitive(vlog_node_t v, int indent)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       tab(indent + 2);
-      vlog_dump(vlog_decl(v, i), indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
    }
 
    const int nstmts = vlog_stmts(v);
@@ -317,7 +356,7 @@ static void vlog_dump_block(vlog_node_t v, int indent)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       tab(indent + 2);
-      vlog_dump(vlog_decl(v, i), indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
    }
 
    const int nstmts = vlog_stmts(v);
@@ -1121,7 +1160,7 @@ static void vlog_dump_func_decl(vlog_node_t v, int indent)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       tab(indent + 2);
-      vlog_dump(vlog_decl(v, i), indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
    }
 
    const int nstmts = vlog_stmts(v);
@@ -1183,7 +1222,7 @@ static void vlog_dump_fork(vlog_node_t v, int indent)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       tab(indent + 2);
-      vlog_dump(vlog_decl(v, i), indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
    }
 
    const int nstmts = vlog_stmts(v);
@@ -1299,6 +1338,65 @@ static void vlog_dump_port_map(vlog_node_t v)
    print_syntax("-- Connect ");
    vlog_dump(vlog_value(v), 0);
    print_syntax(" to %pi\n", vlog_ident(vlog_ref(v)));
+}
+
+static void vlog_dump_struct_decl(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_UNION_DECL)
+      print_syntax("#union");
+   else
+      print_syntax("#struct");
+
+   if (vlog_flags(v) & VLOG_F_PACKED)
+      print_syntax(" #packed");
+
+   print_syntax(" { ");
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      vlog_dump(vlog_type(d), 0);
+      print_syntax(" %pi", vlog_ident(d));
+      vlog_dump_dimensions(d, 0);
+      print_syntax("; ");
+   }
+
+   print_syntax("}");
+}
+
+static void vlog_dump_package(vlog_node_t v, int indent)
+{
+   const char *kind = vlog_kind(v) == V_PROGRAM ? "program" : "package";
+   print_syntax("#%s %pi;\n", kind, vlog_ident(v));
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      tab(indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
+   }
+
+   if (vlog_kind(v) == V_PROGRAM) {
+      const int nstmts = vlog_stmts(v);
+      for (int i = 0; i < nstmts; i++) {
+         tab(indent + 2);
+         vlog_dump(vlog_stmt(v, i), indent + 2);
+      }
+   }
+
+   print_syntax("#end%s // %pi\n\n", kind, vlog_ident(v));
+}
+
+static void vlog_dump_args(vlog_node_t v)
+{
+   print_syntax("(");
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      if (i > 0) print_syntax(", ");
+      vlog_dump(vlog_param(v, i), 0);
+   }
+
+   print_syntax(")");
 }
 
 static void vlog_dump_type_decl(vlog_node_t v, int indent)
@@ -1901,7 +1999,61 @@ void vlog_dump(vlog_node_t v, int indent)
       vlog_dump_modport(v);
       break;
    case V_TYPE_DECL:
-      vlog_dump_type_decl(v, indent);
+   case V_CLASS_DECL:
+      print_syntax("%pi", vlog_ident(v));   // Name of the type
+      break;
+   case V_CLASS_NEW:
+      print_syntax("#new");
+      vlog_dump_args(v);
+      break;
+   case V_SUPER_CALL:
+      print_syntax("#super.#new");
+      vlog_dump_args(v);
+      print_syntax(";");
+      break;
+   case V_MEMBER_REF:
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(".%pi", vlog_ident(v));
+      break;
+   case V_RETURN:
+      print_syntax("#return");
+      if (vlog_has_value(v)) {
+         print_syntax(" ");
+         vlog_dump(vlog_value(v), 0);
+      }
+      print_syntax(";");
+      break;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      vlog_dump_struct_decl(v);
+      break;
+   case V_PACKAGE:
+   case V_PROGRAM:
+      vlog_dump_package(v, indent);
+      break;
+   case V_FORCE:
+      print_syntax("#force ");
+      vlog_dump(vlog_target(v), 0);
+      print_syntax(" = ");
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(";");
+      break;
+   case V_RELEASE:
+      print_syntax("#release ");
+      vlog_dump(vlog_target(v), 0);
+      print_syntax(";");
+      break;
+   case V_DEASSIGN:
+      print_syntax("#deassign ");
+      vlog_dump(vlog_target(v), 0);
+      print_syntax(";");
+      break;
+   case V_NULL:
+      print_syntax("#null");
+      break;
+   case V_VOID_CALL:
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(";");
       break;
    case V_SPECIFY:
       vlog_dump_specify(v, indent);
