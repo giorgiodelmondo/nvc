@@ -146,7 +146,7 @@ lvw_t *lvw_create(const char *path)
 
    static bool registered = false;
    if (!registered) {
-      atexit(lvw_atexit);
+      call_at_exit(lvw_atexit);
       registered = true;
    }
 

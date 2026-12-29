@@ -172,6 +172,8 @@ static void *open_library(const char *path)
 
    // Other libraries which are necessary are first searched in the same
    // directory
+   prevent_quick_exit();
+
    HMODULE handle = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
    const DWORD error = GetLastError();
 
@@ -206,6 +208,8 @@ static void *open_library(const char *path)
 #else
 static void *open_library(const char *path)
 {
+   prevent_quick_exit();
+
    void *handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
    if (handle != NULL)
       return handle;

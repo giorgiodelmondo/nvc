@@ -331,6 +331,58 @@ void fatal_exit(int status)
       exit(status);
 }
 
+static exit_fn_t exit_fns[8];
+static int       num_exit_fns = 0;
+static bool      need_exit    = false;
+
+static void run_exit_fns(void)
+{
+   while (num_exit_fns > 0)
+      (*exit_fns[--num_exit_fns])();
+}
+
+void call_at_exit(exit_fn_t fn)
+{
+   // Like atexit but the function is also called by try_quick_exit
+
+   static bool registered = false;
+   if (!registered) {
+      atexit(run_exit_fns);
+      registered = true;
+   }
+
+   assert(num_exit_fns < ARRAY_LEN(exit_fns));
+   exit_fns[num_exit_fns++] = fn;
+}
+
+void prevent_quick_exit(void)
+{
+   // A library loaded by the user may have its own functions to call
+   need_exit = true;
+}
+
+void try_quick_exit(int status)
+{
+   // Compiling a large process may take much longer than what is left to
+   // do: terminate without waiting for code that is not needed any more.
+   // The normal exit is not possible while the workers are running as it
+   // destroys global objects used by the compiler.  Returns if there is
+   // nothing to wait for or the normal exit is required.
+
+#ifndef __SANITIZE_ADDRESS__
+   if (need_exit || async_idle())
+      return;
+
+   run_exit_fns();
+   fflush(NULL);
+
+#ifdef __MINGW32__
+   TerminateProcess(GetCurrentProcess(), status);
+#endif
+   _exit(status);
+#endif
+}
+
 void error_at(const loc_t *loc, const char *fmt, ...)
 {
    diag_t *d = diag_new(DIAG_ERROR, loc);
@@ -908,7 +960,7 @@ void term_init(void)
       want_utf8 = true;
    else if (win32_codepage != 28591) {
       SetConsoleOutputCP(28591);
-      atexit(restore_win32_codepage);
+      call_at_exit(restore_win32_codepage);
    }
 #endif
 

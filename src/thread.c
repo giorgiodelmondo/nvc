@@ -1290,6 +1290,11 @@ void async_barrier(void)
    }
 }
 
+bool async_idle(void)
+{
+   return atomic_load(&async_pending) == 0;
+}
+
 void async_free(void *ptr)
 {
    if (ptr == NULL)

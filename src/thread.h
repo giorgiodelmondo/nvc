@@ -103,6 +103,7 @@ void workq_not_thread_safe(workq_t *wq);
 
 void async_do(task_fn_t fn, void *context, void *arg);
 void async_barrier(void);
+bool async_idle(void);
 void async_free(void *ptr);
 
 struct cpu_state;

@@ -7478,6 +7478,8 @@ static int shell_cmd_exit(ClientData cd, Tcl_Interp *interp,
    if (sh->handler.exit != NULL)
       (*sh->handler.exit)(status, sh->handler.context);
 
+   try_quick_exit(status);
+
    // Tcl_Exit runs the atexit handlers which join the worker threads: wait
    // for pending JIT compilation first as a worker that calls atexit while
    // the main thread holds the C runtime exit lock would never finish
@@ -7942,7 +7944,7 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
    Tcl_LinkVar(sh->interp, "nvc_dataDir", (char *)&sh->datadir,
                TCL_LINK_READ_ONLY | TCL_LINK_STRING);
 
-   atexit(Tcl_Finalize);
+   call_at_exit(Tcl_Finalize);
 
    Tcl_DeleteCommand(sh->interp, "exit");
 

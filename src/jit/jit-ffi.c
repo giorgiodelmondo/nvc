@@ -156,6 +156,8 @@ jit_dll_t *ffi_load_dll(const char *path)
    if (path == NULL)
       return ffi_load_exe();
 
+   prevent_quick_exit();
+
    char *abs = ffi_get_absolute_path(path);
    if (abs == NULL && strchr(path, '/') == NULL) {
       LOCAL_TEXT_BUF tb = tb_new();

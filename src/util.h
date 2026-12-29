@@ -254,6 +254,12 @@ void fatal_at(const loc_t *loc, const char *fmt, ...)
    __attribute__((format(printf, 2, 3), noreturn));
 
 void fatal_exit(int status) __attribute__((noreturn));
+
+typedef void (*exit_fn_t)(void);
+
+void call_at_exit(exit_fn_t fn);
+void prevent_quick_exit(void);
+void try_quick_exit(int status);
 void show_stacktrace(void);
 void register_signal_handlers(void);
 void set_ctrl_c_handler(void (*fn)(void *), void *arg);

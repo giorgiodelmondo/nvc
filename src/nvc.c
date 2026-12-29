@@ -3181,7 +3181,7 @@ int main(int argc, char **argv)
    mspace_stack_limit(MSPACE_CURRENT_FRAME);
    check_cpu_features();
 
-   atexit(fbuf_cleanup);
+   call_at_exit(fbuf_cleanup);
 
    static struct option long_options[] = {
       { "help",          no_argument,       0, 'h' },
@@ -3307,6 +3307,8 @@ int main(int argc, char **argv)
    argv += next_cmd - 1;
 
    const int ret = process_command(argc, argv, &state);
+
+   try_quick_exit(ret);
 
    ACLEAR(state.plusargs);
 
