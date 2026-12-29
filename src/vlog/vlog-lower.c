@@ -878,6 +878,12 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
    const bool propagate_context =
       op == V_UNARY_BITNEG || op == V_UNARY_NEG || op == V_UNARY_IDENTITY;
 
+   // An operand which is not real has its own width when the result is
+   // converted to a real number
+   if (!mir_is_null(context)
+       && mir_get_class(g->mu, context) == MIR_TYPE_REAL)
+      context = MIR_NULL_TYPE;
+
    mir_value_t input;
    if (propagate_context)
       input = vlog_lower_with_context(g, vlog_value(v), context);
