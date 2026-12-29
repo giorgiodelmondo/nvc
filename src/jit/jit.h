@@ -32,6 +32,8 @@ typedef struct _tlab {
    mspace_t *mspace;
    uint32_t  alloc;
    uint32_t  limit;
+   uint32_t  recording;   // All assignments must be seen by the model
+   uint32_t  padding[3];  // The data must be aligned to 16 bytes
    char      data[0];
 } tlab_t;
 

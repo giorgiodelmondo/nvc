@@ -24,6 +24,7 @@
 #include "object.h"
 #include "option.h"
 #include "rt/defs.h"
+#include "rt/structs.h"
 #include "thread.h"
 
 #include <assert.h>
@@ -32,6 +33,7 @@
 #include <limits.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
@@ -197,6 +199,7 @@ typedef struct _llvm_obj {
 
 typedef struct _cgen_block {
    LLVMBasicBlockRef  bbref;
+   LLVMBasicBlockRef  last_bb;   // Different if the block was split
    LLVMValueRef       inflags;
    LLVMValueRef       outflags;
    LLVMValueRef      *inregs;
@@ -384,6 +387,8 @@ static void llvm_register_types(llvm_obj_t *obj)
          obj->types[LLVM_PTR],                     // Mspace object
          obj->types[LLVM_INT32],                   // Allocation pointer
          obj->types[LLVM_INT32],                   // Limit pointer
+         obj->types[LLVM_INT32],                   // Recording flag
+         LLVMArrayType(obj->types[LLVM_INT32], 3), // Padding
          LLVMArrayType(obj->types[LLVM_INT8], 0),  // Data
       };
       obj->types[LLVM_TLAB] = LLVMStructTypeInContext(obj->context, fields,
@@ -2916,6 +2921,89 @@ static void cgen_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    }
 }
 
+static LLVMBasicBlockRef cgen_skip_deposit(llvm_obj_t *obj, cgen_block_t *cgb,
+                                           jit_ir_t *ir, LLVMValueRef *args)
+{
+   // A blocking assignment of the current value to a variable usually has
+   // no effect.  Compare small values here to avoid calling the model and
+   // return the block to continue in, or NULL if this is not possible.
+
+   if (ir[2].arg2.kind != JIT_VALUE_INT64 || ir[4].arg2.kind != JIT_VALUE_INT64)
+      return NULL;
+
+   const int64_t count = ir[2].arg2.int64;
+   const bool scalar = ir[4].arg2.int64;
+
+   if (count < 1 || count > 128 || (scalar && count != 1))
+      return NULL;
+
+   LLVMValueRef fn = cgb->func->llvmfn;
+   LLVMBasicBlockRef slow_bb = llvm_append_block(obj, fn, "");
+   LLVMBasicBlockRef skip_bb = llvm_append_block(obj, fn, "");
+
+   // Signals with elements of more than one byte have the flag set
+   LLVMValueRef flags_ptr =
+      cgen_byte_ptr(obj, args[1], offsetof(sig_shared_t, flags));
+   LLVMValueRef flags =
+      LLVMBuildLoad2(obj->builder, obj->types[LLVM_INT32], flags_ptr, "");
+   LLVMValueRef slow =
+      LLVMBuildAnd(obj->builder, flags,
+                   llvm_int32(obj, SIG_F_SLOW_DEPOSIT), "");
+
+   LLVMValueRef recording_ptr =
+      LLVMBuildStructGEP2(obj->builder, obj->types[LLVM_TLAB],
+                          cgb->func->tlab, 3, "");
+   LLVMValueRef recording =
+      LLVMBuildLoad2(obj->builder, obj->types[LLVM_INT32], recording_ptr, "");
+   slow = LLVMBuildOr(obj->builder, slow, recording, "");
+
+   LLVMValueRef diff =
+      LLVMBuildZExt(obj->builder, slow, obj->types[LLVM_INT64], "");
+
+   LLVMValueRef indexes[] = {
+      LLVMBuildZExt(obj->builder, args[2], obj->types[LLVM_INT64], "")
+   };
+   LLVMValueRef data =
+      LLVMBuildGEP2(obj->builder, obj->types[LLVM_INT8],
+                    cgen_byte_ptr(obj, args[1], offsetof(sig_shared_t, data)),
+                    indexes, ARRAY_LEN(indexes), "");
+
+   LLVMValueRef value = NULL;
+   if (!scalar)
+      value = LLVMBuildIntToPtr(obj->builder, args[4],
+                                obj->types[LLVM_PTR], "");
+
+   for (int pos = 0, nbytes; pos < count; pos += nbytes) {
+      const int remain = count - pos;
+      nbytes = remain >= 8 ? 8 : (remain >= 4 ? 4 : (remain >= 2 ? 2 : 1));
+
+      LLVMTypeRef type = LLVMIntTypeInContext(obj->context, nbytes * 8);
+      LLVMValueRef left =
+         LLVMBuildLoad2(obj->builder, type, cgen_byte_ptr(obj, data, pos), "");
+      LLVMSetAlignment(left, 1);
+
+      LLVMValueRef right;
+      if (scalar)
+         right = LLVMBuildTrunc(obj->builder, args[4], type, "");
+      else {
+         right = LLVMBuildLoad2(obj->builder, type,
+                                cgen_byte_ptr(obj, value, pos), "");
+         LLVMSetAlignment(right, 1);
+      }
+
+      LLVMValueRef xor = LLVMBuildXor(obj->builder, left, right, "");
+      xor = LLVMBuildZExt(obj->builder, xor, obj->types[LLVM_INT64], "");
+      diff = LLVMBuildOr(obj->builder, diff, xor, "");
+   }
+
+   LLVMValueRef same =
+      LLVMBuildICmp(obj->builder, LLVMIntEQ, diff, llvm_int64(obj, 0), "");
+   LLVMBuildCondBr(obj->builder, same, skip_bb, slow_bb);
+
+   LLVMPositionBuilderAtEnd(obj->builder, slow_bb);
+   return skip_bb;
+}
+
 static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
 #ifdef LLVM_INLINE_PACK
@@ -2999,10 +3087,20 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
       if (nsend == 6)
          args[6] = cgen_coerce_value(obj, cgb, ir[5].arg2, LLVM_INT64);
 
+      LLVMBasicBlockRef skip_bb = NULL;
+      if (nsend == 5)
+         skip_bb = cgen_skip_deposit(obj, cgb, ir, args);
+
       cgen_sync_irpos(obj, cgb, exit);
 
       llvm_call_fn(obj, nsend == 6 ? LLVM_SCHED_DEPOSIT : LLVM_DEPOSIT_SIGNAL,
                    args, nsend + 1);
+
+      if (skip_bb != NULL) {
+         LLVMBuildBr(obj->builder, skip_bb);
+         LLVMPositionBuilderAtEnd(obj->builder, skip_bb);
+         cgb->last_bb = skip_bb;
+      }
 
       return nsend;
    }
@@ -3102,6 +3200,7 @@ static void cgen_basic_blocks(llvm_obj_t *obj, cgen_func_t *func,
 
       cgen_block_t *cgb = &(func->blocks[i]);
       cgb->bbref  = llvm_append_block(obj, func->llvmfn, name);
+      cgb->last_bb = cgb->bbref;
       cgb->source = &(cfg->blocks[i]);
       cgb->func   = func;
 
@@ -3383,7 +3482,7 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
          i += skip;
 
       if (i == cgb->source->last) {
-         if (LLVMGetBasicBlockTerminator(cgb->bbref) == NULL) {
+         if (LLVMGetBasicBlockTerminator(cgb->last_bb) == NULL) {
             if (cgb->source->aborts)
                LLVMBuildUnreachable(obj->builder);
             else {
@@ -3417,7 +3516,7 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
          for (int j = 0; j < bb->in.count; j++) {
             const int edge = jit_get_edge(&bb->in, j);
             phi_in[j] = func->blocks[edge].outflags;
-            phi_bb[j] = func->blocks[edge].bbref;
+            phi_bb[j] = func->blocks[edge].last_bb;
          }
          LLVMAddIncoming(cgb->inflags, phi_in, phi_bb, bb->in.count);
       }
@@ -3431,7 +3530,7 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
                const int edge = jit_get_edge(&bb->in, k);
                assert(func->blocks[edge].outregs[j] != NULL);
                phi_in[k] = func->blocks[edge].outregs[j];
-               phi_bb[k] = func->blocks[edge].bbref;
+               phi_bb[k] = func->blocks[edge].last_bb;
             }
             LLVMAddIncoming(cgb->inregs[j], phi_in, phi_bb, bb->in.count);
          }
@@ -3508,7 +3607,7 @@ static void cgen_tlab_alloc_body(llvm_obj_t *obj)
    LLVMBuildStore(obj->builder, next, alloc_ptr);
 
    LLVMValueRef base =
-      LLVMBuildStructGEP2(obj->builder, obj->types[LLVM_TLAB], tlab, 3, "");
+      LLVMBuildStructGEP2(obj->builder, obj->types[LLVM_TLAB], tlab, 5, "");
 
    LLVMValueRef indexes[] = { alloc };
    LLVMValueRef fast_ptr = LLVMBuildInBoundsGEP2(obj->builder,

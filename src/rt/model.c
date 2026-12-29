@@ -1663,6 +1663,14 @@ static void update_index(rt_signal_t *s, rt_nexus_t *n)
    }
 }
 
+static inline void set_slow_flag(rt_nexus_t *n, net_flags_t flag)
+{
+   // An assignment of the current value may have an effect from now on:
+   // the generated code must not skip it
+   n->flags |= flag;
+   n->signal->shared.flags |= SIG_F_SLOW_DEPOSIT;
+}
+
 static rt_nexus_t *lookup_index(rt_signal_t *s, int *offset)
 {
    if (likely(offset == 0 || s->index == NULL))
@@ -2021,6 +2029,9 @@ static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
    assert(size <= sizeof(uint64_t));
    s->shared.size  = count * size;
 
+   if (size > 1)
+      s->shared.flags |= SIG_F_SLOW_DEPOSIT;
+
    APUSH(parent->signals, s);
 
    s->nexus.width        = count;
@@ -2347,7 +2358,7 @@ static void put_switch_value(rt_model_t *m, rt_nexus_t *n, uint8_t value)
       n->flags &= ~NET_F_HAS_INITIAL;
 
       if (!(n->flags & NET_F_PENDING)) {
-         n->flags |= NET_F_PENDING;
+         set_slow_flag(n, NET_F_PENDING);
          heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
          m->next_is_delta = true;
       }
@@ -3889,9 +3900,15 @@ static void run_recorded(rt_model_t *m, rt_proc_t *proc)
    idle->quiet = idle->started;
    idle->started = true;
 
+   // Assignments that do not change the value must be recorded too
+   tlab_t *tlab = proc->tlab ?: model_thread(m)->tlab;
+   tlab->recording = true;
+
    m->recorder = idle;
    run_process(m, proc);
    m->recorder = NULL;
+
+   tlab->recording = false;
 
    if (m->force_stop)
       idle->quiet = false;   // May have failed
@@ -4422,7 +4439,7 @@ static void enqueue_effective(rt_model_t *m, rt_nexus_t *n)
    if (n->flags & NET_F_PENDING)
       return;
 
-   n->flags |= NET_F_PENDING;
+   set_slow_flag(n, NET_F_PENDING);
    heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
 }
 
@@ -4451,7 +4468,7 @@ static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value)
       memcpy(nexus_driving(n), value, n->size * n->width);
 
       assert(!(n->flags & NET_F_PENDING));
-      n->flags |= NET_F_PENDING;
+      set_slow_flag(n, NET_F_PENDING);
       n->flags &= ~NET_F_HAS_INITIAL;
       heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
    }
@@ -4466,7 +4483,7 @@ static void defer_driving_update(rt_model_t *m, rt_nexus_t *n)
 
    TRACE("defer %s driving value update", trace_nexus(n));
    heap_insert(m->driving_heap, n->rank, n);
-   n->flags |= NET_F_PENDING;
+   set_slow_flag(n, NET_F_PENDING);
 }
 
 static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe)
@@ -5337,7 +5354,7 @@ void sched_force(rt_model_t *m, rt_signal_t *s, const void *values,
       count -= n->width;
       assert(count >= 0);
 
-      n->flags |= NET_F_FORCED;
+      set_slow_flag(n, NET_F_FORCED);
 
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
       copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
@@ -5412,7 +5429,7 @@ static void force_from_site(rt_model_t *m, rt_signal_t *s, const void *values,
          src->u.pseudo.context = context;
       }
 
-      n->flags |= NET_F_FORCED;
+      set_slow_flag(n, NET_F_FORCED);
 
       copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
       src->u.pseudo.waveforms.when = m->now;
@@ -5771,7 +5788,7 @@ static void async_stimulus(rt_model_t *m, void *arg)
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
 
       if (vptr != NULL) {
-         n->flags |= NET_F_FORCED;
+         set_slow_flag(n, NET_F_FORCED);
          copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
          src->u.pseudo.waveforms.when = m->now;
          src->site = 0;

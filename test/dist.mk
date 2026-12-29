@@ -991,6 +991,7 @@ EXTRA_DIST += \
 	test/regress/default1.vhd \
 	test/regress/default2.vhd \
 	test/regress/defstd1.sh \
+	test/regress/deposit1.sv \
 	test/regress/delay1.vhd \
 	test/regress/delay2.vhd \
 	test/regress/delay3.vhd \

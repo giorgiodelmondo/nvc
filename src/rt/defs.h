@@ -76,6 +76,7 @@ typedef uint16_t net_flags_t;
 #define SIG_F_EVENT_FLAG   (1 << 11)
 #define SIG_F_REGISTER     (1 << 12)
 #define SIG_F_HIDDEN       (1 << 13)  // Not the value of the declaration
+#define SIG_F_SLOW_DEPOSIT (1 << 16)  // Deposit of same value has effect
 typedef uint32_t sig_flags_t;
 
 typedef enum {
