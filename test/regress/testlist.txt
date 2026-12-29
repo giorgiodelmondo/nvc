@@ -1937,3 +1937,4 @@ wave17          shell
 port_alias2     shell
 defstd1         shell
 class_err1      shell
+vhpi38          normal,vhpi

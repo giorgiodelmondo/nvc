@@ -2429,6 +2429,7 @@ EXTRA_DIST += \
 	test/regress/vhpi21.vhd \
 	test/regress/vhpi2.vhd \
 	test/regress/vhpi3.vhd \
+	test/regress/vhpi38.vhd \
 	test/regress/vhpi4.vhd \
 	test/regress/vhpi5.vhd \
 	test/regress/vhpi6.vhd \
