@@ -285,6 +285,9 @@ typedef enum {
    VSTRING_CHECK_SIZE,    // Error if the size of a dynamic array is negative
    VSTRING_REAL_TO_BITS,  // Real number in an array or structure
    VSTRING_BITS_TO_REAL,
+   VSTRING_ADD_WORD,      // Next 64 bits of an integer, starts at the left
+   VSTRING_WORDS_TO_REAL, // Real number with the value of that integer
+   VSTRING_REAL_TO_WORD,  // Part of a real number converted to an integer
 } vstring_op_t;
 
 typedef enum {

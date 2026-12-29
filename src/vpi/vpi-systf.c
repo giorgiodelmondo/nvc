@@ -2496,15 +2496,31 @@ static PLI_INT32 clog2_tf(PLI_BYTE8 *userdata)
    vpiHandle arg = vpi_scan(argv);
    assert(arg != NULL);
 
-   s_vpi_value value = { .format = vpiIntVal };
-   vpi_get_value(arg, &value);
+   // The argument is unsigned and can have any width: see 1800-2023
+   // section 20.8.1
+
+   int log2 = 0;
+   if (vpi_is_real(arg)) {
+      s_vpi_value value = { .format = vpiIntVal };
+      vpi_get_value(arg, &value);
+
+      log2 = ilog2(value.value.integer);
+   }
+   else {
+      s_vpi_value value = { .format = vpiBinStrVal };
+      vpi_get_value(arg, &value);
+
+      const char *first = strchr(value.value.str, '1');
+      if (first != NULL)
+         log2 = strlen(first) - (strchr(first + 1, '1') == NULL);
+   }
 
    vpi_release_handle(arg);
    vpi_release_handle(argv);
 
    s_vpi_value result = {
       .format = vpiIntVal,
-      .value = { .integer = ilog2(value.value.integer) },
+      .value = { .integer = log2 },
    };
 
    vpi_put_value(call, &result, NULL, 0);
@@ -2623,7 +2639,9 @@ static PLI_INT32 itor_tf(PLI_BYTE8 *userdata)
    vpiHandle arg = vpi_scan(argv);
    assert(arg != NULL);
 
-   s_vpi_value value = { .format = vpiIntVal };
+   // An integer may have more than 32 bits
+   const bool is_real = vpi_is_real(arg);
+   s_vpi_value value = { .format = is_real ? vpiIntVal : vpiRealVal };
    vpi_get_value(arg, &value);
 
    vpi_release_handle(arg);
@@ -2631,7 +2649,9 @@ static PLI_INT32 itor_tf(PLI_BYTE8 *userdata)
 
    s_vpi_value result = {
       .format = vpiRealVal,
-      .value = { .real = value.value.integer },
+      .value = {
+         .real = is_real ? value.value.integer : value.value.real
+      },
    };
 
    vpi_put_value(call, &result, NULL, 0);

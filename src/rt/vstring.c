@@ -20,6 +20,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +43,14 @@ static size_t      hashtab_size;
 static nvc_lock_t  lock;
 
 static __thread text_buf_t *builder;
+
+// Unsigned integer of any width: the first 64 significant bits, the number
+// of bits after these and whether any of them is set
+static __thread struct {
+   uint64_t mantissa;
+   int      exponent;
+   bool     sticky;
+} integer;
 
 static entry_t *get_entry(vstring_t id)
 {
@@ -244,6 +253,62 @@ static vstring_t format_integer(uint32_t value, unsigned base)
    return finish_builder();
 }
 
+static void add_word(uint64_t word, bool first)
+{
+   if (first) {
+      integer.mantissa = word;
+      integer.exponent = 0;
+      integer.sticky = false;
+      return;
+   }
+
+   const int shift = integer.mantissa == 0 ? 64 : __builtin_clzll(integer.mantissa);
+   if (shift == 64)
+      integer.mantissa = word;
+   else if (shift > 0) {
+      integer.mantissa = (integer.mantissa << shift) | (word >> (64 - shift));
+      word <<= shift;
+      integer.exponent += 64 - shift;
+      integer.sticky = word != 0;
+   }
+   else {
+      integer.exponent += 64;
+      integer.sticky |= word != 0;
+   }
+}
+
+static uint64_t real_to_word(double value, int nth)
+{
+   // Bits of the nearest integer, ties are rounded away from zero: see
+   // 1800-2023 section 6.12.1
+
+   if (!isfinite(value))
+      return 0;
+
+   int exp;
+   const double whole = round(fabs(value));
+   const uint64_t mantissa = ldexp(frexp(whole, &exp), 53);
+   const int shift = exp - 53 - nth * 64;
+
+   uint64_t word = 0;
+   if (shift >= 0 && shift < 64)
+      word = mantissa << shift;
+   else if (shift < 0 && shift > -64)
+      word = mantissa >> -shift;
+
+   if (value >= 0)
+      return word;
+
+   // Two's complement: the carry reaches this word if all of those to the
+   // right are zero
+   for (int i = 0; i < nth; i++) {
+      if (real_to_word(-value, i) != 0)
+         return ~word;
+   }
+
+   return -word;
+}
+
 int64_t x_string_op(vstring_op_t op, const jit_scalar_t *args)
 {
    switch (op) {
@@ -389,6 +454,22 @@ int64_t x_string_op(vstring_op_t op, const jit_scalar_t *args)
    case VSTRING_REAL_TO_BITS:
    case VSTRING_BITS_TO_REAL:
       return args[0].integer;
+
+   case VSTRING_ADD_WORD:
+      add_word(args[0].integer, args[1].integer);
+      return 0;
+
+   case VSTRING_WORDS_TO_REAL:
+      {
+         const double mantissa = integer.mantissa | integer.sticky;
+         const jit_scalar_t result = {
+            .real = ldexp(mantissa, integer.exponent)
+         };
+         return result.integer;
+      }
+
+   case VSTRING_REAL_TO_WORD:
+      return real_to_word(args[0].real, args[1].integer);
    }
 
    should_not_reach_here();

@@ -266,6 +266,7 @@ static mir_value_t vlog_object_table(vlog_gen_t *g, vlog_node_t class,
                                      mir_value_t context);
 static bool vlog_has_side_effects(vlog_node_t v);
 static bool vlog_is_twostate(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_lower_test(vlog_gen_t *g, mir_value_t value);
 static mir_value_t vlog_lower_known_bits(vlog_gen_t *g, mir_value_t value);
 static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
                                             mir_value_t left, mir_value_t right,
@@ -1141,6 +1142,87 @@ static mir_value_t vlog_bits_to_real(vlog_gen_t *g, mir_value_t bits)
                          mir_build_cast(g->mu, t_word, bits));
 }
 
+static mir_value_t vlog_wide_to_real(vlog_gen_t *g, mir_value_t value)
+{
+   // An integer which does not fit in 64 bits with a sign
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_word = mir_vec2_type(g->mu, 64, false);
+   mir_type_t t_real = mir_double_type(g->mu);
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   const int size = mir_get_size(g->mu, type);
+   const int nwords = (size + 63) / 64;
+
+   if (mir_get_class(g->mu, type) == MIR_TYPE_VEC4)
+      value = vlog_lower_known_bits(g, value);
+
+   mir_type_t t_full = mir_vec4_type(g->mu, nwords * 64, false);
+
+   mir_value_t negative = MIR_NULL_VALUE;
+   if (mir_get_signed(g->mu, type)) {
+      mir_type_t t_signed = mir_vec4_type(g->mu, nwords * 64, true);
+      value = mir_build_cast(g->mu, t_signed, value);
+
+      mir_type_t t_bit = mir_vec4_type(g->mu, 1, false);
+      mir_value_t sign =
+         mir_build_extract(g->mu, t_bit, mir_build_cast(g->mu, t_full, value),
+                           mir_const(g->mu, t_offset, 0));
+      negative = vlog_lower_test(g, sign);
+
+      mir_value_t neg = mir_build_unary(g->mu, MIR_VEC_SUB, t_signed, value);
+      value = mir_build_select(g->mu, t_signed, negative, neg, value);
+   }
+
+   value = mir_build_cast(g->mu, t_full, value);
+
+   for (int i = 0; i < nwords; i++) {
+      mir_type_t t_part = mir_vec4_type(g->mu, 64, false);
+      mir_value_t part =
+         mir_build_extract(g->mu, t_part, value,
+                           mir_const(g->mu, t_offset, i * 64));
+      vlog_string_op(g, VSTRING_ADD_WORD, t_offset, 2,
+                     mir_build_cast(g->mu, t_word, part),
+                     mir_const(g->mu, t_offset, i == 0));
+   }
+
+   mir_value_t real = vlog_string_op(g, VSTRING_WORDS_TO_REAL, t_real, 0);
+   if (mir_is_null(negative))
+      return real;
+
+   return mir_build_select(g->mu, t_real, negative,
+                           mir_build_neg(g->mu, t_real, real), real);
+}
+
+static mir_value_t vlog_real_to_wide(vlog_gen_t *g, mir_type_t type,
+                                     mir_value_t value)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_word = mir_vec2_type(g->mu, 64, false);
+
+   const int size = mir_get_size(g->mu, type);
+   if (size <= 64) {
+      mir_value_t bits = vlog_string_op(g, VSTRING_REAL_TO_WORD, t_word, 2,
+                                        value, mir_const(g->mu, t_offset, 0));
+      return mir_build_cast(g->mu, type, bits);
+   }
+
+   mir_type_t t_full = mir_vec4_type(g->mu, size, false);
+   mir_value_t result = vlog_lower_zero(g, t_full);
+
+   for (int i = 0, right = size; right > 0; i++, right -= 64) {
+      mir_value_t bits = vlog_string_op(g, VSTRING_REAL_TO_WORD, t_word, 2,
+                                        value, mir_const(g->mu, t_offset, i));
+      const int count = MIN(right, 64);
+      mir_type_t t_part = mir_vec4_type(g->mu, count, false);
+      result = mir_build_insert(g->mu, mir_build_cast(g->mu, t_part, bits),
+                                result,
+                                mir_const(g->mu, t_offset, right - count));
+   }
+
+   return mir_build_cast(g->mu, type, result);
+}
+
 static mir_value_t vlog_lower_cast(vlog_gen_t *g, mir_type_t type,
                                    mir_value_t value)
 {
@@ -1181,6 +1263,12 @@ static mir_value_t vlog_lower_cast(vlog_gen_t *g, mir_type_t type,
    const bool to_vec = to == MIR_TYPE_VEC4 || to == MIR_TYPE_VEC2;
 
    if ((to == MIR_TYPE_REAL && from_vec) || (from == MIR_TYPE_REAL && to_vec)) {
+      mir_type_t t_vec = from_vec ? value_type : type;
+      const int size = mir_get_size(g->mu, t_vec);
+      if (size > 64 || (size == 64 && !mir_get_signed(g->mu, t_vec)))
+         return from_vec ? vlog_wide_to_real(g, value)
+            : vlog_real_to_wide(g, type, value);
+
       mir_type_t t_int64 = mir_int_type(g->mu, INT64_MIN, INT64_MAX);
       mir_value_t intg = vlog_lower_cast(g, t_int64, value);
       return mir_build_cast(g->mu, type, intg);
@@ -5073,6 +5161,12 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
    const vlog_unary_t op = vlog_subkind(v);
    const bool propagate_context =
       op == V_UNARY_BITNEG || op == V_UNARY_NEG || op == V_UNARY_IDENTITY;
+
+   // An operand which is not real has its own width when the result is
+   // converted to a real number
+   if (!mir_is_null(context)
+       && mir_get_class(g->mu, context) == MIR_TYPE_REAL)
+      context = MIR_NULL_TYPE;
 
    mir_value_t input;
    if (propagate_context)
