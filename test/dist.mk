@@ -853,6 +853,7 @@ EXTRA_DIST += \
 	test/regress/case7.vhd \
 	test/regress/case8.vhd \
 	test/regress/case9.vhd \
+	test/regress/class_err1.sh \
 	test/regress/cmdline11.sh \
 	test/regress/cmdline12.sh \
 	test/regress/cmdline13.sh \

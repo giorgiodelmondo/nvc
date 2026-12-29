@@ -1628,6 +1628,33 @@ static vlog_node_t p_type_comparison(void)
    return make_type_match(left, right, negate);
 }
 
+static vlog_node_t p_virtual_interface_type(void)
+{
+   // virtual [ interface ] interface_identifier
+   //   [ parameter_value_assignment ] [ . modport_identifier ]
+
+   BEGIN("virtual interface type");
+
+   consume(tVIRTUAL);
+   optional(tINTERFACE);
+   (void)p_identifier();
+
+   if (optional(tHASH)) {
+      consume(tLPAREN);
+      for (int depth = 1; depth > 0 && peek() != tEOF; ) {
+         const token_t tok = peek();
+         drop_token(&state);
+         depth += (tok == tLPAREN) - (tok == tRPAREN);
+      }
+   }
+
+   if (optional(tDOT))
+      (void)p_identifier();
+
+   parse_error(CURRENT_LOC, "sorry, virtual interfaces are not supported");
+   return logic_type();
+}
+
 static vlog_node_t p_data_type(void)
 {
    // integer_vector_type [ signing ] { packed_dimension }
@@ -1779,6 +1806,9 @@ static vlog_node_t p_data_type(void)
          return v;
       }
 
+   case tVIRTUAL:
+      return p_virtual_interface_type();
+
    default:
       one_of(tBIT, tLOGIC, tREG, tBYTE, tSHORTINT, tSVINT, tLONGINT, tINTEGER,
              tTIME, tSVREAL, tREALTIME, tSHORTREAL, tSTRUCT, tUNION, tENUM,
@@ -1838,6 +1868,7 @@ static vlog_node_t p_data_type_or_implicit(void)
    case tSTRINGK:
    case tCHANDLE:
    case tTYPE:
+   case tVIRTUAL:
       return p_data_type();
    default:
       return p_implicit_data_type();
@@ -13070,8 +13101,10 @@ static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,
    BEGIN("class constructor argument");
 
    vlog_node_t v = p_tf_port_item(kind, dt, false);
-   vlog_symtab_put(symtab, v);
-   vlog_add_param(parent, v);
+   if (vlog_has_ident(v)) {   // Missing after a syntax error
+      vlog_symtab_put(symtab, v);
+      vlog_add_param(parent, v);
+   }
 }
 
 static void p_class_constructor_arg_list(vlog_node_t parent)
@@ -13207,9 +13240,19 @@ static void p_class_item(vlog_node_t parent)
    case tSEMI:
       consume(tSEMI);
       break;
+   case tVIRTUAL:
+      switch (peek_nth(2)) {
+      case tID:
+      case tINTERFACE:
+         (void)p_virtual_interface_type();
+         drop_tokens_until(&state, tSEMI);
+         return;
+      default:
+         break;
+      }
+      // Fall-through
    case tFUNCTION:
    case tTASK:
-   case tVIRTUAL:
       p_class_method(parent);
       break;
    default:
@@ -17435,9 +17478,12 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
          p_modport_declaration(mod);
          break;
       case tVIRTUAL:
-         parse_error(&state.last_loc, "sorry, virtual interfaces are not "
-                     "supported");
-         drop_tokens_until(&state, tSEMI);
+         if (peek_nth(2) == tCLASS)
+            vlog_add_decl(mod, p_class_declaration());
+         else {
+            (void)p_virtual_interface_type();
+            drop_tokens_until(&state, tSEMI);
+         }
          break;
       default:
          p_module_item(mod);
