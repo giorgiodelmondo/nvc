@@ -1933,3 +1933,5 @@ sva8            shell
 sva9            shell,tcl
 fname1          shell
 fname2          verilog
+wave17          shell
+port_alias2     shell

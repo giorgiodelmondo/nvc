@@ -2087,6 +2087,8 @@ EXTRA_DIST += \
 	test/regress/order4.vhd \
 	test/regress/param1.v \
 	test/regress/pattern1.sv \
+	test/regress/port_alias2.sh \
+	test/regress/port_alias2.v \
 	test/regress/predef1.vhd \
 	test/regress/predef2.vhd \
 	test/regress/predef3.vhd \
@@ -2524,6 +2526,8 @@ EXTRA_DIST += \
 	test/regress/wave14.sh \
 	test/regress/wave14.vhd \
 	test/regress/wave1.vhd \
+	test/regress/wave17.sh \
+	test/regress/wave17.vhd \
 	test/regress/wave2.sh \
 	test/regress/wave2.vhd \
 	test/regress/wave3.vhd \

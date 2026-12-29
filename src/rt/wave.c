@@ -92,7 +92,7 @@ typedef struct {
 // One variable of a Verilog object
 typedef struct {
    fst_type_t *type;
-   unsigned    offset;    // First element of the signal
+   unsigned    offset;    // First element in this view of the signal
    unsigned    size;      // Number of elements
 } fst_part_t;
 
@@ -108,6 +108,8 @@ typedef struct _fst_data {
    uint8_t       *last;
    unsigned       size;
    unsigned       count;
+   uint32_t       offset;    // First element of the signal
+   uint32_t       width;     // Number of elements
    fst_part_t    *parts;     // Only for Verilog objects
    fst_data_t    *next;      // Other views of the same signal
    fstHandle      handle[];
@@ -296,14 +298,20 @@ static inline void fst_write_binary(uint64_t val, size_t size, char *buf)
    buf[size] = '\0';
 }
 
+static const void *fst_value(const fst_data_t *data)
+{
+   return signal_value(data->signal) + data->offset * signal_size(data->signal);
+}
+
 static bool fst_changed(fst_data_t *data, size_t offset, size_t size)
 {
-   // Arrays with one FST variable per element only write the elements
-   // that differ from the values written last time
+   // Arrays with one FST variable per element and ports connected to a
+   // part of a signal only write the values that differ from those
+   // written last time
    if (data->last == NULL)
       return true;
 
-   const uint8_t *value = signal_value(data->signal);
+   const uint8_t *value = fst_value(data);
    if (memcmp(data->last + offset, value + offset, size) == 0)
       return false;
 
@@ -313,7 +321,7 @@ static bool fst_changed(fst_data_t *data, size_t offset, size_t size)
 
 static uint64_t fst_get_scalar(fst_data_t *data, int index)
 {
-   const void *p = signal_value(data->signal);
+   const void *p = fst_value(data);
    uint64_t val = 0;
 
 #define FST_GET_SCALAR(type) val = ((const type *)p)[index]
@@ -342,30 +350,40 @@ static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
 
 static void fst_fmt_real(rt_watch_t *w, fst_data_t *data)
 {
-   const void *buf = signal_value(data->signal);
-   WV(data->dumper, EmitValueChange, data->handle[0], buf);
+   const size_t size = signal_size(data->signal);
+   const uint8_t *p = fst_value(data);
+   for (int i = 0; i < data->count; i++, p += size) {
+      if (fst_changed(data, i * size, size))
+         WV(data->dumper, EmitValueChange, data->handle[i], p);
+   }
 }
 
 static void fst_fmt_physical(rt_watch_t *w, fst_data_t *data)
 {
-   uint64_t val;
-   signal_expand(data->signal, &val, 1);
+   const size_t size = signal_size(data->signal);
 
-   fst_unit_t *unit = data->type->u.units;
-   while ((val % unit->mult) != 0)
-      ++unit;
+   for (int i = 0; i < data->count; i++) {
+      if (!fst_changed(data, i * size, size))
+         continue;
 
-   char buf[128];
-   checked_sprintf(buf, sizeof(buf), "%"PRIi64" %s",
-                   val / unit->mult, unit->name);
+      const uint64_t val = fst_get_scalar(data, i);
 
-   WV(data->dumper, EmitVariableLengthValueChange, data->handle[0],
-      buf, strlen(buf));
+      fst_unit_t *unit = data->type->u.units;
+      while ((val % unit->mult) != 0)
+         ++unit;
+
+      char buf[128];
+      checked_sprintf(buf, sizeof(buf), "%"PRIi64" %s",
+                      val / unit->mult, unit->name);
+
+      WV(data->dumper, EmitVariableLengthValueChange, data->handle[i],
+         buf, strlen(buf));
+   }
 }
 
 static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 {
-   const uint8_t *p = signal_value(data->signal);
+   const uint8_t *p = fst_value(data);
    for (int i = 0; i < data->count; i++, p += data->size) {
       if (!fst_changed(data, i * data->size, data->size))
          continue;
@@ -405,7 +423,7 @@ static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
 
 static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
 {
-   const uint8_t *p = signal_value(data->signal);
+   const uint8_t *p = fst_value(data);
    for (int i = 0; i < data->count; i++, p += data->size) {
       if (!fst_changed(data, i * data->size, data->size))
          continue;
@@ -500,7 +518,7 @@ static void fst_part_enum(fst_data_t *data, int nth, const void *value)
 static void fst_fmt_parts(fst_data_t *data)
 {
    const size_t elemsz = signal_size(data->signal);
-   const uint8_t *value = signal_value(data->signal);
+   const uint8_t *value = fst_value(data);
 
    for (int i = 0; i < data->count; i++) {
       const fst_part_t *part = &(data->parts[i]);
@@ -531,12 +549,12 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
       else
          (*data->type->fn)(w, data);
 
-      if (data->count > 1 && data->last == NULL) {
+      if (data->last == NULL
+          && (data->count > 1 || data->width < signal_width(s))) {
          // Every element was written: from now on compare with this copy
-         const size_t nbytes =
-            signal_width(data->signal) * signal_size(data->signal);
+         const size_t nbytes = data->width * signal_size(s);
          data->last = xmalloc(nbytes);
-         memcpy(data->last, signal_value(data->signal), nbytes);
+         memcpy(data->last, fst_value(data), nbytes);
       }
    }
 }
@@ -582,7 +600,14 @@ static void fst_add_data(wave_dumper_t *wd, fst_data_t *data)
 {
    wave_signal_t *ws = wave_get_signal(wd, data->signal);
    assert(ws != NULL);
-   assert(ws->data == NULL);
+   assert(data->offset + data->width <= signal_width(data->signal));
+
+   if (ws->data != NULL) {
+      // Another view of a signal that is dumped already
+      data->next     = ws->data->next;
+      ws->data->next = data;
+      return;
+   }
 
    ws->data  = data;
    data->nth = ws - wd->signals.items;
@@ -970,7 +995,43 @@ static fstHandle fst_create_handle(wave_dumper_t *wd, fst_data_t *data,
       data->type->sdt);
 }
 
-static void fst_create_memory(wave_dumper_t *wd, fst_data_t *data, int *pos,
+static const fst_data_t *fst_find_view(wave_dumper_t *wd,
+                                       const fst_data_t *data)
+{
+   // Variables which have the same values as those of DATA because a port
+   // is collapsed with the signal it is connected to
+
+   for (const fst_data_t *it = fst_get_data(wd, data->signal); it;
+        it = it->next) {
+      if (it->offset != data->offset || it->width != data->width
+          || it->count != data->count || it->size != data->size)
+         continue;
+      else if (it->parts != NULL) {
+         // Declared in Verilog
+         if (it->count == 1 && data->type->fn == fst_fmt_verilog
+             && it->parts[0].type->partfn == fst_part_logic)
+            return it;
+      }
+      else if (it->type->fn == data->type->fn
+               && it->type->vartype == data->type->vartype
+               && memcmp(&(it->type->u), &(data->type->u),
+                         sizeof(data->type->u)) == 0)
+         return it;
+   }
+
+   return NULL;
+}
+
+static void fst_finish_data(wave_dumper_t *wd, fst_data_t *data, bool alias)
+{
+   if (alias)
+      free(data);   // The variables are written with those of another view
+   else
+      fst_add_data(wd, data);
+}
+
+static void fst_create_memory(wave_dumper_t *wd, fst_data_t *data,
+                              const fst_data_t *view, int *pos,
                               const fst_dim_t *dims, int ndims, int curdim,
                               enum fstVarDir vd, type_t type, text_buf_t *tb)
 {
@@ -978,8 +1039,9 @@ static void fst_create_memory(wave_dumper_t *wd, fst_data_t *data, int *pos,
       tb_printf(tb, "[%"PRIi64":%"PRIi64"]",
                 dims[curdim].msb, dims[curdim].lsb);
 
+      const fstHandle alias = view != NULL ? view->handle[*pos] : 0;
       data->handle[(*pos)++] = fst_create_handle(wd, data, tb_get(tb),
-                                                 vd, type, 0);
+                                                 vd, type, alias);
    }
    else {
       const size_t pfxlen = tb_len(tb);
@@ -989,21 +1051,21 @@ static void fst_create_memory(wave_dumper_t *wd, fst_data_t *data, int *pos,
          tb_trim(tb, pfxlen);
          tb_printf(tb, "[%"PRIi64"]",
                    dims[curdim].msb + (dims[curdim].dir == RANGE_TO ? i : -i));
-         fst_create_memory(wd, data, pos, dims, ndims, curdim + 1,
+         fst_create_memory(wd, data, view, pos, dims, ndims, curdim + 1,
                            vd, elem, tb);
       }
    }
 }
 
-static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
-                                 type_t type, text_buf_t *tb)
+static void fst_create_array_var(wave_dumper_t *wd, tree_t d,
+                                 rt_scope_t *scope, rt_signal_t *s,
+                                 uint32_t offset, type_t type, text_buf_t *tb)
 {
-   const enum fstVarDir vd = fst_get_dir(s->parent, d);
+   const enum fstVarDir vd = fst_get_dir(scope, d);
 
    int64_t left, right, length;
    range_kind_t dir;
-   fst_get_array_range(wd, type, s->parent, s->where, 0, &left, &right,
-                       &dir, &length);
+   fst_get_array_range(wd, type, scope, d, 0, &left, &right, &dir, &length);
 
    tb_rewind(tb);
    tb_istr(tb, tree_ident(d));
@@ -1011,6 +1073,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    tb_downcase(tb);
 
    fst_data_t *data;
+   const fst_data_t *view;
 
    type_t elem = type_elem(type);
 
@@ -1026,7 +1089,14 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->size  = length * ft->size;
       data->count = 1;
 
-      data->handle[0] = fst_create_handle(wd, data, tb_get(tb), vd, type, 0);
+      data->signal = s;
+      data->offset = offset;
+      data->width  = length;
+
+      view = fst_find_view(wd, data);
+
+      data->handle[0] = fst_create_handle(wd, data, tb_get(tb), vd, type,
+                                          view ? view->handle[0] : 0);
 
       if (wd->gtkw != NULL)
          fprintf(wd->gtkw->file, "%s.%s\n", tb_get(wd->gtkw->hier), tb_get(tb));
@@ -1048,7 +1118,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
 
          fst_dim_t dim;
          assert(dimension_of(e) == 1);
-         fst_get_array_range(wd, e, s->parent, s->where, dims.count,
+         fst_get_array_range(wd, e, scope, d, dims.count,
                              &dim.msb, &dim.lsb, &dim.dir, &dim.length);
 
          APUSH(dims, dim);
@@ -1060,12 +1130,18 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->size  = e_length * ft->size;
       data->type  = ft;
 
+      data->signal = s;
+      data->offset = offset;
+      data->width  = length * e_length;
+
+      view = fst_find_view(wd, data);
+
       tb_rewind(tb);
       tb_istr(tb, tree_ident(d));
       tb_downcase(tb);
 
       int pos = 0;
-      fst_create_memory(wd, data, &pos, dims.items, dims.count, 0,
+      fst_create_memory(wd, data, view, &pos, dims.items, dims.count, 0,
                         vd, type, tb);
       assert(pos == length);
 
@@ -1077,6 +1153,12 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->size  = ft->size;
       data->type  = ft;
 
+      data->signal = s;
+      data->offset = offset;
+      data->width  = length;
+
+      view = fst_find_view(wd, data);
+
       tb_rewind(tb);
       tb_istr(tb, tree_ident(d));
       tb_downcase(tb);
@@ -1087,21 +1169,22 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
          tb_trim(tb, pfxlen);
          tb_printf(tb, "[%"PRIi64"]", dir == RANGE_TO ? left + i : left - i);
 
-         data->handle[i] = fst_create_handle(wd, data, tb_get(tb), vd, elem, 0);
+         data->handle[i] = fst_create_handle(wd, data, tb_get(tb), vd, elem,
+                                             view ? view->handle[i] : 0);
       }
 
       WV0(wd, SetAttrEnd);
    }
 
    data->decl   = d;
-   data->signal = s;
    data->dumper = wd;
 
-   fst_add_data(wd, data);
+   fst_finish_data(wd, data, view != NULL);
 }
 
-static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
-                                  type_t type, text_buf_t *tb)
+static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d,
+                                  rt_scope_t *scope, rt_signal_t *s,
+                                  uint32_t offset, type_t type, text_buf_t *tb)
 {
    fst_type_t *ft = fst_type_for(wd, type, tree_loc(d));
    if (ft == NULL)
@@ -1111,20 +1194,23 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    data->type   = ft;
    data->count  = 1;
    data->size   = ft->size;
+   data->decl   = d;
+   data->signal = s;
+   data->offset = offset;
+   data->width  = 1;
    data->dumper = wd;
 
-   const enum fstVarDir dir = fst_get_dir(s->parent, d);
+   const fst_data_t *view = fst_find_view(wd, data);
+   const enum fstVarDir dir = fst_get_dir(scope, d);
 
    tb_rewind(tb);
    tb_istr(tb, tree_ident(d));
    tb_downcase(tb);
 
-   data->handle[0] = fst_create_handle(wd, data, tb_get(tb), dir, type, 0);
+   data->handle[0] = fst_create_handle(wd, data, tb_get(tb), dir, type,
+                                       view ? view->handle[0] : 0);
 
-   data->decl   = d;
-   data->signal = s;
-
-   fst_add_data(wd, data);
+   fst_finish_data(wd, data, view != NULL);
 
    if (wd->gtkw != NULL)
       fprintf(wd->gtkw->file, "%s.%s\n", tb_get(wd->gtkw->hier), tb_get(tb));
@@ -1248,35 +1334,6 @@ static void fst_create_record_array_var(wave_dumper_t *wd, tree_t d,
    }
 }
 
-static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
-                          rt_signal_t *s, text_buf_t *tb)
-{
-   fst_data_t *data = fst_get_data(wd, s);
-   if (data == NULL)
-      return;   // Did not dump the primary signal
-   else if (data->count != 1)
-      return;   // Cannot handle for now
-
-   type_t type = tree_type(d);
-
-   tb_rewind(tb);
-   tb_istr(tb, tree_ident(d));
-   if (type_is_array(type)) {
-      int64_t left, right, length;
-      range_kind_t dir;
-      fst_get_array_range(wd, type, scope, d, 0,
-                          &left, &right, &dir, &length);
-
-      tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
-   }
-   tb_downcase(tb);
-
-   fst_create_handle(wd, data, tb_get(tb), fst_get_dir(scope, d), type,
-                     data->handle[0]);
-
-   gtkw_end_of_signal(wd->gtkw, tb_get(tb));
-}
-
 static bool wave_in_file(wave_dumper_t *wd, rt_signal_t *s)
 {
    // A live stream has a variable for every signal so it can be logged
@@ -1294,15 +1351,14 @@ static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
    if (type_is_homogeneous(type)) {
       gtkw_start_of_signal(wd->gtkw);
 
-      rt_signal_t *s = find_signal(scope, d, NULL);
+      uint32_t offset;
+      rt_signal_t *s = find_signal(scope, d, &offset);
       if (s == NULL || !wave_in_file(wd, s))
          return;
-      else if (s->where != d)
-         fst_alias_var(wd, d, scope, s, tb);  // Collapsed with another signal
       else if (type_is_array(type))
-         fst_create_array_var(wd, d, s, type, tb);
+         fst_create_array_var(wd, d, scope, s, offset, type, tb);
       else
-         fst_create_scalar_var(wd, d, s, type, tb);
+         fst_create_scalar_var(wd, d, scope, s, offset, type, tb);
    }
    else if (type_is_record(type)) {
       rt_scope_t *sub = child_scope(scope, d);
@@ -1609,12 +1665,15 @@ static void fst_verilog_words(fst_vlog_t *ctx, vlog_node_t v, int dim,
    }
 }
 
-static bool fst_can_alias(const fst_data_t *primary, const part_array_t *parts)
+static bool fst_can_alias(const fst_data_t *primary, const part_array_t *parts,
+                          uint32_t offset, uint32_t width)
 {
    // True if the variables would have the same values as those of the
    // signal that was dumped first
 
-   if (primary->count != parts->count)
+   if (primary->offset != offset || primary->width != width)
+      return false;
+   else if (primary->count != parts->count)
       return false;
    else if (primary->parts == NULL) {
       // The primary signal was declared in VHDL
@@ -1637,12 +1696,31 @@ static bool fst_can_alias(const fst_data_t *primary, const part_array_t *parts)
    return true;
 }
 
+static bool fst_is_verilog_signal(rt_signal_t *s)
+{
+   // The ports of a module instantiated from VHDL are declared with the
+   // types in the package NVC.VERILOG
+
+   if (tree_kind(s->where) == T_VERILOG)
+      return true;
+
+   type_t base = type_base_recur(type_elem_recur(tree_type(s->where)));
+   switch (is_well_known(type_ident(base))) {
+   case W_VERILOG_LOGIC:
+   case W_VERILOG_NET_VALUE:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t wrap, vlog_node_t v, text_buf_t *tb)
 {
    gtkw_start_of_signal(wd->gtkw);
 
-   rt_signal_t *s = find_signal(scope, wrap, NULL);
+   uint32_t offset;
+   rt_signal_t *s = find_signal(scope, wrap, &offset);
    if (s == NULL || !wave_in_file(wd, s))
       return;
 
@@ -1665,8 +1743,15 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    fst_vlog_t ctx = { .wd = wd, .where = wrap, .dir = dir, .tb = tb };
 
-   const unsigned width = signal_width(s);
+   unsigned width = signal_width(s);
    ctx.scalar = signal_size(s) == sizeof(double);
+
+   if (s->where != wrap) {
+      // The port may be connected to a part of the signal
+      const unsigned size = ctx.scalar ? words : vlog_width(v) * words;
+      assert(offset + size <= width);
+      width = size;
+   }
 
    tb_rewind(tb);
    tb_istr(tb, vlog_ident(v));
@@ -1675,19 +1760,17 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    if (ctx.parts.count == 0)
       return;   // Not supported
 
-   fst_data_t *primary = NULL;
    if (s->where != wrap) {
       // A port collapsed into the net it is connected to: an alias of the
       // variables of that net if they have the same types
-      primary = fst_get_data(wd, s);
-      for (const fst_data_t *it = primary; it; it = it->next) {
-         if (fst_can_alias(it, &ctx.parts)) {
+      for (const fst_data_t *it = fst_get_data(wd, s); it; it = it->next) {
+         if (fst_can_alias(it, &ctx.parts, offset, width)) {
             ctx.primary = it;
             break;
          }
       }
 
-      if (ctx.primary == NULL && tree_kind(s->where) != T_VERILOG) {
+      if (ctx.primary == NULL && !fst_is_verilog_signal(s)) {
          ACLEAR(ctx.parts);
          return;   // Values are stored in another way
       }
@@ -1704,6 +1787,8 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       data->type   = first->type;
       data->count  = ctx.parts.count;
       data->size   = first->size * first->type->size;
+      data->offset = offset;
+      data->width  = width;
       data->parts  = ctx.parts.items;
       data->decl   = wrap;
       data->signal = s;
@@ -1722,11 +1807,6 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    if (data == NULL)
       ACLEAR(ctx.parts);
-   else if (primary != NULL) {
-      // Another view of a signal that is dumped already
-      data->next    = primary->next;
-      primary->next = data;
-   }
    else
       fst_add_data(wd, data);
 }

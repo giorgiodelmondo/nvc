@@ -13,5 +13,5 @@ module port_alias1;
   wire [7:0] wide;
 
   port_alias1_sub u (.i(a), .o(b), .v(w));
-  port_alias1_sub u2 (.i(a), .o(), .v(wide[3:0]));   // part-select: not an alias
+  port_alias1_sub u2 (.i(a), .o(), .v(wide[3:0]));   // a part, see port_alias2
 endmodule
