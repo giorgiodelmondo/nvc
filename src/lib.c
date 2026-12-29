@@ -619,9 +619,8 @@ static void lib_default_search_paths(void)
          env_copy = strdup(libpath_env);
 
          char *path_tok = strtok(env_copy, PATH_SEP);
-         do {
+         for (; path_tok != NULL; path_tok = strtok(NULL, PATH_SEP))
             push_path(path_tok);
-         } while ((path_tok = strtok(NULL, PATH_SEP)));
       }
    }
 #endif
