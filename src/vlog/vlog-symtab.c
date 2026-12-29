@@ -402,8 +402,9 @@ static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
                "or class");
       return;
    }
-   else if (type == NULL) {  // Was earlier error
-      assert(error_count() > 0);
+   else if (type == NULL) {
+      if (error_count() == 0)   // Otherwise was earlier error
+         error_at(vlog_loc(prefix), "prefix is not a struct, union, or class");
       return;
    }
    else if (is_dependent_type(type))

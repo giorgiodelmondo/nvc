@@ -5639,7 +5639,7 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
    TRACE("deposit signal %s+%d value=%s count=%zd", istr(tree_ident(s->where)),
          offset, fmt_values(values, count * s->nexus.size), count);
 
-   assert(!get_active_proc()->wakeable.postponed);
+   assert(get_active_wakeable() == NULL || !get_active_wakeable()->postponed);
 
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    const char *vptr = values;

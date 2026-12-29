@@ -262,6 +262,8 @@ static mir_value_t vlog_scope_context(vlog_gen_t *g, vlog_node_t d);
 static mir_value_t vlog_class_table(vlog_gen_t *g, vlog_node_t class);
 static mir_value_t vlog_table_entry(vlog_gen_t *g, mir_value_t table,
                                     unsigned pos);
+static mir_value_t vlog_element_ref(vlog_gen_t *g, mir_value_t array,
+                                    mir_value_t pos);
 static mir_value_t vlog_object_table(vlog_gen_t *g, vlog_node_t class,
                                      mir_value_t context);
 static bool vlog_has_side_effects(vlog_node_t v);
@@ -5021,7 +5023,7 @@ static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
          mir_value_t pos = mir_build_add(g->mu, t_offset,
                                          mir_const(g->mu, t_offset, offset),
                                          lvalues[i].src_offset);
-         mir_value_t src = mir_build_array_ref(g->mu, unpacked, pos);
+         mir_value_t src = vlog_element_ref(g, unpacked, pos);
 
          mir_build_deposit_signal(g->mu, nets, lvalues[i].count, src);
 
@@ -6902,11 +6904,10 @@ static mir_value_t vlog_lower_class_cast(vlog_gen_t *g, vlog_node_t target,
    const unsigned depth = vlog_class_depth(class);
    mir_value_t context = vlog_class_pointer(g, class, handle, NULL);
    mir_value_t table = vlog_object_table(g, class, context);
-   mir_type_t t_logic = mir_vec2_type(g->mu, 1, false);
 
    mir_value_t actual = vlog_table_entry(g, table, 0);
    mir_value_t deep =
-      mir_build_binary(g->mu, MIR_VEC_GEQ, t_logic, actual,
+      mir_build_binary(g->mu, MIR_VEC_GEQ, t_handle, actual,
                        mir_const_vec(g->mu, t_handle, depth, 0));
    mir_build_cond(g->mu, vlog_lower_test(g, deep), depth_bb, fail_bb);
 
@@ -6914,7 +6915,7 @@ static mir_value_t vlog_lower_class_cast(vlog_gen_t *g, vlog_node_t target,
 
    mir_value_t entry = vlog_table_entry(g, table, 1 + 3 * depth);
    mir_value_t same =
-      mir_build_binary(g->mu, MIR_VEC_LOG_EQ, t_logic, entry,
+      mir_build_binary(g->mu, MIR_VEC_LOG_EQ, t_handle, entry,
                        vlog_class_table(g, class));
    mir_build_cond(g->mu, vlog_lower_test(g, same), assign_bb, fail_bb);
 
@@ -6967,14 +6968,13 @@ static mir_value_t vlog_lower_cast_call(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t wide = vlog_lower_cast(g, t_cmp, value);
 
-   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
    mir_value_t valid = mir_const(g->mu, mir_bool_type(g->mu), 0);
 
    const int ndecls = vlog_decls(type);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(type, i);
       mir_value_t key = vlog_lower_as_type(g, vlog_value(d), ti->type);
-      mir_value_t eq = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, wide,
+      mir_value_t eq = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_cmp, wide,
                                         vlog_lower_cast(g, t_cmp, key));
       valid = mir_build_or(g->mu, valid, vlog_lower_test(g, eq));
    }
@@ -7102,11 +7102,11 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
          mir_value_t rest =
             mir_build_binary(g->mu, MIR_VEC_BIT_AND, type, bits, minus1);
          mir_value_t result =
-            mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic, rest, zero);
+            mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, rest, zero);
 
          if (subk == V_SYSTF_ONEHOT) {
             mir_value_t any =
-               mir_build_binary(g->mu, MIR_VEC_CASE_NEQ, t_logic, bits, zero);
+               mir_build_binary(g->mu, MIR_VEC_CASE_NEQ, type, bits, zero);
             result = mir_build_binary(g->mu, MIR_VEC_BIT_AND, t_logic,
                                       result, any);
          }
@@ -8296,6 +8296,17 @@ static mir_value_t vlog_class_table(vlog_gen_t *g, vlog_node_t class)
    return mir_build_cast(g->mu, vlog_handle_type(g), first);
 }
 
+static mir_value_t vlog_element_ref(vlog_gen_t *g, mir_value_t array,
+                                    mir_value_t pos)
+{
+   // A vector with one bit is unpacked to a scalar: the only position is
+   // zero, and any other is used with a count of zero
+   if (mir_is_scalar(g->mu, array))
+      return array;
+
+   return mir_build_array_ref(g->mu, array, pos);
+}
+
 static mir_value_t vlog_table_entry(vlog_gen_t *g, mir_value_t table,
                                     unsigned pos)
 {
@@ -9133,8 +9144,7 @@ static mir_value_t vlog_lower_queue_method(vlog_gen_t *g, vlog_node_t v)
             mir_block_t cont_bb = mir_add_block(g->mu);
 
             mir_value_t one = mir_const_vec(g->mu, t_word, 1, 0);
-            mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
-            mir_value_t eq = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_logic,
+            mir_value_t eq = mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_word,
                                               result, one);
             mir_build_cond(g->mu, vlog_lower_test(g, eq), get_bb, cont_bb);
 
@@ -10913,7 +10923,7 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
          mir_value_t pos = mir_build_add(g->mu, t_offset,
                                          mir_const(g->mu, t_offset, offset),
                                          lvalues[i].src_offset);
-         values = mir_build_array_ref(g->mu, unpacked, pos);
+         values = vlog_element_ref(g, unpacked, pos);
       }
 
       if (site == 0)
@@ -11084,7 +11094,7 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
          mir_value_t pos = mir_build_add(g->mu, t_offset,
                                          mir_const(g->mu, t_offset, offset),
                                          lvalues[i].src_offset);
-         mir_value_t src = mir_build_array_ref(g->mu, unpacked, pos);
+         mir_value_t src = vlog_element_ref(g, unpacked, pos);
          mir_build_sched_deposit(g->mu, nets, lvalues[i].count, src, after);
       }
       else
@@ -14701,7 +14711,7 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
          mir_value_t pos =
             mir_build_add(g->mu, t_offset, mir_const(g->mu, t_offset, offset),
                           lvalues[i].src_offset);
-         src = mir_build_array_ref(g->mu, unpacked, pos);
+         src = vlog_element_ref(g, unpacked, pos);
       }
 
       if (path_delay
@@ -15267,7 +15277,7 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
          mir_value_t value = mir_build_extract(g->mu, t_logic, result, pos);
          mir_value_t after = vlog_lower_delay3(g, vlog_delay(v), value);
          mir_build_sched_waveform(g->mu, mir_build_array_ref(g->mu, nets, pos),
-                                  one, mir_build_array_ref(g->mu, unpacked, pos),
+                                  one, vlog_element_ref(g, unpacked, pos),
                                   after, after);
       }
    }
@@ -15466,7 +15476,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
       mir_value_t pos = mir_build_add(g->mu, t_offset,
                                       mir_const(g->mu, t_offset, offset),
                                       lvalues[i].src_offset);
-      mir_value_t src = mir_build_array_ref(g->mu, unpacked, pos);
+      mir_value_t src = vlog_element_ref(g, unpacked, pos);
 
       if (path_delay
           && vlog_lower_path_drive(g, nodes ? nodes[i] : vlog_value(v),
@@ -15547,6 +15557,19 @@ static void vlog_lower_notifier(vlog_gen_t *g, vlog_node_t v)
 
    mir_build_deposit_signal(g->mu, nets,
                             mir_const(g->mu, mir_offset_type(g->mu), 1), next);
+}
+
+static mir_value_t vlog_tcheck_limit(vlog_gen_t *g, mir_value_t value)
+{
+   // Bits that are X or Z count as zero
+   mir_type_t type = mir_get_type(g->mu, value);
+   if (mir_get_class(g->mu, type) == MIR_TYPE_VEC4) {
+      mir_type_t t_vec2 = mir_vec2_type(g->mu, mir_get_size(g->mu, type),
+                                        mir_get_signed(g->mu, type));
+      value = mir_build_cast(g->mu, t_vec2, value);
+   }
+
+   return mir_build_cast(g->mu, mir_time_type(g->mu), value);
 }
 
 static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
@@ -15666,14 +15689,13 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          mir_value_t diff_time = mir_build_sub(g->mu, t_time, now, stamp);
 
          mir_value_t limit_val = vlog_lower_rvalue(g, v_limit);
-         mir_value_t limit_time = mir_build_cast(g->mu, t_time, limit_val);
+         mir_value_t limit_time = vlog_tcheck_limit(g, limit_val);
          mir_value_t ok = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff_time, limit_time);
 
          if (tkind == V_TCHECK_WIDTH && vlog_params(tcheck) > 4) {
             // Shorter pulses are not reported
             mir_value_t threshold =
-               mir_build_cast(g->mu, t_time,
-                              vlog_lower_rvalue(g, vlog_param(tcheck, 4)));
+               vlog_tcheck_limit(g, vlog_lower_rvalue(g, vlog_param(tcheck, 4)));
             mir_value_t ignore =
                mir_build_cmp(g->mu, MIR_CMP_LEQ, diff_time, threshold);
             ok = mir_build_or(g->mu, ok, ignore);

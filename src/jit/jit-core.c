@@ -658,7 +658,8 @@ static void jit_emit_trace(diag_t *d, const loc_t *loc, object_t *enclosing,
          diag_trace(d, loc, "Timing check");
          break;
       default:
-         diag_trace(d, loc, "%pQ", vlog_ident(v));
+         if (vlog_has_ident(v))
+            diag_trace(d, loc, "%pQ", vlog_ident(v));
       }
    }
 }

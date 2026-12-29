@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "diag.h"
 #include "hash.h"
 #include "ident.h"
 #include "lib.h"
@@ -397,6 +398,15 @@ mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
    }
 }
 
+#ifdef DEBUG
+static bool same_object(object_t *a, object_t *b)
+{
+   // The copies of a generate block may each have a copy of a subroutine
+   // which is declared outside it
+   return a == b || (a->kind == b->kind && loc_eq(&a->loc, &b->loc));
+}
+#endif
+
 void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
                mir_unit_kind_t kind, mir_lower_fn_t fn, object_t *object)
 {
@@ -409,14 +419,14 @@ void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
             deferred_unit_t *du = untag_pointer(ptr, deferred_unit_t);
             assert(du->fn == fn);
             assert(du->kind == kind);
-            assert(du->object == object);
+            assert(same_object(du->object, object));
          }
          return;
       case UNIT_GENERATED:
          {
             mir_unit_t *mu = untag_pointer(ptr, mir_unit_t);
             assert(mu->kind == kind);
-            assert(mu->object == object);
+            assert(same_object(mu->object, object));
          }
          return;
       case UNIT_FREED:
