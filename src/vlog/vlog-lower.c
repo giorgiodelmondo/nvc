@@ -8301,7 +8301,7 @@ static mir_value_t vlog_element_ref(vlog_gen_t *g, mir_value_t array,
 {
    // A vector with one bit is unpacked to a scalar: the only position is
    // zero, and any other is used with a count of zero
-   if (mir_is_scalar(g->mu, array))
+   if (mir_is(g->mu, array, MIR_TYPE_INT))
       return array;
 
    return mir_build_array_ref(g->mu, array, pos);
