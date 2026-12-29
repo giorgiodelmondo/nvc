@@ -146,6 +146,8 @@ static vcode_reg_t lower_conversion(lower_unit_t *lu, vcode_reg_t value_reg,
                                     tree_t where, type_t from, type_t to);
 static vcode_reg_t lower_get_type_bounds(lower_unit_t *lu, type_t type);
 static vcode_reg_t lower_attr_prefix(lower_unit_t *lu, tree_t prefix);
+static void lower_new_record(lower_unit_t *lu, type_t type,
+                             vcode_reg_t dst_ptr, vcode_reg_t src_ptr);
 static void lower_subprogram_ports(lower_unit_t *lu, tree_t body,
                                    bool params_as_vars);
 static vcode_type_t lower_func_result_type(type_t result);
@@ -1211,29 +1213,60 @@ static bool lower_may_alias_variable(tree_t value, tree_t callee)
    }
 }
 
+static bool lower_may_change_while_waiting(tree_t value, tree_t callee)
+{
+   // The value of a signal of array type is a pointer to its current value:
+   // a procedure that waits must see the value at the time of the call
+
+   switch (tree_kind(callee)) {
+   case T_PROC_DECL:
+   case T_PROC_BODY:
+   case T_PROC_INST:
+      if (tree_flags(callee) & TREE_F_NEVER_WAITS)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   for (;;) {
+      switch (tree_kind(value)) {
+      case T_QUALIFIED:
+      case T_TYPE_CONV:
+         value = tree_value(value);
+         break;
+      case T_REF:
+      case T_ARRAY_REF:
+      case T_ARRAY_SLICE:
+      case T_RECORD_REF:
+      case T_EXTERNAL_NAME:
+         return class_of(value) == C_SIGNAL;
+      case T_ATTR_REF:
+         return true;    // May be a signal such as S'DELAYED
+      default:
+         return false;
+      }
+   }
+}
+
 static vcode_reg_t lower_private_copy(lower_unit_t *lu, type_t type,
                                       vcode_reg_t reg)
 {
-   if (!lower_trivially_copyable(type))
+   if (type_is_record(type)) {
+      vcode_reg_t one_reg = emit_const(vtype_offset(), 1);
+      vcode_reg_t mem_reg =
+         emit_alloc(lower_type(type), VCODE_INVALID_STAMP, one_reg);
+      lower_new_record(lu, type, mem_reg, reg);
+      return mem_reg;
+   }
+   else if (!lower_trivially_copyable(type))
       return reg;
 
-   vcode_type_t vtype;
-   vcode_stamp_t vbounds = VCODE_INVALID_STAMP;
-   vcode_reg_t count_reg, src_reg = reg;
-   if (type_is_array(type)) {
-      type_t elem = type_elem_recur(type);
-      vtype = lower_type(elem);
-      vbounds = lower_bounds(elem);
-      count_reg = lower_array_total_len(lu, type, reg);
-      src_reg = lower_array_data(reg);
-   }
-   else {
-      vtype = lower_type(type);
-      count_reg = emit_const(vtype_offset(), 1);
-   }
-
-   vcode_reg_t mem_reg = emit_alloc(vtype, vbounds, count_reg);
-   emit_copy(mem_reg, src_reg, count_reg);
+   type_t elem = type_elem_recur(type);
+   vcode_reg_t count_reg = lower_array_total_len(lu, type, reg);
+   vcode_reg_t mem_reg =
+      emit_alloc(lower_type(elem), lower_bounds(elem), count_reg);
+   emit_copy(mem_reg, lower_array_data(reg), count_reg);
 
    if (vcode_reg_kind(reg) == VCODE_TYPE_UARRAY)
       return lower_rewrap(mem_reg, reg);
@@ -1294,7 +1327,8 @@ static vcode_reg_t lower_subprogram_arg(lower_unit_t *lu, tree_t fcall,
       reg = lower_rvalue(lu, value);
 
       if ((type_is_array(value_type) || type_is_record(value_type))
-          && lower_may_alias_variable(value, decl))
+          && (lower_may_alias_variable(value, decl)
+              || lower_may_change_while_waiting(value, decl)))
          reg = lower_private_copy(lu, value_type, reg);
    }
 

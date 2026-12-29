@@ -2133,6 +2133,7 @@ EXTRA_DIST += \
 	test/regress/proc11.vhd \
 	test/regress/proc12.vhd \
 	test/regress/proc13.vhd \
+	test/regress/proc14.vhd \
 	test/regress/proc1.vhd \
 	test/regress/proc2.vhd \
 	test/regress/proc3.vhd \
