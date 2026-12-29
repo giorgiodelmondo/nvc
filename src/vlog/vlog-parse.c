@@ -996,11 +996,13 @@ static void p_time_literal(uint64_t *value, uint64_t *scale)
 
    BEGIN("time literal");
 
-   *value = 0;
+   *value = 1;
    *scale = 1;
 
    if (!consume(tTIMELIT))
       return;
+
+   *value = 0;
 
    int ndigits = 0;
    bool fraction = false;
@@ -12566,7 +12568,9 @@ static bool scan_unnamed_type(void)
 
 static void default_argument_cb(vlog_node_t v, void *context)
 {
-   if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_TF_PORT_DECL) {
+   // The object of the call can be used
+   if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_TF_PORT_DECL
+       && !icmp(vlog_ident(v), "this") && !icmp(vlog_ident(v), "super")) {
       parse_error(vlog_loc(v), "argument %pQ cannot be used in the default "
                   "value of another argument", vlog_ident(v));
       vlog_set_ref(v, NULL);

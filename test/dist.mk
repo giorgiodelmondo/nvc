@@ -2332,6 +2332,7 @@ EXTRA_DIST += \
 	test/regress/slice3.vhd \
 	test/regress/slice4.vhd \
 	test/regress/slice5.vhd \
+	test/regress/specify10.v \
 	test/regress/stack1.vhd \
 	test/regress/stdenv1.vhd \
 	test/regress/stdenv2.vhd \

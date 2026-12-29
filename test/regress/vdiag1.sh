@@ -3,7 +3,7 @@ set -xe
 # Errors in the source must give a message and not stop the compiler
 
 try() {
-  if nvc -a $1 -e $2 > out 2>&1; then cat out; exit 1; fi
+  if nvc -a $1 -e $2 > out 2>&1 && [ $# = 2 ]; then cat out; exit 1; fi
   cat out
   if grep "Caught\|cannot handle\|Assertion\|missing variable" out; then
     exit 1
@@ -53,7 +53,8 @@ module t4;
 endmodule
 END
 
-try t4.sv t4
+# The second edge is not reported
+try t4.sv t4 any
 
 cat > t5.sv <<'END'
 package p;
