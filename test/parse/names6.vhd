@@ -50,7 +50,7 @@ begin
         port map ( x );                 -- OK
 
     u3: component c2
-        port map ( x.x => x );          -- OK
+        port map ( x.x => x, x.y => x );  -- OK
 
     u4: component c1
         port map ( work.pack.c1 );      -- OK
