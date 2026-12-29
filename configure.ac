@@ -1,5 +1,5 @@
-AC_INIT([nvc], [1.24-devel],
-        [https://github.com/nickg/nvc/issues],
+AC_INIT([nvc], [2.0-lvdsim],
+        [https://github.com/giorgiodelmondo/lvdSim/issues],
         [nvc],
         [https://www.nickg.me.uk/nvc/])
 AC_PREREQ([2.69])

@@ -79,6 +79,7 @@ typedef struct {
 } cmd_state_t;
 
 const char copy_string[] =
+   "Modified version of NVC 1.24-devel for lvdsim, not the original program\n"
    "Copyright (C) 2011-2026  Nick Gasson\n"
    "This program comes with ABSOLUTELY NO WARRANTY. This is free software, "
    "and\nyou are welcome to redistribute it under certain conditions. See "
