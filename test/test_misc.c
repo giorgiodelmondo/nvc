@@ -919,12 +919,12 @@ END_TEST
 
 START_TEST(test_cmp_bytes)
 {
-   unsigned char a[50 + 15], b[50 + 15];
+   unsigned char a[150 + 15], b[150 + 15];
 
    for (int i = 0; i < ARRAY_LEN(a); i++)
       a[i] = b[i] = i;
 
-   for (int size = 0; size < 50; size++) {
+   for (int size = 0; size < 150; size++) {
       a[size + 1] = 200;
       b[size + 1] = 201;
       ck_assert(cmp_bytes(a, b, size));
@@ -946,12 +946,12 @@ END_TEST
 
 START_TEST(test_copy2)
 {
-   unsigned char a[50 + 15], b[50 + 15], c[50 + 15];
+   unsigned char a[150 + 15], b[150 + 15], c[150 + 15];
 
    for (int i = 0; i < ARRAY_LEN(a); i++)
-      c[i] = 100 + i;
+      c[i] = 250 - i;
 
-   for (int size = 0; size < 50; size++) {
+   for (int size = 0; size < 150; size++) {
       for (int i = 0; i < ARRAY_LEN(a); i++) {
          a[i] = 255;
          b[i] = i;
@@ -962,7 +962,7 @@ START_TEST(test_copy2)
       for (int i = 0; i < ARRAY_LEN(a); i++) {
          if (i < size) {
             ck_assert_int_eq(a[i], i);
-            ck_assert_int_eq(b[i], 100 + i);
+            ck_assert_int_eq(b[i], 250 - i);
          }
          else {
             ck_assert_int_eq(a[i], 255);

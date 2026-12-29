@@ -28,8 +28,49 @@
 #pragma GCC optimize ("O2")
 #endif
 
+#ifdef HAVE_AVX2
+__attribute__((target("avx2")))
+static size_t copy2_avx2(void *p1, void *p2, const void *src, size_t len)
+{
+   size_t pos = 0;
+   for (; pos + 32 <= len; pos += 32) {
+      __m256i v2   = _mm256_loadu_si256((const __m256i *)(p2 + pos));
+      __m256i vsrc = _mm256_loadu_si256((const __m256i *)(src + pos));
+      _mm256_storeu_si256((__m256i *)(p1 + pos), v2);
+      _mm256_storeu_si256((__m256i *)(p2 + pos), vsrc);
+   }
+
+   return pos;
+}
+
+__attribute__((target("avx2")))
+static bool cmp_bytes_avx2(const void *a, const void *b, size_t size)
+{
+   // The last two blocks overlap unless the size is a multiple of 32
+   for (size_t pos = 0;; pos += 32) {
+      if (pos + 32 > size)
+         pos = size - 32;
+
+      __m256i left  = _mm256_loadu_si256((const __m256i *)(a + pos));
+      __m256i right = _mm256_loadu_si256((const __m256i *)(b + pos));
+      __m256i xor   = _mm256_xor_si256(left, right);
+      if (!_mm256_testz_si256(xor, xor))
+         return false;
+      else if (pos + 32 == size)
+         return true;
+   }
+}
+#endif
+
 void _copy2(void *p1, void *p2, const void *src, size_t len)
 {
+#ifdef HAVE_AVX2
+   if (len >= 32 && __builtin_cpu_supports("avx2")) {
+      const size_t done = copy2_avx2(p1, p2, src, len);
+      p1 += done, p2 += done, src += done, len -= done;
+   }
+#endif
+
 #ifdef ARCH_X86_64
    for (; len > 15; len -= 16, p1 += 16, p2 += 16, src += 16) {
       __m128i v2   = _mm_loadu_si128((const __m128i *)p2);
@@ -96,6 +137,11 @@ __attribute__((target("sse4.1")))
 #endif
 bool _cmp_bytes(const void *a, const void *b, size_t size)
 {
+#ifdef HAVE_AVX2
+   if (size >= 32 && __builtin_cpu_supports("avx2"))
+      return cmp_bytes_avx2(a, b, size);
+#endif
+
 #if defined HAVE_SSE41 && !ASAN_ENABLED
    if (likely(__builtin_cpu_supports("sse4.1")))
       return cmp_bytes_sse41(a, b, size);

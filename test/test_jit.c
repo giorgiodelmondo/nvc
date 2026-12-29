@@ -2265,6 +2265,57 @@ START_TEST(test_debug2)
 }
 END_TEST
 
+START_TEST(test_pack1)
+{
+   // Pack and unpack vectors of every size and alignment and compare
+   // with the definition of the encoding
+
+   uint8_t in[300], out[300];
+   uint32_t seed = 12345;
+
+   for (int size = 1; size <= 260; size++) {
+      const int off = size % 17;
+      for (int i = 0; i < ARRAY_LEN(in); i++) {
+         seed = seed * 1103515245 + 12345;
+         in[i] = (seed >> 16) & 3;
+         out[i] = 0xaa;
+      }
+
+      const int nwords = (size + 63) / 64;
+      uint64_t buf[10] = {};
+
+      jit_scalar_t args[JIT_MAX_ARGS] = {};
+      args[JIT_VEC_RESULT_ARG].pointer = buf;
+
+      __nvc_pack(in + off, size, args);
+
+      const jit_scalar_t aval = args[0], bval = args[1];
+
+      const uint64_t *abits = size > 64 ? aval.pointer : &aval.integer;
+      const uint64_t *bbits = size > 64 ? bval.pointer : &bval.integer;
+
+      for (int i = 0; i < nwords * 64; i++) {
+         const int expect = i < size ? in[off + size - i - 1] : 0;
+         ck_assert_int_eq((abits[i / 64] >> (i % 64)) & 1, expect & 1);
+         ck_assert_int_eq((bbits[i / 64] >> (i % 64)) & 1, expect >> 1);
+      }
+
+      args[0].pointer = out + off;
+      args[1].integer = size;
+      args[2].integer = 0x30;
+
+      __nvc_unpack(aval, bval, args);
+
+      for (int i = 0; i < ARRAY_LEN(out); i++) {
+         if (i >= off && i < off + size)
+            ck_assert_int_eq(out[i], in[i] | 0x30);
+         else
+            ck_assert_int_eq(out[i], 0xaa);
+      }
+   }
+}
+END_TEST
+
 Suite *get_jit_tests(void)
 {
    Suite *s = suite_create("jit");
@@ -2325,6 +2376,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_lvn12);
    tcase_add_test(tc, test_debug1);
    tcase_add_test(tc, test_debug2);
+   tcase_add_test(tc, test_pack1);
    suite_add_tcase(s, tc);
 
    return s;

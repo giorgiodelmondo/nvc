@@ -43,6 +43,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef HAVE_AVX2
+#include <x86intrin.h>
+#endif
+
 void x_index_fail(int64_t value, int64_t left, int64_t right, int8_t dir,
                   tree_t where, tree_t hint)
 {
@@ -1759,11 +1763,81 @@ object_t *__nvc_get_object(const char *unit, ptrdiff_t offset)
    return object_from_locus(ident_new(unit), offset, lib_load_handler);
 }
 
+#ifdef HAVE_AVX2
+__attribute__((target("avx2")))
+static size_t pack_logic_avx2(const uint8_t *src, size_t size,
+                              uint64_t *abits, uint64_t *bbits)
+{
+   const __m256i reverse = _mm256_setr_epi8(
+      15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+      15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+
+   size_t pos = 0;
+   for (; pos + 32 <= size; pos += 32) {
+      const void *ptr = src + size - pos - 32;
+      __m256i bytes = _mm256_loadu_si256((const __m256i *)ptr);
+
+      // Reverse the bytes of each half and then swap the halves
+      bytes = _mm256_shuffle_epi8(bytes, reverse);
+      bytes = _mm256_permute4x64_epi64(bytes, 0x4e);
+
+      // Move the bit to the top of each byte
+      const uint32_t a = _mm256_movemask_epi8(_mm256_slli_epi16(bytes, 7));
+      const uint32_t b = _mm256_movemask_epi8(_mm256_slli_epi16(bytes, 6));
+
+      abits[pos / 64] |= (uint64_t)a << (pos % 64);
+      bbits[pos / 64] |= (uint64_t)b << (pos % 64);
+   }
+
+   return pos;
+}
+
+__attribute__((target("avx2")))
+static size_t unpack_logic_avx2(uint8_t *dest, size_t size,
+                                const uint64_t *abits, const uint64_t *bbits,
+                                uint8_t strength)
+{
+   // Each byte of the result selects a byte of the word and then a bit
+   const __m256i select = _mm256_setr_epi8(
+      3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2,
+      1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+   const __m256i mask = _mm256_set1_epi64x(UINT64_C(0x0102040810204080));
+
+   size_t pos = 0;
+   for (; pos + 32 <= size; pos += 32) {
+      const uint32_t aword = abits[pos / 64] >> (pos % 64);
+      const uint32_t bword = bbits[pos / 64] >> (pos % 64);
+
+      __m256i a = _mm256_shuffle_epi8(_mm256_set1_epi32(aword), select);
+      __m256i b = _mm256_shuffle_epi8(_mm256_set1_epi32(bword), select);
+
+      a = _mm256_cmpeq_epi8(_mm256_and_si256(a, mask), mask);
+      b = _mm256_cmpeq_epi8(_mm256_and_si256(b, mask), mask);
+
+      a = _mm256_and_si256(a, _mm256_set1_epi8(1));
+      b = _mm256_and_si256(b, _mm256_set1_epi8(2));
+
+      __m256i bytes = _mm256_or_si256(a, b);
+      bytes = _mm256_or_si256(bytes, _mm256_set1_epi8(strength));
+
+      void *ptr = dest + size - pos - 32;
+      _mm256_storeu_si256((__m256i *)ptr, bytes);
+   }
+
+   return pos;
+}
+#endif
+
 static inline void pack_logic(const uint8_t *src, size_t size,
                               uint64_t *abits, uint64_t *bbits)
 {
    // The last element is the least significant bit
    size_t pos = 0;
+
+#ifdef HAVE_AVX2
+   if (size >= 32 && __builtin_cpu_supports("avx2"))
+      pos = pack_logic_avx2(src, size, abits, bbits);
+#endif
 
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
    // Eight elements at a time: the multiplication moves the low bit of
@@ -1795,6 +1869,11 @@ static inline void unpack_logic(uint8_t *dest, size_t size,
                                 uint8_t strength)
 {
    size_t pos = 0;
+
+#ifdef HAVE_AVX2
+   if (size >= 32 && __builtin_cpu_supports("avx2"))
+      pos = unpack_logic_avx2(dest, size, abits, bbits, strength);
+#endif
 
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
    const uint64_t low = UINT64_C(0x0101010101010101);
