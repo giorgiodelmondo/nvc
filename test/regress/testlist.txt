@@ -2007,3 +2007,4 @@ fixed2          normal,2019
 config6         normal,2019
 reflect9        normal,2019
 vdiag1          shell
+specify10       verilog

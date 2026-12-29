@@ -17385,12 +17385,47 @@ static void p_specparam_declaration(vlog_node_t parent)
    consume(tSEMI);
 }
 
+static bool scan_pulse_declaration(void)
+{
+   if (peek() != tID)
+      return false;
+
+   ident_t id = peek_ident(1);
+   return icmp(id, "pulsestyle_onevent") || icmp(id, "pulsestyle_ondetect")
+      || icmp(id, "showcancelled") || icmp(id, "noshowcancelled");
+}
+
+static void p_pulse_declaration(void)
+{
+   // pulsestyle_onevent list_of_path_outputs ;
+   //   | pulsestyle_ondetect list_of_path_outputs ;
+   //   | showcancelled list_of_path_outputs ;
+   //   | noshowcancelled list_of_path_outputs ;
+
+   BEGIN("pulse style declaration");
+
+   ident_t id = p_identifier();
+
+   do {
+      (void)p_select(p_identifier());
+   } while (optional(tCOMMA));
+
+   consume(tSEMI);
+
+   warn_at(CURRENT_LOC, "sorry, %s has no effect", istr(id));
+}
+
 static void p_specify_item(vlog_node_t parent)
 {
    // specparam_declaration | pulsestyle_declaration | showcancelled_declaration
    //   | path_declaration | system_timing_check
 
    BEGIN("specify item");
+
+   if (scan_pulse_declaration()) {
+      p_pulse_declaration();
+      return;
+   }
 
    switch (peek()) {
    case tSPECPARAM:
