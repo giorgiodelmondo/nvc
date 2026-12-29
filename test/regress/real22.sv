@@ -1,0 +1,37 @@
+// Expressions with real numbers and integers
+`define C(x,y) if ((x)!==(y)) $display("FAILED line %0d %h %h",`__LINE__,x,y);
+module real22; real r; integer i; reg signed [7:0] a; reg [7:0] u; reg signed
+   [15:0] w; reg [3:0] n; shortreal s; time t; longint l; byte b;
+initial begin a=-3;u=250;i=-2;n=9;
+`C(-a*1.0==3.0,1'b1)
+ r=a+u; `C(r==247.0,1'b1)
+ r=a*a; `C(r==9.0,1'b1)
+ r=u+u; `C(r==244.0,1'b1)
+ r=a; r+=i; `C(r==-5.0,1'b1)
+ r=(i<0)?a:u; `C(r==253.0,1'b1)
+ r=(i<0)?a:2.5; `C(r==-3.0,1'b1)
+ r=(i<0)?-i:2.5; `C(r==2.0,1'b1)
+ r=~n; `C(r==6.0,1'b1)
+ r=-n; `C(r==7.0,1'b1)
+ r=-64'sd5; `C(r==-5.0,1'b1)
+ r=64'hffff_ffff_ffff_ffff; `C(r==1.8446744073709552e19,1'b1)
+ r=100'h1<<70; `C(r==1.1805916207174113e21,1'b1)
+ r=-(100'sd1<<<70); `C(r==-1.1805916207174113e21,1'b1)
+ i=-1.5; `C(i,-2)
+ i=1.49999; `C(i,1)
+ w=-2.7; `C(w,-16'sd3)
+ l=1e15; `C(l,64'd1000000000000000)
+ b=-128.0; `C(b,-8'sd128)
+ s=0.1; `C(s==0.1,1'b0)
+ r=8'bx; `C(r==0.0,1'b1)
+ `C($rtoi(r+3.9),3)
+ `C(int'(-0.5),-1)
+ `C((1.5>1)&&(2>1.5),1'b1)
+ `C(i+0.5==1.5,1'b1)
+ r=3; r*=2; r/=4; r-=1; `C(r==0.5,1'b1)
+ r++; `C(r==1.5,1'b1)
+ `C(5%3==2.0,1'b1)
+ `C(2**0.5>1.4,1'b1)
+ `C(-2.0**2==4.0,1'b1)
+ `C($itor(-3)==-3.0,1'b1)
+ $display("PASSED"); end endmodule

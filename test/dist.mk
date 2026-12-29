@@ -706,6 +706,8 @@ EXTRA_DIST += \
 	test/regress/alias8.vhd \
 	test/regress/alias9.vhd \
 	test/regress/always1.v \
+	test/regress/always11.sv \
+	test/regress/always12.sv \
 	test/regress/arith1.vhd \
 	test/regress/arith2.vhd \
 	test/regress/arith3.vhd \
@@ -735,6 +737,7 @@ EXTRA_DIST += \
 	test/regress/array7.vhd \
 	test/regress/array8.vhd \
 	test/regress/array9.vhd \
+	test/regress/arrquery2.sv \
 	test/regress/assert10.vhd \
 	test/regress/assert11.vhd \
 	test/regress/assert12.vhd \
@@ -772,6 +775,7 @@ EXTRA_DIST += \
 	test/regress/attr20.vhd \
 	test/regress/attr21.vhd \
 	test/regress/attr2.vhd \
+	test/regress/attr25.vhd \
 	test/regress/attr3.vhd \
 	test/regress/attr4.vhd \
 	test/regress/attr5.vhd \
@@ -853,6 +857,8 @@ EXTRA_DIST += \
 	test/regress/case7.vhd \
 	test/regress/case8.vhd \
 	test/regress/case9.vhd \
+	test/regress/class14.sv \
+	test/regress/class15.sv \
 	test/regress/class_err1.sh \
 	test/regress/class_err2.sh \
 	test/regress/cmdline11.sh \
@@ -898,6 +904,7 @@ EXTRA_DIST += \
 	test/regress/conf4.vhd \
 	test/regress/conf5.vhd \
 	test/regress/conf6.vhd \
+	test/regress/config6.vhd \
 	test/regress/const10.vhd \
 	test/regress/const1.vhd \
 	test/regress/const2.vhd \
@@ -1023,6 +1030,7 @@ EXTRA_DIST += \
 	test/regress/driver7.vhd \
 	test/regress/driver8.vhd \
 	test/regress/driver9.vhd \
+	test/regress/dynarr8.sv \
 	test/regress/elab10.vhd \
 	test/regress/elab11.vhd \
 	test/regress/elab12.vhd \
@@ -1101,6 +1109,8 @@ EXTRA_DIST += \
 	test/regress/file7.vhd \
 	test/regress/file8.vhd \
 	test/regress/file9.vhd \
+	test/regress/fileio2.v \
+	test/regress/fixed2.vhd \
 	test/regress/for1.vhd \
 	test/regress/for2.vhd \
 	test/regress/for3.vhd \
@@ -1135,8 +1145,11 @@ EXTRA_DIST += \
 	test/regress/func8.vhd \
 	test/regress/func9.vhd \
 	test/regress/gate1.v \
+	test/regress/gate13.v \
 	test/regress/gate2.v \
+	test/regress/generate3.vhd \
 	test/regress/generic1.vhd \
+	test/regress/genfn1.v \
 	test/regress/genpack10.vhd \
 	test/regress/genpack11.vhd \
 	test/regress/genpack12.vhd \
@@ -1558,6 +1571,7 @@ EXTRA_DIST += \
 	test/regress/integer1.vhd \
 	test/regress/integer2.vhd \
 	test/regress/integer3.vhd \
+	test/regress/intf10.sv \
 	test/regress/issue101.vhd \
 	test/regress/issue1030.vhd \
 	test/regress/issue1035.vhd \
@@ -2055,6 +2069,9 @@ EXTRA_DIST += \
 	test/regress/logical2.vhd \
 	test/regress/logical3.vhd \
 	test/regress/loop1.vhd \
+	test/regress/lvalue1.v \
+	test/regress/macro8.v \
+	test/regress/mailbox2.sv \
 	test/regress/mixed1.v \
 	test/regress/mixed1.vhd \
 	test/regress/mixed2.v \
@@ -2073,9 +2090,12 @@ EXTRA_DIST += \
 	test/regress/mixed8.vhd \
 	test/regress/mixed9.v \
 	test/regress/mixed9.vhd \
+	test/regress/netdecl1.v \
+	test/regress/netdelay1.v \
 	test/regress/null1.vhd \
 	test/regress/null2.vhd \
 	test/regress/null3.vhd \
+	test/regress/numeric4.vhd \
 	test/regress/open1.vhd \
 	test/regress/open2.vhd \
 	test/regress/operator1.vhd \
@@ -2091,6 +2111,7 @@ EXTRA_DIST += \
 	test/regress/order4.vhd \
 	test/regress/param1.v \
 	test/regress/pattern1.sv \
+	test/regress/pformat1.sv \
 	test/regress/port_alias2.sh \
 	test/regress/port_alias2.v \
 	test/regress/predef1.vhd \
@@ -2117,6 +2138,7 @@ EXTRA_DIST += \
 	test/regress/protected13.vhd \
 	test/regress/protected1.vhd \
 	test/regress/protected2.vhd \
+	test/regress/protected20.vhd \
 	test/regress/protected3.vhd \
 	test/regress/protected4.vhd \
 	test/regress/protected5.vhd \
@@ -2148,6 +2170,7 @@ EXTRA_DIST += \
 	test/regress/psl7.vhd \
 	test/regress/psl8.vhd \
 	test/regress/psl9.vhd \
+	test/regress/queue11.sv \
 	test/regress/ram1.vhd \
 	test/regress/rand1.vhd \
 	test/regress/rand2.sv \
@@ -2157,6 +2180,7 @@ EXTRA_DIST += \
 	test/regress/range2.vhd \
 	test/regress/range3.vhd \
 	test/regress/range4.vhd \
+	test/regress/readmem2.v \
 	test/regress/real10.v \
 	test/regress/real11.v \
 	test/regress/real12.v \
@@ -2164,6 +2188,10 @@ EXTRA_DIST += \
 	test/regress/real14.v \
 	test/regress/real1.vhd \
 	test/regress/real2.vhd \
+	test/regress/real20.v \
+	test/regress/real21.v \
+	test/regress/real22.sv \
+	test/regress/real23.sv \
 	test/regress/real3.vhd \
 	test/regress/real4.vhd \
 	test/regress/real5.vhd \
@@ -2216,6 +2244,7 @@ EXTRA_DIST += \
 	test/regress/reflect4.vhd \
 	test/regress/reflect5.vhd \
 	test/regress/reflect6.vhd \
+	test/regress/reflect9.vhd \
 	test/regress/select10.v \
 	test/regress/select11.v \
 	test/regress/select12.v \
@@ -2240,6 +2269,7 @@ EXTRA_DIST += \
 	test/regress/select7.v \
 	test/regress/select8.sv \
 	test/regress/select9.v \
+	test/regress/seq2.vhd \
 	test/regress/seqblock1.vhd \
 	test/regress/seqblock2.vhd \
 	test/regress/shared1.vhd \
@@ -2310,13 +2340,21 @@ EXTRA_DIST += \
 	test/regress/stdenv5.vhd \
 	test/regress/stdenv6.vhd \
 	test/regress/stop1.vhd \
+	test/regress/strength2.v \
 	test/regress/string1.v \
 	test/regress/string2.v \
 	test/regress/string3.v \
 	test/regress/string4.v \
+	test/regress/string6.sv \
 	test/regress/struct1.sv \
 	test/regress/struct2.sv \
 	test/regress/struct3.sv \
+	test/regress/sva10.sv \
+	test/regress/svfifo1.sv \
+	test/regress/svflow1.sv \
+	test/regress/svmisc1.sv \
+	test/regress/svops1.sv \
+	test/regress/switch2.v \
 	test/regress/synopsys1.vhd \
 	test/regress/synopsys2.vhd \
 	test/regress/synopsys3.vhd \
@@ -2341,6 +2379,7 @@ EXTRA_DIST += \
 	test/regress/tfcall11.v \
 	test/regress/tfcall12.v \
 	test/regress/tfcall1.v \
+	test/regress/tfcall13.v \
 	test/regress/tfcall2.v \
 	test/regress/tfcall3.v \
 	test/regress/tfcall4.sv \
@@ -2351,19 +2390,27 @@ EXTRA_DIST += \
 	test/regress/tfcall9.v \
 	test/regress/timescale1.sv \
 	test/regress/timescale1.vhd \
+	test/regress/timeunit3.sv \
 	test/regress/timing1.v \
 	test/regress/toplevel1.vhd \
 	test/regress/toplevel2.vhd \
 	test/regress/toplevel3.vhd \
+	test/regress/tristate1.v \
+	test/regress/typar6.sv \
+	test/regress/type6.vhd \
+	test/regress/typeop3.sv \
 	test/regress/udp1.v \
 	test/regress/udp2.v \
+	test/regress/udp6.v \
 	test/regress/unary1.v \
 	test/regress/union1.sv \
 	test/regress/union2.sv \
+	test/regress/ustruct2.sv \
 	test/regress/value1.vhd \
 	test/regress/value2.vhd \
 	test/regress/value3.vhd \
 	test/regress/value4.vhd \
+	test/regress/vdiag1.sh \
 	test/regress/vecorder1.vhd \
 	test/regress/vecorder2.vhd \
 	test/regress/vests10.vhd \
@@ -2415,6 +2462,11 @@ EXTRA_DIST += \
 	test/regress/vests7.vhd \
 	test/regress/vests8.vhd \
 	test/regress/vests9.vhd \
+	test/regress/vexpr1.v \
+	test/regress/vformat1.v \
+	test/regress/vgen1.v \
+	test/regress/vhdl19x1.vhd \
+	test/regress/vhier2.v \
 	test/regress/vhpi10.vhd \
 	test/regress/vhpi11.vhd \
 	test/regress/vhpi12.vhd \
@@ -2445,6 +2497,7 @@ EXTRA_DIST += \
 	test/regress/view5.vhd \
 	test/regress/view6.vhd \
 	test/regress/view7.vhd \
+	test/regress/view8.vhd \
 	test/regress/vital1.vhd \
 	test/regress/vlog10.v \
 	test/regress/vlog11.v \
@@ -2494,6 +2547,9 @@ EXTRA_DIST += \
 	test/regress/vlog7.v \
 	test/regress/vlog8.v \
 	test/regress/vlog9.v \
+	test/regress/vmonitor1.v \
+	test/regress/vproc1.v \
+	test/regress/vwidth1.sv \
 	test/regress/wait10.vhd \
 	test/regress/wait11.vhd \
 	test/regress/wait12.vhd \
@@ -2545,6 +2601,7 @@ EXTRA_DIST += \
 	test/regress/wave9.vhd \
 	test/regress/while1.vhd \
 	test/regress/wide1.v \
+	test/regress/wide11.sv \
 	test/regress/wide2.v \
 	test/regress/wide3.v \
 	test/regress/wide4.v \
