@@ -1935,3 +1935,4 @@ fname1          shell
 fname2          verilog
 wave17          shell
 port_alias2     shell
+defstd1         shell

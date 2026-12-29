@@ -37,6 +37,9 @@ typedef A(object_t **) object_ptr_array_t;
 
 typedef enum { OBJ_DISK, OBJ_FRESH } obj_src_t;
 
+// Bit in the flags on disk: the unit was analysed from Verilog source
+#define ARENA_F_VERILOG (UINT32_C(1) << 31)
+
 typedef struct _object_arena {
    void           *base;
    void           *alloc;
@@ -100,6 +103,7 @@ static object_class_t *classes[4];
 static uint32_t        format_digest;
 static generation_t    next_generation = 1;
 static arena_array_t   all_arenas;
+static bool            std_fixed = false;   // Default standard is known
 static object_arena_t *global_arena = NULL;
 static chash_t        *arena_lookup;
 
@@ -827,7 +831,8 @@ void object_write(object_t *root, fbuf_t *f, ident_wr_ctx_t ident_ctx,
    write_u32(format_digest, f);
    fbuf_put_uint(f, standard());
    fbuf_put_uint(f, ALIGN_UP(arena->live_bytes, OBJECT_PAGE_SZ));
-   fbuf_put_uint(f, arena->flags);
+   fbuf_put_uint(f, arena->flags
+                 | (root->tag == OBJECT_TAG_VLOG ? ARENA_F_VERILOG : 0));
    fbuf_put_uint(f, arena->key);
    ident_write(object_arena_name(arena), ident_ctx);
 
@@ -931,23 +936,29 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
 
    const vhdl_standard_t std = fbuf_get_uint(f);
 
-   // If this is the first design unit we've loaded then allow it to set
-   // the default standard
-   if (all_arenas.count == 0)
-      set_default_standard(std);
+   const unsigned size = fbuf_get_uint(f);
+   const uint32_t flags = fbuf_get_uint(f);
 
-   if (std > standard())
+   if (flags & ARENA_F_VERILOG)
+      ;   // The VHDL standard has no meaning for a Verilog unit
+   else if (!std_fixed) {
+      // If this is the first design unit we've loaded then allow it to
+      // set the default standard
+      set_default_standard(std);
+      std_fixed = true;
+   }
+
+   if (std > standard() && !(flags & ARENA_F_VERILOG))
       fatal("%s: design unit was analysed using standard revision %s which "
             "is more recent that the currently selected standard %s",
             fbuf_file_name(f), standard_text(std), standard_text(standard()));
 
-   const unsigned size = fbuf_get_uint(f);
    if (size & OBJECT_PAGE_MASK)
       fatal("%s: arena size %x bad alignment", fbuf_file_name(f), size);
 
    object_arena_t *arena = object_arena_new(size, std);
    arena->source = OBJ_DISK;
-   arena->flags  = fbuf_get_uint(f);
+   arena->flags  = flags & ~ARENA_F_VERILOG;
 
    arena_key_t key = fbuf_get_uint(f);
    ident_t name = ident_read(ident_ctx);
@@ -1388,6 +1399,7 @@ void make_new_arena(void)
 {
    freeze_global_arena();
    global_arena = object_arena_new(object_arena_default_size(), standard());
+   std_fixed = true;
 }
 
 void discard_global_arena(void)

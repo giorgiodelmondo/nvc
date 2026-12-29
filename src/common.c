@@ -476,6 +476,12 @@ void set_standard(vhdl_standard_t s)
    have_set_std = true;
 }
 
+bool have_standard(void)
+{
+   // False until selected with an option or by the first unit loaded
+   return have_set_std;
+}
+
 void set_default_standard(vhdl_standard_t s)
 {
    if (!have_set_std)

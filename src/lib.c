@@ -82,6 +82,7 @@ struct _lib_list {
    lib_t            item;
    lib_list_t      *next;
    vhdl_standard_t  standard;
+   bool             anystd;     // Opened before the standard was known
 };
 
 struct _search_path {
@@ -247,6 +248,7 @@ static lib_t lib_init(const char *name, const char *rpath, int lock_fd)
    el->item     = l;
    el->next     = loaded;
    el->standard = standard();
+   el->anystd   = !have_standard();
 
    loaded = el;
 
@@ -461,7 +463,10 @@ static lib_t lib_find_at(const char *name, const char *path)
    if (access(marker, F_OK) < 0)
       return NULL;
 
-   return lib_init(name, tb_get(dir), -1);
+   lib_t lib = lib_init(name, tb_get(dir), -1);
+   if (strchr(best, '.') != NULL)
+      loaded->anystd = false;   // Only for this standard
+   return lib;
 }
 
 static text_buf_t *lib_file_path(lib_t lib, const char *name)
@@ -477,7 +482,7 @@ static lib_t lib_loaded(ident_t name_i)
       return work;
 
    for (lib_list_t *it = loaded; it != NULL; it = it->next) {
-      if (it->standard != standard())
+      if (it->standard != standard() && !it->anystd)
          continue;
       else if (ident_casecmp(lib_name(it->item), name_i))
          return it->item;

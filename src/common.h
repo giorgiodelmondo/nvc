@@ -128,6 +128,7 @@ typedef enum {
 
 vhdl_standard_t standard(void);
 void set_standard(vhdl_standard_t s);
+bool have_standard(void);
 void set_default_standard(vhdl_standard_t s);
 const char *standard_text(vhdl_standard_t s);
 
