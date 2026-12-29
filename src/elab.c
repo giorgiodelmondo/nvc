@@ -2600,6 +2600,7 @@ typedef struct {
    rt_scope_t       *scope;
    vlog_node_t       defparam;
    hset_t           *bound;    // Names from the expressions of modports
+   hash_t           *subrs;    // Names of subroutines outside of calls
 } elab_rewrite_t;
 
 typedef struct {
@@ -6194,6 +6195,9 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          elab_bind_hier_call(v);
          vlog_bind_patterns(v);
       }
+
+      if (rw->subrs != NULL && vlog_has_value(v))
+         hash_delete(rw->subrs, vlog_value(v));
       return v;
    case V_BASSIGN:
    case V_OP_ASSIGN:
@@ -6333,6 +6337,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       case V_TASK_DECL:
          if (!early)
             vlog_set_ref(v, vd);
+         if (rw->subrs != NULL)
+            hash_put(rw->subrs, v, vd);
          return v;
       case V_NET_DECL:
       case V_VAR_DECL:
@@ -6479,9 +6485,29 @@ static void elab_modport_target_cb(vlog_node_t v, void *arg)
    }
 }
 
+static void elab_subr_name_cb(vlog_node_t v, void *arg)
+{
+   // The name of a subroutine in another instance does not have a value
+
+   vlog_node_t d = hash_get(arg, v);
+   if (d == NULL)
+      return;
+   else if (vlog_kind(d) == V_FUNC_DECL && vlog_has_type(d))
+      error_at(vlog_loc(v), "function %pQ must be called with parentheses",
+               vlog_ident(d));
+   else
+      error_at(vlog_loc(v), "%s %pQ does not have a value",
+               vlog_kind(d) == V_TASK_DECL ? "task" : "void function",
+               vlog_ident(d));
+}
+
 static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
 {
-   elab_rewrite_t rw = { .scope = href->scope, .bound = hset_new(4) };
+   elab_rewrite_t rw = {
+      .scope = href->scope,
+      .bound = hset_new(4),
+      .subrs = hash_new(16),
+   };
 
    // Generate blocks were copied for elaboration and are resolved
    // separately
@@ -6500,6 +6526,7 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
          vlog_rewrite(s, NULL, elab_fold_index_cb, (void *)ctx);
          vlog_visit(s, elab_modport_target_cb, &rw);
          vlog_rewrite(s, NULL, elab_rewrite_hier_ref_cb, &rw);
+         vlog_visit_only(s, elab_subr_name_cb, rw.subrs, V_HIER_REF);
          break;
       }
    }
@@ -6510,9 +6537,11 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
       vlog_rewrite(d, NULL, elab_fold_index_cb, (void *)ctx);
       vlog_visit(d, elab_modport_target_cb, &rw);
       vlog_rewrite(d, NULL, elab_rewrite_hier_ref_cb, &rw);
+      vlog_visit_only(d, elab_subr_name_cb, rw.subrs, V_HIER_REF);
    }
 
    hset_free(rw.bound);
+   hash_free(rw.subrs);
 
    vlog_fold(href->body, ctx->mir, ctx->jit);
 }

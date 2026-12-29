@@ -1931,3 +1931,5 @@ sva6            verilog,gold
 sva7            verilog,gold,fail
 sva8            shell
 sva9            shell,tcl
+fname1          shell
+fname2          verilog

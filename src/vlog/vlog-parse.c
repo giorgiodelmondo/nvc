@@ -3013,6 +3013,25 @@ static vlog_node_t p_index_select(vlog_node_t prefix)
    return prefix;
 }
 
+static void check_not_subroutine_name(vlog_node_t v)
+{
+   // The name of a function is a variable only inside that function,
+   // everywhere else a call needs the parentheses: see 1800-2023 section
+   // A.8.2 and footnote 42
+
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) == V_TASK_DECL)
+      parse_error(vlog_loc(v), "task %pQ does not have a value",
+                  vlog_ident(d));
+   else if (vlog_kind(d) == V_FUNC_DECL && vlog_has_type(d)
+            && !vlog_symtab_inside(symtab, d))
+      parse_error(vlog_loc(v), "function %pQ must be called with parentheses",
+                  vlog_ident(d));
+}
+
 static vlog_node_t p_package_scoped_select(void)
 {
    // package_scope identifier select
@@ -3030,7 +3049,10 @@ static vlog_node_t p_package_scoped_select(void)
    else
       vlog_symtab_lookup(symtab, v);
 
-   return p_index_select(p_member_select(v));
+   vlog_node_t prefix = p_member_select(v);
+   check_not_subroutine_name(prefix);
+
+   return p_index_select(prefix);
 }
 
 static vlog_node_t p_select(ident_t id)
@@ -3065,6 +3087,7 @@ static vlog_node_t p_select(ident_t id)
       vlog_symtab_lookup(symtab, prefix);
 
       prefix = p_member_select(prefix);
+      check_not_subroutine_name(prefix);
    }
 
    return p_index_select(prefix);

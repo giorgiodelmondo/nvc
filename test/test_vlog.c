@@ -2287,6 +2287,36 @@ START_TEST(test_prop4)
 }
 END_TEST
 
+START_TEST(test_fname1)
+{
+   input_from_file(TESTDIR "/vlog/fname1.sv");
+
+   const error_t expect[] = {
+      { 14, "function 'f' must be called with parentheses" },
+      { 17, "function 'f' must be called with parentheses" },
+      { 19, "function 'pf' must be called with parentheses" },
+      { 20, "function 'f' must be called with parentheses" },
+      { 21, "function 'f' must be called with parentheses" },
+      { 22, "task 'tk' does not have a value" },
+      { 23, "function 'f' must be called with parentheses" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t p = vlog_parse();
+   fail_if(p == NULL);
+   fail_unless(vlog_kind(p) == V_PACKAGE);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_always1)
 {
    input_from_file(TESTDIR "/vlog/always1.sv");
@@ -3978,6 +4008,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_assoc1);
    tcase_add_test(tc, test_assoc2);
    tcase_add_test(tc, test_prop4);
+   tcase_add_test(tc, test_fname1);
    suite_add_tcase(s, tc);
 
    return s;
