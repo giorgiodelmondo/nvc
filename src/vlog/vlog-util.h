@@ -108,6 +108,8 @@ bool is_implicit_data_type(vlog_node_t v);
 bool is_net_data_type(vlog_node_t dt);
 vlog_node_t vlog_longest_static_prefix(vlog_node_t v);
 bool vlog_watch_array(vlog_node_t v);
+bool vlog_is_event_member(vlog_node_t v);
+bool vlog_waits_for_objects(vlog_node_t v);
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b);
 uint32_t vlog_hash_node(vlog_node_t v);
 vlog_node_t vlog_get_type(vlog_node_t v);
@@ -126,6 +128,11 @@ vlog_node_t vlog_package_of(vlog_node_t d);
 ident_t vlog_package_unit(vlog_node_t pack);
 bool vlog_is_package_var(vlog_node_t d);
 bool vlog_has_package_vars(vlog_node_t pack);
+vlog_node_t vlog_base_class(vlog_node_t class);
+bool vlog_is_derived(vlog_node_t class, vlog_node_t base);
+vlog_node_t vlog_class_member(vlog_node_t class, ident_t id,
+                              vlog_node_t *owner);
+bool vlog_has_objects(vlog_node_t v);
 bool vlog_is_package_block(tree_t block);
 
 #define CANNOT_HANDLE(v) do {                                           \

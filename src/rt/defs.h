@@ -110,6 +110,10 @@ typedef enum {
    QUEUE_NUM,
    QUEUE_GET_KEYS,
    QUEUE_PUT_KEYS,
+   OBJECT_WAIT,           // Suspend until another process has run
+   OBJECT_RESUME,
+   OBJECT_STAMP,          // New value of a named event in an object
+   OBJECT_TRIGGERED,
 } queue_op_t;
 
 typedef enum {

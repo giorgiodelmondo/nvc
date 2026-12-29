@@ -54,5 +54,7 @@ bool vlog_symtab_inside(vlog_symtab_t *st, vlog_node_t v);
 vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st);
 vlog_node_t vlog_symtab_declaring_scope(vlog_symtab_t *st, vlog_node_t v);
 ident_t vlog_symtab_qualified(vlog_symtab_t *st);
+ident_t vlog_symtab_static_name(vlog_symtab_t *st);
+vlog_node_t vlog_symtab_class(vlog_symtab_t *st, unsigned nth);
 
 #endif  // _VLOG_SYMTAB

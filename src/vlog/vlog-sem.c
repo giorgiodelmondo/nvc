@@ -184,14 +184,18 @@ static bool vlog_is_heap_object(vlog_node_t v)
    switch (vlog_kind(d)) {
    case V_VAR_DECL:
    case V_LOCAL_DECL:
-      {
-         vlog_node_t type = vlog_get_type(d);
-         return vlog_has_handles(d)
-            || (type != NULL && vlog_kind(type) == V_CLASS_DECL);
-      }
+   case V_TF_PORT_DECL:
+      return (vlog_has_handles(d) && vlog_kind(d) != V_TF_PORT_DECL)
+         || vlog_has_objects(d);
    default:
       return false;
    }
+}
+
+static void watch_array_cb(vlog_node_t v, void *context)
+{
+   if (vlog_is_heap_object(v))
+      vlog_watch_array(v);
 }
 
 static void heap_object_wait_cb(vlog_node_t v, void *context)
@@ -459,6 +463,31 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
       if (!vlog_type_match(left, right))
          error_at(vlog_loc(right), "value is not compatible with the target "
                   "as they are mailboxes for different types");
+   }
+   else if (lmask & rmask & TM_CLASS & ~TM_CONST) {
+      // An object of a class can be used for any class it extends, see
+      // 1800-2023 section 8.16
+      vlog_node_t ltype = vlog_value_type(left);
+      vlog_node_t rtype = vlog_value_type(right);
+
+      if (vlog_kind(left) == V_NULL)
+         vlog_set_type(left, vlog_get_type(right));
+      else if (vlog_kind(right) == V_NULL)
+         vlog_set_type(right, vlog_get_type(left));
+      else if (ltype == NULL || rtype == NULL
+               || vlog_kind(ltype) != V_CLASS_DECL
+               || vlog_kind(rtype) != V_CLASS_DECL
+               || vlog_is_derived(rtype, ltype))
+         ;
+      else {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(right));
+         diag_printf(d, "value of type %pQ is not compatible with %pQ",
+                     vlog_ident(rtype), vlog_ident(ltype));
+         if (vlog_is_derived(ltype, rtype))
+            diag_hint(d, vlog_loc(right), "use $cast if the object may be of "
+                      "class %pQ", vlog_ident(ltype));
+         diag_emit(d);
+      }
    }
    else if (lmask & rmask) {
       if (vlog_kind(left) == V_NULL)
@@ -913,12 +942,6 @@ static void vlog_check_var_decl(vlog_node_t v)
    vlog_check_type(v);
    vlog_check_ranges(v);
 
-   if (vlog_ranges(v) > 0 && get_type_mask(vlog_type(v)) == TM_CLASS) {
-      error_at(vlog_loc(v), "sorry, arrays of objects of a class are not "
-               "supported");
-      return;
-   }
-
    if (get_type_mask(vlog_type(v)) == TM(DT_EVENT) && vlog_has_value(v)) {
       error_at(vlog_loc(v), "sorry, assignments to named events are not "
                "supported");
@@ -1104,6 +1127,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
       break;
    case V_HIER_REF:
    case V_DPI_CALL:
+   case V_CLASS_NEW:
       vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    default:
@@ -1111,8 +1135,29 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
    }
 }
 
+static bool vlog_uses_objects(vlog_node_t v)
+{
+   // The objects of a class do not exist before the simulation
+
+   if (vlog_flags(v) & VLOG_F_METHOD)
+      return true;
+   else if (vlog_kind(v) == V_FUNC_DECL && vlog_has_objects(v))
+      return true;
+
+   const int nports = vlog_ports(v);
+   for (int i = 0; i < nports; i++) {
+      if (vlog_has_objects(vlog_port(v, i)))
+         return true;
+   }
+
+   return false;
+}
+
 static void vlog_check_const_func(vlog_node_t v)
 {
+   if (vlog_uses_objects(v))
+      vlog_clear_flags(v, VLOG_F_CONST);
+
    const_func_t ctx = { .subr = v };
    vlog_visit_only(v, vlog_pattern_keys_cb, &ctx, V_PATTERN_ITEM);
    vlog_visit(v, vlog_const_func_cb, &ctx);
@@ -1194,7 +1239,8 @@ static void vlog_check_package(vlog_node_t v)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(v, i);
-      if (vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL)
+      if ((vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL)
+          && !vlog_uses_objects(d))
          vlog_set_flags(d, VLOG_F_CONST);
    }
 
@@ -1205,13 +1251,6 @@ static void vlog_check_package(vlog_node_t v)
       if (vlog_kind(d) == V_NET_DECL)
          error_at(vlog_loc(d), "net %pQ cannot be declared in a package or "
                   "outside a module", vlog_ident(d));
-      else if (vlog_kind(d) == V_VAR_DECL) {
-         vlog_node_t type = vlog_get_type(d);
-         if (type != NULL && vlog_kind(type) == V_CLASS_DECL)
-            error_at(vlog_loc(d), "sorry, variables of class %pQ are not "
-                     "supported in a package or outside a module",
-                     vlog_ident(type));
-      }
    }
 
    for (bool changed = true; changed; ) {
@@ -1645,16 +1684,20 @@ static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
    const int minargs = nports - mask_popcount(&optmask);
 
    if (nparams > nports || nparams < minargs) {
+      // The object is not one of the arguments of a method
+      const int this = !!(vlog_flags(sub) & VLOG_F_METHOD);
+
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "expected ");
       if (minargs < nports && nparams < nports)
-         diag_printf(d, "at least %d ", minargs);
+         diag_printf(d, "at least %d ", minargs - this);
       else if (minargs < nports && nparams > nports)
-         diag_printf(d, "at most %d ", nports);
+         diag_printf(d, "at most %d ", nports - this);
       else
-         diag_printf(d, "%d ", nports);
+         diag_printf(d, "%d ", nports - this);
       diag_printf(d, "argument%s for %pQ but have %d",
-                  minargs != 1 ? "s" : "", vlog_ident(sub), nparams);
+                  minargs - this != 1 ? "s" : "", vlog_ident(sub),
+                  nparams - this);
       diag_hint(d, vlog_loc(sub), "%pQ declared here", vlog_ident(sub));
       diag_emit(d);
       return true;
@@ -1882,8 +1925,13 @@ static void vlog_check_event_control(vlog_node_t v)
       vlog_check_expr(p);
 
       // The condition after "iff" is only read when the event happens
-      if (vlog_kind(p) == V_EVENT)
-         vlog_check_no_heap_objects(vlog_value(p), "waiting");
+      if (vlog_kind(p) == V_EVENT) {
+         vlog_node_t value = vlog_value(p);
+         if (vlog_is_dynamic(value) || vlog_is_array(value))
+            vlog_check_no_heap_objects(value, "waiting");
+         else
+            vlog_visit_only(value, watch_array_cb, NULL, V_REF);
+      }
    }
 
    vlog_visit_only(v, queue_event_cb, NULL, V_METHOD_CALL);
@@ -1895,36 +1943,78 @@ static void vlog_check_delay_control(vlog_node_t v)
    vlog_check_params(v);
 }
 
-static void vlog_check_classes(vlog_node_t v)
+static bool vlog_same_virtual_type(vlog_node_t a, vlog_node_t b, bool derived)
 {
-   // Only simple classes which are declared in the module can be used
+   vlog_node_t atype = vlog_value_type(a), btype = vlog_value_type(b);
+   if (atype == NULL || btype == NULL || is_dependent_type(atype)
+       || is_dependent_type(btype))
+      return true;
+   else if (derived && vlog_kind(atype) == V_CLASS_DECL
+            && vlog_kind(btype) == V_CLASS_DECL)
+      return vlog_is_derived(atype, btype);
+   else
+      return vlog_type_match(a, b);
+}
+
+static void vlog_check_class_decl(vlog_node_t v)
+{
+   // Methods and static members are declared in the enclosing scope
 
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(v, i);
-      if (vlog_kind(d) == V_CLASS_DECL) {
-         const int nitems = vlog_decls(d);
-         for (int j = 0; j < nitems; j++) {
-            vlog_node_t item = vlog_decl(d, j);
-            if (vlog_kind(item) == V_CONSTRUCTOR)
-               error_at(vlog_loc(item), "sorry, constructors of classes are "
-                        "not supported");
-         }
-      }
-      else if (vlog_kind(d) == V_VAR_DECL) {
-         vlog_node_t type = vlog_get_type(d);
-         if (type == NULL || vlog_kind(type) != V_CLASS_DECL)
-            continue;
+      if (vlog_kind(d) != V_REF)
+         vlog_check(d);
+   }
 
-         bool found = false;
-         for (int j = 0; j < ndecls && !found; j++)
-            found = vlog_decl(v, j) == type;
+   vlog_node_t base = vlog_base_class(v);
+   if (base == NULL)
+      return;
 
-         if (!found)
-            error_at(vlog_loc(d), "sorry, class %pQ is not supported here as "
-                     "it is declared outside of the module or program",
-                     vlog_ident(type));
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t ref = vlog_decl(v, i), owner;
+      if (vlog_kind(ref) != V_REF)
+         continue;
+
+      vlog_node_t d = vlog_ref(ref);
+      const vlog_kind_t kind = vlog_kind(d);
+      if ((kind != V_FUNC_DECL && kind != V_TASK_DECL)
+          || !(vlog_flags(d) & VLOG_F_VIRTUAL))
+         continue;
+
+      vlog_node_t prev = vlog_class_member(base, vlog_ident(ref), &owner);
+      if (prev == NULL || vlog_kind(prev) != kind
+          || !(vlog_flags(prev) & VLOG_F_VIRTUAL))
+         continue;
+
+      // See 1800-2023 section 8.20
+      vlog_node_t wrong = NULL;
+      if (kind == V_FUNC_DECL && vlog_has_type(d)
+          && !vlog_same_virtual_type(d, prev, true))
+         wrong = d;
+
+      const int nports = vlog_ports(d);
+      for (int j = 1; wrong == NULL && j < nports; j++) {
+         vlog_node_t p = vlog_port(d, j), q = vlog_port(prev, j);
+         if (vlog_subkind(p) != vlog_subkind(q)
+             || !vlog_same_virtual_type(p, q, false))
+            wrong = p;
       }
+
+      if (wrong == NULL)
+         continue;
+
+      diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(wrong));
+      if (wrong == d)
+         diag_printf(diag, "the result of %pQ does not have the same type",
+                     vlog_ident(ref));
+      else
+         diag_printf(diag, "argument %pQ of %pQ is not the same",
+                     vlog_ident(wrong), vlog_ident(ref));
+      diag_printf(diag, " as in the virtual method of class %pQ",
+                  vlog_ident(owner));
+      diag_hint(diag, vlog_loc(prev), "virtual method declared here");
+      diag_emit(diag);
    }
 }
 
@@ -1940,7 +2030,6 @@ static void vlog_check_module(vlog_node_t v)
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
-   vlog_check_classes(v);
 }
 
 static void vlog_check_gate_inst(vlog_node_t v)
@@ -2256,10 +2345,8 @@ static void vlog_check_enum_name(vlog_node_t v)
 
 static void vlog_check_wait(vlog_node_t v)
 {
-   if (vlog_has_value(v)) {
-      vlog_visit_only(vlog_value(v), queue_event_cb, NULL, V_METHOD_CALL);
-      vlog_check_no_heap_objects(vlog_value(v), "waiting");
-   }
+   if (vlog_has_value(v))
+      vlog_check_condition(vlog_value(v));
 
    vlog_check_stmts(v);
 }
@@ -2295,6 +2382,15 @@ static void vlog_check_event_trigger(vlog_node_t v)
       else if (vlog_has_ref(target))
          error_at(vlog_loc(target), "%pQ is not a named event",
                   vlog_ident(target));
+   }
+   else if (vlog_is_event_member(target)) {
+      if (vlog_kind(target) == V_BIT_SELECT)
+         target = vlog_value(target);
+      vlog_check_expr(vlog_value(target));
+
+      if (vlog_subkind(v) == V_TRIGGER_NONBLOCKING)
+         error_at(vlog_loc(v), "sorry, a named event in an object of a class "
+                  "cannot be triggered with ->>");
    }
 
    if (vlog_has_delay(v))
@@ -2365,6 +2461,11 @@ static type_mask_t vlog_check_member_ref(vlog_node_t v)
 
    if (!vlog_has_ref(v))
       return TM_ERROR;   // Member of a type parameter
+   else if (vlog_is_event_member(v)) {
+      error_at(vlog_loc(v), "named event %pQ cannot be used in this context",
+               vlog_ident(v));
+      return TM_ERROR;
+   }
 
    return get_type_mask(vlog_ref(v));
 }
@@ -2373,6 +2474,9 @@ static bool vlog_is_named_event(vlog_node_t v)
 {
    // True if the expression is a named event or an element of an array of
    // named events
+
+   if (vlog_is_event_member(v))
+      return true;
 
    while (vlog_kind(v) == V_BIT_SELECT)
       v = vlog_value(v);
@@ -2493,7 +2597,8 @@ static type_mask_t vlog_check_index(vlog_node_t v)
    else if (vlog_is_dynamic(vlog_value(v)))
       return tmask;
    else if (!(tmask & TM_INTEGRAL)
-            && !((tmask & (TM_STRUCT | TM_STRING | TM_QUEUE | TM_REAL))
+            && !((tmask & (TM_STRUCT | TM_STRING | TM_QUEUE | TM_REAL
+                           | TM_CLASS))
                  && vlog_is_array(vlog_value(v)))) {
       error_at(vlog_loc(v), "value of type '%s' cannot be indexed",
                type_mask_str(tmask));
@@ -2864,6 +2969,14 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    }
 
    if (lmask & rmask & allow) {
+      vlog_node_t ltype = (lmask & TM_CLASS & ~TM_CONST)
+         && vlog_kind(left) != V_NULL ? vlog_value_type(left) : NULL;
+      vlog_node_t rtype = (rmask & TM_CLASS & ~TM_CONST)
+         && vlog_kind(right) != V_NULL ? vlog_value_type(right) : NULL;
+      if (ltype != NULL && rtype != NULL && vlog_kind(ltype) == V_CLASS_DECL
+          && vlog_kind(rtype) == V_CLASS_DECL && vlog_is_derived(ltype, rtype))
+         return result;
+
       if (vlog_kind(left) != V_NULL || (rmask & TM_CLASS))
          vlog_check_same_type(left, lmask, right, rmask);
       return result;
@@ -3070,9 +3183,17 @@ static type_mask_t vlog_check_cast_call(vlog_node_t v)
       return TM_ERROR;
 
    vlog_node_t type = vlog_value_type(target);
-   if (type != NULL && vlog_kind(type) == V_CLASS_DECL) {
-      error_at(vlog_loc(v), "sorry, $cast is not supported for classes");
-      return TM_ERROR;
+   const bool is_object = type != NULL && vlog_kind(type) == V_CLASS_DECL;
+   if (is_object || (vmask & TM_CLASS & ~TM_CONST)) {
+      vlog_node_t from = vlog_value_type(value);
+
+      if (vlog_kind(value) == V_NULL && is_object)
+         vlog_set_type(value, type);
+      else if (!is_object || from == NULL || vlog_kind(from) != V_CLASS_DECL) {
+         error_at(vlog_loc(v), "$cast between an object of a class and "
+                  "another type is not possible");
+         return TM_ERROR;
+      }
    }
 
    return TM(DT_INT);
@@ -3639,7 +3760,8 @@ static bool vlog_check_message(vlog_node_t v, type_mask_t mask)
 
    if (vlog_is_array(v) || vlog_is_dynamic(v)
        || (type != NULL && vlog_has_handles(type))
-       || !(mask & (TM_INTEGRAL | TM_REAL | TM_STRING | TM_STRUCT | TM_QUEUE))) {
+       || !(mask & (TM_INTEGRAL | TM_REAL | TM_STRING | TM_STRUCT | TM_QUEUE
+                    | TM_CLASS))) {
       error_at(vlog_loc(v), "sorry, messages with this type are not "
                "supported");
       return false;
@@ -3952,7 +4074,7 @@ void vlog_check(vlog_node_t v)
       vlog_check_package(v);
       break;
    case V_CLASS_DECL:
-      vlog_check_decls(v);
+      vlog_check_class_decl(v);
       break;
    case V_NET_DECL:
       vlog_check_net_decl(v);

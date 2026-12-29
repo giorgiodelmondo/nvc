@@ -854,6 +854,7 @@ EXTRA_DIST += \
 	test/regress/case8.vhd \
 	test/regress/case9.vhd \
 	test/regress/class_err1.sh \
+	test/regress/class_err2.sh \
 	test/regress/cmdline11.sh \
 	test/regress/cmdline12.sh \
 	test/regress/cmdline13.sh \
@@ -2849,6 +2850,11 @@ EXTRA_DIST += \
 	test/vlog/class1.sv \
 	test/vlog/class2.sv \
 	test/vlog/class3.sv \
+	test/vlog/class4.sv \
+	test/vlog/class5.sv \
+	test/vlog/class6.sv \
+	test/vlog/class7.sv \
+	test/vlog/class8.sv \
 	test/vlog/concat1.v \
 	test/vlog/const1.v \
 	test/vlog/const2.v \

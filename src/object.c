@@ -1091,6 +1091,10 @@ static bool object_copy_mark(object_t *object, object_copy_ctx_t *ctx)
          return map != NULL;
    }
 
+   if (!marked && ctx->should_stop != NULL
+       && (*ctx->should_stop)(object, ctx->pred_context))
+      return false;
+
    if (!marked && ctx->should_copy[object->tag] != NULL)
       marked = (*ctx->should_copy[object->tag])(object, ctx->pred_context);
 

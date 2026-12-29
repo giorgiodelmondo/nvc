@@ -89,18 +89,21 @@ typedef enum {
 
 typedef struct _rt_message {
    struct _rt_message *next;
+   struct _rt_message *chain;    // All messages of the model
+   struct _rt_message *back;
    uint64_t            tag;      // Identifies the type
    unsigned            nwords;
    uint64_t            words[];
 } rt_message_t;
 
 typedef struct _rt_waiter {
-   struct _rt_waiter *next;
-   rt_proc_t         *proc;
-   rt_message_t      *message;   // Of a process which waits for space
-   uint64_t           tag;
-   int64_t            keys;
-   bool               peek;
+   struct _rt_waiter  *next;
+   struct _rt_waiter **link;     // Pointer to this in the list
+   rt_proc_t          *proc;
+   rt_message_t       *message;  // Of a process which waits for space
+   uint64_t            tag;
+   int64_t             keys;
+   bool                peek;
 } rt_waiter_t;
 
 // A semaphore or mailbox
@@ -108,6 +111,7 @@ typedef struct {
    rt_message_t  *messages;
    rt_message_t **tail;
    rt_waiter_t   *waiters;
+   rt_waiter_t  **last;
    int64_t        count;     // Number of messages or keys
    int64_t        bound;
 } rt_queue_t;
@@ -129,6 +133,7 @@ typedef struct {
    report_stage_t report : 8;
    proc_list_t   children;
    rt_queue_t   *queue;     // Suspended until this has a message or keys
+   rt_waiter_t  *waiter;
    rt_message_t *message;   // Received while the process was suspended
 } rt_fork_t;
 

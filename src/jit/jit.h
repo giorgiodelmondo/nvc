@@ -67,6 +67,8 @@ typedef struct {
 typedef void (*jit_irq_fn_t)(jit_t *, void *);
 typedef void (*jit_debug_fn_t)(jit_t *, const loc_t *, int, void *);
 
+typedef void (*jit_mark_fn_t)(mspace_t *, void *, void *);
+
 jit_t *jit_new(unit_registry_t *ur, mir_context_t *mc);
 void jit_free(jit_t *j);
 jit_handle_t jit_compile(jit_t *j, ident_t name);
@@ -80,6 +82,7 @@ extern int jit_debug_hooks;   // Non-zero while a hook is installed
 void jit_set_debug_hook(jit_t *j, jit_debug_fn_t fn, void *ctx);
 void jit_set_silent(jit_t *j, bool silent);
 mspace_t *jit_get_mspace(jit_t *j);
+void jit_set_mark_fn(jit_t *j, jit_mark_fn_t fn, void *context);
 bool jit_exit_status(jit_t *j, int *status);
 void jit_reset_exit_status(jit_t *j);
 void jit_add_tier(jit_t *j, int threshold, const jit_plugin_t *plugin);

@@ -139,6 +139,35 @@ typedef struct {
 #define MAX_EXPAND_DEPTH  16
 #define MAX_EXPAND_TOKENS 20000
 
+// Method or initial value which is parsed at the end of the class
+typedef struct {
+   vlog_node_t  class;
+   vlog_node_t  node;
+   vlog_node_t  scope;
+   bool         constructor;
+   bool         done;
+   token_list_t tokens;
+} class_body_t;
+
+// Initial value of a member or the arguments for the base class
+typedef struct {
+   vlog_node_t  class;
+   vlog_node_t  member;
+   vlog_node_t  scope;
+   vlog_node_t  stmt;
+   token_list_t tokens;
+} class_value_t;
+
+// Class or method which must be declared before the end of the scope
+typedef struct {
+   vlog_node_t node;
+   vlog_node_t scope;
+} class_forward_t;
+
+static A(class_body_t)     class_bodies;
+static A(class_value_t)    class_values;
+static A(class_forward_t)  class_forwards;
+static hash_t             *class_outer;    // Class which contains another
 static token_list_t       *recording;
 static token_list_t       *replay;
 static unsigned            replay_pos;
@@ -229,6 +258,37 @@ static vlog_node_t p_type_identifier(void);
 static ident_t p_identifier(void);
 static vlog_node_t p_sampled_value_function(vlog_node_t error, ident_t id);
 static vlog_node_t p_check_spec(bool allow_disable);
+static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt,
+                                  bool foreign);
+static void p_list_of_arguments(vlog_node_t call);
+static void p_tf_port_list(vlog_node_t tf);
+static void p_tf_port_declaration(vlog_node_t tf);
+static vlog_node_t p_type_declaration(void);
+static vlog_node_t p_function_data_type_or_implicit(void);
+static vlog_node_t p_virtual_interface_type(void);
+static vlog_node_t p_dynamic_array_new(vlog_node_t dt);
+static void p_class_declaration(vlog_node_t parent);
+static void p_class_method_body(vlog_node_t class, vlog_node_t v, ident_t id);
+static vlog_node_t p_class_new(vlog_node_t dt);
+static vlog_node_t p_class_member(vlog_node_t class, vlog_node_t object);
+static vlog_node_t p_implicit_class_handle(void);
+static vlog_node_t p_method_arguments(vlog_node_t d, vlog_node_t object,
+                                      ident_t id);
+static vlog_node_t copy_function(vlog_node_t class);
+static vlog_node_t make_reference(ident_t id);
+static vlog_node_t member_of_this(vlog_node_t d, ident_t id, const char *name);
+static vlog_node_t this_reference(const char *name);
+static vlog_node_t own_constructor(vlog_node_t class);
+static void declare_forward_class(ident_t id);
+static bool is_class(vlog_node_t v);
+static bool is_subroutine(vlog_node_t v);
+static bool is_object_property(vlog_node_t v);
+static bool scan_extern_body(void);
+static bool is_constructor(vlog_node_t v);
+static void p_extern_body(bool is_task);
+static void end_class_scope(void);
+static void check_visible(vlog_node_t d, vlog_node_t owner, ident_t id);
+static void check_inherited(vlog_node_t d, ident_t id);
 
 typedef struct {
    ident_t   name;
@@ -377,8 +437,39 @@ static ident_t peek_ident(int n)
 
 static int peek_scope(void)
 {
-   // The number of tokens in the package scope prefix if there is one
-   return peek() == tID && peek_nth(2) == tSCOPE ? 2 : 0;
+   // The number of tokens in the package or class scope prefix if there is
+   // one
+
+   if (peek() != tID || peek_nth(2) != tSCOPE)
+      return 0;
+
+   int n = 2;
+   while (n + 4 < TOKENQ_SIZE && peek_nth(n + 1) == tID
+          && peek_nth(n + 2) == tSCOPE)
+      n += 2;
+
+   return n;
+}
+
+static vlog_node_t scope_class(vlog_node_t d)
+{
+   // The class if this declaration can be used as the prefix of ::
+
+   if (d == NULL)
+      return NULL;
+
+   switch (vlog_kind(d)) {
+   case V_CLASS_DECL:
+      return d;
+   case V_TYPE_DECL:
+      if (!is_dependent_type(d) && !vlog_has_unpacked_dims(d)) {
+         vlog_node_t type = vlog_get_type(d);
+         return is_class(type) ? type : NULL;
+      }
+      // Fall-through
+   default:
+      return NULL;
+   }
 }
 
 static vlog_node_t peek_reference(void)
@@ -388,18 +479,35 @@ static vlog_node_t peek_reference(void)
    if (peek_scope() == 0)
       return vlog_symtab_query(symtab, peek_ident(1));
 
-   if (is_unit_prefix(peek_ident(1)))
-      return peek_nth(3) == tID
-         ? vlog_symtab_query_unit(symtab, peek_ident(3)) : NULL;
+   int n = 1;
+   vlog_node_t d = NULL;
+   if (is_unit_prefix(peek_ident(1))) {
+      if (peek_nth(3) == tID)
+         d = vlog_symtab_query_unit(symtab, peek_ident(3));
+      n = 3;
+   }
+   else if (scope_class((d = vlog_symtab_query(symtab, peek_ident(1)))) == NULL) {
+      vlog_node_t pack = NULL;
+      if (peek_nth(3) == tID)
+         pack = find_package(peek_ident(1));
 
-   vlog_node_t pack = NULL;
-   if (peek_nth(3) == tID)
-      pack = find_package(peek_ident(1));
+      if (pack == NULL)
+         return NULL;
 
-   if (pack == NULL)
-      return NULL;
+      d = vlog_symtab_query_package(symtab, pack, peek_ident(3));
+      n = 3;
+   }
 
-   return vlog_symtab_query_package(symtab, pack, peek_ident(3));
+   while (d != NULL && n + 2 < TOKENQ_SIZE && peek_nth(n + 1) == tSCOPE) {
+      vlog_node_t class = scope_class(d), owner;
+      if (class == NULL || peek_nth(n + 2) != tID)
+         return NULL;
+
+      d = vlog_class_member(class, peek_ident(n + 2), &owner);
+      n += 2;
+   }
+
+   return d;
 }
 
 static void vlog_parse_error_cb(void)
@@ -1778,8 +1886,13 @@ static vlog_node_t p_data_type(void)
    case tID:
       if (scan_queue_type())
          return p_queue_type();
-      else
-         return p_packed_array_of(p_type_identifier());
+      else {
+         vlog_node_t v = p_type_identifier();
+         if (is_class(v))
+            return v;
+
+         return p_packed_array_of(v);
+      }
 
    case tTYPE:
       return p_type_reference();
@@ -2949,10 +3062,32 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
 
       vlog_node_t type = vlog_get_type(prefix);
 
+      if (vlog_is_event_member(prefix)
+          && icmp(peek_ident(1), "triggered")) {
+         vlog_node_t call = vlog_new(V_METHOD_CALL);
+         vlog_set_ident(call, p_identifier());
+         vlog_set_value(call, prefix);
+         vlog_set_subkind(call, V_METHOD_EVENT_TRIGGERED);
+
+         if (optional(tLPAREN))
+            consume(tRPAREN);
+
+         vlog_set_loc(call, CURRENT_LOC);
+
+         prefix = call;
+         continue;
+      }
+
+      if (is_class(type)) {
+         prefix = p_class_member(type, prefix);
+         continue;
+      }
+
       const bool is_event = type != NULL && vlog_kind(type) == V_DATA_TYPE
          && vlog_subkind(type) == DT_EVENT;
 
-      if (is_event || vlog_is_string(prefix) || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
+      if (is_event || vlog_is_string(prefix)
+          || (type != NULL && vlog_kind(type) == V_ENUM_DECL)
           || peek_nth(2) == tLPAREN || vlog_is_queue(prefix)) {
          vlog_node_t call = vlog_new(V_METHOD_CALL);
          vlog_set_value(call, prefix);
@@ -3069,16 +3204,21 @@ static vlog_node_t p_package_scoped_select(void)
 
    BEGIN("select");
 
-   vlog_node_t d = p_package_scoped_identifier();
+   vlog_node_t d = p_package_scoped_identifier(), v = NULL;
 
-   vlog_node_t v = vlog_new(V_REF);
-   vlog_set_ident(v, d != NULL ? vlog_ident(d) : error_marker());
-   vlog_set_loc(v, CURRENT_LOC);
+   if (d != NULL && is_object_property(d))
+      v = member_of_this(d, vlog_ident(d), "this");
 
-   if (d != NULL)
-      vlog_set_ref(v, d);
-   else
-      vlog_symtab_lookup(symtab, v);
+   if (v == NULL) {
+      v = vlog_new(V_REF);
+      vlog_set_ident(v, d != NULL ? vlog_ident(d) : error_marker());
+      vlog_set_loc(v, CURRENT_LOC);
+
+      if (d != NULL)
+         vlog_set_ref(v, d);
+      else
+         vlog_symtab_lookup(symtab, v);
+   }
 
    vlog_node_t prefix = p_member_select(v);
    check_not_subroutine_name(prefix);
@@ -3111,13 +3251,7 @@ static vlog_node_t p_select(ident_t id)
       prefix = p_hierarchical_identifier(id);
    }
    else {
-      prefix = vlog_new(V_REF);
-      vlog_set_ident(prefix, id);
-      vlog_set_loc(prefix, CURRENT_LOC);
-
-      vlog_symtab_lookup(symtab, prefix);
-
-      prefix = p_member_select(prefix);
+      prefix = p_member_select(make_reference(id));
       check_not_subroutine_name(prefix);
    }
 
@@ -3946,10 +4080,29 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
       return v;
    }
 
+   const bool scoped = peek_scope() > 0;
+   vlog_node_t d = peek_reference();
+   if (d != NULL && is_subroutine(d)
+       && vlog_ident(d) != peek_ident(peek_scope() + 1)) {
+      // Method of the current object or one which is static
+      ident_t id = peek_ident(peek_scope() + 1);
+      if (scoped)
+         p_package_scoped_identifier();
+      else {
+         p_identifier();
+         check_inherited(d, id);
+      }
+
+      vlog_node_t v =
+         p_method_arguments(d, this_reference(scoped ? "super" : "this"), id);
+      vlog_change_kind(v, kind);
+      return v;
+   }
+
    vlog_node_t v = vlog_new(kind);
 
    ident_t id;
-   if (peek_scope()) {
+   if (scoped) {
       vlog_node_t decl = p_package_scoped_identifier();
       if (decl != NULL)
          vlog_set_ref(v, decl);
@@ -3989,12 +4142,7 @@ static vlog_node_t p_method_call_root(void)
 
    BEGIN("method call root");
 
-   vlog_node_t v = vlog_new(V_REF);
-   vlog_set_ident(v, p_identifier());
-   vlog_set_loc(v, CURRENT_LOC);
-
-   vlog_symtab_lookup(symtab, v);
-   return v;
+   return make_reference(p_identifier());
 }
 
 static void p_method_call_body(vlog_node_t v)
@@ -4021,7 +4169,7 @@ static vlog_node_t p_method_call(void)
       return p_member_select(p_hierarchical_identifier(p_identifier()));
    }
 
-   return p_member_select(p_method_call_root());
+   return p_index_select(p_member_select(p_method_call_root()));
 }
 
 static vlog_node_t scale_time_function(vlog_node_t v)
@@ -4356,9 +4504,42 @@ static vlog_node_t p_package_scope(void)
 static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt);
 static vlog_node_t p_dynamic_array_new(vlog_node_t dt);
 
+static vlog_node_t p_class_scope(vlog_node_t v)
+{
+   // { :: identifier } where V is the class for the first name
+
+   while (peek() == tSCOPE && peek_nth(2) == tID) {
+      vlog_node_t class = scope_class(v);
+      if (class == NULL) {
+         parse_error(&state.last_loc, "%pQ is not a class", vlog_ident(v));
+         drop_tokens_until(&state, tID);
+         return NULL;
+      }
+
+      consume(tSCOPE);
+
+      ident_t id = p_identifier();
+      vlog_node_t owner = NULL, d = vlog_class_member(class, id, &owner);
+      if (d == NULL) {
+         if (vlog_flags(class) & VLOG_F_FORWARD)
+            parse_error(&state.last_loc, "class %pQ must be declared before "
+                        "its members can be used", vlog_ident(class));
+         else
+            parse_error(&state.last_loc, "class %pQ has no field named %pQ",
+                        vlog_ident(class), id);
+         return NULL;
+      }
+
+      check_visible(d, owner, id);
+      v = d;
+   }
+
+   return v;
+}
+
 static vlog_node_t p_package_scoped_identifier(void)
 {
-   // package_scope identifier
+   // package_scope identifier | class_scope identifier
 
    if (peek_scope() && is_unit_prefix(peek_ident(1))) {
       consume(tID);
@@ -4369,8 +4550,18 @@ static vlog_node_t p_package_scoped_identifier(void)
       if (v == NULL)
          parse_error(&state.last_loc, "no declaration of %pQ in the "
                      "compilation unit scope", id);
+      else
+         v = p_class_scope(v);
 
       return v;
+   }
+
+   if (peek_scope()) {
+      vlog_node_t d = vlog_symtab_query(symtab, peek_ident(1));
+      if (scope_class(d) != NULL) {
+         consume(tID);
+         return p_class_scope(d);
+      }
    }
 
    vlog_node_t pack = p_package_scope();
@@ -4383,6 +4574,8 @@ static vlog_node_t p_package_scoped_identifier(void)
    if (v == NULL)
       parse_error(&state.last_loc, "package %pQ does not contain a "
                   "declaration of %pQ", vlog_ident2(pack), id);
+   else
+      v = p_class_scope(v);
 
    return v;
 }
@@ -4460,6 +4653,8 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
       return p_assignment_pattern_expression(dt ? vlog_value_type(dt) : NULL);
    else if (peek() == tNEW && peek_nth(2) == tLSQUARE && dt != NULL)
       return p_dynamic_array_new(vlog_value_type(dt));
+   else if (peek() == tNEW && dt != NULL)
+      return p_class_new(vlog_get_type(dt));
 
    BEGIN("expression");
 
@@ -5067,6 +5262,21 @@ static vlog_node_t p_let_expression(void)
    return vlog_rewrite(copy, NULL, let_rewrite_cb, &le);
 }
 
+static vlog_node_t p_typed_new(void)
+{
+   // class_scope new [ ( list_of_arguments ) ]
+
+   vlog_node_t d;
+   if (peek_scope() > 2)
+      d = p_package_scoped_identifier();
+   else
+      d = vlog_symtab_query(symtab, p_identifier());
+
+   consume(tSCOPE);
+
+   return p_class_new(scope_class(d));
+}
+
 static vlog_node_t p_primary(void)
 {
    // primary_literal | empty_queue
@@ -5082,9 +5292,18 @@ static vlog_node_t p_primary(void)
 
    vlog_node_t head;
    switch (peek()) {
+   case tTHIS:
+   case tSUPER:
+      head = p_index_select(p_member_select(p_implicit_class_handle()));
+      break;
    case tID:
       if (peek_scope() == 0 && is_let(peek_reference())) {
          head = p_let_expression();
+         break;
+      }
+      else if (peek_scope() && peek_nth(peek_scope() + 1) == tNEW) {
+         // Object of a class derived from that of the target
+         head = p_typed_new();
          break;
       }
 
@@ -5220,7 +5439,8 @@ static vlog_node_t p_primary(void)
       case V_ARRAY_METHOD:
       case V_METHOD_CALL:
          if (vlog_is_dynamic(head)
-             || (peek() == tDOT && vlog_is_string(head)))
+             || (peek() == tDOT
+                 && (vlog_is_string(head) || is_class(vlog_get_type(head)))))
             head = p_index_select(p_member_select(head));
          break;
       default:
@@ -5339,6 +5559,8 @@ static vlog_node_t p_nonbinary_expression(void)
       return p_primary();
 
    switch (peek()) {
+   case tTHIS:
+   case tSUPER:
    case tID:
    case tSTRING:
    case tNUMBER:
@@ -5787,12 +6009,7 @@ static vlog_node_t p_delay_value(void)
       }
    case tID:
       {
-         vlog_node_t v = vlog_new(V_REF);
-         vlog_set_ident(v, p_identifier());
-         vlog_set_loc(v, CURRENT_LOC);
-
-         vlog_symtab_lookup(symtab, v);
-         return scale_delay(v);
+         return scale_delay(make_reference(p_identifier()));
       }
    case tTIMELIT:
       {
@@ -6186,7 +6403,9 @@ static vlog_node_t p_variable_lvalue(void)
    }
    else {
       vlog_node_t v;
-      if (peek_scope())
+      if (scan(tTHIS, tSUPER))
+         v = p_index_select(p_member_select(p_implicit_class_handle()));
+      else if (peek_scope())
          v = p_package_scoped_select();
       else
          v = p_select(p_identifier());
@@ -6229,32 +6448,6 @@ static vlog_node_t p_net_lvalue(void)
       vlog_set_loc(v, CURRENT_LOC);
       return v;
    }
-}
-
-static vlog_node_t p_class_new(vlog_node_t dt)
-{
-   // [ class_scope ] new [ ( list_of_arguments ) ]
-   //    | new expression
-
-   BEGIN("class new");
-
-   consume(tNEW);
-
-   if (dt == NULL || (vlog_kind(dt) != V_CLASS_DECL && !vlog_is_queue(dt))) {
-      error_at(&state.last_loc, "new class expression must have class type");
-      dt = NULL;
-   }
-
-   vlog_node_t v = vlog_new(V_CLASS_NEW);
-   vlog_set_type(v, dt);
-
-   if (optional(tLPAREN)) {
-      p_list_of_arguments(v);
-      consume(tRPAREN);
-   }
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
 }
 
 static vlog_node_t p_dynamic_array_new(vlog_node_t dt)
@@ -6779,6 +6972,8 @@ static vlog_node_t p_par_block(ident_t id)
    return v;
 }
 
+static vlog_node_t p_method_call_statement(vlog_node_t call);
+
 static vlog_node_t p_subroutine_call_statement(void)
 {
    // subroutine_call ; | void ' ( function_subroutine_call ) ;
@@ -6800,7 +6995,7 @@ static vlog_node_t p_subroutine_call_statement(void)
             peek() == tSYSTASK ? V_SYS_FCALL : V_USER_FCALL;
 
          vlog_node_t call;
-         if (peek() == tID)
+         if (scan(tID, tTHIS, tSUPER))
             call = p_primary();   // May be a method of an object
          else
             call = p_subroutine_call(kind);
@@ -6826,6 +7021,17 @@ static vlog_node_t p_subroutine_call_statement(void)
    case tID:
    default:
       v = p_subroutine_call(V_USER_TCALL);
+      if (peek() == tDOT && vlog_kind(v) == V_USER_TCALL
+          && vlog_has_ref(v)) {
+         // Method of the object returned by a function
+         vlog_change_kind(v, V_USER_FCALL);
+         v = p_index_select(p_member_select(v));
+         if (vlog_kind(v) == V_USER_FCALL)
+            vlog_change_kind(v, V_USER_TCALL);
+         else if (vlog_kind(v) == V_ARRAY_METHOD
+                  || vlog_kind(v) == V_METHOD_CALL)
+            v = p_method_call_statement(v);
+      }
       break;
    }
 
@@ -7269,23 +7475,26 @@ static vlog_node_t p_loop_statement(void)
 
          consume(tLPAREN);
 
-         if (is_instance(peek_reference()))
+         if (peek() == tID && is_instance(peek_reference()))
             vlog_set_value(v, p_hierarchical_identifier(p_identifier()));
          else {
-            vlog_node_t ref = vlog_new(V_REF);
-            if (peek_scope() != 0) {
+            vlog_node_t ref;
+            if (scan(tTHIS, tSUPER))
+               ref = p_implicit_class_handle();
+            else if (peek_scope() != 0) {
                vlog_node_t d = p_package_scoped_identifier();
+
+               ref = vlog_new(V_REF);
                vlog_set_ident(ref, d != NULL ? vlog_ident(d) : error_marker());
+               vlog_set_loc(ref, &state.last_loc);
+
                if (d != NULL)
                   vlog_set_ref(ref, d);
+               else
+                  vlog_symtab_lookup(symtab, ref);
             }
             else
-               vlog_set_ident(ref, p_identifier());
-
-            vlog_set_loc(ref, &state.last_loc);
-
-            if (!vlog_has_ref(ref))
-               vlog_symtab_lookup(symtab, ref);
+               ref = make_reference(p_identifier());
 
             vlog_set_value(v, p_foreach_prefix(p_member_select(ref)));
          }
@@ -7643,6 +7852,8 @@ static vlog_node_t p_jump_statement(void)
 
             vlog_set_value(v, p_pattern_or_expression(dt));
          }
+         else if (subr != NULL && is_constructor(subr))
+            vlog_set_value(v, this_reference("this"));
 
          consume(tSEMI);
 
@@ -9488,6 +9699,7 @@ static vlog_node_t p_statement_item(ident_t id)
          }
          // Fall-through
       default:
+      variable:
          {
             vlog_node_t lhs = p_variable_lvalue(), v;
 
@@ -9496,6 +9708,17 @@ static vlog_node_t p_statement_item(ident_t id)
                if (vlog_kind(lhs) == V_METHOD_CALL
                    || vlog_kind(lhs) == V_ARRAY_METHOD) {
                   v = p_method_call_statement(lhs);
+                  break;
+               }
+               else if (vlog_kind(lhs) == V_REF
+                        && vlog_ident(lhs) == error_marker()) {
+                  v = empty_statement();   // Was earlier error
+                  break;
+               }
+               else if (vlog_kind(lhs) == V_USER_FCALL
+                        || vlog_kind(lhs) == V_USER_TCALL) {
+                  vlog_change_kind(lhs, V_USER_TCALL);
+                  v = lhs;
                   break;
                }
                v = p_blocking_assignment(lhs);
@@ -9516,6 +9739,28 @@ static vlog_node_t p_statement_item(ident_t id)
             return v;
          }
       }
+   case tSUPER:
+      if (peek_nth(2) == tDOT && peek_nth(3) == tNEW) {
+         consume(tSUPER);
+         consume(tDOT);
+         consume(tNEW);
+
+         parse_error(CURRENT_LOC, "super.new must be the first statement in "
+                     "the constructor of a class");
+
+         if (optional(tLPAREN)) {
+            vlog_node_t call = vlog_new(V_USER_FCALL);
+            vlog_set_ident(call, error_marker());
+            p_list_of_arguments(call);
+            consume(tRPAREN);
+         }
+
+         consume(tSEMI);
+         return empty_statement();
+      }
+      // Fall-through
+   case tTHIS:
+      goto variable;
    case tLBRACE:
       {
          vlog_node_t lhs = p_variable_lvalue(), v;
@@ -12006,10 +12251,14 @@ static vlog_node_t p_type_declaration(void)
    // before the full declaration
    const bool has_kind = scan(tENUM, tSTRUCT, tUNION, tCLASS);
    if (peek_nth(has_kind + 1) == tID && peek_nth(has_kind + 2) == tSEMI) {
+      bool is_forward = false;
       if (has_kind)
-         one_of(tENUM, tSTRUCT, tUNION, tCLASS);
+         is_forward = one_of(tENUM, tSTRUCT, tUNION, tCLASS) == tCLASS;
 
-      p_identifier();
+      ident_t id = p_identifier();
+      if (is_forward)
+         declare_forward_class(id);
+
       consume(tSEMI);
       return NULL;
    }
@@ -12176,8 +12425,7 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
       break;
    case tIMPORT:
       if (peek_nth(2) == tSTRING) {
-         vlog_node_t v = p_dpi_import(kind == V_VAR_DECL
-                                      && vlog_kind(parent) != V_CLASS_DECL);
+         vlog_node_t v = p_dpi_import(kind == V_VAR_DECL);
          if (v != NULL)
             vlog_add_decl(parent, v);
       }
@@ -12228,9 +12476,6 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
             p_list_of_static_decl_assignments(dt, flags);
          else {
             p_list_of_variable_decl_assignments(parent, dt, kind);
-
-            if (is_static && vlog_kind(parent) == V_CLASS_DECL)
-               flags |= VLOG_F_STATIC;
 
             const int ndecls = vlog_decls(parent);
             for (int i = first; i < ndecls; i++) {
@@ -12457,6 +12702,11 @@ static void p_task_body_declaration(vlog_node_t task)
 
    BEGIN("task body declaration");
 
+   if (scan_extern_body()) {
+      p_extern_body(true);
+      return;
+   }
+
    ident_t id = p_identifier();
    vlog_set_ident(task, id);
    vlog_set_ident2(task, vlog_symtab_qualified(symtab) ?: unit_scope());
@@ -12547,6 +12797,9 @@ static vlog_node_t p_task_declaration(void)
 
    lifetime = save_lifetime;
 
+   if (!vlog_has_ident(v))
+      return NULL;   // Body of a method declared in a class
+
    vlog_set_loc(v, CURRENT_LOC);
    return v;
 }
@@ -12582,7 +12835,23 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tID:
       {
          vlog_node_t dt = peek_reference();
-         if (peek_scope() || (dt != NULL && is_data_type(dt)))
+         if (peek_scope()) {
+            switch (peek_nth(peek_scope() + 1)) {
+            case tNEW:
+               return p_implicit_data_type();
+            default:
+               break;
+            }
+
+            switch (peek_nth(peek_scope() + 2)) {
+            case tLPAREN:
+            case tSEMI:
+               return p_implicit_data_type();
+            default:
+               return p_data_type();
+            }
+         }
+         else if (dt != NULL && is_data_type(dt))
             return p_data_type();
          else
             return p_implicit_data_type();
@@ -12604,6 +12873,12 @@ static void p_function_body_declaration(vlog_node_t func)
    BEGIN("function body declaration");
 
    vlog_node_t dt = p_function_data_type_or_implicit();
+
+   if (scan_extern_body()) {
+      p_extern_body(false);
+      return;
+   }
+
    if (dt != NULL) {   // Otherwise void
       vlog_set_type(func, dt);
 
@@ -12690,6 +12965,9 @@ static vlog_node_t p_function_declaration(void)
    p_function_body_declaration(v);
 
    lifetime = save_lifetime;
+
+   if (!vlog_has_ident(v))
+      return NULL;   // Body of a method declared in a class
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -13073,7 +13351,997 @@ static void p_local_parameter_declaration(vlog_node_t parent)
    p_list_of_param_assignments(parent, dt, V_LOCALPARAM);
 }
 
-static void p_class_property(vlog_node_t parent)
+////////////////////////////////////////////////////////////////////////////////
+// Classes
+//
+// A method is stored in the scope that contains the class as a normal task or
+// function called "class::method" which has the object as an additional first
+// argument.  A static member is a variable in the same scope.  The class only
+// has a reference to these.  The bodies of the methods and the initial values
+// are parsed at the end of the class when all of the members are known.
+
+static bool is_class(vlog_node_t v)
+{
+   return v != NULL && vlog_kind(v) == V_CLASS_DECL;
+}
+
+static bool is_method(vlog_node_t v)
+{
+   // True for a task or function which needs an object
+
+   switch (vlog_kind(v)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      return !!(vlog_flags(v) & VLOG_F_METHOD);
+   default:
+      return false;
+   }
+}
+
+static bool is_subroutine(vlog_node_t v)
+{
+   const vlog_kind_t kind = vlog_kind(v);
+   return kind == V_FUNC_DECL || kind == V_TASK_DECL;
+}
+
+static bool is_object_property(vlog_node_t v)
+{
+   return vlog_kind(v) == V_VAR_DECL && (vlog_flags(v) & VLOG_F_MEMBER);
+}
+
+static bool is_super(vlog_node_t v)
+{
+   return vlog_kind(v) == V_REF && vlog_ident(v) == ident_new("super");
+}
+
+static vlog_node_t this_reference(const char *name)
+{
+   // The object whose method is being parsed or NULL
+
+   vlog_node_t subr = vlog_symtab_subr(symtab);
+   if (subr == NULL || !is_method(subr))
+      return NULL;
+
+   vlog_node_t port = vlog_port(subr, 0);
+
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_loc(v, &state.last_loc);
+   vlog_set_ident(v, ident_new(name));
+   vlog_set_ref(v, port);
+   return v;
+}
+
+static vlog_node_t p_implicit_class_handle(void)
+{
+   // this | super | this . super
+
+   BEGIN("implicit class handle");
+
+   bool super = one_of(tTHIS, tSUPER) == tSUPER;
+   if (!super && peek() == tDOT && peek_nth(2) == tSUPER) {
+      consume(tDOT);
+      consume(tSUPER);
+      super = true;
+   }
+
+   vlog_node_t v = this_reference(super ? "super" : "this");
+   if (v == NULL) {
+      parse_error(&state.last_loc, "%s can only be used in a method of a "
+                  "class which is not static", super ? "super" : "this");
+
+      v = vlog_new(V_REF);
+      vlog_set_ident(v, error_marker());
+      vlog_set_loc(v, &state.last_loc);
+      return v;
+   }
+
+   if (super) {
+      vlog_node_t class = vlog_get_type(v);
+      if (vlog_base_class(class) == NULL)
+         parse_error(&state.last_loc, "class %pQ does not extend another class",
+                     vlog_ident(class));
+      else if (peek() != tDOT)
+         parse_error(&state.last_loc, "expected the name of a member after "
+                     "super");
+   }
+
+   return v;
+}
+
+static void check_inherited(vlog_node_t d, ident_t id)
+{
+   // Check a name without a prefix which may be that of a member of a base
+   // class
+
+   vlog_node_t in;
+   for (int nth = 0; (in = vlog_symtab_class(symtab, nth)) != NULL; nth++) {
+      vlog_node_t owner = NULL;
+      if (vlog_class_member(in, id, &owner) == d) {
+         check_visible(d, owner, id);
+         break;
+      }
+   }
+}
+
+static void check_visible(vlog_node_t d, vlog_node_t owner, ident_t id)
+{
+   // See 1800-2023 section 8.18
+
+   vlog_flags_t flags = 0;
+   switch (vlog_kind(d)) {
+   case V_VAR_DECL:
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      flags = vlog_flags(d);
+      break;
+   default:
+      return;
+   }
+
+   if (!(flags & (VLOG_F_LOCAL | VLOG_F_PROTECTED)))
+      return;
+
+   const bool local = !!(flags & VLOG_F_LOCAL);
+   for (int nth = 0;; nth++) {
+      vlog_node_t in = vlog_symtab_class(symtab, nth);
+      if (in == NULL)
+         break;
+      else if (in == owner || (!local && vlog_is_derived(in, owner)))
+         return;
+   }
+
+   diag_t *diag = diag_new(DIAG_ERROR, &state.last_loc);
+   diag_printf(diag, "cannot use %s member %pQ of class %pQ here",
+               local ? "local" : "protected", id, vlog_ident(owner));
+   diag_hint(diag, vlog_loc(d), "%pQ declared here", id);
+   diag_emit(diag);
+}
+
+static vlog_node_t p_method_arguments(vlog_node_t d, vlog_node_t object,
+                                      ident_t id)
+{
+   // [ ( list_of_arguments ) ]
+
+   EXTEND("method call");
+
+   vlog_node_t v =
+      vlog_new(vlog_kind(d) == V_TASK_DECL ? V_USER_TCALL : V_USER_FCALL);
+   vlog_set_ident(v, vlog_ident(d));
+   vlog_set_ref(v, d);
+   vlog_set_loc(v, &state.last_loc);
+
+   if (is_method(d)) {
+      if (object == NULL) {
+         parse_error(&state.last_loc, "an object is needed to call method "
+                     "%pQ as it is not static", id);
+         object = vlog_new(V_NULL);
+         vlog_set_loc(object, &state.last_loc);
+      }
+      else if ((vlog_flags(d) & VLOG_F_ABSTRACT) && is_super(object))
+         parse_error(&state.last_loc, "method %pQ is pure and does not have "
+                     "a body", id);
+
+      vlog_add_param(v, object);
+   }
+
+   if (optional(tLPAREN)) {
+      p_list_of_arguments(v);
+      consume(tRPAREN);
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t p_class_member(vlog_node_t class, vlog_node_t object)
+{
+   // identifier [ ( list_of_arguments ) ]
+
+   EXTEND("class member");
+
+   if (object != NULL && is_super(object) && vlog_base_class(class) != NULL)
+      class = vlog_base_class(class);
+
+   ident_t id = p_identifier();
+
+   vlog_node_t owner = NULL, d = vlog_class_member(class, id, &owner);
+   if (d == NULL) {
+      diag_t *diag = diag_new(DIAG_ERROR, &state.last_loc);
+      if (vlog_flags(class) & VLOG_F_FORWARD)
+         diag_printf(diag, "class %pQ must be declared before its members can "
+                     "be used", vlog_ident(class));
+      else if (icmp(id, "randomize") || icmp(id, "srandom")
+               || icmp(id, "rand_mode") || icmp(id, "constraint_mode")
+               || icmp(id, "get_randstate") || icmp(id, "set_randstate"))
+         diag_printf(diag, "sorry, method %pQ of an object is not supported",
+                     id);
+      else
+         diag_printf(diag, "class %pQ has no field named %pQ",
+                     vlog_ident(class), id);
+      diag_hint(diag, vlog_loc(class), "class declared here");
+      diag_suppress(diag, id == error_marker());
+      diag_emit(diag);
+
+      if (optional(tLPAREN)) {
+         for (int depth = 1; depth > 0 && peek() != tEOF; ) {
+            const token_t tok = peek();
+            skip_token();
+            depth += (tok == tLPAREN) - (tok == tRPAREN);
+         }
+      }
+
+      vlog_node_t v = vlog_new(V_REF);
+      vlog_set_ident(v, error_marker());
+      vlog_set_loc(v, &state.last_loc);
+      vlog_symtab_lookup(symtab, v);
+      return v;
+   }
+
+   check_visible(d, owner, id);
+
+   if (is_subroutine(d))
+      return p_method_arguments(d, object, id);
+
+   vlog_node_t v;
+   if (is_object_property(d) && object != NULL) {
+      v = vlog_new(V_MEMBER_REF);
+      vlog_set_value(v, object);
+      vlog_set_ident(v, id);
+   }
+   else {
+      if (is_object_property(d))
+         parse_error(&state.last_loc, "an object is needed to use member %pQ "
+                     "as it is not static", id);
+      else if (is_data_type(d))
+         parse_error(&state.last_loc, "data type %pQ cannot be used here", id);
+
+      v = vlog_new(V_REF);
+      vlog_set_ident(v, id);
+   }
+
+   vlog_set_ref(v, d);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t member_of_this(vlog_node_t d, ident_t id, const char *name)
+{
+   // Member of the current object where the prefix is omitted
+
+   vlog_node_t object = this_reference(name);
+   if (object == NULL) {
+      parse_error(&state.last_loc, "member %pQ cannot be used here as it is "
+                  "not static", id);
+      return NULL;
+   }
+
+   vlog_node_t v = vlog_new(V_MEMBER_REF);
+   vlog_set_value(v, object);
+   vlog_set_ident(v, id);
+   vlog_set_ref(v, d);
+   vlog_set_loc(v, &state.last_loc);
+   return v;
+}
+
+static vlog_node_t make_reference(ident_t id)
+{
+   // Reference to the object with this name which was the last token
+
+   vlog_node_t d = vlog_symtab_query(symtab, id);
+   if (d != NULL)
+      check_inherited(d, id);
+
+   if (d != NULL && is_object_property(d)) {
+      vlog_node_t v = member_of_this(d, id, "this");
+      if (v != NULL)
+         return v;
+   }
+
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_ident(v, id);
+   vlog_set_loc(v, &state.last_loc);
+
+   vlog_symtab_lookup(symtab, v);
+   return v;
+}
+
+static ident_t member_name(vlog_node_t class, ident_t id)
+{
+   return ident_sprintf("%s::%s", istr(vlog_ident(class)), istr(id));
+}
+
+static vlog_node_t class_container(void)
+{
+   // Methods and static members are stored in this scope
+
+   vlog_node_t scope = vlog_symtab_static_scope(symtab) ?: unit_node;
+   assert(scope != NULL);
+   return scope;
+}
+
+static void add_class_member(vlog_node_t class, vlog_node_t d, ident_t id)
+{
+   // Add a reference to a method or static member
+
+   vlog_node_t owner, prev = vlog_class_member(class, id, &owner);
+   if (prev != NULL && owner == class) {
+      diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(d));
+      diag_printf(diag, "duplicate declaration of %pQ", id);
+      diag_hint(diag, vlog_loc(prev), "%pQ was previously declared here", id);
+      diag_hint(diag, vlog_loc(d), "duplicate declaration");
+      diag_emit(diag);
+      return;
+   }
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_loc(ref, vlog_loc(d));
+   vlog_set_ident(ref, id);
+   vlog_set_ref(ref, d);
+
+   vlog_add_decl(class, ref);
+}
+
+static void capture_token(token_list_t *list)
+{
+   (void)peek();
+   APUSH(*list, copy_token(&(state.tokenq[state.tokenq_tail])));
+   skip_token();
+}
+
+static void capture_value(token_list_t *list)
+{
+   // Store the tokens of an expression up to the next comma or semicolon
+
+   for (int depth = 0;;) {
+      switch (peek()) {
+      case tEOF:
+      case tSEMI:
+         return;
+      case tCOMMA:
+         if (depth == 0)
+            return;
+         break;
+      case tLPAREN:
+      case tLSQUARE:
+      case tLBRACE:
+         depth++;
+         break;
+      case tRPAREN:
+      case tRSQUARE:
+      case tRBRACE:
+         depth--;
+         break;
+      default:
+         break;
+      }
+
+      capture_token(list);
+   }
+}
+
+static void capture_arguments(token_list_t *list)
+{
+   // Store the tokens between the parentheses
+
+   consume(tLPAREN);
+
+   for (int depth = 1; peek() != tEOF; ) {
+      const token_t tok = peek();
+      depth += (tok == tLPAREN) - (tok == tRPAREN);
+      if (depth == 0)
+         break;
+
+      capture_token(list);
+   }
+
+   consume(tRPAREN);
+}
+
+static vlog_node_t p_initial_value(vlog_node_t d)
+{
+   if (peek() == tNEW && peek_nth(2) == tLSQUARE)
+      return p_dynamic_array_new(vlog_value_type(d));
+   else if (peek() == tNEW)
+      return p_class_new(vlog_get_type(d));
+   else
+      return p_pattern_or_expression(d);
+}
+
+static void push_class_scope(vlog_node_t class)
+{
+   vlog_node_t outer = class_outer != NULL ? hash_get(class_outer, class) : NULL;
+   if (outer != NULL)
+      push_class_scope(outer);
+
+   vlog_symtab_push(symtab, class);
+}
+
+static void pop_class_scope(vlog_node_t class)
+{
+   vlog_symtab_pop(symtab);
+
+   vlog_node_t outer = class_outer != NULL ? hash_get(class_outer, class) : NULL;
+   if (outer != NULL)
+      pop_class_scope(outer);
+}
+
+static vlog_node_t own_constructor(vlog_node_t class)
+{
+   // The constructor or NULL if no code is needed
+
+   vlog_node_t owner, d = vlog_class_member(class, ident_new("new"), &owner);
+   return d != NULL && owner == class ? d : NULL;
+}
+
+static bool is_constructor(vlog_node_t v)
+{
+   return vlog_kind(v) == V_FUNC_DECL && (vlog_flags(v) & VLOG_F_METHOD)
+      && own_constructor(vlog_type(vlog_port(v, 0))) == v;
+}
+
+static void replay_member_value(void *arg)
+{
+   class_value_t *cv = arg;
+   vlog_node_t d = cv->member;
+
+   vlog_node_t object = this_reference("this");
+   assert(object != NULL);
+
+   vlog_node_t target = vlog_new(V_MEMBER_REF);
+   vlog_set_ident(target, vlog_ident(d));
+   vlog_set_value(target, object);
+   vlog_set_ref(target, d);
+   vlog_set_loc(target, vlog_loc(d));
+
+   vlog_node_t v = vlog_new(V_BASSIGN);
+   vlog_set_target(v, target);
+   vlog_set_value(v, p_initial_value(d));
+   vlog_set_loc(v, vlog_loc(d));
+
+   if (peek() != tEOF)
+      one_of(tCOMMA, tSEMI);
+
+   cv->stmt = v;
+}
+
+static void replay_base_arguments(void *arg)
+{
+   p_list_of_arguments(arg);
+
+   if (peek() != tEOF)
+      one_of(tRPAREN);
+}
+
+static void p_constructor_start(vlog_node_t class, vlog_node_t func)
+{
+   // Statements before those in the source: assign the result, call the
+   // constructor of the base class and then set the initial values, see
+   // 1800-2023 section 8.7
+
+   vlog_node_t result = vlog_new(V_REF);
+   vlog_set_ident(result, vlog_ident(func));
+   vlog_set_ref(result, func);
+   vlog_set_loc(result, vlog_loc(func));
+
+   vlog_node_t object = this_reference("this");
+   vlog_set_loc(object, vlog_loc(func));
+
+   vlog_node_t a = vlog_new(V_BASSIGN);
+   vlog_set_target(a, result);
+   vlog_set_value(a, object);
+   vlog_set_loc(a, vlog_loc(func));
+   vlog_add_stmt(func, a);
+
+   vlog_node_t base = vlog_base_class(class);
+   vlog_node_t ctor = base != NULL ? own_constructor(base) : NULL;
+
+   token_list_t *args = NULL;
+   for (int i = 0; i < class_values.count; i++) {
+      class_value_t *cv = AREF(class_values, i);
+      if (cv->class == class && cv->member == NULL)
+         args = &(cv->tokens);
+   }
+
+   vlog_node_t call = vlog_new(V_USER_FCALL);
+   vlog_set_loc(call, vlog_loc(func));
+
+   vlog_node_t super = this_reference("super");
+   vlog_set_loc(super, vlog_loc(func));
+   vlog_add_param(call, super);
+
+   if (ctor != NULL) {
+      vlog_set_ident(call, vlog_ident(ctor));
+      vlog_set_ref(call, ctor);
+   }
+
+   if (peek() == tSUPER && peek_nth(2) == tDOT && peek_nth(3) == tNEW) {
+      consume(tSUPER);
+      consume(tDOT);
+      consume(tNEW);
+
+      vlog_set_loc(call, &state.last_loc);
+
+      if (base == NULL)
+         parse_error(&state.last_loc, "class %pQ does not extend another class",
+                     vlog_ident(class));
+      else if (args != NULL)
+         parse_error(&state.last_loc, "the arguments for the constructor of "
+                     "the base class are already given after extends");
+
+      if (optional(tLPAREN)) {
+         if (peek() == tDEFAULT) {
+            consume(tDEFAULT);
+            parse_error(&state.last_loc, "sorry, default is not supported "
+                        "here");
+         }
+         else
+            p_list_of_arguments(call);
+
+         consume(tRPAREN);
+      }
+
+      if (base != NULL && ctor == NULL && vlog_params(call) > 1)
+         parse_error(vlog_loc(call), "the constructor of class %pQ does not "
+                     "have arguments", vlog_ident(base));
+
+      consume(tSEMI);
+   }
+   else if (args != NULL && ctor != NULL)
+      replay_tokens(args, replay_base_arguments, call);
+
+   if (ctor != NULL) {
+      vlog_node_t s = vlog_new(V_VOID_CALL);
+      vlog_set_value(s, call);
+      vlog_set_loc(s, vlog_loc(call));
+      vlog_add_stmt(func, s);
+   }
+
+   for (int i = 0; i < class_values.count; i++) {
+      const class_value_t *cv = AREF(class_values, i);
+      if (cv->class == class && cv->stmt != NULL)
+         vlog_add_stmt(func, cv->stmt);
+   }
+}
+
+static void replay_class_body(void *arg)
+{
+   class_body_t *cb = arg;
+   vlog_node_t v = cb->node;
+
+   if (vlog_kind(v) == V_VAR_DECL) {
+      vlog_set_value(v, p_initial_value(v));
+      if (peek() != tEOF)
+         one_of(tCOMMA, tSEMI);
+      return;
+   }
+
+   skip_over_attributes();
+
+   while (peek() != tEOF && scan_block_item_declaration()) {
+      p_block_item_declaration(v);
+      skip_over_attributes();
+   }
+
+   if (cb->constructor)
+      p_constructor_start(cb->class, v);
+
+   while (peek() != tEOF) {
+      vlog_node_t s = p_statement_or_null();
+      if (s != NULL)
+         vlog_add_stmt(v, s);
+   }
+}
+
+static void parse_class_body(class_body_t *cb)
+{
+   char *save_reason = check_reason;
+   check_reason = NULL;
+
+   const vlog_flags_t save_lifetime = lifetime;
+   const vlog_kind_t save_param = param_kind;
+   const unsigned save_loop = loop_depth, save_fork = fork_depth;
+   clocked_t *save_clocked = clocked;
+
+   lifetime = VLOG_F_AUTOMATIC;
+   param_kind = V_LOCALPARAM;
+   loop_depth = fork_depth = 0;
+   clocked = NULL;
+
+   push_class_scope(cb->class);
+
+   if (vlog_kind(cb->node) == V_VAR_DECL)
+      replay_tokens(&(cb->tokens), replay_class_body, cb);
+   else {
+      vlog_symtab_push(symtab, cb->node);
+
+      if (cb->constructor) {
+         // The names of the arguments are not visible in the initial values
+         for (int i = 0; i < class_values.count; i++) {
+            class_value_t *cv = AREF(class_values, i);
+            if (cv->class == cb->class && cv->member != NULL)
+               replay_tokens(&(cv->tokens), replay_member_value, cv);
+         }
+      }
+
+      const int nports = vlog_ports(cb->node);
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t p = vlog_port(cb->node, i);
+         if (vlog_has_ident(p) && vlog_ident(p) != ident_new("this"))
+            vlog_symtab_put(symtab, p);
+      }
+
+      replay_tokens(&(cb->tokens), replay_class_body, cb);
+
+      vlog_symtab_pop(symtab);
+   }
+
+   pop_class_scope(cb->class);
+
+   lifetime = save_lifetime;
+   param_kind = save_param;
+   loop_depth = save_loop;
+   fork_depth = save_fork;
+   clocked = save_clocked;
+
+   free(check_reason);
+   check_reason = save_reason;
+}
+
+static void parse_class_bodies(void)
+{
+   // The statements can use classes that are declared later in the same
+   // scope if there was a forward declaration
+
+   vlog_node_t scope = class_container();
+
+   for (int i = 0; i < class_bodies.count; i++) {
+      class_body_t cb = AGET(class_bodies, i);
+      if (cb.scope == scope && !cb.done) {
+         AREF(class_bodies, i)->done = true;
+         parse_class_body(&cb);
+         free_tokens(&(cb.tokens), 0);
+      }
+   }
+
+   unsigned wptr = 0;
+   for (int i = 0; i < class_bodies.count; i++) {
+      if (!AREF(class_bodies, i)->done)
+         class_bodies.items[wptr++] = class_bodies.items[i];
+   }
+   ATRIM(class_bodies, wptr);
+
+   wptr = 0;
+   for (int i = 0; i < class_values.count; i++) {
+      class_value_t *cv = AREF(class_values, i);
+      vlog_node_t ctor = own_constructor(cv->class);
+      if (cv->scope != scope
+          || (ctor != NULL && (vlog_flags(ctor) & VLOG_F_FORWARD)))
+         class_values.items[wptr++] = *cv;
+      else
+         free_tokens(&(cv->tokens), 0);
+   }
+   ATRIM(class_values, wptr);
+}
+
+static void end_class_scope(void)
+{
+   // Called at the end of a module, package or compilation unit
+
+   parse_class_bodies();
+
+   vlog_node_t scope = class_container();
+
+   unsigned wptr = 0;
+   for (int i = 0; i < class_forwards.count; i++) {
+      const class_forward_t cf = AGET(class_forwards, i);
+      if (cf.scope != scope)
+         class_forwards.items[wptr++] = cf;
+      else if (vlog_flags(cf.node) & VLOG_F_FORWARD) {
+         if (is_class(cf.node))
+            parse_error(vlog_loc(cf.node), "no declaration of class %pQ in "
+                        "this scope", vlog_ident(cf.node));
+         else
+            parse_error(vlog_loc(cf.node), "no body for extern method %pQ",
+                        vlog_ident(cf.node));
+      }
+   }
+   ATRIM(class_forwards, wptr);
+}
+
+static bool have_forward_class(void)
+{
+   vlog_node_t scope = class_container();
+   for (int i = 0; i < class_forwards.count; i++) {
+      const class_forward_t cf = AGET(class_forwards, i);
+      if (cf.scope == scope && is_class(cf.node)
+          && (vlog_flags(cf.node) & VLOG_F_FORWARD))
+         return true;
+   }
+
+   return false;
+}
+
+static vlog_node_t new_class(ident_t id, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_CLASS_DECL);
+   vlog_set_ident(v, id);
+   vlog_set_ident2(v, vlog_symtab_qualified(symtab) ?: unit_scope());
+   vlog_set_loc(v, loc);
+
+   if (vlog_symtab_in_package(symtab))
+      vlog_set_flags(v, VLOG_F_PACKAGE);
+
+   return v;
+}
+
+static void declare_forward_class(ident_t id)
+{
+   vlog_node_t d = vlog_symtab_query(symtab, id);
+   if (is_class(d))
+      return;
+
+   vlog_node_t v = new_class(id, &state.last_loc);
+   vlog_set_flags(v, VLOG_F_FORWARD);
+   vlog_symtab_put(symtab, v);
+
+   const class_forward_t cf = { .node = v, .scope = class_container() };
+   APUSH(class_forwards, cf);
+}
+
+static vlog_node_t p_class_new(vlog_node_t dt)
+{
+   // [ class_scope ] new [ ( list_of_arguments ) ]
+   //    | new expression
+
+   BEGIN("class new");
+
+   consume(tNEW);
+
+   if (dt == NULL || (vlog_kind(dt) != V_CLASS_DECL && !vlog_is_queue(dt))) {
+      error_at(&state.last_loc, "new class expression must have class type");
+      dt = NULL;
+   }
+
+   vlog_node_t v = vlog_new(V_CLASS_NEW);
+   vlog_set_type(v, dt);
+   vlog_set_loc(v, &state.last_loc);
+
+   if (!is_class(dt)) {
+      if (optional(tLPAREN)) {
+         p_list_of_arguments(v);
+         consume(tRPAREN);
+      }
+
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
+   const vlog_flags_t flags = vlog_flags(dt);
+   if (flags & VLOG_F_FORWARD)
+      parse_error(&state.last_loc, "class %pQ must be declared before an "
+                  "object can be created", vlog_ident(dt));
+   else if (flags & VLOG_F_ABSTRACT)
+      parse_error(&state.last_loc, "cannot create an object of virtual class "
+                  "%pQ", vlog_ident(dt));
+
+   if (scan(tID, tTHIS)) {
+      vlog_node_t call = vlog_new(V_USER_FCALL);
+      vlog_node_t func = copy_function(dt);
+      vlog_set_ident(call, vlog_ident(func));
+      vlog_set_ref(call, func);
+      vlog_add_param(call, v);
+      vlog_add_param(call, p_expression());
+      vlog_set_loc(call, CURRENT_LOC);
+      return call;
+   }
+
+   vlog_node_t owner = dt, ctor = own_constructor(dt);
+   if (ctor == NULL) {
+      if (optional(tLPAREN)) {
+         if (peek() != tRPAREN) {
+            parse_error(&state.last_loc, "the constructor of class %pQ does "
+                        "not have arguments", vlog_ident(dt));
+            p_list_of_arguments(v);
+         }
+         consume(tRPAREN);
+      }
+
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
+   check_visible(ctor, owner, ident_new("new"));
+
+   vlog_node_t call = vlog_new(V_USER_FCALL);
+   vlog_set_ident(call, vlog_ident(ctor));
+   vlog_set_ref(call, ctor);
+   vlog_add_param(call, v);
+
+   if (optional(tLPAREN)) {
+      p_list_of_arguments(call);
+      consume(tRPAREN);
+   }
+
+   vlog_set_loc(call, CURRENT_LOC);
+   return call;
+}
+
+static vlog_node_t copy_function(vlog_node_t class)
+{
+   // Function which copies all the members of an object to a new one, see
+   // 1800-2023 section 8.12
+
+   vlog_node_t scope = class_container();
+   ident_t base = member_name(class, ident_new("$copy")), name = base;
+
+   const int nscope = vlog_decls(scope);
+   for (int i = 0, nth = 2; i < nscope; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_kind(d) != V_FUNC_DECL || vlog_ident(d) != name)
+         continue;
+      else if (vlog_type(d) == class)
+         return d;
+
+      // Class with the same name from another package
+      name = ident_sprintf("%s%d", istr(base), nth++);
+      i = -1;
+   }
+
+   const loc_t *loc = vlog_loc(class);
+
+   vlog_node_t f = vlog_new(V_FUNC_DECL);
+   vlog_set_ident(f, name);
+   vlog_set_ident2(f, vlog_kind(scope) == V_NAMESPACE ? vlog_ident(scope)
+                   : vlog_symtab_static_name(symtab));
+   vlog_set_type(f, class);
+   vlog_set_loc(f, loc);
+   vlog_set_flags(f, VLOG_F_AUTOMATIC);
+
+   if (vlog_kind(scope) == V_NAMESPACE || vlog_kind(scope) == V_PACKAGE)
+      vlog_set_flags(f, VLOG_F_PACKAGE);
+
+   vlog_node_t ports[2];
+   for (int i = 0; i < 2; i++) {
+      ports[i] = vlog_new(V_TF_PORT_DECL);
+      vlog_set_ident(ports[i], ident_new(i == 0 ? "to" : "from"));
+      vlog_set_subkind(ports[i], V_PORT_INPUT);
+      vlog_set_type(ports[i], class);
+      vlog_set_loc(ports[i], loc);
+      vlog_add_port(f, ports[i]);
+   }
+
+   for (vlog_node_t c = class; c != NULL; c = vlog_base_class(c)) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(c, i);
+         if (!is_object_property(d))
+            continue;
+
+         vlog_node_t side[2];
+         for (int j = 0; j < 2; j++) {
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_ident(ref, vlog_ident(ports[j]));
+            vlog_set_ref(ref, ports[j]);
+            vlog_set_loc(ref, loc);
+
+            side[j] = vlog_new(V_MEMBER_REF);
+            vlog_set_ident(side[j], vlog_ident(d));
+            vlog_set_value(side[j], ref);
+            vlog_set_ref(side[j], d);
+            vlog_set_loc(side[j], loc);
+         }
+
+         vlog_node_t a = vlog_new(V_BASSIGN);
+         vlog_set_target(a, side[0]);
+         vlog_set_value(a, side[1]);
+         vlog_set_loc(a, loc);
+         vlog_add_stmt(f, a);
+      }
+   }
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_ident(ref, vlog_ident(ports[0]));
+   vlog_set_ref(ref, ports[0]);
+   vlog_set_loc(ref, loc);
+
+   vlog_node_t r = vlog_new(V_RETURN);
+   vlog_set_ref(r, f);
+   vlog_set_value(r, ref);
+   vlog_set_loc(r, loc);
+   vlog_add_stmt(f, r);
+
+   vlog_add_decl(scope, f);
+   return f;
+}
+
+typedef enum {
+   CQ_STATIC    = (1 << 0),
+   CQ_CONST     = (1 << 1),
+   CQ_LOCAL     = (1 << 2),
+   CQ_PROTECTED = (1 << 3),
+   CQ_VIRTUAL   = (1 << 4),
+   CQ_PURE      = (1 << 5),
+   CQ_EXTERN    = (1 << 6),
+   CQ_RAND      = (1 << 7),
+} class_qualifier_t;
+
+static class_qualifier_t p_class_item_qualifiers(void)
+{
+   // property_qualifier | method_qualifier | extern | const
+
+   static const struct {
+      const char        *name;
+      class_qualifier_t  mask;
+   } names[] = {
+      { "local",     CQ_LOCAL },
+      { "protected", CQ_PROTECTED },
+      { "pure",      CQ_PURE },
+      { "extern",    CQ_EXTERN },
+      { "rand",      CQ_RAND },
+      { "randc",     CQ_RAND },
+   };
+
+   class_qualifier_t result = 0;
+   for (;;) {
+      switch (peek()) {
+      case tSTATIC:
+         consume(tSTATIC);
+         result |= CQ_STATIC;
+         break;
+      case tAUTOMATIC:
+         consume(tAUTOMATIC);
+         break;
+      case tVAR:
+         consume(tVAR);
+         break;
+      case tCONST:
+         consume(tCONST);
+         result |= CQ_CONST;
+         break;
+      case tVIRTUAL:
+         switch (peek_nth(2)) {
+         case tFUNCTION:
+         case tTASK:
+         case tSTATIC:
+         case tCONST:
+            break;
+         case tID:
+            {
+               ident_t id = peek_ident(2);
+               if (icmp(id, "local") || icmp(id, "protected"))
+                  break;
+            }
+            return result;   // Virtual interface
+         default:
+            return result;
+         }
+
+         consume(tVIRTUAL);
+         result |= CQ_VIRTUAL;
+         break;
+      case tID:
+         {
+            ident_t id = peek_ident(1);
+            class_qualifier_t mask = 0;
+            for (int i = 0; i < ARRAY_LEN(names) && mask == 0; i++) {
+               if (icmp(id, names[i].name))
+                  mask = names[i].mask;
+            }
+
+            if (mask == 0)
+               return result;
+
+            consume(tID);
+            result |= mask;
+         }
+         break;
+      default:
+         return result;
+      }
+   }
+}
+
+static void p_class_property(vlog_node_t class, class_qualifier_t qual)
 {
    // { property_qualifier } data_declaration
    //   | const { class_item_qualifier } data_type const_identifier
@@ -13081,121 +14349,136 @@ static void p_class_property(vlog_node_t parent)
 
    BEGIN("class property");
 
-   const int first = vlog_decls(parent);
+   vlog_flags_t flags = 0;
+   if ((qual & CQ_CONST) && (qual & CQ_STATIC))
+      flags |= VLOG_F_CONST;
+   if (qual & CQ_LOCAL)
+      flags |= VLOG_F_LOCAL;
+   if (qual & CQ_PROTECTED)
+      flags |= VLOG_F_PROTECTED;
 
-   p_data_declaration(parent, V_VAR_DECL);
+   const bool is_static = !!(qual & CQ_STATIC);
 
-   const int ndecls = vlog_decls(parent);
-   for (int i = first; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(parent, i);
-      if (vlog_kind(d) == V_VAR_DECL)
-         vlog_set_flags(d, vlog_flags(d) | VLOG_F_MEMBER);
-   }
-}
+   vlog_node_t dt = p_data_type_or_implicit();
 
-static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,
-                                    vlog_node_t *dt)
-{
-   // tf_port_item | default
-
-   BEGIN("class constructor argument");
-
-   vlog_node_t v = p_tf_port_item(kind, dt, false);
-   if (vlog_has_ident(v)) {   // Missing after a syntax error
-      vlog_symtab_put(symtab, v);
-      vlog_add_param(parent, v);
-   }
-}
-
-static void p_class_constructor_arg_list(vlog_node_t parent)
-{
-   // class_constructor_arg { , class_constructor_arg }
-
-   BEGIN("class constructor argument list");
-
-   v_port_kind_t kind = V_PORT_INPUT;
-   vlog_node_t dt = NULL;
    do {
-      p_class_constructor_arg(parent, &kind, &dt);
-   } while (optional(tCOMMA));
-}
+      ident_t id = p_identifier();
 
-static vlog_node_t p_class_constructor_declaration(void)
-{
-   // function [ class_scope ] new [ ( [ class_constructor_arg_list ] ) ] ;
-   //   { block_item_declaration }
-   //   [ super . new [ ( [ list_of_arguments | default ] ) ] ; ]
-   //   { function_statement_or_null }
-   //   endfunction [ : new]
+      vlog_node_t v = vlog_new(V_VAR_DECL);
+      vlog_set_ident(v, is_static ? member_name(class, id) : id);
+      vlog_set_type(v, dt);
+      vlog_set_flags(v, flags);
+      vlog_set_loc(v, &state.last_loc);
 
-   BEGIN("class constructor declaration");
+      while (peek() == tLSQUARE)
+         vlog_add_range(v, p_variable_dimension());
 
-   consume(tFUNCTION);
-   consume(tNEW);
+      add_type_dimensions(v, dt);
 
-   vlog_node_t v = vlog_new(V_CONSTRUCTOR);
-   vlog_set_ident(v, ident_new("new"));
+      if (is_static) {
+         if (vlog_flags(class) & VLOG_F_PACKAGE)
+            vlog_set_flags(v, VLOG_F_PACKAGE);
 
-   vlog_symtab_push(symtab, v);
+         add_class_member(class, v, id);
+         vlog_add_decl(class_container(), v);
+      }
+      else {
+         vlog_set_flags(v, VLOG_F_MEMBER);
 
-   if (optional(tLPAREN)) {
-      if (not_at_token(tRPAREN))
-         p_class_constructor_arg_list(v);
+         vlog_node_t type = vlog_get_type(v);
+         if (type != NULL && vlog_kind(type) == V_DATA_TYPE
+             && vlog_subkind(type) == DT_EVENT) {
+            vlog_set_type(v, make_integer_atom_type(DT_LONGINT));
+            vlog_set_flags(v, VLOG_F_MEMBER | VLOG_F_EVENT);
+         }
 
-      consume(tRPAREN);
-   }
-
-   consume(tSEMI);
-
-   skip_over_attributes();
-
-   while (scan_block_item_declaration()) {
-      p_block_item_declaration(v);
-      skip_over_attributes();
-   }
-
-   if (optional(tSUPER)) {
-      consume(tDOT);
-      consume(tNEW);
-
-      vlog_node_t call = vlog_new(V_SUPER_CALL);
-      vlog_set_loc(call, &state.last_loc);
-
-      if (optional(tLPAREN)) {
-         p_list_of_arguments(call);
-         consume(tRPAREN);
+         vlog_node_t owner, prev = vlog_class_member(class, id, &owner);
+         if (prev != NULL && owner == class)
+            add_class_member(class, v, id);   // Reports the error
+         else
+            vlog_add_decl(class, v);
       }
 
-      vlog_add_stmt(v, call);
+      if (optional(tEQ)) {
+         if (is_static) {
+            class_body_t cb = {
+               .class = class,
+               .node  = v,
+               .scope = class_container(),
+            };
+            capture_value(&(cb.tokens));
+            APUSH(class_bodies, cb);
+         }
+         else {
+            class_value_t cv = {
+               .class  = class,
+               .member = v,
+               .scope  = class_container(),
+            };
+            capture_value(&(cv.tokens));
+            APUSH(class_values, cv);
+         }
+      }
+   } while (optional(tCOMMA));
+
+   consume(tSEMI);
+}
+
+static void add_this_port(vlog_node_t class, vlog_node_t subr)
+{
+   vlog_node_t p = vlog_new(V_TF_PORT_DECL);
+   vlog_set_ident(p, ident_new("this"));
+   vlog_set_subkind(p, V_PORT_INPUT);
+   vlog_set_type(p, class);
+   vlog_set_loc(p, vlog_loc(subr));
+
+   vlog_add_port(subr, p);
+}
+
+static void check_override(vlog_node_t class, vlog_node_t v, ident_t id)
+{
+   // See 1800-2023 section 8.20
+
+   vlog_node_t base = vlog_base_class(class);
+   if (base == NULL)
+      return;
+
+   vlog_node_t owner, prev = vlog_class_member(base, id, &owner);
+   if (prev == NULL || !is_method(prev)
+       || !(vlog_flags(prev) & VLOG_F_VIRTUAL))
+      return;
+
+   if (!is_method(v) || vlog_kind(v) != vlog_kind(prev)
+       || vlog_ports(v) != vlog_ports(prev)
+       || (vlog_kind(v) == V_FUNC_DECL
+           && vlog_has_type(v) != vlog_has_type(prev))) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "the declaration of %pQ is not the same as that of the "
+                  "virtual method in class %pQ", id, vlog_ident(owner));
+      diag_hint(d, vlog_loc(prev), "virtual method declared here");
+      diag_emit(d);
+      return;
    }
 
-   while (not_at_token(tENDFUNCTION)) {
-      vlog_node_t s = p_statement_or_null();
-      if (s != NULL)
-         vlog_add_stmt(v, s);
-   }
+   vlog_set_flags(v, VLOG_F_VIRTUAL);
+}
 
-   consume(tENDFUNCTION);
+static vlog_node_t new_method(vlog_node_t class, vlog_kind_t kind, ident_t id,
+                              const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(kind);
+   vlog_set_ident(v, member_name(class, id));
+   vlog_set_ident2(v, vlog_ident2(class));
+   vlog_set_loc(v, loc);
+   vlog_set_flags(v, VLOG_F_AUTOMATIC);
 
-   if (optional(tCOLON))
-      consume(tNEW);
+   if (vlog_flags(class) & VLOG_F_PACKAGE)
+      vlog_set_flags(v, VLOG_F_PACKAGE);
 
-   vlog_symtab_pop(symtab);
-
-   vlog_set_loc(v, CURRENT_LOC);
    return v;
 }
 
-static void p_method_qualifier(void)
-{
-   // [ pure ] virtual | class_item_qualifier
-
-   BEGIN("method qualifier");
-
-   consume(tVIRTUAL);
-}
-
-static void p_class_method(vlog_node_t class)
+static void p_class_method(vlog_node_t class, class_qualifier_t qual)
 {
    // { method_qualifier } task_declaration
    //    | { method_qualifier } function_declaration
@@ -13206,23 +14489,229 @@ static void p_class_method(vlog_node_t class)
 
    BEGIN("class method");
 
-   if (scan(tVIRTUAL))
-      p_method_qualifier();
+   const bool is_task = one_of(tFUNCTION, tTASK) == tTASK;
 
-   switch (peek()) {
-   case tFUNCTION:
-      if (peek_nth(2) == tNEW)
-         vlog_add_decl(class, p_class_constructor_declaration());
+   if (scan(tSTATIC, tAUTOMATIC))
+      (void)p_lifetime();
+
+   vlog_node_t dt = NULL;
+   ident_t id;
+   const bool is_new = !is_task && optional(tNEW);
+   if (is_new) {
+      dt = class;
+      id = ident_new("new");
+   }
+   else {
+      if (!is_task)
+         dt = p_function_data_type_or_implicit();
+
+      id = p_identifier();
+   }
+
+   vlog_node_t v = new_method(class, is_task ? V_TASK_DECL : V_FUNC_DECL, id,
+                              &state.last_loc);
+
+   if (dt != NULL) {
+      vlog_set_type(v, dt);
+
+      if (!is_new) {
+         vlog_node_t dims = vlog_new(V_TF_PORT_DECL);
+         vlog_set_loc(dims, &state.last_loc);
+         vlog_add_type_dimensions(v, dims);
+         check_array_elements(vlog_type(v), "the result of a function");
+      }
+   }
+
+   if (qual & CQ_LOCAL)
+      vlog_set_flags(v, VLOG_F_LOCAL);
+   if (qual & CQ_PROTECTED)
+      vlog_set_flags(v, VLOG_F_PROTECTED);
+   if (qual & CQ_VIRTUAL)
+      vlog_set_flags(v, VLOG_F_VIRTUAL);
+
+   if (qual & CQ_STATIC) {
+      if (is_new || (qual & CQ_VIRTUAL))
+         parse_error(&state.last_loc, "method %pQ cannot be static", id);
+   }
+   else {
+      vlog_set_flags(v, VLOG_F_METHOD);
+      add_this_port(class, v);
+   }
+
+   if (is_new && (qual & CQ_VIRTUAL))
+      parse_error(&state.last_loc, "a constructor cannot be virtual");
+
+   vlog_symtab_push(symtab, v);
+
+   const vlog_kind_t old_param_kind = param_kind;
+   param_kind = V_LOCALPARAM;
+
+   if (optional(tLPAREN)) {
+      if (peek() != tRPAREN)
+         p_tf_port_list(v);
+      consume(tRPAREN);
+      consume(tSEMI);
+   }
+   else {
+      consume(tSEMI);
+
+      while (scan(tINPUT, tOUTPUT, tINOUT, tREF)
+             || (peek() == tCONST && peek_nth(2) == tREF))
+         p_tf_port_declaration(v);
+   }
+
+   param_kind = old_param_kind;
+   vlog_symtab_pop(symtab);
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   if (!is_new)
+      check_override(class, v, id);
+
+   add_class_member(class, v, id);
+   vlog_add_decl(class_container(), v);
+
+   if (qual & CQ_PURE) {
+      if (!(qual & CQ_VIRTUAL))
+         parse_error(CURRENT_LOC, "a pure method must be virtual");
+      else if (!(vlog_flags(class) & VLOG_F_ABSTRACT))
+         parse_error(CURRENT_LOC, "a pure method can only be declared in a "
+                     "virtual class");
+
+      vlog_set_flags(v, VLOG_F_ABSTRACT);
+      return;
+   }
+   else if (qual & CQ_EXTERN) {
+      vlog_set_flags(v, VLOG_F_FORWARD);
+
+      const class_forward_t cf = { .node = v, .scope = class_container() };
+      APUSH(class_forwards, cf);
+      return;
+   }
+
+   p_class_method_body(class, v, id);
+}
+
+static void p_class_method_body(vlog_node_t class, vlog_node_t v, ident_t id)
+{
+   // Statements up to and including the end of the task or function
+
+   EXTEND("class method");
+
+   class_body_t cb = {
+      .class       = class,
+      .node        = v,
+      .scope       = class_container(),
+      .constructor = id == ident_new("new"),
+   };
+
+   const token_t end = vlog_kind(v) == V_TASK_DECL ? tENDTASK : tENDFUNCTION;
+   while (not_at_token(end))
+      capture_token(&(cb.tokens));
+
+   consume(end);
+
+   if (optional(tCOLON)) {
+      if (cb.constructor)
+         consume(tNEW);
+      else {
+         ident_t name = p_identifier();
+         if (id != name)
+            error_at(&state.last_loc, "'%s' does not match %s name '%s'",
+                     istr(name), end == tENDTASK ? "task" : "function",
+                     istr(id));
+      }
+   }
+
+   APUSH(class_bodies, cb);
+}
+
+static bool scan_extern_body(void)
+{
+   // True for the body of a method declared outside of the class after the
+   // keyword function or task and the type
+
+   return peek() == tID && peek_nth(2) == tSCOPE
+      && (peek_nth(3) == tNEW
+          || (peek_nth(3) == tID
+              && (peek_nth(4) == tLPAREN || peek_nth(4) == tSEMI)));
+}
+
+static void p_extern_body(bool is_task)
+{
+   // class_scope task_identifier | class_scope function_identifier
+   //    | class_scope new
+
+   EXTEND("extern method");
+
+   ident_t cname = p_identifier();
+   consume(tSCOPE);
+
+   vlog_node_t class = vlog_symtab_query(symtab, cname), v = NULL;
+
+   const bool is_new = optional(tNEW);
+   ident_t id = is_new ? ident_new("new") : p_identifier();
+
+   if (!is_class(class))
+      parse_error(&state.last_loc, "%pQ is not a class", cname);
+   else {
+      vlog_node_t owner = NULL;
+      v = vlog_class_member(class, id, &owner);
+      if (v == NULL || owner != class || !is_subroutine(v)
+          || !(vlog_flags(v) & VLOG_F_FORWARD)
+          || (vlog_kind(v) == V_TASK_DECL) != is_task) {
+         parse_error(&state.last_loc, "class %pQ does not have an extern "
+                     "declaration of %s %pQ", cname,
+                     is_task ? "task" : "function", id);
+         v = NULL;
+      }
       else
-         vlog_add_decl(class, p_function_declaration());
-      break;
-   default:
-      one_of(tFUNCTION);
-      break;
+         vlog_clear_flags(v, VLOG_F_FORWARD);
+   }
+
+   // The arguments must be the same as in the prototype
+   token_list_t args = AINIT;
+   if (peek() == tLPAREN)
+      capture_arguments(&args);
+   free_tokens(&args, 0);
+
+   consume(tSEMI);
+
+   if (v == NULL) {
+      const token_t end = is_task ? tENDTASK : tENDFUNCTION;
+      while (not_at_token(end))
+         skip_token();
+
+      consume(end);
+      if (optional(tCOLON) && !optional(tNEW))
+         p_identifier();
+      return;
+   }
+
+   while (scan(tINPUT, tOUTPUT, tINOUT, tREF)) {
+      while (not_at_token(tSEMI))
+         skip_token();
+      consume(tSEMI);
+   }
+
+   p_class_method_body(class, v, id);
+
+   if (!have_forward_class())
+      parse_class_bodies();
+}
+
+static void skip_braces(void)
+{
+   for (int depth = 0; peek() != tEOF; ) {
+      const token_t tok = peek();
+      skip_token();
+      depth += (tok == tLBRACE) - (tok == tRBRACE);
+      if (depth == 0)
+         break;
    }
 }
 
-static void p_class_item(vlog_node_t parent)
+static void p_class_item(vlog_node_t class)
 {
    // { attribute_instance } class_property
    //   | { attribute_instance } class_method
@@ -13236,61 +14725,149 @@ static void p_class_item(vlog_node_t parent)
 
    optional_attributes();
 
+   if (optional(tSEMI))
+      return;
+
+   const class_qualifier_t qual = p_class_item_qualifiers();
+
    switch (peek()) {
-   case tSEMI:
-      consume(tSEMI);
-      break;
    case tVIRTUAL:
-      switch (peek_nth(2)) {
-      case tID:
-      case tINTERFACE:
+      if (peek_nth(2) == tCLASS)
+         p_class_declaration(class);
+      else {
          (void)p_virtual_interface_type();
          drop_tokens_until(&state, tSEMI);
-         return;
-      default:
+      }
+      break;
+   case tCLASS:
+      p_class_declaration(class);
+      break;
+   case tFUNCTION:
+   case tTASK:
+      p_class_method(class, qual);
+      break;
+   case tTYPEDEF:
+      {
+         vlog_node_t v = p_type_declaration();
+         if (v != NULL)
+            vlog_add_decl(class, v);
+      }
+      break;
+   case tLOCALPARAM:
+      p_local_parameter_declaration(class);
+      consume(tSEMI);
+      break;
+   case tPARAMETER:
+      p_parameter_declaration(class);
+      consume(tSEMI);
+      break;
+   case tIMPORT:
+      p_dpi_import(false);
+      break;
+   case tID:
+      if (icmp(peek_ident(1), "constraint")) {
+         // Only has an effect on the randomize method, which reports an error
+         consume(tID);
+         p_identifier();
+         if (!optional(tSEMI))
+            skip_braces();
+         break;
+      }
+      else if (icmp(peek_ident(1), "covergroup")) {
+         parse_error(&state.last_loc, "sorry, covergroups are not supported");
+         while (not_at_token(tENDCLASS)) {
+            const bool last = peek() == tID
+               && icmp(peek_ident(1), "endgroup");
+            skip_token();
+            if (last)
+               break;
+         }
+
+         if (optional(tCOLON))
+            p_identifier();
          break;
       }
       // Fall-through
-   case tFUNCTION:
-   case tTASK:
-      p_class_method(parent);
-      break;
    default:
-      p_class_property(parent);
+      p_class_property(class, qual);
       break;
    }
 }
 
-static void p_class_type(void)
+static vlog_node_t p_class_type(void)
 {
    // ps_class_identifier [ parameter_value_assignment ]
    //   { :: class_identifier [ parameter_value_assignment ] }
 
    BEGIN("class type");
 
-   (void)p_identifier();
+   vlog_node_t v = vlog_get_type(p_type_identifier());
+   if (!is_class(v)) {
+      parse_error(&state.last_loc, "the type after extends is not a class");
+      return NULL;
+   }
+   else if (vlog_flags(v) & VLOG_F_FORWARD) {
+      parse_error(&state.last_loc, "class %pQ must be declared before it can "
+                  "be extended", vlog_ident(v));
+      return NULL;
+   }
+
+   return v;
 }
 
-static vlog_node_t p_class_declaration(void)
+static void check_pure_methods(vlog_node_t class)
 {
-   // [ virtual ] class [ lifetime ] class_identifier [ parameter_port_list ]
-   //   [ extends class_type [ ( list_of_arguments ) ] ]
+   // A class which is not virtual must have a body for every pure method
+
+   for (vlog_node_t c = vlog_base_class(class); c; c = vlog_base_class(c)) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t ref = vlog_decl(c, i);
+         if (vlog_kind(ref) != V_REF)
+            continue;
+
+         vlog_node_t d = vlog_ref(ref), owner;
+         if (!is_subroutine(d) || !(vlog_flags(d) & VLOG_F_ABSTRACT)
+             || vlog_class_member(class, vlog_ident(ref), &owner) != d)
+            continue;
+
+         diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(class));
+         diag_printf(diag, "class %pQ does not have a body for pure method %pQ",
+                     vlog_ident(class), vlog_ident(ref));
+         diag_hint(diag, vlog_loc(d), "pure method declared here");
+         diag_emit(diag);
+      }
+   }
+}
+
+static void p_class_body(vlog_node_t v)
+{
+   // [ extends class_type [ ( list_of_arguments ) ] ]
    //   [ implements interface_class_type { , interface_class_type } ] ;
-   //   { class_item } endclass [ : class_identifier ]
+   //   { class_item } endclass
 
-   BEGIN("class declaration");
+   EXTEND("class declaration");
 
-   vlog_node_t v = vlog_new(V_CLASS_DECL);
+   class_value_t args = { .class = v, .scope = class_container() };
 
-   optional(tVIRTUAL);
+   if (optional(tEXTENDS)) {
+      vlog_node_t base = p_class_type();
+      if (base != NULL)
+         vlog_set_type(v, base);
 
-   consume(tCLASS);
+      if (peek() == tLPAREN) {
+         capture_arguments(&(args.tokens));
+         APUSH(class_values, args);
+      }
+   }
 
-   ident_t name = p_identifier();
-   vlog_set_ident(v, name);
-
-   if (optional(tEXTENDS))
-      p_class_type();
+   if (peek() == tID && icmp(peek_ident(1), "implements")) {
+      consume(tID);
+      parse_error(&state.last_loc, "sorry, interface classes are not "
+                  "supported");
+      while (not_at_token(tSEMI))
+         skip_token();
+   }
 
    consume(tSEMI);
 
@@ -13306,6 +14883,115 @@ static vlog_node_t p_class_declaration(void)
 
    vlog_symtab_pop(symtab);
 
+   vlog_clear_flags(v, VLOG_F_FORWARD);
+
+   if (!(vlog_flags(v) & VLOG_F_ABSTRACT))
+      check_pure_methods(v);
+
+   if (own_constructor(v) == NULL) {
+      // Only needed to call the constructor of the base class and for the
+      // initial values
+      vlog_node_t base = vlog_base_class(v);
+      bool need = base != NULL && own_constructor(base) != NULL;
+      for (int i = 0; !need && i < class_values.count; i++)
+         need = AGET(class_values, i).class == v;
+
+      if (need) {
+         ident_t id = ident_new("new");
+         vlog_node_t f = new_method(v, V_FUNC_DECL, id, vlog_loc(v));
+         vlog_set_type(f, v);
+         vlog_set_flags(f, VLOG_F_METHOD);
+         add_this_port(v, f);
+
+         add_class_member(v, f, id);
+         vlog_add_decl(class_container(), f);
+
+         class_body_t cb = {
+            .class       = v,
+            .node        = f,
+            .scope       = class_container(),
+            .constructor = true,
+         };
+         APUSH(class_bodies, cb);
+      }
+   }
+}
+
+static void p_class_parameters(ident_t name)
+{
+   // [ # ( ... ) ]
+
+   EXTEND("class parameters");
+
+   consume(tHASH);
+
+   parse_error(&state.last_loc, "sorry, class %pQ cannot have parameters",
+               name);
+
+   token_list_t list = AINIT;
+   if (peek() == tLPAREN)
+      capture_arguments(&list);
+   free_tokens(&list, 0);
+}
+
+static void p_class_declaration(vlog_node_t parent)
+{
+   // [ virtual ] class [ lifetime ] class_identifier [ parameter_port_list ]
+   //   [ extends class_type [ ( list_of_arguments ) ] ]
+   //   [ implements interface_class_type { , interface_class_type } ] ;
+   //   { class_item } endclass [ : class_identifier ]
+
+   BEGIN("class declaration");
+
+   const bool is_virtual = optional(tVIRTUAL);
+
+   consume(tCLASS);
+
+   if (scan(tSTATIC, tAUTOMATIC))
+      (void)p_lifetime();
+
+   ident_t name = p_identifier();
+
+   if (peek() == tHASH)
+      p_class_parameters(name);
+
+   vlog_node_t outer = NULL, v = NULL;
+   if (vlog_kind(parent) == V_CLASS_DECL)
+      outer = parent;
+
+   if (outer != NULL) {
+      v = new_class(member_name(outer, name), &state.last_loc);
+      vlog_set_ident2(v, vlog_ident2(outer));
+      if (vlog_flags(outer) & VLOG_F_PACKAGE)
+         vlog_set_flags(v, VLOG_F_PACKAGE);
+
+      if (class_outer == NULL)
+         class_outer = hash_new(16);
+      hash_put(class_outer, v, outer);
+
+      add_class_member(outer, v, name);
+      vlog_add_decl(class_container(), v);
+   }
+   else {
+      vlog_node_t prev = vlog_symtab_query(symtab, name);
+      if (is_class(prev) && (vlog_flags(prev) & VLOG_F_FORWARD))
+         v = prev;
+      else {
+         v = new_class(name, &state.last_loc);
+         vlog_symtab_put(symtab, v);
+      }
+
+      vlog_add_decl(parent, v);
+   }
+
+   vlog_set_loc(v, &state.last_loc);
+   vlog_set_flags(v, VLOG_F_FORWARD);   // Until the end
+
+   if (is_virtual)
+      vlog_set_flags(v, VLOG_F_ABSTRACT);
+
+   p_class_body(v);
+
    consume(tENDCLASS);
 
    if (optional(tCOLON)) {
@@ -13316,8 +15002,9 @@ static vlog_node_t p_class_declaration(void)
    }
 
    vlog_set_loc(v, CURRENT_LOC);
-   vlog_symtab_put(symtab, v);
-   return v;
+
+   if (outer == NULL && !have_forward_class())
+      parse_class_bodies();
 }
 
 static void p_block_item_declaration(vlog_node_t parent)
@@ -13444,10 +15131,18 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       p_property_declaration();
       break;
    case tTASK:
-      vlog_add_decl(parent, p_task_declaration());
+      {
+         vlog_node_t d = p_task_declaration();
+         if (d != NULL)
+            vlog_add_decl(parent, d);
+      }
       break;
    case tFUNCTION:
-      vlog_add_decl(parent, p_function_declaration());
+      {
+         vlog_node_t d = p_function_declaration();
+         if (d != NULL)
+            vlog_add_decl(parent, d);
+      }
       break;
    case tEXPORT:
       p_dpi_export();
@@ -13462,7 +15157,7 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       break;
    case tCLASS:
    case tVIRTUAL:
-      vlog_add_decl(parent, p_class_declaration());
+      p_class_declaration(parent);
       break;
    case tSEMI:
       consume(tSEMI);   // Null item
@@ -13638,6 +15333,7 @@ static vlog_node_t p_generate_block(bool conditional)
       while (not_at_token(tEND))
          p_generate_item(b);
 
+      end_class_scope();
       process_checks(first_item);
       vlog_symtab_pop(symtab);
 
@@ -14097,6 +15793,8 @@ static void p_module_common_item(vlog_node_t mod)
    case tREALTIME:
    case tTIME:
    case tTASK:
+   case tCLASS:
+   case tVIRTUAL:
    case tFUNCTION:
    case tLOCALPARAM:
    case tPARAMETER:
@@ -16528,6 +18226,8 @@ static void p_module_or_generate_item(vlog_node_t mod)
    case tDEFAULT:
    case tCLOCKING:
    case tSYSTASK:
+   case tCLASS:
+   case tVIRTUAL:
       p_module_common_item(mod);
       break;
    case tPULLDOWN:
@@ -17479,7 +19179,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
          break;
       case tVIRTUAL:
          if (peek_nth(2) == tCLASS)
-            vlog_add_decl(mod, p_class_declaration());
+            p_class_declaration(mod);
          else {
             (void)p_virtual_interface_type();
             drop_tokens_until(&state, tSEMI);
@@ -17502,6 +19202,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
       }
    }
 
+   end_class_scope();
    process_checks(first_item);
 
    time_scale = save_scale;
@@ -18195,6 +19896,8 @@ static vlog_node_t p_package_declaration(void)
       p_package_item(v);
    }
 
+   end_class_scope();
+
    time_scale = save_scale;
    time_precision = save_prec;
 
@@ -18239,6 +19942,9 @@ static bool scan_package_item(void)
          || (ref != NULL && is_data_type(ref));
    }
 
+   if (peek() == tVIRTUAL)
+      return peek_nth(2) == tCLASS;
+
    return scan(tCLASS, tTYPEDEF, tIMPORT, tEXPORT, tCHANDLE, tPARAMETER,
                tLOCALPARAM, tFUNCTION,
                tTASK, tPROPERTY, tSEQUENCE, tSEMI, tREG, tSTRUCT, tUNION,
@@ -18269,6 +19975,8 @@ static vlog_node_t p_unit_scope(void)
    do {
       p_package_item(v);
    } while (scan_package_item());
+
+   end_class_scope();
 
    unit_node = NULL;
 

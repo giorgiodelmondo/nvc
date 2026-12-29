@@ -1734,11 +1734,15 @@ static void jit_x86_csel(code_blob_t *blob, jit_ir_t *ir,
 }
 
 static void jit_x86_call(code_blob_t *blob, jit_x86_state_t *state,
-                         jit_ir_t *ir)
+                         jit_ir_t *ir, const phys_slot_t *slots)
 {
-   jit_func_t *f = jit_get_func(state->jit, ir->arg1.handle);
+   if (ir->arg1.kind == JIT_VALUE_REG)
+      jit_x86_get_copy(blob, __EAX, ir->arg1, slots);
+   else {
+      jit_func_t *f = jit_get_func(state->jit, ir->arg1.handle);
+      MOV(__EAX, PTR(f), __QWORD);
+   }
 
-   MOV(__EAX, PTR(f), __QWORD);
    CALL(PTR(state->stubs[CALL_STUB]));
 }
 
@@ -2161,7 +2165,7 @@ static void jit_x86_op(code_blob_t *blob, jit_x86_state_t *state, jit_ir_t *ir,
       jit_x86_csel(blob, ir, slots);
       break;
    case J_CALL:
-      jit_x86_call(blob, state, ir);
+      jit_x86_call(blob, state, ir, slots);
       break;
    case J_SHL:
       jit_x86_shl(blob, ir, slots);

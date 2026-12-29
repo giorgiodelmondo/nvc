@@ -1939,3 +1939,14 @@ defstd1         shell
 class_err1      shell
 vhpi38          normal,vhpi
 deposit1        verilog
+class4          verilog
+class5          verilog
+class6          verilog
+class7          verilog
+class8          verilog
+class9          verilog
+class10         verilog
+class11         verilog
+class12         verilog
+class13         verilog
+class_err2      shell

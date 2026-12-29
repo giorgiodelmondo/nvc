@@ -4159,6 +4159,18 @@ static void elab_verilog_package_cb(vlog_node_t v, void *arg)
       if (vlog_has_ref(v) && vlog_is_package_var(vlog_ref(v)))
          elab_verilog_package(vlog_package_of(vlog_ref(v)), arg);
       break;
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_CLASS_NEW:
+   case V_CLASS_DECL:
+      if (vlog_has_type(v)) {
+         // Also for a class which extends another
+         vlog_node_t type = vlog_get_type(vlog_type(v));
+         if (type != NULL && vlog_kind(type) == V_CLASS_DECL
+             && (vlog_flags(type) & VLOG_F_PACKAGE))
+            elab_verilog_package(vlog_package_of(type), arg);
+      }
+      break;
    case V_USER_FCALL:
    case V_USER_TCALL:
       if (vlog_has_ref(v)) {

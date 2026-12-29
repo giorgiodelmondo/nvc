@@ -1378,21 +1378,12 @@ START_TEST(test_class3)
 {
    input_from_file(TESTDIR "/vlog/class3.sv");
 
-   const error_t expect[] = {
-      { 31, "sorry, class 'uvm_object' is not supported here as it is "
-        "declared outside of the module or program" },
-      { 32, "sorry, class 'uvm_report_object' is not supported here as it is "
-        "declared outside of the module or program" },
-      { -1, NULL }
-   };
-   expect_errors(expect);
-
    do_parse_check(V_PACKAGE);
    do_parse_check(V_MODULE);
 
    fail_unless(vlog_parse() == NULL);
 
-   check_expected_errors();
+   fail_if_errors();
 }
 END_TEST
 
@@ -2733,8 +2724,6 @@ START_TEST(test_cast2)
       { 14, "cannot cast value of type 'int' to 'struct'" },
       { 15, "cannot cast value of type 'class' to 'int'" },
       { 16, "cannot cast value of type 'struct' to 'logic'" },
-      {  8, "sorry, class 'c' is not supported here as it is declared "
-        "outside of the module or program" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2760,8 +2749,6 @@ START_TEST(test_bits2)
       {  9, "sorry, '$bits' is not supported for this type" },
       { 10, "sorry, '$bits' is not supported for this type" },
       { 11, "system function '$bits' takes one argument" },
-      {  4, "sorry, class 'c' is not supported here as it is declared "
-        "outside of the module or program" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -3183,20 +3170,12 @@ START_TEST(test_class4)
 {
    input_from_file(TESTDIR "/vlog/class4.sv");
 
-   const error_t expect[] = {
-      { 11, "sorry, constructors of classes are not supported" },
-      { 16, "sorry, class 'outer_c' is not supported here as it is declared "
-        "outside of the module or program" },
-      { -1, NULL }
-   };
-   expect_errors(expect);
-
    do_parse_check(V_NAMESPACE);
    do_parse_check(V_MODULE);
 
    fail_unless(vlog_parse() == NULL);
 
-   check_expected_errors();
+   fail_if_errors();
 }
 END_TEST
 
@@ -3256,8 +3235,6 @@ START_TEST(test_queue1)
       { 18, "invalid operands for binary expression" },
       { 19, "sorry, messages with this type are not supported" },
       { 20, "target cannot be assigned in a procedural block" },
-      { 21, "sorry, waiting for a change of a semaphore or mailbox is not "
-        "supported: use one of the methods which block" },
       { 22, "too many arguments for method 'new'" },
       { 23, "wrong number of arguments for method 'get'" },
       { 28, "always_comb and always_latch procedures cannot contain timing "
@@ -3517,20 +3494,12 @@ START_TEST(test_heap1)
       { 11, "sorry, a port connection which waits for a change of a dynamic "
         "array or an object of a class is not supported" },
       { 13, "'d' cannot be driven by continuous assignment" },
-      { 16, "sorry, waiting for a change of a dynamic array or an object of "
-        "a class is not supported" },
-      { 17, "sorry, waiting for a change of a dynamic array or an object of "
-        "a class is not supported" },
       { 19, "a dynamic array, one of its elements or an object of a class "
         "cannot be the target of a non-blocking assignment" },
       { 20, "a dynamic array, one of its elements or an object of a class "
         "cannot be the target of a non-blocking assignment" },
       { 24, "the procedure is not resumed by a change of 'h' as it is a "
         "dynamic array or an object of a class" },
-      { 28, "sorry, waiting for a change of a dynamic array or an object of "
-        "a class is not supported" },
-      { 31, "sorry, waiting for a change of a dynamic array or an object of "
-        "a class is not supported" },
       { 33, "the procedure is not resumed by a change of 'h' as it is a "
         "dynamic array or an object of a class" },
       { -1, NULL }
@@ -3565,18 +3534,111 @@ START_TEST(test_struct4)
 }
 END_TEST
 
+START_TEST(test_class6)
+{
+   input_from_file(TESTDIR "/vlog/class6.sv");
+
+   const error_t expect[] = {
+      {  8, "member 'a' cannot be used here as it is not static" },
+      { 17, "the declaration of 'vf' is not the same as that of the "
+        "virtual method in class 'a_t'" },
+      { 14, "cannot use local member 'a' of class 'a_t' here" },
+      { 16, "cannot use local member 'priv' of class 'a_t' here" },
+      { 25, "super.new must be the first statement in the constructor of a "
+        "class" },
+      { 31, "class 'w_t' does not have a body for pure method 'f'" },
+      { 32, "no data type declaration for 'missing_t'" },
+      { 32, "the type after extends is not a class" },
+      { 33, "duplicate declaration of 'w_t'" },
+      { 36, "duplicate declaration of 'x'" },
+      { 38, "duplicate declaration of 'f'" },
+      { 41, "class 'd_t' does not have an extern declaration of function "
+        "'other'" },
+      { 39, "no body for extern method 'd_t::nobody'" },
+      { 42, "no declaration of class 'never_t' in this scope" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_class8)
+{
+   input_from_file(TESTDIR "/vlog/class8.sv");
+
+   const error_t expect[] = {
+      { 13, "cannot use local member 'a' of class 'a_t' here" },
+      { 14, "cannot use protected member 'b' of class 'a_t' here" },
+      { 15, "class 'a_t' has no field named 'nope'" },
+      { 16, "class 'a_t' has no field named 'nofn'" },
+      { 17, "cannot use local member 'priv' of class 'a_t' here" },
+      { 19, "cannot create an object of virtual class 'v_t'" },
+      { 20, "this can only be used in a method of a class which is not "
+        "static" },
+      { 21, "an object is needed to call method 'f' as it is not static" },
+      { 23, "sorry, method 'randomize' of an object is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_class7)
+{
+   input_from_file(TESTDIR "/vlog/class7.sv");
+
+   const error_t expect[] = {
+      { 11, "expected 1 argument for 'a_t::new' but have 0" },
+      { 17, "expected 1 argument for 'a_t::new' but have 0" },
+      { 18, "expected 1 argument for 'a_t::new' but have 2" },
+      { 20, "value of type 'a_t' is not compatible with 'b_t'" },
+      { 21, "value of type 'class' is not compatible with 'int'" },
+      { 22, "invalid operands for binary expression" },
+      { 23, "expected 0 arguments for 'a_t::f' but have 1" },
+      { 24, "void function 'a_t::f' cannot be used in an expression" },
+      { 25, "invalid operands for binary expression" },
+      { 27, "invalid operands for binary expression" },
+      { 28, "value of type 'class' is not compatible with 'struct'" },
+      { 29, "value of type 'struct' is not compatible with 'class'" },
+      { 30, "value of type 'class' is not compatible with 'string'" },
+      { 31, "value of type 'class' cannot be indexed" },
+      { 32, "named event 'e' cannot be used in this context" },
+      { 33, "sorry, a named event in an object of a class cannot be "
+        "triggered with ->>" },
+      { 34, "the target of an event trigger must be a named event" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_class5)
 {
    input_from_file(TESTDIR "/vlog/class5.sv");
 
    const error_t expect[] = {
-      { 11, "sorry, arrays of objects of a class are not supported" },
-      { 12, "sorry, arrays of objects of a class are not supported" },
       { 18, "invalid operands for binary expression" },
       { 19, "value of type 'b' is not compatible with 'c'" },
       { 20, "value of type 'b' is not compatible with 'c'" },
       { 21, "value of type 'integral' is not compatible with 'class'" },
-      { 23, "sorry, messages with this type are not supported" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -4010,6 +4072,9 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_assoc2);
    tcase_add_test(tc, test_prop4);
    tcase_add_test(tc, test_fname1);
+   tcase_add_test(tc, test_class6);
+   tcase_add_test(tc, test_class7);
+   tcase_add_test(tc, test_class8);
    suite_add_tcase(s, tc);
 
    return s;

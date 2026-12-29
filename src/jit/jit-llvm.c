@@ -2049,11 +2049,17 @@ static void cgen_op_call(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
    cgen_sync_irpos(obj, cgb, ir);
 
-   jit_func_t *callee = jit_get_func(cgb->func->source->jit, ir->arg1.handle);
+   LLVMValueRef fptr, entry = NULL;
+   if (ir->arg1.kind == JIT_VALUE_REG)
+      fptr = cgen_coerce_value(obj, cgb, ir->arg1, LLVM_PTR);
+   else {
+      jit_func_t *callee =
+         jit_get_func(cgb->func->source->jit, ir->arg1.handle);
 
-   LLVMValueRef fptr = llvm_ptr(obj, callee);
+      fptr = llvm_ptr(obj, callee);
+      entry = cgen_maybe_inline(obj, callee);
+   }
 
-   LLVMValueRef entry = cgen_maybe_inline(obj, callee);
    if (entry == NULL) {
       // Must have acquire semantics to synchronise with installing new code
       entry = llvm_load_ptr(obj, fptr, "entry");

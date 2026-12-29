@@ -18,7 +18,7 @@ module queue1;
     i = m + 1;                // Error
     u.put(a);                 // Error
     m.get(3);                 // Error
-    wait (m.num() > 0);       // Error
+    wait (m.num() > 0);       // OK
     s = new(1, 2);            // Error
     s.get("a", 3);            // Error
     m = null;                 // OK

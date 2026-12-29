@@ -794,6 +794,62 @@ static vlog_node_t simp_assign(vlog_node_t v)
    return v;
 }
 
+static void default_arg_cb(vlog_node_t v, void *context)
+{
+   hset_insert(context, v);
+}
+
+static bool default_arg_pred(vlog_node_t v, void *context)
+{
+   return hset_contains(context, v);
+}
+
+static bool default_arg_stop(vlog_node_t v, void *context)
+{
+   return !hset_contains(context, v);   // Declaration or type
+}
+
+static void uses_this_cb(vlog_node_t v, void *context)
+{
+   if (vlog_ident(v) == ident_new("this")) {
+      bool *result = context;
+      *result = true;
+   }
+}
+
+static void call_this_cb(vlog_node_t v, void *context)
+{
+   if (vlog_ident(v) == ident_new("this"))
+      vlog_set_ident(v, ident_new("this@call"));
+}
+
+static vlog_node_t simp_default_arg(vlog_node_t sub, int nth)
+{
+   vlog_node_t value = vlog_value(vlog_port(sub, nth));
+
+   if (!(vlog_flags(sub) & VLOG_F_METHOD))
+      return value;
+
+   bool uses_this = false;
+   vlog_visit_only(value, uses_this_cb, &uses_this, V_REF);
+
+   if (!uses_this)
+      return value;
+
+   // The members in the expression are those of the object in the call and
+   // not of that in the caller
+
+   hset_t *nodes = hset_new(16);
+   vlog_visit(value, default_arg_cb, nodes);
+
+   vlog_node_t copy =
+      vlog_copy_partial(value, default_arg_pred, default_arg_stop, nodes);
+   vlog_visit_only(copy, call_this_cb, NULL, V_REF);
+
+   hset_free(nodes);
+   return copy;
+}
+
 static vlog_node_t simp_call_args(vlog_node_t v)
 {
    if (vlog_has_value(v))
@@ -808,10 +864,10 @@ static vlog_node_t simp_call_args(vlog_node_t v)
       if (i < nparams) {
          vlog_node_t p = vlog_param(v, i);
          if (vlog_kind(p) == V_EMPTY)
-            vlog_set_param(v, i, vlog_value(vlog_port(sub, i)));
+            vlog_set_param(v, i, simp_default_arg(sub, i));
       }
       else
-         vlog_add_param(v, vlog_value(vlog_port(sub, i)));
+         vlog_add_param(v, simp_default_arg(sub, i));
    }
 
    return v;
@@ -821,6 +877,12 @@ static vlog_node_t simp_wait(vlog_node_t v)
 {
    if (!vlog_has_value(v))
       return v;   // The wait fork statement
+
+   if (vlog_stmts(v) > 0) {
+      vlog_node_t s0 = vlog_stmt(v, 0);
+      if (vlog_kind(s0) == V_TIMING && loc_eq(vlog_loc(s0), vlog_loc(v)))
+         return v;   // Already simplified, see below
+   }
 
    vlog_node_t expr = vlog_value(v);
 
@@ -859,6 +921,20 @@ static vlog_node_t simp_wait(vlog_node_t v)
    vlog_add_stmt(wh, timing);
 
    const int nstmts = vlog_stmts(v);
+
+   if (vlog_waits_for_objects(expr)) {
+      // The first statement has the signals that resume the process
+      vlog_node_t w = vlog_new(V_WAIT);
+      vlog_set_loc(w, vlog_loc(v));
+      vlog_set_value(w, expr);
+      vlog_add_stmt(w, timing);
+
+      for (int i = 0; i < nstmts; i++)
+         vlog_add_stmt(w, vlog_stmt(v, i));
+
+      return w;
+   }
+
    if (nstmts == 0)
       return wh;
 
@@ -975,12 +1051,18 @@ static vlog_node_t simp_cast_call(vlog_node_t v)
    vlog_add_param(call, vlog_param(v, 0));
    vlog_add_param(call, vlog_param(v, 1));
 
-   static const char text[] =
+   static const char enum_text[] =
       "$cast failed as the value is not a member of the enumeration";
+   static const char class_text[] =
+      "$cast failed as the object is not of the class of the target";
+
+   vlog_node_t type = vlog_value_type(vlog_param(v, 0));
+   const bool is_object = type != NULL && vlog_kind(type) == V_CLASS_DECL;
+   const char *text = is_object ? class_text : enum_text;
 
    vlog_node_t msg = vlog_new(V_STRING);
    vlog_set_loc(msg, vlog_loc(v));
-   vlog_set_number(msg, number_from_string(text, sizeof(text) - 1));
+   vlog_set_number(msg, number_from_string(text, strlen(text)));
 
    vlog_node_t fail = vlog_new(V_SYS_TCALL);
    vlog_set_loc(fail, vlog_loc(v));

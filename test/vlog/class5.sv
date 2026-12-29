@@ -8,8 +8,8 @@ module top;
   endclass
   c    h = new;
   b    j = null;
-  c    a[3];                            // Error
-  c    q[];                             // Error
+  c    a[3];                            // OK
+  c    q[];                             // OK
   int  y;
   mailbox #(c) m = new;
   initial begin
@@ -20,6 +20,6 @@ module top;
     h = y ? h : j;                      // Error
     h = 5;                              // Error
     h.d = new[3];                       // OK
-    m.put(h);                           // Error
+    m.put(h);                           // OK
   end
 endmodule

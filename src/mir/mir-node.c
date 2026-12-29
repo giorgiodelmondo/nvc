@@ -2339,6 +2339,67 @@ mir_value_t mir_build_fcall(mir_unit_t *mu, ident_t name, mir_type_t type,
       return (mir_value_t){ .tag = MIR_TAG_NODE, .id = mir_node_id(mu, n) };
 }
 
+mir_value_t mir_build_subprogram(mir_unit_t *mu, ident_t name, mir_type_t type)
+{
+   // Value of a pointer to the generated code of a function or procedure
+
+   mir_value_t link = mir_add_linkage(mu, name);
+   mir_value_t result =
+      mir_build_1(mu, MIR_OP_SUBPROGRAM, type, MIR_NULL_STAMP, link);
+
+   MIR_ASSERT(mir_get_class(mu, type) == MIR_TYPE_VEC2
+              && mir_get_size(mu, type) == 64,
+              "subprogram pointer must have a 64-bit vector type");
+
+   return result;
+}
+
+mir_value_t mir_build_indirect_fcall(mir_unit_t *mu, mir_value_t var,
+                                     mir_type_t type, mir_stamp_t stamp,
+                                     const mir_value_t *args, unsigned nargs)
+{
+   // Call the function with the pointer in a variable
+
+   node_data_t *n = mir_add_node(mu, MIR_OP_FCALL, type, stamp, nargs + 1);
+   mir_set_arg(mu, n, 0, var);
+
+   for (int i = 0; i < nargs; i++)
+      mir_set_arg(mu, n, i + 1, args[i]);
+
+   MIR_ASSERT(var.tag == MIR_TAG_VAR, "subprogram pointer must be variable");
+
+   if (mir_is_null(type))
+      return MIR_NULL_VALUE;
+   else
+      return (mir_value_t){ .tag = MIR_TAG_NODE, .id = mir_node_id(mu, n) };
+}
+
+void mir_build_indirect_pcall(mir_unit_t *mu, mir_value_t var,
+                              mir_block_t resume, const mir_value_t *args,
+                              unsigned nargs)
+{
+   node_data_t *n = mir_add_node(mu, MIR_OP_PCALL, MIR_NULL_TYPE,
+                                 MIR_NULL_STAMP, nargs + 2);
+   mir_set_arg(mu, n, 0, mir_cast_value(resume));
+   mir_set_arg(mu, n, 1, var);
+
+   for (int i = 0; i < nargs; i++)
+      mir_set_arg(mu, n, i + 2, args[i]);
+
+   MIR_ASSERT(var.tag == MIR_TAG_VAR, "subprogram pointer must be variable");
+   MIR_ASSERT(nargs > 0 && mir_is(mu, args[0], MIR_TYPE_CONTEXT),
+              "first argument to procedure must be context pointer");
+}
+
+void mir_build_indirect_resume(mir_unit_t *mu, mir_value_t var)
+{
+   mir_build_1(mu, MIR_OP_RESUME, MIR_NULL_TYPE, MIR_NULL_STAMP, var);
+
+   MIR_ASSERT(var.tag == MIR_TAG_VAR, "subprogram pointer must be variable");
+   MIR_ASSERT(mir_count_nodes(mu, mu->cursor.block) == 1,
+              "resume must be first op in a block");
+}
+
 void mir_build_pcall(mir_unit_t *mu, ident_t name, mir_block_t resume,
                      const mir_value_t *args, unsigned nargs)
 {
@@ -3623,6 +3684,9 @@ mir_value_t mir_build_cast(mir_unit_t *mu, mir_type_t type, mir_value_t value)
       { MIR_TYPE_INT,    MIR_TYPE_VEC4    },
       { MIR_TYPE_VEC2,   MIR_TYPE_POINTER },
       { MIR_TYPE_OFFSET, MIR_TYPE_POINTER },
+      { MIR_TYPE_VEC2,   MIR_TYPE_CONTEXT },
+      { MIR_TYPE_CONTEXT, MIR_TYPE_VEC2   },
+      { MIR_TYPE_POINTER, MIR_TYPE_VEC2   },
    };
 
    if (value.tag == MIR_TAG_CONST)

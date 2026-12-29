@@ -130,6 +130,7 @@ const char *mir_op_string(mir_op_t op)
       [MIR_OP_UNREACHABLE] = "unreachable",
       [MIR_OP_RESOLUTION_WRAPPER] = "resolution wrapper",
       [MIR_OP_CLOSURE] = "closure",
+      [MIR_OP_SUBPROGRAM] = "subprogram",
       [MIR_OP_RESOLVE_SIGNAL] = "resolve signal",
       [MIR_OP_TRANSFER_SIGNAL] = "transfer signal",
       [MIR_OP_FILE_OPEN] = "file open",
@@ -986,6 +987,7 @@ void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx)
          case MIR_OP_FCALL:
          case MIR_OP_FUNCTION_TRIGGER:
          case MIR_OP_CLOSURE:
+         case MIR_OP_SUBPROGRAM:
          case MIR_OP_INSTANCE_INIT:
             {
                if (!mir_is_null(n->type)) {

@@ -790,6 +790,7 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
       case MIR_OP_BINARY:
       case MIR_OP_UNARY:
       case MIR_OP_CLOSURE:
+      case MIR_OP_SUBPROGRAM:
       case MIR_OP_CONTEXT_UPREF:
       case MIR_OP_UNWRAP:
       case MIR_OP_INSERT:

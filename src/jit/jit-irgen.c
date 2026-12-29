@@ -378,6 +378,14 @@ static void j_call(jit_irgen_t *g, jit_handle_t handle)
    g->flags = MIR_NULL_VALUE;
 }
 
+static void j_call_indirect(jit_irgen_t *g, jit_value_t ptr)
+{
+   assert(ptr.kind == JIT_VALUE_REG);
+   irgen_emit_unary(g, J_CALL, JIT_SZ_UNSPEC, JIT_CC_NONE,
+                    JIT_REG_INVALID, ptr);
+   g->flags = MIR_NULL_VALUE;
+}
+
 static void j_neg(jit_irgen_t *g, jit_value_t dst, jit_value_t arg)
 {
    assert(dst.kind == JIT_VALUE_REG);
@@ -1304,6 +1312,20 @@ static jit_handle_t irgen_get_handle(jit_irgen_t *g, mir_value_t n, int arg)
    return handle;
 }
 
+static void irgen_call(jit_irgen_t *g, mir_value_t n, int arg)
+{
+   mir_value_t func = mir_get_arg(g->mu, n, arg);
+   if (func.tag == MIR_TAG_VAR) {
+      // Variable with a pointer to the function
+      jit_value_t ptr = irgen_alloc_temp(g);
+      j_load(g, JIT_SZ_64, ptr,
+             jit_addr_from_value(irgen_get_value(g, func), 0));
+      j_call_indirect(g, ptr);
+   }
+   else
+      j_call(g, irgen_get_handle(g, n, arg));
+}
+
 static jit_value_t irgen_state_ptr(jit_irgen_t *g)
 {
    assert(g->statereg.kind != JIT_VALUE_INVALID);
@@ -1562,6 +1584,9 @@ static void irgen_op_set(jit_irgen_t *g, mir_value_t n)
 static void irgen_send_args(jit_irgen_t *g, mir_value_t n, int first)
 {
    const int nargs = mir_count_args(g->mu, n);
+   const mir_op_t op = mir_get_op(g->mu, n);
+   const int target =
+      op == MIR_OP_FCALL ? 0 : (op == MIR_OP_PCALL ? 1 : -1);
 
    jit_value_t spill = { .kind = JIT_VALUE_INVALID };
    int32_t spilloff = 0;
@@ -1570,6 +1595,8 @@ static void irgen_send_args(jit_irgen_t *g, mir_value_t n, int first)
       mir_value_t arg = mir_get_arg(g->mu, n, i);
       if (arg.tag == MIR_TAG_LINKAGE || arg.tag == MIR_TAG_BLOCK)
          continue;   // Skip function name and resume block
+      else if (i == target && arg.tag == MIR_TAG_VAR)
+         continue;   // Variable with a pointer to the function
 
       int slots = mir_get_slots(g->mu, mir_get_type(g->mu, arg));
 
@@ -2465,6 +2492,15 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
       assert(mir_is_vector(g->mu, arg) || mir_is_integral(g->mu, arg));
       j_mov(g, g->map[n.id], irgen_get_value(g, arg));
    }
+   else if (result_kind == MIR_TYPE_CONTEXT
+            || mir_is(g->mu, arg, MIR_TYPE_CONTEXT)) {
+      // Object of a class
+      j_mov(g, g->map[n.id], irgen_get_value(g, arg));
+   }
+   else if (mir_is(g->mu, arg, MIR_TYPE_POINTER)) {
+      assert(result_kind == MIR_TYPE_VEC2);
+      irgen_lea(g, g->map[n.id], irgen_get_value(g, arg));
+   }
    else if (result_kind == MIR_TYPE_VEC4 || result_kind == MIR_TYPE_VEC2) {
       mir_type_t arg_type = mir_get_type(g->mu, arg);
 
@@ -2802,7 +2838,7 @@ static void irgen_op_fcall(jit_irgen_t *g, mir_value_t n)
    else
       irgen_send_args(g, n, 0);
 
-   j_call(g, irgen_get_handle(g, n, 0));
+   irgen_call(g, n, 0);
 
    if (!mir_is_null(rtype)) {
       const int slots = mir_get_slots(g->mu, rtype);
@@ -2862,8 +2898,7 @@ static void irgen_op_pcall(jit_irgen_t *g, mir_value_t n)
 
    irgen_send_args(g, n, 1);
 
-   jit_handle_t handle = irgen_get_handle(g, n, 1);
-   j_call(g, handle);
+   irgen_call(g, n, 1);
 
    irgen_label_t *cont = irgen_alloc_label(g);
 
@@ -2890,10 +2925,8 @@ static void irgen_op_resume(jit_irgen_t *g, mir_value_t n)
    j_cmp(g, JIT_CC_EQ, old_state, jit_null_ptr());
    j_jump(g, JIT_CC_T, cont);
 
-   jit_handle_t handle = irgen_get_handle(g, n, 0);
-
    j_send(g, 0, old_state);
-   j_call(g, handle);
+   irgen_call(g, n, 0);
 
    jit_value_t new_state = irgen_alloc_temp(g);
    j_recv(g, new_state, 0);
@@ -3383,6 +3416,14 @@ static void irgen_op_closure(jit_irgen_t *g, mir_value_t n)
          j_store(g, JIT_SZ_64, irgen_get_slot(g, arg, j), slot_ptr);
       }
    }
+}
+
+static void irgen_op_subprogram(jit_irgen_t *g, mir_value_t n)
+{
+   jit_handle_t handle = irgen_get_handle(g, n, 0);
+   jit_func_t *f = jit_get_func(g->func->jit, handle);
+
+   j_mov(g, g->map[n.id], jit_value_from_int64((intptr_t)f));
 }
 
 static void irgen_op_resolution_wrapper(jit_irgen_t *g, mir_value_t n)
@@ -5447,6 +5488,9 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
          break;
       case MIR_OP_CLOSURE:
          irgen_op_closure(g, n);
+         break;
+      case MIR_OP_SUBPROGRAM:
+         irgen_op_subprogram(g, n);
          break;
       case MIR_OP_RESOLUTION_WRAPPER:
          irgen_op_resolution_wrapper(g, n);

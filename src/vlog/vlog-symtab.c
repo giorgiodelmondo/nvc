@@ -42,6 +42,12 @@ typedef struct {
 
 typedef A(vlog_block_t) block_list_t;
 
+typedef struct {
+   ident_t     name;
+   vlog_node_t node;
+   const char *skipped;   // Declaration without a node in the syntax tree
+} vlog_symbol_t;
+
 typedef struct _vlog_symtab {
    vlog_scope_t    *top;
    hash_t          *scopes;
@@ -50,13 +56,8 @@ typedef struct _vlog_symtab {
    ghash_t         *builtins;
    vlog_node_t      ambiguous;
    unsigned         ndisable;
+   vlog_symbol_t    member;     // Last member of a class that was found
 } vlog_symtab_t;
-
-typedef struct {
-   ident_t     name;
-   vlog_node_t node;
-   const char *skipped;   // Declaration without a node in the syntax tree
-} vlog_symbol_t;
 
 typedef struct _vlog_scope {
    vlog_scope_t  *parent;
@@ -161,6 +162,15 @@ static const vlog_symbol_t *symbol_for(vlog_symtab_t *st, ident_t name)
       const vlog_symbol_t *sym = scope_find(s, name);
       if (sym != NULL)
          return sym;
+
+      if (s->container != NULL && vlog_kind(s->container) == V_CLASS_DECL) {
+         vlog_node_t owner, d = vlog_class_member(s->container, name, &owner);
+         if (d != NULL) {
+            st->member.name = name;
+            st->member.node = d;
+            return &(st->member);
+         }
+      }
 
       // Names from a wildcard import are only considered when there is no
       // other declaration in the scope, see 1800-2023 section 26.3
@@ -305,7 +315,7 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
    if (st->top->parent != NULL && st->top->container != NULL) {
       const vlog_kind_t kind = vlog_kind(st->top->container);
       defer = st->top->parent->parent != NULL || kind == V_FUNC_DECL
-         || kind == V_TASK_DECL;
+         || kind == V_TASK_DECL || kind == V_CLASS_DECL;
    }
    else if (st->top->parent != NULL)
       defer = true;
@@ -955,6 +965,37 @@ ident_t vlog_symtab_qualified(vlog_symtab_t *st)
    return qual;
 }
 
+ident_t vlog_symtab_static_name(vlog_symtab_t *st)
+{
+   // Qualified name of the scope which stores static variables
+
+   vlog_scope_t *save = st->top;
+   vlog_node_t scope = vlog_symtab_static_scope(st);
+   if (scope == NULL)
+      return NULL;
+
+   while (st->top->container != scope)
+      st->top = st->top->parent;
+
+   ident_t qual = vlog_symtab_qualified(st);
+
+   st->top = save;
+   return qual;
+}
+
+vlog_node_t vlog_symtab_class(vlog_symtab_t *st, unsigned nth)
+{
+   // Class which contains the current scope counting from the innermost
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL && vlog_kind(s->container) == V_CLASS_DECL
+          && nth-- == 0)
+         return s->container;
+   }
+
+   return NULL;
+}
+
 bool vlog_symtab_in_package(vlog_symtab_t *st)
 {
    // True for declarations in a package or in the compilation unit scope
@@ -965,7 +1006,6 @@ bool vlog_symtab_in_package(vlog_symtab_t *st)
          case V_MODULE:
          case V_PROGRAM:
          case V_GEN_BLOCK:
-         case V_CLASS_DECL:
             return false;
          default:
             break;

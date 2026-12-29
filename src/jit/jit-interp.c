@@ -689,9 +689,16 @@ static void interp_trap(jit_interp_t *state, jit_ir_t *ir)
 
 static void interp_call(jit_interp_t *state, jit_ir_t *ir)
 {
-   JIT_ASSERT(ir->arg1.kind == JIT_VALUE_HANDLE);
-
    state->anchor->irpos = ir - state->func->irbuf;
+
+   if (ir->arg1.kind == JIT_VALUE_REG) {
+      jit_func_t *f = interp_get_pointer(state, ir->arg1);
+      jit_entry_fn_t entry = load_acquire(&f->entry);
+      (*entry)(f, state->anchor, state->args, state->tlab);
+      return;
+   }
+
+   JIT_ASSERT(ir->arg1.kind == JIT_VALUE_HANDLE);
 
    if (ir->arg1.handle == JIT_HANDLE_INVALID) {
       jit_dump_with_mark(state->func, state->anchor->irpos);

@@ -250,7 +250,8 @@ unsigned vlog_size(vlog_node_t v)
          // An unpacked structure is stored in the same way
          unsigned width = 0;
 
-         const unsigned align = vlog_has_handles(v) ? HANDLE_SIZE : 1;
+         const unsigned align =
+            vlog_has_handles(v) || vlog_has_objects(v) ? HANDLE_SIZE : 1;
 
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
@@ -259,7 +260,7 @@ unsigned vlog_size(vlog_node_t v)
          return width;
       }
    case V_CLASS_DECL:
-      return 0;  // Undefined
+      return HANDLE_SIZE;   // Address of the object
    default:
       CANNOT_HANDLE(v);
    }
@@ -288,8 +289,9 @@ unsigned vlog_width(vlog_node_t v)
    case V_NUMBER:
    case V_STRING:
       return number_width(vlog_number(v));
-   case V_REAL:
    case V_CLASS_DECL:
+      return HANDLE_SIZE;
+   case V_REAL:
    case V_NULL:
       return 0;  // Undefined
    case V_REF:
@@ -1639,14 +1641,50 @@ bool vlog_has_handles(vlog_node_t v)
 bool vlog_is_handle_object(vlog_node_t v)
 {
    // True for the declaration of a variable which contains dynamic arrays
-   // and is never stored in a signal
+   // or objects of a class and is never stored in a signal
 
    switch (vlog_kind(v)) {
    case V_VAR_DECL:
    case V_LOCAL_DECL:
-      return vlog_has_handles(v);
+      return vlog_has_handles(v) || vlog_has_objects(v);
    default:
       return false;
+   }
+}
+
+bool vlog_has_objects(vlog_node_t v)
+{
+   // True if the value contains the address of an object of a class
+
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TYPE_DECL:
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+      case V_DATA_TYPE:
+         if (!vlog_has_type(v))
+            return false;
+         v = vlog_type(v);
+         break;
+      case V_CLASS_DECL:
+         return true;
+      case V_STRUCT_DECL:
+         {
+            if (vlog_flags(v) & VLOG_F_PACKED)
+               return false;
+
+            const int ndecls = vlog_decls(v);
+            for (int i = 0; i < ndecls; i++) {
+               if (vlog_has_objects(vlog_decl(v, i)))
+                  return true;
+            }
+         }
+         return false;
+      default:
+         return false;
+      }
    }
 }
 
@@ -1659,7 +1697,8 @@ unsigned vlog_member_offset(vlog_node_t type, vlog_node_t member)
    if (vlog_kind(type) == V_UNION_DECL)
       return 0;
 
-   const unsigned align = vlog_has_handles(type) ? HANDLE_SIZE : 1;
+   const unsigned align =
+      vlog_has_handles(type) || vlog_has_objects(type) ? HANDLE_SIZE : 1;
    unsigned offset = 0;
 
    const int ndecls = vlog_decls(type);
@@ -1867,6 +1906,8 @@ unsigned vlog_shape_width(vlog_shape_t s)
    case V_STRUCT_DECL:
    case V_UNION_DECL:
       return part ? 1 : width * vlog_size(base);
+   case V_CLASS_DECL:
+      return width * HANDLE_SIZE;
    default:
       return 0;
    }
@@ -2712,6 +2753,66 @@ bool vlog_watch_array(vlog_node_t v)
    return true;
 }
 
+bool vlog_is_event_member(vlog_node_t v)
+{
+   // True for a named event in an object of a class.  The value of the
+   // variable is different each time the event is triggered.
+
+   while (vlog_kind(v) == V_BIT_SELECT)
+      v = vlog_value(v);
+
+   if (vlog_kind(v) != V_MEMBER_REF || !vlog_has_ref(v))
+      return false;
+
+   vlog_node_t d = vlog_ref(v);
+   return vlog_kind(d) == V_VAR_DECL && (vlog_flags(d) & VLOG_F_EVENT);
+}
+
+static void uses_objects_cb(vlog_node_t v, void *context)
+{
+   bool *result = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_VAR_DECL:
+         case V_LOCAL_DECL:
+         case V_TF_PORT_DECL:
+            *result |= vlog_has_objects(d)
+               || (vlog_has_handles(d)
+                   && !(vlog_kind(d) == V_VAR_DECL
+                        && (vlog_flags(d) & VLOG_F_WATCHED)));
+            break;
+         default:
+            break;
+         }
+      }
+      break;
+   case V_USER_FCALL:
+      *result |= vlog_has_ref(v)
+         && vlog_kind(vlog_ref(v)) == V_FUNC_DECL
+         && (vlog_flags(vlog_ref(v)) & VLOG_F_METHOD);
+      break;
+   case V_METHOD_CALL:
+      *result |= vlog_is_queue_method(v);
+      break;
+   default:
+      break;
+   }
+}
+
+bool vlog_waits_for_objects(vlog_node_t v)
+{
+   // True if the value of the expression depends on dynamic arrays or
+   // objects of a class which cannot resume a process when they change
+
+   bool result = false;
+   vlog_visit(v, uses_objects_cb, &result);
+   return result;
+}
+
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b)
 {
    if (a == b)
@@ -3352,6 +3453,23 @@ static bool declares_subroutine(tree_t where, ident_t id)
    return false;
 }
 
+static bool declares_object(tree_t where, ident_t id)
+{
+   const int ndecls = tree_decls(where);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(where, i);
+      if (tree_ident(d) != id)
+         continue;
+
+      vlog_node_t vd =
+         tree_kind(d) == T_VERILOG ? tree_vlog(d) : NULL;
+      return vd != NULL && vlog_kind(vd) == V_VAR_DECL
+         && vlog_has_objects(vd);
+   }
+
+   return false;
+}
+
 tree_t vlog_find_first_block(tree_t where, vlog_node_t v)
 {
    // Find the first component of a hierarchical name in one scope.  This
@@ -3422,6 +3540,10 @@ tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
    if (b == NULL && first && vlog_is_upward_call(v))
       error_at(vlog_loc(v), "no visible declaration for %pQ",
                ident_until(id, '('));
+   else if (b == NULL && tree_kind(where) == T_BLOCK
+            && declares_object(where, id))
+      error_at(vlog_loc(v), "sorry, the members of object %pQ cannot be used "
+               "in another instance", id);
    else if (b == NULL)
       error_at(vlog_loc(v), "cannot find %pQ in hierarchical identifier", id);
 
@@ -4742,6 +4864,7 @@ bool vlog_has_package_vars(vlog_node_t pack)
       vlog_node_t d = vlog_decl(pack, i);
       switch (vlog_kind(d)) {
       case V_VAR_DECL:
+      case V_CLASS_DECL:
          return true;
       case V_FUNC_DECL:
       case V_TASK_DECL:
@@ -4757,6 +4880,86 @@ bool vlog_has_package_vars(vlog_node_t pack)
    }
 
    return false;
+}
+
+vlog_node_t vlog_base_class(vlog_node_t class)
+{
+   assert(vlog_kind(class) == V_CLASS_DECL);
+   return vlog_has_type(class) ? vlog_type(class) : NULL;
+}
+
+bool vlog_is_derived(vlog_node_t class, vlog_node_t base)
+{
+   // True if the classes are the same or one extends the other
+
+   for (; class != NULL; class = vlog_base_class(class)) {
+      if (class == base)
+         return true;
+   }
+
+   return false;
+}
+
+static vlog_node_t find_enum_name(vlog_node_t type, ident_t id)
+{
+   for (;;) {
+      switch (vlog_kind(type)) {
+      case V_ENUM_DECL:
+         {
+            const int ndecls = vlog_decls(type);
+            for (int i = 0; i < ndecls; i++) {
+               vlog_node_t d = vlog_decl(type, i);
+               if (vlog_ident(d) == id)
+                  return d;
+            }
+         }
+         return NULL;
+      case V_TYPE_DECL:
+      case V_DATA_TYPE:
+         if (!vlog_has_type(type))
+            return NULL;
+         type = vlog_type(type);
+         break;
+      default:
+         return NULL;
+      }
+   }
+}
+
+vlog_node_t vlog_class_member(vlog_node_t class, ident_t id,
+                              vlog_node_t *owner)
+{
+   // Find a member in the class or those it extends.  Methods and static
+   // members are declared elsewhere and the class has references to them.
+
+   for (; class != NULL; class = vlog_base_class(class)) {
+      *owner = class;
+
+      const int ndecls = vlog_decls(class);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(class, i);
+         if (vlog_ident(d) == id)
+            return vlog_kind(d) == V_REF ? vlog_ref(d) : d;
+      }
+
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(class, i);
+         switch (vlog_kind(d)) {
+         case V_TYPE_DECL:
+         case V_VAR_DECL:
+            {
+               vlog_node_t name = find_enum_name(vlog_type(d), id);
+               if (name != NULL)
+                  return name;
+            }
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
+   return NULL;
 }
 
 bool vlog_is_package_block(tree_t block)

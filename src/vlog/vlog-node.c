@@ -289,7 +289,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_STMTS | I_DECLS | I_IDENT2),
 
    // V_CLASS_DECL
-   (I_IDENT | I_IDENT2 | I_DECLS),
+   (I_IDENT | I_IDENT2 | I_DECLS | I_TYPE | I_FLAGS),
 
    // V_NULL
    (I_TYPE),
@@ -450,6 +450,8 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
 
 static const change_allowed_t change_allowed[] = {
    { V_LOCAL_DECL, V_VAR_DECL },
+   { V_USER_FCALL, V_USER_TCALL },
+   { V_USER_TCALL, V_USER_FCALL },
    { -1, -1 }
 };
 
@@ -917,6 +919,15 @@ static bool vlog_copy_all_cb(object_t *object, void *ctx)
 
 vlog_node_t vlog_copy(vlog_node_t v, vlog_copy_pred_t pred, void *ctx)
 {
+   return vlog_copy_partial(v, pred, NULL, ctx);
+}
+
+vlog_node_t vlog_copy_partial(vlog_node_t v, vlog_copy_pred_t pred,
+                              vlog_copy_pred_t stop, void *ctx)
+{
+   // The nodes for which STOP is true are not copied and nor are the
+   // nodes which are only used there
+
    object_copy_ctx_t *copy LOCAL = xcalloc_flex(sizeof(object_copy_ctx_t),
                                                 1, sizeof(object_t *));
    copy->generation   = object_next_generation();
@@ -928,6 +939,8 @@ vlog_node_t vlog_copy(vlog_node_t v, vlog_copy_pred_t pred, void *ctx)
       copy->should_copy[OBJECT_TAG_VLOG] = (object_copy_pred_t)pred;
    else
       copy->should_copy[OBJECT_TAG_VLOG] = vlog_copy_all_cb;
+
+   copy->should_stop = (object_copy_pred_t)stop;
 
    object_copy_begin(copy);
    object_copy_finish(copy);

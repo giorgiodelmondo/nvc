@@ -543,6 +543,13 @@ typedef enum {
    VLOG_F_STATIC = (1 << 11),
    VLOG_F_MEMBER = (1 << 12),    // Variable is part of an object of a class
    VLOG_F_WATCHED = (1 << 13),   // Processes wait for a change of an array
+   VLOG_F_METHOD = (1 << 14),    // First argument is an object of a class
+   VLOG_F_VIRTUAL = (1 << 15),
+   VLOG_F_ABSTRACT = (1 << 16),  // Virtual class or pure method
+   VLOG_F_FORWARD = (1 << 17),   // Declaration is not complete
+   VLOG_F_LOCAL = (1 << 18),
+   VLOG_F_PROTECTED = (1 << 19),
+   VLOG_F_EVENT = (1 << 20),     // Named event which is part of an object
 } vlog_flags_t;
 
 typedef enum {
@@ -663,6 +670,8 @@ vlog_node_t vlog_rewrite(vlog_node_t v, vlog_rewrite_pre_fn_t pre_fn,
 typedef bool (*vlog_copy_pred_t)(vlog_node_t, void *);
 
 vlog_node_t vlog_copy(vlog_node_t v, vlog_copy_pred_t pred, void *ctx);
+vlog_node_t vlog_copy_partial(vlog_node_t v, vlog_copy_pred_t pred,
+                              vlog_copy_pred_t stop, void *ctx);
 
 object_t *vlog_to_object(vlog_node_t v);
 vlog_node_t vlog_from_object(object_t *obj);

@@ -13,8 +13,8 @@ module top;
   assign d = e;                         // Error
   initial begin
     wait (d.size() == 2);               // OK
-    wait (h.x == 3);                    // Error
-    @(h.x);                             // Error
+    wait (h.x == 3);                    // OK
+    @(h.x);                             // OK
     @(posedge w iff h.x == 1);          // OK
     d <= e;                             // Error
     h.x <= 1;                           // Error
@@ -25,10 +25,10 @@ module top;
   always_comb z = y + d.size();         // OK
   initial begin
     automatic int l[$];
-    wait (l.size() > 0);                // Error
+    wait (l.size() > 0);                // OK
   end
   struct { int q[$]; } s;
-  initial wait (s.q.size() > 0);        // Error
+  initial wait (s.q.size() > 0);        // OK
   function int f();
     return h.x;                         // Warning
   endfunction

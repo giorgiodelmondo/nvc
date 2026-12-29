@@ -317,6 +317,29 @@ static bool is_dependent_enum(vlog_node_t v, block_copy_t *bc)
    return known == &yes;
 }
 
+static bool is_class_or_method(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_CLASS_DECL:
+      return true;
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      return !!(vlog_flags(v) & VLOG_F_METHOD);
+   default:
+      return false;
+   }
+}
+
+static bool copy_stop_pred(vlog_node_t v, void *ctx)
+{
+   // There is only one copy of the classes declared outside a block as the
+   // objects must have the same type everywhere
+
+   block_copy_t *bc = ctx;
+   return bc->names != NULL && is_class_or_method(v)
+      && !hset_contains(bc->names, v);
+}
+
 static void hier_names_cb(vlog_node_t v, void *ctx)
 {
    block_copy_t *bc = ctx;
@@ -338,14 +361,15 @@ static void hier_names_cb(vlog_node_t v, void *ctx)
    case V_CAST:
    case V_PATH_DECL:
    case V_PATH_DELAY:
-      if (bc->nested)
+      if (bc->nested || is_class_or_method(v))
          hset_insert(bc->names, v);
 
       if (vlog_kind(v) != V_TASK_DECL && vlog_kind(v) != V_CLASS_DECL
           && vlog_kind(v) != V_PATH_DECL && vlog_kind(v) != V_PATH_DELAY
           && vlog_has_type(v)) {
          vlog_node_t type = vlog_type(v);
-         if (vlog_kind(type) != V_TYPE_DECL)
+         if (vlog_kind(type) != V_TYPE_DECL
+             && vlog_kind(type) != V_CLASS_DECL)
             vlog_visit(type, hier_names_cb, ctx);
       }
       break;
@@ -478,7 +502,8 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
       vlog_visit(mod, hier_names_cb, &bc);
    }
 
-   vlog_node_t copy = vlog_copy(mod, copy_instance_pred, &bc);
+   vlog_node_t copy =
+      vlog_copy_partial(mod, copy_instance_pred, copy_stop_pred, &bc);
 
    if (bc.names != NULL)
       hset_free(bc.names);
@@ -561,6 +586,7 @@ static bool copy_generate_pred(vlog_node_t v, void *ctx)
       return v == bc->block;
    case V_FUNC_DECL:
    case V_TASK_DECL:
+   case V_CLASS_DECL:
       return true;
    case V_ENUM_DECL:
       return is_dependent_enum(v, bc);
@@ -580,7 +606,8 @@ vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
    block_copy_t bc = { .block = v, .names = hset_new(16) };
    vlog_visit(v, hier_names_cb, &bc);
 
-   vlog_node_t copy = vlog_copy(v, copy_generate_pred, &bc);
+   vlog_node_t copy =
+      vlog_copy_partial(v, copy_generate_pred, copy_stop_pred, &bc);
 
    hset_free(bc.names);
    if (bc.enums != NULL)

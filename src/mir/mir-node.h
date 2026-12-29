@@ -276,6 +276,7 @@ typedef enum {
    MIR_OP_TRIGGER_EVENT,
    MIR_OP_TRIGGER_COUNT,
    MIR_OP_STRING_OP,
+   MIR_OP_SUBPROGRAM,
 } mir_op_t;
 
 typedef enum {
@@ -625,6 +626,14 @@ mir_value_t mir_build_fcall(mir_unit_t *mu, ident_t name, mir_type_t type,
 void mir_build_pcall(mir_unit_t *mu, ident_t name, mir_block_t resume,
                      const mir_value_t *args, unsigned nargs);
 void mir_build_resume(mir_unit_t *mu, ident_t name);
+mir_value_t mir_build_subprogram(mir_unit_t *mu, ident_t name, mir_type_t type);
+mir_value_t mir_build_indirect_fcall(mir_unit_t *mu, mir_value_t var,
+                                     mir_type_t type, mir_stamp_t stamp,
+                                     const mir_value_t *args, unsigned nargs);
+void mir_build_indirect_pcall(mir_unit_t *mu, mir_value_t var,
+                              mir_block_t resume, const mir_value_t *args,
+                              unsigned nargs);
+void mir_build_indirect_resume(mir_unit_t *mu, mir_value_t var);
 mir_value_t mir_build_syscall(mir_unit_t *mu, ident_t func, mir_type_t type,
                               mir_stamp_t stamp, mir_value_t locus,
                               const mir_value_t *args, int nargs);

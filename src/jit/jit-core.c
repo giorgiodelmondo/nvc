@@ -88,6 +88,8 @@ typedef struct _jit {
    linked_tlab_t    *free_tlabs;
    jit_debug_fn_t    debug_fn;
    void             *debug_ctx;
+   jit_mark_fn_t     mark_fn;
+   void             *mark_ctx;
 } jit_t;
 
 int jit_debug_hooks = 0;
@@ -117,6 +119,9 @@ static void jit_mark_cb(mspace_t *m, void *cookie, void *ctx)
 
    for (linked_tlab_t *lt = j->live_tlabs; lt; lt = lt->next)
       mspace_user_mark(m, cookie, lt->tlab.data, lt->tlab.alloc);
+
+   if (j->mark_fn != NULL)
+      (*j->mark_fn)(m, cookie, j->mark_ctx);
 }
 
 __attribute__((always_inline))
@@ -170,6 +175,15 @@ jit_t *jit_new(unit_registry_t *ur, mir_context_t *mc)
    diag_add_hint_fn(jit_diag_cb, j);
 
    return j;
+}
+
+void jit_set_mark_fn(jit_t *j, jit_mark_fn_t fn, void *context)
+{
+   // The function must call mspace_user_mark for memory outside of the
+   // heap with pointers to objects in it and must not allocate memory
+
+   j->mark_fn  = fn;
+   j->mark_ctx = context;
 }
 
 static void jit_free_func(jit_func_t *f)

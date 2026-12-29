@@ -223,9 +223,13 @@ typedef struct _rt_model {
    unsigned           ntriggers;
    uint64_t           fork_serial;
    A(rt_queue_t *)    queues;
+   rt_queue_t        *objects;    // Processes waiting for a change of objects
+   uint64_t           nruns;      // Processes that ran since the last check
+   uint64_t           nwaits;     // Those that only evaluated a condition
    A(violation_t)     violations; // Not reported yet
    A(uint64_t)        msgbuf;     // Message being built
    rt_message_t      *message;    // Last message received
+   rt_message_t      *live;       // All messages
    rt_check_t        *checks;
    hash_t            *check_map;  // First one in each scope
    hash_t            *samples;
@@ -282,6 +286,8 @@ static void async_transfer_signal(rt_model_t *m, void *arg);
 static void async_run_trigger(rt_model_t *m, void *arg);
 static void async_stimulus(rt_model_t *m, void *arg);
 static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj);
+static void resume_waiter(rt_model_t *m, rt_queue_t *q, rt_waiter_t *w);
+static void mark_messages(mspace_t *mspace, void *cookie, void *context);
 static void free_process(rt_model_t *m, rt_proc_t *proc);
 static void end_forked_process(rt_model_t *m, rt_proc_t *proc);
 static rt_fork_t *get_fork(rt_proc_t *proc);
@@ -612,6 +618,8 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
 
    __trace_on = opt_get_int(OPT_RT_TRACE);
 
+   jit_set_mark_fn(jit, mark_messages, m);
+
    return m;
 }
 
@@ -670,38 +678,99 @@ static void cleanup_signal(rt_model_t *m, rt_signal_t *s)
    free(s->index);
 }
 
-static void free_queue(rt_queue_t *q)
+static rt_queue_t *new_queue(void)
+{
+   rt_queue_t *q = xcalloc(sizeof(rt_queue_t));
+   q->tail = &(q->messages);
+   q->last = &(q->waiters);
+   return q;
+}
+
+static rt_message_t *new_message(rt_model_t *m, uint64_t tag, int nwords,
+                                 const uint64_t *words)
+{
+   rt_message_t *msg =
+      xmalloc_flex(sizeof(rt_message_t), nwords, sizeof(uint64_t));
+   msg->next   = NULL;
+   msg->back   = NULL;
+   msg->chain  = m->live;
+   msg->tag    = tag;
+   msg->nwords = nwords;
+   memcpy(msg->words, words, nwords * sizeof(uint64_t));
+
+   if (m->live != NULL)
+      m->live->back = msg;
+
+   m->live = msg;
+   return msg;
+}
+
+static void free_message(rt_model_t *m, rt_message_t *msg)
+{
+   if (msg == NULL)
+      return;
+
+   if (msg->chain != NULL)
+      msg->chain->back = msg->back;
+
+   if (msg->back != NULL)
+      msg->back->chain = msg->chain;
+   else
+      m->live = msg->chain;
+
+   free(msg);
+}
+
+static void mark_messages(mspace_t *mspace, void *cookie, void *context)
+{
+   // Messages may have the only reference to an object or a string
+
+   rt_model_t *m = context;
+
+   for (const rt_message_t *msg = m->live; msg; msg = msg->chain)
+      mspace_user_mark(mspace, cookie, msg->words,
+                       msg->nwords * sizeof(uint64_t));
+
+   mspace_user_mark(mspace, cookie, m->msgbuf.items,
+                    m->msgbuf.count * sizeof(uint64_t));
+}
+
+static void remove_waiter(rt_queue_t *q, rt_waiter_t *w)
+{
+   if ((*(w->link) = w->next) != NULL)
+      w->next->link = w->link;
+   else
+      q->last = w->link;
+
+   w->proc->fork->queue  = NULL;
+   w->proc->fork->waiter = NULL;
+
+   free(w);
+}
+
+static void free_queue(rt_model_t *m, rt_queue_t *q)
 {
    for (rt_message_t *it = q->messages, *tmp; it; it = tmp) {
       tmp = it->next;
-      free(it);
+      free_message(m, it);
    }
 
    for (rt_waiter_t *it = q->waiters, *tmp; it; it = tmp) {
       tmp = it->next;
-      free(it->message);
+      free_message(m, it->message);
       free(it);
    }
 
    free(q);
 }
 
-static void leave_queue(rt_proc_t *proc)
+static void leave_queue(rt_model_t *m, rt_proc_t *proc)
 {
-   // The process was terminated while it was waiting
+   // The process does not wait for the queue any more
 
-   for (rt_waiter_t **p = &(proc->fork->queue->waiters); *p; ) {
-      rt_waiter_t *w = *p;
-      if (w->proc == proc) {
-         *p = w->next;
-         free(w->message);
-         free(w);
-      }
-      else
-         p = &(w->next);
-   }
-
-   proc->fork->queue = NULL;
+   rt_waiter_t *w = proc->fork->waiter;
+   free_message(m, w->message);
+   remove_waiter(proc->fork->queue, w);
 }
 
 static void free_process(rt_model_t *m, rt_proc_t *proc)
@@ -721,7 +790,7 @@ static void free_process(rt_model_t *m, rt_proc_t *proc)
       for (int i = 0; i < proc->fork->children.count; i++)
          free_process(m, proc->fork->children.items[i]);
       ACLEAR(proc->fork->children);
-      free(proc->fork->message);
+      free_message(m, proc->fork->message);
       free(proc->fork);
    }
 
@@ -788,11 +857,15 @@ void model_free(rt_model_t *m)
       cleanup_scope(m, m->root);
 
    for (int i = 0; i < m->queues.count; i++)
-      free_queue(m->queues.items[i]);
+      free_queue(m, m->queues.items[i]);
    ACLEAR(m->queues);
+
+   if (m->objects != NULL)
+      free_queue(m, m->objects);
    ACLEAR(m->msgbuf);
    ACLEAR(m->violations);
-   free(m->message);
+   free_message(m, m->message);
+   jit_set_mark_fn(m->jit, NULL, NULL);
    free_checks(m);
 
    if (m->switches != NULL)
@@ -1255,6 +1328,8 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
 
    thread->active_obj = obj;
    thread->active_scope = proc->scope;
+
+   m->nruns++;
 
    // Stateless processes have NULL privdata so pass a dummy pointer
    // value in so it can be distinguished from a reset
@@ -3687,7 +3762,7 @@ static void kill_process(rt_model_t *m, rt_proc_t *proc)
       clear_event(m, &(f->armed->pending), &(proc->wakeable));
 
    if (f->queue != NULL)
-      leave_queue(proc);
+      leave_queue(m, proc);
 
    f->killed = true;
 
@@ -4886,6 +4961,24 @@ static void reached_iteration_limit(rt_model_t *m)
    m->force_stop = true;
 }
 
+static void resume_object_waiters(rt_model_t *m)
+{
+   // Objects of a class are not signals so a process that waits for a
+   // change evaluates the expression again after others have run
+
+   if (m->objects == NULL || m->objects->waiters == NULL)
+      return;
+
+   const bool changed = m->nruns != m->nwaits;
+   m->nruns = m->nwaits = 0;
+
+   if (!changed)
+      return;
+
+   while (m->objects->waiters != NULL)
+      resume_waiter(m, m->objects, m->objects->waiters);
+}
+
 static void sync_event_cache(rt_model_t *m)
 {
    for (int i = 0; i < m->eventsigs.count; i++) {
@@ -4927,6 +5020,9 @@ static void run_reactive(rt_model_t *m)
          clear_skipped(m);
          deferq_run(m, &m->nonblockq);
       }
+
+      if (m->reactiveq.count == 0)
+         resume_object_waiters(m);
 
       if (m->stop_delta > 0 && ++count == m->stop_delta) {
          reached_iteration_limit(m);
@@ -5070,6 +5166,9 @@ static void model_cycle(rt_model_t *m)
 
    run_callbacks(m, END_OF_PROCESSES);
 
+   if (unlikely(m->objects != NULL))
+      resume_object_waiters(m);
+
    // Verilog scheduling regions
 
    if (m->next_is_delta)
@@ -5079,6 +5178,9 @@ static void model_cycle(rt_model_t *m)
       TRACE("begin inactive region");
       deferq_swap(&m->next_inactiveq, &m->inactiveq);
       deferq_run(m, &m->next_inactiveq);
+
+      if (unlikely(m->objects != NULL))
+         resume_object_waiters(m);
    }
 
    if (m->next_is_delta)
@@ -7297,13 +7399,9 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
    APUSH(s->procs, p);
 }
 
-static rt_message_t *copy_message(const rt_message_t *msg)
+static rt_message_t *copy_message(rt_model_t *m, const rt_message_t *msg)
 {
-   const size_t size = sizeof(rt_message_t) + msg->nwords * sizeof(uint64_t);
-   rt_message_t *new = xmalloc(size);
-   memcpy(new, msg, size);
-   new->next = NULL;
-   return new;
+   return new_message(m, msg->tag, msg->nwords, msg->words);
 }
 
 static void check_message_type(uint64_t expect, const rt_message_t *msg)
@@ -7333,23 +7431,21 @@ static rt_waiter_t *wait_for_queue(rt_queue_t *q)
    rt_waiter_t *w = xcalloc(sizeof(rt_waiter_t));
    w->proc = proc;
 
-   rt_waiter_t **p = &(q->waiters);
-   while (*p != NULL)
-      p = &((*p)->next);
-   *p = w;
+   w->link = q->last;
+   *(q->last) = w;
+   q->last = &(w->next);
 
-   get_fork(proc)->queue = q;
+   rt_fork_t *f = get_fork(proc);
+   f->queue  = q;
+   f->waiter = w;
    return w;
 }
 
-static void resume_waiter(rt_model_t *m, rt_waiter_t **p)
+static void resume_waiter(rt_model_t *m, rt_queue_t *q, rt_waiter_t *w)
 {
-   rt_waiter_t *w = *p;
-   *p = w->next;
-
-   w->proc->fork->queue = NULL;
-   wakeup_one(m, &(w->proc->wakeable));
-   free(w);
+   rt_proc_t *proc = w->proc;
+   remove_waiter(q, w);
+   wakeup_one(m, &(proc->wakeable));
 }
 
 static void send_message(rt_model_t *m, rt_queue_t *q, rt_message_t *msg)
@@ -7358,8 +7454,8 @@ static void send_message(rt_model_t *m, rt_queue_t *q, rt_message_t *msg)
       check_message_type(w->tag, msg);
 
       const bool peek = w->peek;
-      w->proc->fork->message = peek ? copy_message(msg) : msg;
-      resume_waiter(m, &(q->waiters));
+      w->proc->fork->message = peek ? copy_message(m, msg) : msg;
+      resume_waiter(m, q, q->waiters);
 
       if (!peek)
          return;
@@ -7386,10 +7482,11 @@ static int64_t receive_message(rt_model_t *m, rt_queue_t *q, bool peek,
 
    check_message_type(tag, msg);
 
-   free(m->message);
+   free_message(m, m->message);
+   m->message = NULL;
 
    if (peek)
-      m->message = copy_message(msg);
+      m->message = copy_message(m, msg);
    else {
       m->message = msg;
 
@@ -7400,7 +7497,7 @@ static int64_t receive_message(rt_model_t *m, rt_queue_t *q, bool peek,
       if (q->waiters != NULL) {
          // There is space for the message of the first process
          append_message(q, q->waiters->message);
-         resume_waiter(m, &(q->waiters));
+         resume_waiter(m, q, q->waiters);
       }
    }
 
@@ -7536,9 +7633,7 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
          if (arg0 < 0)
             jit_msg(NULL, DIAG_FATAL, "argument of method new is negative");
 
-         rt_queue_t *q = xcalloc(sizeof(rt_queue_t));
-         q->tail = &(q->messages);
-
+         rt_queue_t *q = new_queue();
          if (arg1)
             q->bound = arg0;
          else
@@ -7556,14 +7651,8 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
 
    case QUEUE_PUT:
       {
-         const int nwords = m->msgbuf.count;
          rt_message_t *msg =
-            xmalloc_flex(sizeof(rt_message_t), nwords, sizeof(uint64_t));
-         msg->next   = NULL;
-         msg->tag    = arg1;
-         msg->nwords = nwords;
-         memcpy(msg->words, m->msgbuf.items, nwords * sizeof(uint64_t));
-
+            new_message(m, arg1, m->msgbuf.count, m->msgbuf.items);
          ARESIZE(m->msgbuf, 0);
 
          rt_queue_t *q = get_queue(m, arg0);
@@ -7572,7 +7661,7 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
             result = 1;
          }
          else if (arg2)
-            free(msg);
+            free_message(m, msg);
          else
             wait_for_queue(q)->message = msg;
       }
@@ -7587,7 +7676,7 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
    case QUEUE_RESUME:
       {
          rt_fork_t *f = get_fork(get_active_proc());
-         free(m->message);
+         free_message(m, m->message);
          m->message = f->message;
          f->message = NULL;
       }
@@ -7625,14 +7714,45 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
 
          q->count += arg1;
 
-         for (rt_waiter_t **p = &(q->waiters); *p; ) {
-            if ((*p)->keys <= q->count) {
-               q->count -= (*p)->keys;
-               resume_waiter(m, p);
+         for (rt_waiter_t *w = q->waiters, *next; w; w = next) {
+            next = w->next;
+            if (w->keys <= q->count) {
+               q->count -= w->keys;
+               resume_waiter(m, q, w);
             }
-            else
-               p = &((*p)->next);
          }
+      }
+      break;
+
+   case OBJECT_WAIT:
+      {
+         // The argument is false the first time a statement waits
+         if (m->objects == NULL)
+            m->objects = new_queue();
+
+         wait_for_queue(m->objects);
+
+         if (arg0)
+            m->nwaits++;
+      }
+      break;
+
+   case OBJECT_RESUME:
+      {
+         rt_proc_t *proc = get_active_proc();
+         if (proc->fork->queue != NULL)
+            leave_queue(m, proc);   // Resumed by a signal
+      }
+      break;
+
+   case OBJECT_STAMP:
+      result = ((uint64_t)m->now << 16) | ((arg0 + 1) & 0xffff);
+      break;
+
+   case OBJECT_TRIGGERED:
+      {
+         const uint64_t now = (uint64_t)m->now << 16;
+         result = arg0 != 0 && ((uint64_t)arg0 ^ now) >> 16 == 0;
       }
       break;
 

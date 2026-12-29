@@ -8,12 +8,12 @@ module class4;
   endclass
   class ctor_c;
     int x;
-    function new(int v);                 // Error
+    function new(int v);                 // OK
       x = v;
     endfunction
   endclass
   inner_c a;                             // OK
-  outer_c b;                             // Error
+  outer_c b;                             // OK
   initial begin
     a = new;
     a.x = 1;

@@ -173,6 +173,7 @@ typedef bool (*object_copy_fn_t)(object_t *, void *);
 typedef struct _object_copy_ctx {
    generation_t       generation;
    object_copy_pred_t should_copy[OBJECT_TAG_COUNT];
+   object_copy_pred_t should_stop;   // Never copy this or its children
    object_copy_fn_t   callback[OBJECT_TAG_COUNT];
    void              *pred_context;
    void              *callback_context;
