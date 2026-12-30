@@ -46,6 +46,13 @@
 #include <ctype.h>
 #include <float.h>
 
+typedef struct _unit_registry {
+   hash_t        *map;
+   hset_t        *visited;
+   hset_t        *forced;     // Ports which may be forced by external names
+   mir_context_t *mir;
+} unit_registry_t;
+
 typedef struct _gen_stack gen_stack_t;
 
 typedef enum {
@@ -158,6 +165,7 @@ static void lower_driver_field_cb(lower_unit_t *lu, tree_t field,
                                   vcode_reg_t ptr, vcode_reg_t unused,
                                   vcode_reg_t locus, void *__ctx);
 static void lower_dependencies(lower_unit_t *lu, tree_t unit);
+static bool lower_push_package_scope(tree_t pack);
 
 typedef vcode_reg_t (*lower_signal_flag_fn_t)(vcode_reg_t, vcode_reg_t);
 typedef vcode_reg_t (*arith_fn_t)(vcode_reg_t, vcode_reg_t);
@@ -635,7 +643,19 @@ vcode_type_t lower_type(type_t type)
       return vtype_context(type_ident(type));
 
    case T_FILE:
-      return vtype_file(lower_type(type_designated(type)));
+      {
+         type_t of = type_designated(type);
+
+         // The length of each value is stored in a file of an
+         // unconstrained array type, which is translated to a file of
+         // uarray.  Files of type STD.TEXTIO.TEXT contain only the text.
+         if (type_is_array(of)
+             && (!type_is_unconstrained(of)
+                 || is_well_known(type_ident(type)) == W_STD_TEXTIO_TEXT))
+            return vtype_file(lower_type(type_elem_recur(of)));
+         else
+            return vtype_file(lower_type(of));
+      }
 
    case T_ACCESS:
       {
@@ -2984,6 +3004,47 @@ static vcode_type_t lower_var_type(tree_t decl)
    }
 }
 
+static bool package_contains(tree_t pack, tree_t decl)
+{
+   const int ndecls = tree_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(pack, i);
+      if (d == decl)
+         return true;
+
+      const tree_kind_t kind = tree_kind(d);
+      if ((kind == T_PACK_INST || kind == T_PACKAGE)
+          && package_contains(d, decl))
+         return true;
+   }
+
+   return false;
+}
+
+static vcode_reg_t lower_link_nested(tree_t pack, ident_t name, tree_t decl,
+                                     vcode_reg_t context)
+{
+   // Get the context of the package nested inside pack that contains the
+   // declaration
+
+   const int ndecls = tree_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(pack, i);
+      const tree_kind_t kind = tree_kind(d);
+      if (kind != T_PACK_INST && kind != T_PACKAGE)
+         continue;
+      else if (!package_contains(d, decl))
+         continue;
+
+      ident_t nested = ident_prefix(name, tree_ident(d), '.');
+      vcode_type_t vcontext = vtype_context(nested);
+      vcode_reg_t ptr_reg = emit_link_var(context, nested, vcontext);
+      return lower_link_nested(d, nested, decl, emit_load_indirect(ptr_reg));
+   }
+
+   return context;
+}
+
 static vcode_reg_t lower_link_var(lower_unit_t *lu, tree_t decl)
 {
    tree_t container = tree_container(decl);
@@ -3029,6 +3090,9 @@ static vcode_reg_t lower_link_var(lower_unit_t *lu, tree_t decl)
       fatal_trace("invalid container kind %pK for %pI", container,
                   tree_ident(decl));
    }
+
+   if (is_package(container))
+      context = lower_link_nested(container, container_name, decl, context);
 
    return emit_link_var(context, tree_ident(decl), lower_var_type(decl));
 }
@@ -9983,6 +10047,76 @@ static void lower_instantiated_package(lower_unit_t *lu, object_t *obj)
    emit_return(VCODE_INVALID_REG);
 }
 
+static void lower_nested_package(lower_unit_t *lu, object_t *obj)
+{
+   // Package without generics declared inside another unit
+
+   tree_t unit = tree_from_object(obj);
+   tree_t pack = primary_unit_of(unit);
+   assert(tree_kind(pack) == T_PACKAGE);
+   assert(!is_uninstantiated_package(pack));
+
+   gen_stack_t gs = {
+      .cscope = lower_get_cscope(lu),
+   };
+
+   const bool has_scope = lower_push_package_scope(pack)
+      || (unit != pack && lower_push_package_scope(unit));
+
+   lower_generics(lu, pack, NULL);
+   lower_decls(lu, pack, &gs);
+
+   if (unit != pack)
+      lower_decls(lu, unit, &gs);
+
+   if (has_scope)
+      emit_pop_scope();
+
+   emit_return(VCODE_INVALID_REG);
+}
+
+static void lower_package_objects(lower_unit_t *lu, tree_t decl, ident_t name,
+                                  vcode_reg_t pkg_reg)
+{
+   // Make the objects declared in a nested package visible in this unit
+
+   vcode_type_t vcontext = vtype_context(name);
+   vcode_var_t var = emit_var(vcontext, VCODE_INVALID_STAMP, name, 0);
+   lower_put_vcode_obj(decl, var, lu);
+
+   emit_store(pkg_reg, var);
+
+   lower_put_vcode_obj(name, pkg_reg, lu);
+
+   // The instance also contains the declarations from the body
+   tree_t pack = tree_kind(decl) == T_PACK_INST ? tree_ref(decl) : decl;
+
+   const int ngenerics = tree_generics(pack);
+   for (int i = 0; i < ngenerics; i++)
+      lower_put_vcode_obj(tree_generic(decl, i), var | INSTANCE_BIT, lu);
+
+   const int ndecls = tree_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(decl, i);
+      if (is_type_decl(d))
+         lower_put_vcode_obj(tree_type(d), var | INSTANCE_BIT, lu);
+      else
+         lower_put_vcode_obj(d, var | INSTANCE_BIT, lu);
+   }
+
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(decl, i);
+      const tree_kind_t kind = tree_kind(d);
+      if (kind == T_PACK_INST
+          || (kind == T_PACKAGE && !is_uninstantiated_package(d))) {
+         ident_t nested = ident_prefix(name, tree_ident(d), '.');
+         vcode_type_t vnested = vtype_context(nested);
+         vcode_reg_t ptr_reg = emit_link_var(pkg_reg, nested, vnested);
+         lower_package_objects(lu, d, nested, emit_load_indirect(ptr_reg));
+      }
+   }
+}
+
 static void lower_type_bounds_var(lower_unit_t *lu, type_t type)
 {
    if (type_is_array(type)) {
@@ -10181,33 +10315,20 @@ static void lower_decl(lower_unit_t *lu, tree_t decl, gen_stack_t *gs)
    case T_PACK_BODY:
    case T_PACK_INST:
       if (unit_needs_cgen(decl)) {
-         ident_t name = ident_prefix(lu->name, tree_ident(decl), '.');
-         object_t *obj = tree_to_object(decl);
+         tree_t pack = primary_unit_of(decl);
+         ident_t name = ident_prefix(lu->name, tree_ident(pack), '.');
+
+         if (unit_registry_query(lu->registry, name))
+            break;   // Body was lowered together with the package
 
          unit_registry_defer(lu->registry, name, lu, emit_package,
-                             lower_instantiated_package, lu->cover, obj);
-
-         vcode_type_t vcontext = vtype_context(name);
-         vcode_var_t var = emit_var(vcontext, VCODE_INVALID_STAMP, name, 0);
-         lower_put_vcode_obj(decl, var, lu);
+                             tree_kind(pack) == T_PACK_INST
+                             ? lower_instantiated_package
+                             : lower_nested_package,
+                             lu->cover, tree_to_object(decl));
 
          vcode_reg_t pkg_reg = emit_package_init(name, emit_context_upref(0));
-         emit_store(pkg_reg, var);
-
-         lower_put_vcode_obj(name, pkg_reg, lu);
-
-         const int ngenerics = tree_generics(tree_ref(decl));
-         for (int i = 0; i < ngenerics; i++)
-            lower_put_vcode_obj(tree_generic(decl, i), var | INSTANCE_BIT, lu);
-
-         const int ndecls = tree_decls(tree_ref(decl));
-         for (int i = 0; i < ndecls; i++) {
-            tree_t d = tree_decl(decl, i);
-            if (is_type_decl(d))
-               lower_put_vcode_obj(tree_type(d), var | INSTANCE_BIT, lu);
-            else
-               lower_put_vcode_obj(d, var | INSTANCE_BIT, lu);
-         }
+         lower_package_objects(lu, pack, name, pkg_reg);
       }
       break;
 
@@ -10319,6 +10440,60 @@ static void lower_subprogram_defaults(lower_unit_t *lu, tree_t d)
    }
 }
 
+typedef struct {
+   tree_t scope;
+   int    first;
+   int    last;
+   bool   found;
+} find_between_t;
+
+static void lower_find_between_cb(tree_t ref, void *ctx)
+{
+   find_between_t *params = ctx;
+
+   if (!tree_has_ref(ref))
+      return;
+
+   for (int i = params->first; !params->found && i < params->last; i++)
+      params->found = tree_decl(params->scope, i) == tree_ref(ref);
+}
+
+static tree_t lower_find_package_body(tree_t scope, int pos)
+{
+   // The objects in a nested package can be used before its body so
+   // elaborate both together, unless a declaration in the body depends on
+   // something that is declared between the two
+
+   tree_t pack = tree_decl(scope, pos);
+
+   if (is_uninstantiated_package(pack) || !package_needs_body(pack))
+      return NULL;
+
+   const int ndecls = tree_decls(scope);
+   for (int i = pos + 1; i < ndecls; i++) {
+      tree_t body = tree_decl(scope, i);
+      if (tree_kind(body) != T_PACK_BODY || tree_primary(body) != pack)
+         continue;
+
+      find_between_t params = {
+         .scope = scope,
+         .first = pos + 1,
+         .last  = i,
+      };
+
+      const int nbody = tree_decls(body);
+      for (int j = 0; j < nbody; j++) {
+         tree_t d = tree_decl(body, j);
+         if (!is_subprogram(d))
+            tree_visit_only(d, lower_find_between_cb, &params, T_REF);
+      }
+
+      return params.found ? NULL : body;
+   }
+
+   return NULL;
+}
+
 static void lower_decls(lower_unit_t *lu, tree_t scope, gen_stack_t *gs)
 {
    const bool use_mir = opt_get_int(OPT_LOWER_MIR);
@@ -10393,6 +10568,12 @@ static void lower_decls(lower_unit_t *lu, tree_t scope, gen_stack_t *gs)
                              lu, emit_protected, lower_protected_body,
                              lu->cover, tree_to_object(d));
          lower_put_vcode_obj(d, 0, lu);   // Dummy value
+         break;
+      case T_PACKAGE:
+         {
+            tree_t body = lower_find_package_body(scope, i);
+            lower_decl(lu, body ?: d, gs);
+         }
          break;
       case T_FUNC_DECL:
       case T_PROC_DECL:
@@ -12242,13 +12423,114 @@ static vcode_reg_t lower_open_port_map(lower_unit_t *lu, tree_t block, tree_t p)
       return VCODE_INVALID_REG;
 }
 
+static ident_t lower_forced_port_key(ident_t label, ident_t port)
+{
+   return ident_prefix(label ?: ident_new("*"), port, '.');
+}
+
+static void lower_forced_ename_cb(tree_t t, void *ctx)
+{
+   hset_t *forced = ctx;
+
+   if (tree_class(t) != C_SIGNAL)
+      return;
+
+   // The path is not resolved here so remember the names of the object
+   // and of the region that contains it
+
+   const int nparts = tree_parts(t);
+   ident_t label = NULL;
+   if (nparts > 1) {
+      tree_t pe = tree_part(t, nparts - 2);
+      switch (tree_subkind(pe)) {
+      case PE_SIMPLE:
+      case PE_GENERATE:
+         label = tree_ident(pe);
+         break;
+      default:
+         break;
+      }
+   }
+
+   ident_t port = tree_ident(tree_part(t, nparts - 1));
+   hset_insert(forced, lower_forced_port_key(label, port));
+}
+
+static void lower_forced_port_cb(tree_t t, void *ctx)
+{
+   hset_t *poison = ctx;
+
+   tree_t ref = name_to_ref(tree_target(t));
+   if (ref != NULL && tree_kind(ref) == T_REF && tree_has_ref(ref)) {
+      tree_t decl = tree_ref(ref);
+      if (tree_kind(decl) == T_ALIAS
+          && (ref = name_to_ref(tree_value(decl))) != NULL
+          && tree_kind(ref) == T_REF && tree_has_ref(ref))
+         decl = tree_ref(ref);
+
+      if (tree_kind(decl) == T_PORT_DECL)
+         hset_insert(poison, tree_ident(decl));
+   }
+}
+
+static hset_t *lower_forced_ports(lower_unit_t *lu, tree_t block)
+{
+   // The value of a port which is forced can be different from the value
+   // of the actual signal so these ports must have their own signals
+
+   hset_t *poison = NULL;
+
+   tree_t unit = tree_ref(tree_decl(block, 0));
+   if (tree_global_flags(unit) & TREE_GF_FORCE) {
+      hset_t *names = hset_new(16);
+      tree_visit_only(unit, lower_forced_port_cb, names, T_FORCE);
+
+      const int nports = tree_ports(block);
+      for (int i = 0; i < nports; i++) {
+         tree_t p = tree_port(block, i);
+         if (hset_contains(names, tree_ident(p))) {
+            if (poison == NULL)
+               poison = hset_new(32);
+            hset_insert(poison, p);
+         }
+      }
+
+      hset_free(names);
+   }
+
+   hset_t *forced = lu->registry->forced;
+   if (forced != NULL) {
+      ident_t label = tree_ident(block);
+      if (lu->parent != NULL && tree_kind(lu->parent->container) == T_BLOCK) {
+         tree_t outer = lu->parent->container;
+         if (tree_subkind(tree_decl(outer, 0)) == T_COMPONENT)
+            label = tree_ident(outer);
+      }
+
+      const int nports = tree_ports(block);
+      for (int i = 0; i < nports; i++) {
+         tree_t p = tree_port(block, i);
+         ident_t id = tree_ident(p);
+         if (hset_contains(forced, lower_forced_port_key(label, id))
+             || hset_contains(forced, lower_forced_port_key(NULL, id))) {
+            if (poison == NULL)
+               poison = hset_new(32);
+            hset_insert(poison, p);
+         }
+      }
+   }
+
+   return poison;
+}
+
 static void lower_ports(lower_unit_t *lu, tree_t block, tree_t src,
                         gen_stack_t *gs)
 {
    const int nports = tree_ports(block);
    const int nparams = tree_params(block);
 
-   hset_t *direct = hset_new(nports * 2), *poison = NULL;
+   hset_t *direct = hset_new(nports * 2);
+   hset_t *poison = lower_forced_ports(lu, block);
    vcode_reg_t *map_regs LOCAL = xmalloc_array(nparams, sizeof(vcode_reg_t));
    vcode_var_t *port_vars LOCAL = xmalloc_array(nports, sizeof(vcode_var_t));
 
@@ -12801,9 +13083,31 @@ vcode_unit_t lower_case_generate_thunk(lower_unit_t *parent, tree_t t)
 
             vcode_select_block(skip_bb);
          }
-         else if (tree_ranges(a) > 0)
-            fatal_at(tree_loc(a), "sorry, this form of choice is not "
-                     "yet supported");
+         else if (tree_ranges(a) > 0) {
+            tree_t r = tree_range(a, 0);
+            vcode_reg_t left_reg  = lower_range_left(lu, r);
+            vcode_reg_t right_reg = lower_range_right(lu, r);
+            vcode_reg_t dir_reg   = lower_range_dir(lu, r);
+
+            vcode_reg_t low_reg =
+               emit_select(dir_reg, right_reg, left_reg);
+            vcode_reg_t high_reg =
+               emit_select(dir_reg, left_reg, right_reg);
+
+            vcode_reg_t ge_reg =
+               emit_cmp(VCODE_CMP_GEQ, value_reg, low_reg);
+            vcode_reg_t le_reg =
+               emit_cmp(VCODE_CMP_LEQ, value_reg, high_reg);
+
+            vcode_block_t match_bb = emit_block();
+            vcode_block_t skip_bb = emit_block();
+            emit_cond(emit_and(ge_reg, le_reg), match_bb, skip_bb);
+
+            vcode_select_block(match_bb);
+            emit_return(emit_const(vint, i));
+
+            vcode_select_block(skip_bb);
+         }
          else
             emit_return(emit_const(vint, i));
       }
@@ -12950,6 +13254,14 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
    if (gflags & TREE_GF_EXTERNAL_NAME)
       tree_visit_only(block, lower_external_name_cache, lu, T_EXTERNAL_NAME);
 
+   if ((gflags & TREE_GF_FORCE) && (gflags & TREE_GF_EXTERNAL_NAME)) {
+      if (ur->forced == NULL)
+         ur->forced = hset_new(32);
+
+      tree_visit_only(unit, lower_forced_ename_cb, ur->forced,
+                      T_EXTERNAL_NAME);
+   }
+
    if (is_design_unit(unit))
       lower_dependencies(lu, unit);
 
@@ -13031,12 +13343,6 @@ typedef enum {
 typedef void (*dep_visit_fn_t)(vcode_unit_t, void *);
 typedef bool (*dep_filter_fn_t)(ident_t, void *);
 
-typedef struct _unit_registry {
-   hash_t        *map;
-   hset_t        *visited;
-   mir_context_t *mir;
-} unit_registry_t;
-
 typedef struct {
    lower_unit_t *parent;
    emit_fn_t     emit_fn;
@@ -13057,6 +13363,9 @@ unit_registry_t *unit_registry_new(mir_context_t *mc)
 void unit_registry_free(unit_registry_t *ur)
 {
    vcode_close();
+
+   if (ur->forced != NULL)
+      hset_free(ur->forced);
 
    const void *key;
    void *value;

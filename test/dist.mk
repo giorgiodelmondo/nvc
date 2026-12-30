@@ -9,6 +9,7 @@ EXTRA_DIST += \
 	test/bounds/case4.vhd \
 	test/bounds/case5.vhd \
 	test/bounds/case.vhd \
+	test/bounds/casegen1.vhd \
 	test/bounds/cons1.vhd \
 	test/bounds/driver1.vhd \
 	test/bounds/gtype1.vhd \
@@ -92,6 +93,7 @@ EXTRA_DIST += \
 	test/elab/bounds42.vhd \
 	test/elab/bounds7.vhd \
 	test/elab/casecmp1.vhd \
+	test/elab/casegen1.vhd \
 	test/elab/clone1.v \
 	test/elab/clone1.vhd \
 	test/elab/clone2.vhd \
@@ -101,6 +103,7 @@ EXTRA_DIST += \
 	test/elab/comp4.vhd \
 	test/elab/comp.vhd \
 	test/elab/config1.vhd \
+	test/elab/config4.vhd \
 	test/elab/const1.vhd \
 	test/elab/copy1.vhd \
 	test/elab/elab1.vhd \
@@ -456,6 +459,7 @@ EXTRA_DIST += \
 	test/parse/conc.vhd \
 	test/parse/cond1.vhd \
 	test/parse/config.vhd \
+	test/parse/config3.vhd \
 	test/parse/context.vhd \
 	test/parse/defer1.vhd \
 	test/parse/empty.vhd \
@@ -861,6 +865,7 @@ EXTRA_DIST += \
 	test/regress/case7.vhd \
 	test/regress/case8.vhd \
 	test/regress/case9.vhd \
+	test/regress/casegen1.vhd \
 	test/regress/class14.sv \
 	test/regress/class15.sv \
 	test/regress/class_err1.sh \
@@ -908,6 +913,7 @@ EXTRA_DIST += \
 	test/regress/conf4.vhd \
 	test/regress/conf5.vhd \
 	test/regress/conf6.vhd \
+	test/regress/conf7.vhd \
 	test/regress/config6.vhd \
 	test/regress/const10.vhd \
 	test/regress/const1.vhd \
@@ -1108,6 +1114,8 @@ EXTRA_DIST += \
 	test/regress/file15.vhd \
 	test/regress/file16.v \
 	test/regress/file1.vhd \
+	test/regress/file17.vhd \
+	test/regress/file18.vhd \
 	test/regress/file2.vhd \
 	test/regress/file3.vhd \
 	test/regress/file4.vhd \
@@ -1126,6 +1134,7 @@ EXTRA_DIST += \
 	test/regress/force2.vhd \
 	test/regress/force3.vhd \
 	test/regress/force4.vhd \
+	test/regress/force8.vhd \
 	test/regress/func10.vhd \
 	test/regress/func11.vhd \
 	test/regress/func12.vhd \
@@ -1339,6 +1348,7 @@ EXTRA_DIST += \
 	test/regress/gold/fact.txt \
 	test/regress/gold/file13.txt \
 	test/regress/gold/file14.txt \
+	test/regress/gold/file17.txt \
 	test/regress/gold/file8.txt \
 	test/regress/gold/for1.txt \
 	test/regress/gold/for2.txt \
@@ -1537,6 +1547,7 @@ EXTRA_DIST += \
 	test/regress/gold/while1.txt \
 	test/regress/gold/wide1.txt \
 	test/regress/grlib1.vhd \
+	test/regress/group1.vhd \
 	test/regress/guard1.vhd \
 	test/regress/guard2.vhd \
 	test/regress/guard3.vhd \
@@ -1566,6 +1577,7 @@ EXTRA_DIST += \
 	test/regress/ieee9.vhd \
 	test/regress/image1.vhd \
 	test/regress/image2.vhd \
+	test/regress/image3.vhd \
 	test/regress/implicit10.vhd \
 	test/regress/implicit11.vhd \
 	test/regress/implicit1.vhd \
@@ -2119,6 +2131,7 @@ EXTRA_DIST += \
 	test/regress/order3.sh \
 	test/regress/order4.sh \
 	test/regress/order4.vhd \
+	test/regress/pack10.vhd \
 	test/regress/param1.v \
 	test/regress/pattern1.sv \
 	test/regress/pformat1.sv \
@@ -2150,6 +2163,7 @@ EXTRA_DIST += \
 	test/regress/protected1.vhd \
 	test/regress/protected2.vhd \
 	test/regress/protected20.vhd \
+	test/regress/protected21.vhd \
 	test/regress/protected3.vhd \
 	test/regress/protected4.vhd \
 	test/regress/protected5.vhd \
@@ -2251,6 +2265,7 @@ EXTRA_DIST += \
 	test/regress/record8.vhd \
 	test/regress/record9.vhd \
 	test/regress/reflect1.vhd \
+	test/regress/reflect10.vhd \
 	test/regress/reflect2.vhd \
 	test/regress/reflect3.vhd \
 	test/regress/reflect4.vhd \
@@ -2281,6 +2296,7 @@ EXTRA_DIST += \
 	test/regress/select7.v \
 	test/regress/select8.sv \
 	test/regress/select9.v \
+	test/regress/sens2.vhd \
 	test/regress/seq2.vhd \
 	test/regress/seqblock1.vhd \
 	test/regress/seqblock2.vhd \
@@ -2290,6 +2306,7 @@ EXTRA_DIST += \
 	test/regress/shared4.vhd \
 	test/regress/shift1.vhd \
 	test/regress/shift2.vhd \
+	test/regress/shift3.vhd \
 	test/regress/shuffle1.vhd \
 	test/regress/siginit1.vhd \
 	test/regress/siginit2.vhd \
@@ -2680,6 +2697,7 @@ EXTRA_DIST += \
 	test/sem/file_and_access.vhd \
 	test/sem/file.vhd \
 	test/sem/force.vhd \
+	test/sem/foreign.vhd \
 	test/sem/foreign1.vhd \
 	test/sem/func.vhd \
 	test/sem/generate.vhd \

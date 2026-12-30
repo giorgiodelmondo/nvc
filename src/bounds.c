@@ -1145,7 +1145,8 @@ static void bounds_check_scalar_case(tree_t t, type_t type, bool matching)
    bounds_free_intervals(&covered);
 }
 
-static void bounds_check_duplicate_choice(tree_t old, tree_t new, int length)
+static void bounds_check_duplicate_choice(tree_t where, tree_t old, tree_t new,
+                                          int length)
 {
    for (int i = 0; i < length; i++) {
       if (get_case_choice_char(old, i) != get_case_choice_char(new, i))
@@ -1153,7 +1154,8 @@ static void bounds_check_duplicate_choice(tree_t old, tree_t new, int length)
    }
 
    diag_t *d = diag_new(DIAG_ERROR, tree_loc(new));
-   diag_printf(d, "duplicate choice in case statement");
+   diag_printf(d, "duplicate choice in case %s",
+               tree_kind(where) == T_CASE_GENERATE ? "generate" : "statement");
    diag_hint(d, tree_loc(new), "repeated here");
    diag_hint(d, tree_loc(old), "previous choice for this value");
    diag_hint(d, NULL, "each value of the subtype of the expression must be "
@@ -1249,7 +1251,7 @@ static void bounds_check_array_case(tree_t t, type_t type, bool matching)
                   continue;
                else if (hashes[hptr] == hashes[k]) {
                   tree_t old = choices[k];
-                  bounds_check_duplicate_choice(old, name, choice_length);
+                  bounds_check_duplicate_choice(t, old, name, choice_length);
                }
             }
          }
@@ -1288,6 +1290,54 @@ static void bounds_check_case(tree_t t)
       bounds_check_scalar_case(t, type, false);
    else if (type_is_array(type))
       bounds_check_array_case(t, type, false);
+}
+
+static void bounds_check_case_generate(tree_t t)
+{
+   // The choices only need to be globally static so skip these checks if
+   // the value of any choice or the bounds of the subtype depend on a
+   // generic: a value without a choice is found during elaboration
+
+   type_t type = tree_type(tree_value(t));
+
+   if (type_is_scalar(type)) {
+      int64_t low, high;
+      if (!folded_bounds(range_of(type, 0), &low, &high))
+         return;
+   }
+   else if (!type_is_array(type))
+      return;
+   else if (!type_is_unconstrained(type)) {
+      int64_t length;
+      if (!folded_length(range_of(type, 0), &length))
+         return;
+   }
+
+   const int nstmts = tree_stmts(t);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t alt = tree_stmt(t, i);
+
+      const int nchoices = tree_choices(alt);
+      for (int j = 0; j < nchoices; j++) {
+         tree_t a = tree_choice(alt, j);
+
+         int64_t low, high;
+         if (tree_has_name(a)) {
+            tree_t name = tree_name(a);
+            if (type_is_scalar(type)) {
+               if (!folded_int(name, &low))
+                  return;
+            }
+            else if (tree_kind(name) != T_STRING)
+               return;
+         }
+         else if (tree_ranges(a) > 0
+                  && !folded_bounds(tree_range(a, 0), &low, &high))
+            return;
+      }
+   }
+
+   bounds_check_case(t);
 }
 
 static void bounds_check_match_case(tree_t t)
@@ -1553,6 +1603,9 @@ static tree_t bounds_visit_fn(tree_t t, void *context)
       break;
    case T_MATCH_CASE:
       bounds_check_match_case(t);
+      break;
+   case T_CASE_GENERATE:
+      bounds_check_case_generate(t);
       break;
    case T_STRING:
       bounds_check_string_literal(t);

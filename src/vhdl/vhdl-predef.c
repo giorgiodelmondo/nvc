@@ -148,28 +148,33 @@ static void predef_bit_shift(vhdl_gen_t *g, tree_t decl,
    mir_block_t body_bb = mir_add_block(g->mu);
    mir_block_t exit_bb = mir_add_block(g->mu);
 
+   mir_value_t shift_cast = mir_build_cast(g->mu, t_offset, shift);
+   mir_value_t shift_is_neg =
+      mir_build_cmp(g->mu, MIR_CMP_LT, shift_cast, zero);
+
    mir_value_t def_val = MIR_NULL_VALUE;
    switch (kind) {
    case S_SLL: case S_SRL: case S_ROL: case S_ROR:
       def_val = zero;
       break;
    case S_SRA:
-      def_val = mir_build_load(g->mu, data);
-      break;
    case S_SLA:
       {
+         // A negative shift is the opposite operator so the vacated
+         // elements are at the other end
          mir_value_t len_minus_1 = mir_build_sub(g->mu, t_offset, len, one);
          mir_value_t last_ptr = mir_build_array_ref(g->mu, data, len_minus_1);
-         def_val = mir_build_load(g->mu, last_ptr);
+         mir_value_t first = mir_build_load(g->mu, data);
+         mir_value_t last = mir_build_load(g->mu, last_ptr);
+         def_val = mir_build_select(g->mu, elem->type, shift_is_neg,
+                                    kind == S_SRA ? last : first,
+                                    kind == S_SRA ? first : last);
       }
       break;
    default:
       should_not_reach_here();
    }
 
-   mir_value_t shift_cast = mir_build_cast(g->mu, t_offset, shift);
-   mir_value_t shift_is_neg =
-      mir_build_cmp(g->mu, MIR_CMP_LT, shift_cast, zero);
    mir_build_jump(g->mu, cmp_bb);
 
    mir_set_cursor(g->mu, cmp_bb, MIR_APPEND);
@@ -1277,7 +1282,8 @@ static void enum_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg)
       // LRM specifies result is lowercase for enumerated types when
       // the value is a basic identifier
       ident_t id = tree_ident(type_enum_literal(type, i));
-      if (ident_char(id, 0) != '\'')
+      const char last = ident_char(id, 0);
+      if (last != '\'' && last != '\\')
          id = ident_downcase(id);
 
       mir_set_cursor(g->mu, blocks[i], MIR_APPEND);

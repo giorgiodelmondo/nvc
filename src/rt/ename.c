@@ -291,6 +291,27 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
 
    void *ptr = jit_get_frame_var(j, handle, ctx, tree_ident(where));
 
+   if ((tree_global_flags(name) & TREE_GF_FORCE)
+       && tree_kind(where) == T_PORT_DECL
+       && tree_class(where) == C_SIGNAL
+       && tree_subkind(where) == PORT_IN
+       && type_is_homogeneous(type)) {
+      // Lowering keeps a forced port separate from its actual signal but
+      // only if the external name was seen before the instance
+      sig_shared_t *ss = *(sig_shared_t **)ptr;
+      rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+      if (s->where != where) {
+         diag_t *d = diag_new(DIAG_WARN, tree_loc(name));
+         diag_printf(d, "forcing port %pI also changes signal %pI which it "
+                     "is connected to", tree_ident(where), tree_ident(s->where));
+         diag_hint(d, tree_loc(name), "this instance was elaborated after "
+                   "the instance that contains the port");
+         diag_hint(d, NULL, "elaborate with $bold$--no-collapse$$ to keep "
+                   "the port and the signal separate");
+         diag_emit(d);
+      }
+   }
+
    if (type_is_array(type) && type_const_bounds(type)) {
       int ndims = 0;
       for (type_t t = type; type_is_array(t); t = type_elem(t))

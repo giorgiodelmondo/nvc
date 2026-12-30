@@ -177,16 +177,20 @@ package body text_util is
         variable result  : string(1 to length);
         variable trimmed : positive := 1;
         variable char    : character;
-        variable upcase  : boolean := true;
+        variable quote   : character := NUL;
     begin
         for i in 1 to length loop
             char := ss(i);
-            if isspace(char) and upcase then
-                next;
-            elsif char = ''' then
-                upcase := not upcase;
+            if quote = NUL then
+                if isspace(char) then
+                    next;
+                elsif char = ''' or char = '\' then
+                    quote := char;
+                end if;
+            elsif char = quote then
+                quote := NUL;
             end if;
-            if upcase then
+            if quote = NUL then
                 result(trimmed) := toupper(char);
             else
                 result(trimmed) := char;

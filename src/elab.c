@@ -5057,6 +5057,34 @@ static void elab_mixed_instance(tree_t inst, tree_t comp, vlog_node_t mod,
    elab_pop_scope(&new_ctx);
 }
 
+static bool elab_defer_binding(tree_t gen, tree_t config)
+{
+   // The bindings of a for-generate statement can be different for each
+   // block when there is an index specification.  Save the block
+   // configurations until the statement is expanded.
+
+   bool have_index = false;
+   const int ndecls = tree_decls(config);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(config, i);
+      if (tree_kind(d) == T_BLOCK_CONFIG
+          && ident_casecmp(tree_ident(d), tree_ident(gen)))
+         have_index |= tree_has_value(d) || tree_ranges(d) > 0;
+   }
+
+   if (!have_index)
+      return false;
+
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(config, i);
+      if (tree_kind(d) == T_BLOCK_CONFIG
+          && ident_casecmp(tree_ident(d), tree_ident(gen)))
+         tree_add_decl(gen, d);
+   }
+
+   return true;
+}
+
 static void elab_bind_components(tree_t block, tree_t config)
 {
    const int nstmts = tree_stmts(block);
@@ -5097,6 +5125,9 @@ static void elab_bind_components(tree_t block, tree_t config)
          break;
 
       case T_FOR_GENERATE:
+         if (elab_defer_binding(s, config))
+            break;
+         // Fall-through
       case T_IF_GENERATE:
       case T_BLOCK:
          {
@@ -5483,16 +5514,79 @@ static void elab_generate_range(tree_t r, int64_t *low, int64_t *high,
    }
 }
 
-static void elab_for_generate(tree_t t, const elab_ctx_t *ctx)
+static bool elab_block_config_applies(tree_t config, int64_t index,
+                                      const elab_ctx_t *ctx)
+{
+   if (tree_has_value(config)) {
+      tree_t value = tree_value(config);
+
+      int64_t ival;
+      if (folded_int(value, &ival)
+          || folded_int(elab_eval_expr(value, ctx), &ival))
+         return ival == index;
+
+      error_at(tree_loc(value), "index specification is not static");
+      return false;
+   }
+   else if (tree_ranges(config) > 0) {
+      int64_t low, high;
+      elab_generate_range(tree_range(config, 0), &low, &high, ctx);
+      return index >= low && index <= high;
+   }
+   else
+      return true;
+}
+
+static tree_t elab_configure_generate(tree_t t, int64_t index,
+                                      const elab_ctx_t *ctx)
+{
+   // LRM 93 section 1.3.1: apply the block configurations that were
+   // saved by elab_defer_binding to one block of a generate statement
+
+   tree_t copy = NULL, config = NULL;
+   const int ndecls = tree_decls(t);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(t, i);
+      if (tree_kind(d) != T_BLOCK_CONFIG)
+         continue;
+
+      if (copy == NULL)
+         copy = vhdl_generate_copy(t);
+
+      if (!elab_block_config_applies(d, index, ctx))
+         continue;
+
+      if (config != NULL) {
+         diag_t *diag = diag_new(DIAG_ERROR, tree_loc(d));
+         diag_printf(diag, "block %s(%"PRIi64") is configured more than once",
+                     istr(tree_ident(t)), index);
+         diag_hint(diag, tree_loc(config), "previous configuration");
+         diag_hint(diag, tree_loc(d), "configured again here");
+         diag_emit(diag);
+         break;
+      }
+
+      config = d;
+   }
+
+   if (config != NULL)
+      elab_bind_components(copy, config);
+
+   return copy ?: t;
+}
+
+static void elab_for_generate(tree_t template, const elab_ctx_t *ctx)
 {
    int64_t low, high;
-   elab_generate_range(tree_range(t, 0), &low, &high, ctx);
+   elab_generate_range(tree_range(template, 0), &low, &high, ctx);
 
-   ident_t label = tree_ident(t), first = NULL;
+   ident_t label = tree_ident(template), first = NULL;
 
    for (int64_t i = low; i <= high; i++) {
       ident_t id = ident_sprintf("%s(%"PRIi64")", istr(label), i);
       ident_t ndotted = ident_prefix(ctx->dotted, id, '.');
+
+      tree_t t = elab_configure_generate(template, i, ctx);
 
       tree_t b = tree_new(T_BLOCK);
       tree_set_ident(b, id);
@@ -5517,7 +5611,9 @@ static void elab_for_generate(tree_t t, const elab_ctx_t *ctx)
       };
       elab_inherit_context(&new_ctx, ctx);
 
-      if (i == low)
+      if (t != template)
+         ;   // The blocks can have different bindings
+      else if (i == low)
          first = ndotted;
       else
          new_ctx.cloned = first;
@@ -5596,9 +5692,15 @@ static void elab_if_generate(tree_t t, const elab_ctx_t *ctx)
 static void elab_case_generate(tree_t t, const elab_ctx_t *ctx)
 {
    void *context = *mptr_get(ctx->scope->privdata);
+   const int nerrors = error_count();
    tree_t chosen = eval_case(ctx->jit, t, ctx->lowered, context);
-   if (chosen == NULL)
+   if (chosen == NULL) {
+      if (error_count() == nerrors)
+         error_at(tree_loc(t), "no choice of case generate statement %pI "
+                  "covers the value of its expression",
+                  tree_ident(t));
       return;
+   }
 
    ident_t id = tree_has_ident(chosen) ? tree_ident(chosen) : tree_ident(t);
 

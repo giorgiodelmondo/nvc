@@ -490,6 +490,19 @@ tree_t vhdl_config_instance(tree_t conf, tree_t bind, ident_t dotted)
    return b;
 }
 
+tree_t vhdl_generate_copy(tree_t t)
+{
+   // Copy the instances inside a generate statement so that they can be
+   // bound to different units in each block
+
+   assert(tree_kind(t) == T_FOR_GENERATE);
+
+   object_copy_ctx_t *ctx = tree_copy_begin(&t, 1, config_copy_tree_pred,
+                                            NULL, NULL, NULL, NULL, NULL);
+   tree_copy_finish(&t, 1, ctx);
+   return t;
+}
+
 static bool package_copy_tree_pred(tree_t t, void *ctx)
 {
    switch (tree_kind(t)) {

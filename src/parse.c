@@ -9018,10 +9018,8 @@ static tree_t p_package_declaration(tree_t unit)
       qual = ident_prefix(lib_name(lib_work()), name, '.');
       scope_set_prefix(nametab, qual);
    }
-   else {
+   else
       pack = tree_new(T_PACKAGE);
-      scope_set_prefix(nametab, name);
-   }
 
    tree_set_ident(pack, name);
    tree_set_loc(pack, CURRENT_LOC);
@@ -9029,6 +9027,9 @@ static tree_t p_package_declaration(tree_t unit)
    insert_name(nametab, pack, NULL);
 
    push_scope(nametab);
+
+   if (unit == NULL)
+      scope_set_prefix(nametab, name);
 
    consume(tIS);
 
@@ -9392,7 +9393,7 @@ static tree_t p_index_specification(void)
       return head;
 }
 
-static void p_block_specification(tree_t b)
+static tree_t p_block_specification(tree_t b)
 {
    // label | label [ ( index_specification ) ]
 
@@ -9401,9 +9402,59 @@ static void p_block_specification(tree_t b)
    ident_t id = p_identifier();
    tree_set_ident(b, id);
 
+   tree_t index = NULL;
    if (optional(tLPAREN)) {
-      (void)p_index_specification();    // XXX: not used
+      index = p_index_specification();
       consume(tRPAREN);
+   }
+
+   return index;
+}
+
+static void add_block_config_index(tree_t b, tree_t index, tree_t sub)
+{
+   switch (tree_kind(sub)) {
+   case T_FOR_GENERATE:
+      {
+         type_t type = tree_type(tree_decl(sub, 0));
+
+         if (tree_kind(index) != T_RANGE) {
+            tree_t value = solve_types(nametab, index, type);
+
+            tree_t decl = NULL;
+            if (tree_kind(value) == T_REF && tree_has_ref(value))
+               decl = aliased_type_decl(tree_ref(value));
+
+            if (decl == NULL) {
+               tree_set_value(b, value);
+               break;
+            }
+
+            // A type name T is equivalent to T'RANGE
+            tree_t attr = tree_new(T_ATTR_REF);
+            tree_set_name(attr, value);
+            tree_set_ident(attr, ident_new("RANGE"));
+            tree_set_loc(attr, tree_loc(value));
+            tree_set_subkind(attr, ATTR_RANGE);
+
+            index = tree_new(T_RANGE);
+            tree_set_subkind(index, RANGE_EXPR);
+            tree_set_value(index, attr);
+            tree_set_loc(index, tree_loc(value));
+         }
+
+         tree_add_range(b, solve_types(nametab, index, type));
+      }
+      break;
+
+   case T_IF_GENERATE:
+   case T_CASE_GENERATE:
+      break;   // TODO: alternative labels
+
+   default:
+      parse_error(tree_loc(index), "%pI is not a generate statement and "
+                  "cannot have an index specification", tree_ident(b));
+      break;
    }
 }
 
@@ -9416,7 +9467,7 @@ static tree_t p_block_configuration(tree_t of)
    consume(tFOR);
 
    tree_t b = tree_new(T_BLOCK_CONFIG);
-   p_block_specification(b);
+   tree_t index = p_block_specification(b);
 
    push_scope(nametab);
 
@@ -9458,6 +9509,9 @@ static tree_t p_block_configuration(tree_t of)
 
    if (sub != NULL) {
       tree_set_ref(b, sub);
+
+      if (index != NULL)
+         add_block_config_index(b, index, sub);
 
       if (tree_kind(sub) == T_IF_GENERATE)
          sub = tree_cond(sub, 0);
@@ -9995,6 +10049,7 @@ static tree_t p_simple_force_assignment(ident_t label, tree_t target)
    }
 
    tree_t t = tree_new(T_FORCE);
+   tree_set_global_flags(t, TREE_GF_FORCE);
    tree_set_target(t, target);
    tree_set_subkind(t, p_force_mode());
 

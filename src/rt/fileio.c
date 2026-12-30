@@ -479,7 +479,19 @@ void x_file_write(void **_fp, void *data, int64_t size, int64_t count)
       jit_msg(NULL, DIAG_FATAL, "write to file failed");
 }
 
-int64_t x_file_read(void **_fp, void *data, int64_t size, int64_t count)
+static void file_read_failed(file_slot_t *slot, bool at_end)
+{
+   if (ferror(slot->file))
+      jit_msg(NULL, DIAG_FATAL, "read from file failed");
+   else if (at_end)
+      jit_msg(NULL, DIAG_FATAL, "read past the end of file %s", slot->name);
+   else
+      jit_msg(NULL, DIAG_FATAL, "file %s ends in the middle of a value",
+              slot->name);
+}
+
+int64_t x_file_read(void **_fp, void *data, int64_t size, int64_t count,
+                    bool partial)
 {
    file_handle_t *handle = (file_handle_t *)_fp;
 
@@ -487,11 +499,54 @@ int64_t x_file_read(void **_fp, void *data, int64_t size, int64_t count)
    if (slot == NULL)
       jit_msg(NULL, DIAG_FATAL, "read from closed file");
 
-   const unsigned long actual = fread(data, size, count, slot->file);
-   if (actual != count && ferror(slot->file))
-      jit_msg(NULL, DIAG_FATAL, "read from file failed");
+   const size_t actual = fread(data, size, count, slot->file);
+   if (actual != count && (!partial || actual == 0 || ferror(slot->file)))
+      file_read_failed(slot, actual == 0);
 
    return actual;
+}
+
+int64_t x_file_read_array(void **_fp, void *data, int64_t size, int64_t count)
+{
+   // Each value in a file of an unconstrained array type has its length
+   // stored in front of the elements
+
+   file_handle_t *handle = (file_handle_t *)_fp;
+
+   file_slot_t *slot = decode_handle(*handle);
+   if (slot == NULL)
+      jit_msg(NULL, DIAG_FATAL, "read from closed file");
+
+   int64_t length;
+   const size_t header = fread(&length, 1, sizeof(length), slot->file);
+   if (header == 0)
+      file_read_failed(slot, true);
+   else if (header != sizeof(length) || length < 0
+            || length > INT64_MAX / MAX(size, 1))
+      goto invalid;
+
+   const int64_t want = MIN(length, count);
+   if (fread(data, size, want, slot->file) != want)
+      goto invalid;
+
+   // The elements that do not fit in the variable are lost
+   for (int64_t left = (length - want) * size; left > 0; ) {
+      char buf[1024];
+      const size_t chunk = MIN(left, sizeof(buf));
+      if (fread(buf, 1, chunk, slot->file) != chunk)
+         goto invalid;
+      left -= chunk;
+   }
+
+   return length;
+
+ invalid:
+   if (ferror(slot->file))
+      file_read_failed(slot, false);
+
+   jit_msg(NULL, DIAG_FATAL, "file %s does not contain an array written by a "
+           "file of an unconstrained array type at this position", slot->name);
+   return 0;
 }
 
 void _file_io_init(void)

@@ -1,0 +1,2 @@
+first
+read past the end of file file17.dat

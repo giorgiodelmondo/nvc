@@ -871,7 +871,12 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
          int64_t   size  = args[2].integer;
          int64_t   count = args[3].integer;
 
-         args[0].integer = x_file_read(_fp, data, size, count);
+         if (args[4].integer)
+            args[0].integer = x_file_read_array(_fp, data, size, count);
+         else {
+            const bool partial = args[5].integer;
+            args[0].integer = x_file_read(_fp, data, size, count, partial);
+         }
       }
       break;
 
@@ -882,6 +887,10 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
          size_t         size   = args[2].integer;
          size_t         count  = args[3].integer;
          bool           scalar = args[4].integer;
+         int64_t        length = count;
+
+         if (args[5].integer)
+            x_file_write(_fp, &length, sizeof(length), 1);
 
          if (scalar)
             x_file_write(_fp, &data.integer, size, count);

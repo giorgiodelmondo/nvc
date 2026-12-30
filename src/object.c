@@ -950,7 +950,7 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
 
    if (std > standard() && !(flags & ARENA_F_VERILOG))
       fatal("%s: design unit was analysed using standard revision %s which "
-            "is more recent that the currently selected standard %s",
+            "is more recent than the currently selected standard %s",
             fbuf_file_name(f), standard_text(std), standard_text(standard()));
 
    if (size & OBJECT_PAGE_MASK)
@@ -992,10 +992,20 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
          a = __object_arena(droot);
       }
 
-      if (a->std != dstd)
-         fatal("%s: design unit depends on %s version of %s but conflicting "
-               "%s version has been loaded", fbuf_file_name(f),
-               standard_text(dstd), istr(dep), standard_text(a->std));
+      if (a->std != dstd) {
+         const vhdl_standard_t have =
+            (flags & ARENA_F_VERILOG) ? dstd : std;
+
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_suppress(d, false);
+         diag_printf(d, "%s was analysed with VHDL-%s and cannot be used "
+                     "together with units analysed with VHDL-%s", istr(name),
+                     standard_text(have), standard_text(a->std));
+         diag_hint(d, NULL, "analyse %s again with VHDL-%s", istr(name),
+                   standard_text(a->std));
+         diag_emit(d);
+         fatal_exit(EXIT_FAILURE);
+      }
       else if (a->checksum != checksum) {
          diag_t *d = diag_new(DIAG_FATAL, NULL);
          diag_suppress(d, false);

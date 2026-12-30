@@ -4150,6 +4150,22 @@ START_TEST(test_partport)
 }
 END_TEST
 
+START_TEST(test_foreign)
+{
+   input_from_file(TESTDIR "/sem/foreign.vhd");
+
+   const error_t expect[] = {
+      {  5, "sorry, the FOREIGN attribute is only supported for subprograms" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4345,6 +4361,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_issue1686);
    tcase_add_test(tc_core, test_vital2);
    tcase_add_test(tc_core, test_partport);
+   tcase_add_test(tc_core, test_foreign);
    suite_add_tcase(s, tc_core);
 
    return s;

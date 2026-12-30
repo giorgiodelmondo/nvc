@@ -2977,8 +2977,16 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
    const int ndecls = tree_decls(unit);
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(unit, i);
-      if (tree_kind(d) == T_COMPONENT)
+      switch (tree_kind(d)) {
+      case T_COMPONENT:
+      case T_TYPE_DECL:
+      case T_SUBTYPE_DECL:
+      case T_CONST_DECL:
          insert_name(tab, d, NULL);
+         break;
+      default:
+         break;
+      }
    }
 
    const int nstmts = tree_stmts(unit);
@@ -3052,6 +3060,27 @@ static void overload_trace_candidates(overload_t *o, const char *phase)
                     (tree_flags(d) & TREE_F_PREDEFINED) ? " (predefined)" : "");
       }
    }
+}
+
+static tree_t candidate_subprogram(tree_t d)
+{
+   // An alias of a protected type method has the interface of the method
+   return tree_kind(d) == T_PROT_REF ? tree_ref(d) : d;
+}
+
+static int candidate_ports(tree_t d)
+{
+   return tree_ports(candidate_subprogram(d));
+}
+
+static tree_t candidate_port(tree_t d, int n)
+{
+   return tree_port(candidate_subprogram(d), n);
+}
+
+static tree_flags_t candidate_flags(tree_t d)
+{
+   return tree_flags(candidate_subprogram(d));
 }
 
 static void overload_prune_candidate(overload_t *o, int index)
@@ -3236,9 +3265,9 @@ static void begin_overload_resolution(overload_t *o)
       for (unsigned i = 0; i < o->candidates.count; i++) {
          tree_t d = o->candidates.items[i];
          int nrequired = 0;
-         const int nports = tree_ports(d);
+         const int nports = candidate_ports(d);
          for (int i = 0; i < nports; i++) {
-            tree_t port = tree_port(d, i);
+            tree_t port = candidate_port(d, i);
             if (tree_subkind(port) != PORT_IN)
                nrequired++;
             else if (!tree_has_value(port))
@@ -3395,14 +3424,14 @@ static tree_t finish_overload_resolution(overload_t *o)
    if (o->candidates.count > 1 && prefer_explicit) {
       int nexplicit = 0;
       for (unsigned i = 0; i < o->candidates.count; i++) {
-         if (!(tree_flags(o->candidates.items[i]) & TREE_F_PREDEFINED))
+         if (!(candidate_flags(o->candidates.items[i]) & TREE_F_PREDEFINED))
             nexplicit++;
       }
 
       if (nexplicit > 0) {
          unsigned wptr = 0;
          for (unsigned i = 0; i < o->candidates.count; i++) {
-            if (tree_flags(o->candidates.items[i]) & TREE_F_PREDEFINED)
+            if (candidate_flags(o->candidates.items[i]) & TREE_F_PREDEFINED)
                overload_prune_candidate(o, i);
             else
                o->candidates.items[wptr++] = o->candidates.items[i];
@@ -3416,10 +3445,10 @@ static tree_t finish_overload_resolution(overload_t *o)
       unsigned wptr = 0;
       for (unsigned i = 0; i < o->candidates.count; i++) {
          tree_t d = o->candidates.items[i];
-         const int nports = tree_ports(d);
+         const int nports = candidate_ports(d);
          bool all_match = true;
          for (int j = 0; all_match && j < nports; j++) {
-            tree_t port = tree_port(d, j);
+            tree_t port = candidate_port(d, j);
 
             if (tree_has_value(port))
                continue;
@@ -3515,7 +3544,7 @@ static tree_t finish_overload_resolution(overload_t *o)
                       primary != container ? " body" : "");
          }
 
-         if (!(tree_flags(o->candidates.items[i]) & TREE_F_PREDEFINED))
+         if (!(candidate_flags(o->candidates.items[i]) & TREE_F_PREDEFINED))
             explicit++;
       }
 
@@ -3599,8 +3628,8 @@ static void overload_positional_argument(overload_t *o, int pos)
    unsigned wptr = 0;
    for (unsigned i = 0; i < o->candidates.count; i++) {
       tree_t d = o->candidates.items[i];
-      if (pos < tree_ports(d)) {
-         tree_t p = tree_port(d, pos);
+      if (pos < candidate_ports(d)) {
+         tree_t p = candidate_port(d, pos);
          overload_add_argument_type(o, tree_type(p), d);
          o->candidates.items[wptr++] = d;
       }
@@ -3711,16 +3740,16 @@ static void overload_named_argument(overload_t *o, tree_t name)
    // See if any possible overload matches this argument name
    int first_match = -1;
    for (unsigned i = 0; first_match < 0 && i < o->candidates.count; i++) {
-      const int nports = tree_ports(o->candidates.items[i]);
+      const int nports = candidate_ports(o->candidates.items[i]);
       for (int j = npos; j < nports; j++) {
-         tree_t p = tree_port(o->candidates.items[i], j);
+         tree_t p = candidate_port(o->candidates.items[i], j);
 
          type_t ntype = overload_get_name_type(p, ident, name);
          if (ntype == NULL)
             continue;
 
          for (int j = 0; j < nports; j++) {
-            tree_t p = tree_port(o->candidates.items[i], j);
+            tree_t p = candidate_port(o->candidates.items[i], j);
             make_visible_slow(o->nametab->top_scope, tree_ident(p), p);
          }
 
@@ -3734,10 +3763,10 @@ static void overload_named_argument(overload_t *o, tree_t name)
       // No possible matches so make every parameter visible to improve
       // error messages later
       for (unsigned i = 0; i < o->candidates.count; i++) {
-         const int nports = tree_ports(o->candidates.items[i]);
+         const int nports = candidate_ports(o->candidates.items[i]);
 
          for (int j = 0; j < nports; j++) {
-            tree_t p = tree_port(o->candidates.items[i], j);
+            tree_t p = candidate_port(o->candidates.items[i], j);
             make_visible_slow(o->nametab->top_scope, tree_ident(p), p);
          }
       }
@@ -3752,10 +3781,10 @@ static void overload_named_argument(overload_t *o, tree_t name)
 
       // Prune any remaining overloads which do not have this named argument
       for (unsigned i = first_match + 1; i < o->candidates.count; i++) {
-         const int nports = tree_ports(o->candidates.items[i]);
+         const int nports = candidate_ports(o->candidates.items[i]);
          tree_t port = NULL;
          for (int j = npos; j < nports; j++) {
-            tree_t p = tree_port(o->candidates.items[i], j);
+            tree_t p = candidate_port(o->candidates.items[i], j);
 
             type_t ntype = overload_get_name_type(p, ident, name);
             if (ntype == NULL)
@@ -3773,7 +3802,7 @@ static void overload_named_argument(overload_t *o, tree_t name)
             o->candidates.items[wptr++] = o->candidates.items[i];
 
             for (int j = 0; j < nports; j++) {
-               tree_t p = tree_port(o->candidates.items[i], j);
+               tree_t p = candidate_port(o->candidates.items[i], j);
                make_visible_slow(o->nametab->top_scope, tree_ident(p), p);
             }
          }
@@ -3790,8 +3819,8 @@ static tree_t overload_find_port(tree_t decl, tree_t param)
    case P_POS:
       {
          unsigned pos = tree_pos(param);
-         if (pos < tree_ports(decl))
-            return tree_port(decl, pos);
+         if (pos < candidate_ports(decl))
+            return candidate_port(decl, pos);
          else
             return NULL;
       }
@@ -3800,9 +3829,9 @@ static tree_t overload_find_port(tree_t decl, tree_t param)
          tree_t ref = name_to_ref(tree_name(param));
          if (ref != NULL) {
             ident_t name = tree_ident(ref);
-            const int nports = tree_ports(decl);
+            const int nports = candidate_ports(decl);
             for (int j = 0; j < nports; j++) {
-               tree_t port_j = tree_port(decl, j);
+               tree_t port_j = candidate_port(decl, j);
                if (tree_ident(port_j) == name)
                   return port_j;
             }
@@ -4911,8 +4940,8 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
                                           tree_ident(name))))
                tree_set_ref(name, decl);
 
-            if (decl != NULL && class_has_type(class_of(decl))
-                && tree_has_type(decl))
+            if (decl != NULL && tree_kind(decl) != T_GROUP
+                && class_has_type(class_of(decl)) && tree_has_type(decl))
                tree_set_type(name, tree_type(decl));
 
             prefix = name;

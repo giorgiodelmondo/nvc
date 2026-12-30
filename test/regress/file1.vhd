@@ -37,7 +37,11 @@ begin
         assert endfile(f1);
         file_close(f1);
 
-        file_open(f2, "test.txt", READ_MODE);
+        file_open(f2, "test3.txt", WRITE_MODE);
+        write(f2, "xy" & LF);
+        file_close(f2);
+
+        file_open(f2, "test3.txt", READ_MODE);
         read(f2, s, len);
         assert s = "xy" & LF;
         assert len = 3;
@@ -48,7 +52,7 @@ begin
         file_open(status, f3, "test2.txt", READ_MODE);
         assert status = OPEN_OK;
         read(f3, s, len);
-        assert len = 3;
+        assert len = 5;             -- Length of the value in the file
         assert s = "hel";
         file_close(f3);
 

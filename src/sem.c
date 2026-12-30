@@ -5738,6 +5738,7 @@ static bool sem_static_name(tree_t t, static_fn_t check_fn)
          case T_SUBTYPE_DECL:
          case T_ENTITY:
          case T_ARCH:
+         case T_GROUP:
          case T_PACK_BODY:
          case T_PACKAGE:
          case T_FUNC_BODY:
@@ -6292,7 +6293,10 @@ static bool sem_check_attr_spec(tree_t t, nametab_t *tab)
       break;
 
    case W_FOREIGN:
-      if (!tree_frozen(decl))
+      if (!is_subprogram(decl))
+         sem_error(t, "sorry, the FOREIGN attribute is only supported for "
+                   "subprograms");
+      else if (!tree_frozen(decl))
          tree_set_flag(decl, TREE_F_NEVER_WAITS);
       break;
 

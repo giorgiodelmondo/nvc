@@ -42,6 +42,15 @@ typedef struct {
 
 typedef A(tree_t) tree_list_t;
 
+typedef struct {
+   tree_t      top;
+   tree_t      wait;
+   tree_t      decl;
+   tree_t      body;
+   tree_list_t bodies;
+   hset_t     *seen;
+} simp_all_ctx_t;
+
 static tree_t simp_call_args(tree_t t)
 {
    tree_t decl = tree_ref(t);
@@ -733,6 +742,129 @@ static void simp_all_sensitivity_cb(tree_t expr, void *ctx)
    simp_build_wait_cb(expr, ctx);
 }
 
+static void simp_subprogram_sensitivity_cb(tree_t expr, void *context)
+{
+   // The name may depend on declarations that are only visible inside the
+   // subprogram so add the whole signal
+
+   simp_all_ctx_t *ctx = context;
+
+   for (;;) {
+      if (tree_kind(expr) == T_EXTERNAL_NAME)
+         break;
+
+      tree_t ref = name_to_ref(expr);
+      if (ref == NULL)
+         return;
+
+      tree_t decl = tree_ref(ref);
+      if (tree_kind(decl) == T_PARAM_DECL)
+         return;   // Handled in the expression for the actual
+      else if (tree_kind(decl) != T_ALIAS) {
+         expr = ref;
+         break;
+      }
+
+      expr = tree_value(decl);
+   }
+
+   simp_build_wait_cb(expr, ctx->wait);
+}
+
+static void simp_find_body_cb(tree_t t, void *context)
+{
+   simp_all_ctx_t *ctx = context;
+
+   if (tree_ident2(t) == tree_ident2(ctx->decl))
+      ctx->body = t;
+}
+
+static void simp_find_calls_cb(tree_t t, void *context)
+{
+   simp_all_ctx_t *ctx = context;
+
+   switch (tree_kind(t)) {
+   case T_FCALL:
+   case T_PCALL:
+      break;
+   default:
+      return;
+   }
+
+   if (!tree_has_ref(t))
+      return;
+
+   tree_t body = tree_ref(t);
+
+   if (hset_contains(ctx->seen, body))
+      return;
+
+   hset_insert(ctx->seen, body);
+
+   switch (tree_kind(body)) {
+   case T_FUNC_DECL:
+   case T_PROC_DECL:
+      {
+         if (tree_subkind(body) != S_USER)
+            return;
+
+         const tree_kind_t kind = tree_kind(body) == T_FUNC_DECL
+            ? T_FUNC_BODY : T_PROC_BODY;
+
+         ctx->decl = body;
+         ctx->body = NULL;
+
+         tree_visit_only(ctx->top, simp_find_body_cb, ctx, kind);
+
+         if (ctx->body == NULL && tree_kind(ctx->top) == T_ARCH)
+            tree_visit_only(tree_primary(ctx->top), simp_find_body_cb,
+                            ctx, kind);
+
+         if ((body = ctx->body) == NULL)
+            return;   // Declared in another design unit
+         else if (hset_contains(ctx->seen, body))
+            return;
+
+         hset_insert(ctx->seen, body);
+      }
+      break;
+   case T_FUNC_BODY:
+   case T_PROC_BODY:
+   case T_FUNC_INST:
+   case T_PROC_INST:
+      break;
+   default:
+      return;
+   }
+
+   APUSH(ctx->bodies, body);
+}
+
+static void simp_all_sensitivity(tree_t proc, tree_t wait, tree_t top)
+{
+   build_wait(proc, simp_all_sensitivity_cb, wait);
+
+   // LRM 08 section 11.3: the sensitivity list includes the signals read
+   // by each subprogram for which the process is a parent
+
+   simp_all_ctx_t ctx = {
+      .top  = top,
+      .wait = wait,
+      .seen = hset_new(16),
+   };
+
+   tree_visit(proc, simp_find_calls_cb, &ctx);
+
+   for (int i = 0; i < ctx.bodies.count; i++) {
+      tree_t body = ctx.bodies.items[i];
+      build_wait(body, simp_subprogram_sensitivity_cb, &ctx);
+      tree_visit(body, simp_find_calls_cb, &ctx);
+   }
+
+   ACLEAR(ctx.bodies);
+   hset_free(ctx.seen);
+}
+
 static void simp_synth_check_cb(tree_t expr, void *ctx)
 {
    tree_t prefix[8] = { expr }, proc = ctx;
@@ -824,7 +956,7 @@ static void simp_synth_sensitivity(tree_t proc)
    }
 }
 
-static tree_t simp_process(tree_t t)
+static tree_t simp_process(tree_t t, simp_ctx_t *ctx)
 {
    // Replace sensitivity list with a "wait on" statement
    const int ntriggers = tree_triggers(t);
@@ -846,7 +978,7 @@ static tree_t simp_process(tree_t t)
       tree_set_flag(w, TREE_F_STATIC_WAIT);
 
       if (ntriggers == 1 && tree_kind(tree_trigger(t, 0)) == T_ALL)
-         build_wait(t, simp_all_sensitivity_cb, w);
+         simp_all_sensitivity(t, w, ctx->top);
       else {
          if (opt_get_int(OPT_CHECK_SYNTHESIS))
             simp_synth_sensitivity(t);   // May add to list after ntriggers
@@ -1043,6 +1175,30 @@ static tree_t simp_choice(tree_t t, simp_ctx_t *ctx)
    return t;
 }
 
+static bool simp_have_folded_choices(tree_t t)
+{
+   const int nstmts = tree_stmts(t);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t alt = tree_stmt(t, i);
+
+      const int nchoices = tree_choices(alt);
+      for (int j = 0; j < nchoices; j++) {
+         tree_t a = tree_choice(alt, j);
+
+         int64_t low, high;
+         if (tree_has_name(a)) {
+            if (!folded_int(tree_name(a), &low))
+               return false;
+         }
+         else if (tree_ranges(a) > 0
+                  && !folded_bounds(tree_range(a, 0), &low, &high))
+            return false;
+      }
+   }
+
+   return true;
+}
+
 static tree_t simp_case_generate(tree_t t)
 {
    const int nstmts = tree_stmts(t);
@@ -1052,6 +1208,8 @@ static tree_t simp_case_generate(tree_t t)
    int64_t ival;
    if (!folded_int(tree_value(t), &ival))
       return t;
+   else if (!simp_have_folded_choices(t))
+      return t;   // Do not select "others" too early
 
    for (int i = 0; i < nstmts; i++) {
       tree_t alt = tree_stmt(t, i);
@@ -1076,7 +1234,7 @@ static tree_t simp_case_generate(tree_t t)
       return seq;
    }
 
-   return NULL;  // No choices can be executed
+   return t;  // Error during elaboration
 }
 
 static tree_t simp_if(tree_t t)
@@ -1792,7 +1950,7 @@ static tree_t simp_tree_local(tree_t t, void *_ctx)
 
    switch (tree_kind(t)) {
    case T_PROCESS:
-      return simp_process(t);
+      return simp_process(t, ctx);
    case T_ATTR_REF:
       return simp_attr_ref(t, ctx);
    case T_FCALL:
@@ -1900,7 +2058,7 @@ static tree_t simp_tree_global(tree_t t, void *_ctx)
 
    switch (tree_kind(t)) {
    case T_PROCESS:
-      return simp_process(t);
+      return simp_process(t, ctx);
    case T_ATTR_REF:
       return simp_attr_ref(t, ctx);
    case T_FCALL:

@@ -3660,14 +3660,9 @@ static void irgen_op_file_read(jit_irgen_t *g, mir_value_t n)
    assert(mir_get_class(g->mu, file_type) == MIR_TYPE_FILE);
 
    mir_type_t elem_type = mir_get_base(g->mu, file_type);
-   switch (mir_get_class(g->mu, elem_type)) {
-   case MIR_TYPE_UARRAY:
-   case MIR_TYPE_CARRAY:
+   const bool has_length = mir_get_class(g->mu, elem_type) == MIR_TYPE_UARRAY;
+   if (has_length)
       elem_type = mir_get_elem(g->mu, elem_type);
-      break;
-   default:
-      break;
-   }
 
    jit_value_t size = jit_value_from_int64(irgen_size_bytes(g, elem_type));
 
@@ -3675,6 +3670,8 @@ static void irgen_op_file_read(jit_irgen_t *g, mir_value_t n)
    j_send(g, 1, ptr);
    j_send(g, 2, size);
    j_send(g, 3, count);
+   j_send(g, 4, jit_value_from_int64(has_length));
+   j_send(g, 5, jit_value_from_int64(mir_count_args(g->mu, n) >= 4));
 
    macro_exit(g, JIT_EXIT_FILE_READ);
 
@@ -3709,14 +3706,9 @@ static void irgen_op_file_write(jit_irgen_t *g, mir_value_t n)
    assert(mir_get_class(g->mu, file_type) == MIR_TYPE_FILE);
 
    mir_type_t elem_type = mir_get_base(g->mu, file_type);
-   switch (mir_get_class(g->mu, elem_type)) {
-   case MIR_TYPE_UARRAY:
-   case MIR_TYPE_CARRAY:
+   const bool has_length = mir_get_class(g->mu, elem_type) == MIR_TYPE_UARRAY;
+   if (has_length)
       elem_type = mir_get_elem(g->mu, elem_type);
-      break;
-   default:
-      break;
-   }
 
    jit_value_t bytes = jit_value_from_int64(irgen_size_bytes(g, elem_type));
    jit_value_t scalar = jit_value_from_int64(mir_is_numeric(g->mu, arg1));
@@ -3726,6 +3718,7 @@ static void irgen_op_file_write(jit_irgen_t *g, mir_value_t n)
    j_send(g, 2, bytes);
    j_send(g, 3, count);
    j_send(g, 4, scalar);
+   j_send(g, 5, jit_value_from_int64(has_length));
 
    macro_exit(g, JIT_EXIT_FILE_WRITE);
 }

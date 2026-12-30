@@ -566,6 +566,7 @@ class_t class_of(tree_t t)
       return C_LITERAL;
    case T_FIELD_DECL:
    case T_ATTR_DECL:
+   case T_GROUP:
       return C_DEFAULT;
    case T_VIEW_DECL:
       return C_VIEW;
@@ -1147,6 +1148,7 @@ void intern_strings(void)
       [W_VITAL]           = "VITAL",
       [W_RESOLUTION]      = "resolution",
       [W_TEXT_UTIL]       = "NVC.TEXT_UTIL",
+      [W_STD_TEXTIO_TEXT] = "STD.TEXTIO.TEXT",
       [W_VERILOG_LOGIC]   = "NVC.VERILOG.T_LOGIC",
       [W_DLR_SIGNED]      = "$signed",
       [W_DLR_UNSIGNED]    = "$unsigned",
@@ -1280,6 +1282,9 @@ bool package_needs_body(tree_t pack)
       else if (dkind == T_CONST_DECL && !tree_has_value(d))
          return true;
       else if (dkind == T_PROT_DECL)
+         return true;
+      else if (dkind == T_PACKAGE && !is_uninstantiated_package(d)
+               && package_needs_body(d))
          return true;
    }
 

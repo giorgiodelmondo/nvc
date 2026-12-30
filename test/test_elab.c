@@ -1670,7 +1670,7 @@ START_TEST(test_block2)
 
    input_from_file(TESTDIR "/elab/block2.vhd");
 
-   run_elab();
+   (void)run_elab();
 
    fail_if_errors();
 }
@@ -2320,7 +2320,7 @@ START_TEST(test_issue1519)
 
    input_from_file(TESTDIR "/elab/issue1519.vhd");
 
-   run_elab();
+   (void)run_elab();
 
    fail_if_errors();
 }
@@ -2535,6 +2535,45 @@ START_TEST(test_param1)
 }
 END_TEST
 
+START_TEST(test_config4)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/elab/config4.vhd");
+
+   const error_t expect[] = {
+      { 26, "block G(2) is configured more than once" },
+      {  0, "previous configuration" },
+      {  0, "configured again here" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   (void)run_elab();
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_casegen1)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/elab/casegen1.vhd");
+
+   const error_t expect[] = {
+      {  9, "no choice of case generate statement G covers the value of its "
+        "expression" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   (void)run_elab();
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_elab_tests(void)
 {
    Suite *s = suite_create("elab");
@@ -2660,6 +2699,8 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_assert8);
    tcase_add_test(tc, test_driver1);
    tcase_add_test(tc, test_param1);
+   tcase_add_test(tc_core, test_config4);
+   tcase_add_test(tc_core, test_casegen1);
    suite_add_tcase(s, tc);
 
    return s;

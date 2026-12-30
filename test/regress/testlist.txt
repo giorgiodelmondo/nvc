@@ -2018,3 +2018,15 @@ elab43          normal,2008
 record41        normal,relaxed
 func31          normal
 proc14          normal,2008
+sens2           normal,2008
+conf7           normal,2008
+shift3          normal
+reflect10       normal,2019
+file18          normal
+file17          fail,gold
+pack10          normal,2008
+force8          normal,2008
+image3          normal
+group1          normal
+casegen1        normal,2008
+protected21     normal,2019
