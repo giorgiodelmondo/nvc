@@ -453,7 +453,7 @@ EOF
 
 (cd r; ls *.sv) | xargs -n 20 -P 8 sh one.sh
 
-# The column of an error at run time depends on the options of the build
+# The column of a message at run time depends on the options of the build
 
 n=1000
 while IFS= read -r line; do
@@ -462,7 +462,8 @@ while IFS= read -r line; do
   printf 'exit %s\n' "$(cat r/$n.sv.rc)"
   grep -v -a 'debug: ' r/$n.sv.msg | head -n 12 \
     | sed -e 's/^[^ ]*[.]sv:/  :/' \
-          -e 's/^  :1:[0-9]*: fatal: \([0-9(]\)/  fatal: \1/' || true
+          -e 's/^  :1:[0-9]*: fatal: \([0-9(]\)/  fatal: \1/' \
+          -e 's/^  :1:[0-9]*: \(note: .* simulation finished as\)/  \1/' || true
 done < c.txt > out.txt
 
 diff -u $TESTDIR/regress/gold/syntax9.txt out.txt
