@@ -1,0 +1,103 @@
+-a | 1 | ** Fatal: missing file name
+-a --nosuch x.vhd | 1 | ** Fatal: unrecognised analysis option --nosuch
+-a --error-limit | 1 | ** Fatal: analysis option --error-limit requires an argument
+-a --error-limit=abc x.vhd | 1 | ** Fatal: invalid integer: abc
+-a --check-synthesis $R/signal1.vhd | 0 | 
+-a --keywords=1800-2009 $R/signal1.vhd | 0 | 
+-a --keywords=foo x.v | 1 | ** Fatal: 'foo' is not a valid Verilog version
+-a --files=nosuch.f | 1 | ** Fatal: failed to open nosuch.f: No such file or directory
+-a nosuch.vhd | 1 | ** Fatal: opening nosuch.vhd: No such file or directory
+-a $R/sdf2.sdf | 0 | ** Warning: SDF files are not stored in the library, use the --sdf option with -e
+-a -f env.f | 1 | ** Warning: environment variable $NOSUCHVAR not set
+-e | 1 | ** Fatal: missing top-level unit name
+-e --nosuch signal1 | 1 | ** Fatal: unrecognised elaboration option --nosuch
+-e -g | 1 | ** Fatal: elaboration option -g requires an argument
+-e -gfoo signal1 | 1 | ** Fatal: invalid generic specification 'foo' (use -gNAME=VALUE)
+-e -O9 signal1 | 1 | ** Fatal: invalid optimisation level 9
+-e nosuch | 1 | ** Fatal: cannot find unit WORK.NOSUCH in library WORK
+-e signal1 extra | 1 | ** Fatal: cannot find unit WORK.EXTRA in library WORK
+-e --cover=nosuch signal1 | 1 | ** Fatal: unknown coverage type 'nosuch'
+-e --cover=statement,threshold-2,ignore-arrays-from-8,exclude-unreachable signal1 | 0 | 
+-e --sdf=nosuch.sdf signal1 | 1 | ** Fatal: opening nosuch.sdf: No such file or directory
+-e --sdf=$R/signal1.vhd signal1 | 1 | ** Fatal: R/signal1.vhd is not an SDF file
+-r | 1 | ** Fatal: missing top-level unit name
+-r nosuch | 1 | ** Fatal: WORK.NOSUCH not elaborated
+-r signal1 --stop-time=abc | 1 | ** Fatal: invalid time format: abc
+-r signal1 --stop-time=10xs | 1 | ** Fatal: invalid unit: xs
+-r signal1 --stop-time=1ms | 0 | 
+-r signal1 --stop-time=1sec | 0 | 
+-r signal1 --ieee-warnings=maybe | 1 | ** Fatal: specify 'on', 'off' or 'off-at-0' instead of 'maybe'
+-r signal1 --ieee-warnings=off | 0 | 
+-r signal1 --exit-severity=bad | 1 | ** Fatal: invalid severity level: bad
+-r signal1 --profile | 0 | ** Warning: the --profile option is deprecated and has no effect
+-r signal1 --format=xyz | 1 | ** Fatal: invalid waveform format: xyz
+-r signal1 --gtkw | 0 | ** Warning: --gtkw option has no effect without --wave
+-r signal1 --nosuch | 1 | ** Fatal: unrecognised run option --nosuch
+-r signal1 --load=nosuch.so | 1 | ** Fatal: cannot find plugin 'nosuch.so'
+-r signal1 --wave=a.fst --gtkw=a.gtkw --dump-arrays | 0 | 
+-r signal1 +plus=1 | 0 | ** Warning: found plusargs on command line but no VHPI plugin was loaded
+-H 1k -r signal1 | 0 | ** Warning: recommended heap size is at least 1M
+-H abc -r signal1 | 1 | ** Fatal: invalid size 'abc' (must be positive)
+-H 0 -r signal1 | 1 | ** Fatal: invalid size '0' (must be positive)
+-M 16m -r signal1 | 0 | 
+--print-deps --nosuch | 1 | ** Fatal: unrecognised make option --nosuch
+--print-deps nosuch | 1 | ** Fatal: cannot find unit WORK.NOSUCH in library WORK
+--make --nosuch | 1 | ** Warning: the --make command is deprecated and may be repurposed in a future release
+--make nosuch | 1 | ** Warning: the --make command is deprecated and may be repurposed in a future release
+--list --nosuch | 1 | ** Fatal: unrecognised list option --nosuch
+--init --nosuch | 1 | ** Fatal: unrecognised init option --nosuch
+--install --nosuch | 1 | ** Fatal: unrecognised install option --nosuch
+--syntax --nosuch | 1 | ** Warning: the --syntax command is deprecated, use -a --no-save instead
+--do | 1 | ** Fatal: no script file specified
+--do --nosuch x.tcl | 1 | ** Fatal: unrecognised do option --nosuch
+--do nosuch.tcl | 1 | ** Error: couldn't read file "nosuch.tcl": no such file or directory
+--do signal1 nosuch.tcl | 1 | ** Error: couldn't read file "nosuch.tcl": no such file or directory
+--do nosuch2 empty.tcl | 1 | ** Error: couldn't read file "nosuch2": no such file or directory
+--do --wave=b.fst --format=xyz signal1 empty.tcl | 1 | ** Fatal: invalid waveform format: xyz
+--do --wave --gtkw signal1 empty.tcl | 0 | ** Note: writing FST waveform data to signal1.fst
+--do --wave=b.fst --gtkw --include=*x* --exclude=*y* signal1 empty.tcl | 0 | 
+--do --gtkw signal1 empty.tcl | 0 | ** Warning: --gtkw option has no effect without --wave
+--do --wave empty.tcl | 1 | ** Fatal: the --wave option requires a top-level unit
+-i --nosuch | 1 | ** Fatal: unrecognised interactive option --nosuch
+--cover-export | 1 | ** Fatal: the --format option is required
+--cover-export --format=foo signal1.ncdb | 1 | ** Fatal: unknown format 'foo', valid formats are: cobertura, xml, json
+--cover-export signal1.ncdb | 1 | ** Fatal: the --format option is required
+--cover-export --format=xml nosuch.covdb | 1 | ** Fatal: 'nosuch.covdb' is not a valid design unit name
+--cover-export --format=xml -o x.xml signal1 | 1 | ** Fatal: no coverage database for WORK.SIGNAL1
+--cover-export --nosuch | 1 | ** Fatal: unrecognised coverage export option --nosuch
+--cover-report | 1 | ** Fatal: the output directory must be specified with --output
+--cover-report -o rep nosuch.covdb | 1 | ** Fatal: could not open nosuch.covdb: No such file or directory
+--cover-report signal1.ncdb | 1 | ** Fatal: the output directory must be specified with --output
+--cover-report --nosuch | 1 | ** Fatal: unrecognised coverage report option --nosuch
+--cover-report -o rep --dont-print=foo signal1.ncdb | 1 | ** Fatal: invalid option: 'foo' for --dont-print
+--cover-report -o rep --dont-print=covered,uncovered --item-limit=3 signal1.ncdb | 0 | ** Note: Code coverage report folder: rep.
+--cover-merge | 1 | ** Fatal: the output database must be specified with --output
+--cover-merge signal1.ncdb | 1 | ** Fatal: the output database must be specified with --output
+--cover-merge --nosuch | 1 | ** Fatal: unrecognised coverage merge option --nosuch
+--cover-merge --merge-mode=foo -o m.covdb signal1.ncdb signal1.ncdb | 1 | ** Fatal: invalid option: 'foo' for --merge-mode
+--cover-merge --merge-mode=intersect -o m.covdb signal1.ncdb signal1.ncdb | 0 | 
+--cover-merge --merge-mode=union -o m2.covdb signal1.ncdb signal1.ncdb | 0 | 
+--preprocess | 1 | ** Fatal: no input files
+--preprocess --nosuch x.v | 1 | ** Fatal: unrecognised preprocess option --nosuch
+--preprocess -I inc nosuch.v | 1 | ** Fatal: opening nosuch.v: No such file or directory
+--std=1987 -a x.vhd | 1 | ** Fatal: VHDL standard 1076-1987 is not supported
+--std=2003 -a x.vhd | 1 | ** Fatal: invalid standard revision: 2003 (allowed 1993, 2000, 2002, 2008, 2019)
+--std=abc -a x.vhd | 1 | ** Fatal: invalid standard revision: abc (allowed 1993, 2000, 2002, 2008, 2019)
+--map=foo -a x.vhd | 1 | ** Fatal: invalid library map syntax 'foo': use NAME:PATH
+--map=work:foo -a x.vhd | 1 | ** Fatal: use --work option to specify work library name and path
+--nosuch | 1 | ** Fatal: unrecognised global option --nosuch
+--ignore-time -r signal1 | 0 | 
+--force-init -r signal1 | 0 | ** Warning: the --force-init option is deprecated and has no effect
+--stderr=bad -r signal1 | 1 | ** Fatal: invalid severity level: bad
+--stderr=error -r signal1 | 0 | 
+--messages=full -r signal1 | 0 | 
+--dump nosuch | 1 | ** Fatal: WORK.NOSUCH not analysed
+--dump --nosuch | 1 | ** Fatal: unrecognised dump option --nosuch
+--dump -a signal1 | 1 | ** Fatal: missing top-level unit name
+--dump -e signal1 | 1 | ** Fatal: missing top-level unit name
+--aotgen nosuch | 1 | ** Fatal: unrecognised global option --aotgen
+-e --cover=all,threshold-2,ignore-arrays-from-8 signal1 | 0 | 
+--dump -b signal1 | 1 | ** Fatal: WORK.SIGNAL1-body not analysed
+--cover-report -o rep2 --dont-print=covered,uncovered,excluded --item-limit=3 signal1.ncdb | 0 | ** Note: Code coverage report folder: rep2.
+--cover-export --format=json -o x.json signal1.ncdb | 0 | 
+--cover-export --format=cobertura -o x.xml signal1.ncdb | 0 | 

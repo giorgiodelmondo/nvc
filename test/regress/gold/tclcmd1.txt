@@ -1,0 +1,268 @@
+1 run foo ==> usage: run [time units]
+1 run 1 ==> usage: run [time units]
+1 run 1 xs ==> invalid time unit xs
+0 run -json 5 ns ==> {"v":1,"now":0,"delta":1,"status":"paused"}
+1 run 1.25 ns ==> invalid time
+1 run -bad ==> syntax error, enter help run for usage
+1 step -bad ==> syntax error, enter help step for usage
+1 step -command ==> syntax error, enter help step for usage
+0 step -json ==> {"v":1,"now":10000000,"delta":0,"status":"paused"}
+1 step -over ==> the simulation is not stopped in a process
+1 step -out ==> the simulation is not stopped in a process
+0 step -time ==> 
+1 breakpoint ==> syntax error, enter help breakpoint for usage
+1 breakpoint foo ==> syntax error, enter help breakpoint for usage
+1 breakpoint add ==> syntax error, enter help breakpoint for usage
+1 breakpoint add 1 ==> invalid source location '1', expected <file>:<line>
+1 breakpoint add 1 ns ==> breakpoint time must be after the current simulation time
+1 breakpoint add 5 xs ==> invalid time unit xs
+1 breakpoint add nosuch.vhd:3 ==> no source file of the design matches 'nosuch.vhd'
+1 breakpoint add tclcmd1.vhd:x ==> invalid source location 'tclcmd1.vhd:x', expected <file>:<line>
+1 breakpoint add -hits x tclcmd1.vhd:57 ==> invalid number of hits 'x'
+1 breakpoint add -hits 0 tclcmd1.vhd:57 ==> invalid number of hits '0'
+1 breakpoint add -condition {v >} tclcmd1.vhd:57 ==> unexpected end of condition 'v >'
+0 breakpoint add -condition {v > 100} tclcmd1.vhd:57 ==> 1
+0 breakpoint list ==> {id 1 file tclcmd1.vhd line 57 hits 0 condition {v > 100}}
+0 breakpoint list -json ==> {"v":1,"breakpoints":[{"id":1,"file":"tclcmd1.vhd","line":57,"hits":0,"condition":"v > 100"}]}
+1 breakpoint list -bad ==> syntax error, enter help breakpoint for usage
+1 breakpoint delete ==> syntax error, enter help breakpoint for usage
+1 breakpoint delete foo ==> invalid breakpoint 'foo'
+1 breakpoint delete 99 ==> no breakpoint with id 99
+0 breakpoint delete all ==> 
+1 when -bad ==> syntax error, enter help when for usage
+1 when {/a/i ==} {} ==> unexpected end of condition '/a/i =='
+1 when {/a/nosuch == 1} {} ==> cannot find name '/a/nosuch'
+1 when {/a/m == 1} {} ==> cannot use '/a/m' of type MAT in a condition
+1 when {/a/rc == 1} {} ==> cannot find name '/a/rc'
+0 when {/a/r > 1.0} {stop} ==> 2
+0 when {/a/s == "hello"} {} ==> 3
+1 when {/a/gt == 5} {} ==> the value 5 for '/a/gt' has no unit
+0 when -label foo {/a/i == 1} {stop} ==> 4
+1 when -label foo {/a/i == 0} {stop} ==> label 'foo' is already used by condition 4
+0 when ==> {id 2 condition {/a/r > 1.0} script stop hits 0} {id 3 condition {/a/s == "hello"} script {} hits 0} {id 4 label foo condition {/a/i == 1} script stop hits 0}
+0 when -json ==> {"v":1,"whens":[{"id":2,"condition":"/a/r > 1.0","script":"stop","hits":0},{"id":3,"condition":"/a/s == \"hello\"","script":"","hits":0},{"id":4,"label":"foo","condition":"/a/i == 1","script":"stop","hits":0}]}
+1 nowhen ==> syntax error, enter help nowhen for usage
+1 nowhen -bad ==> syntax error, enter help nowhen for usage
+1 nowhen nosuch ==> no condition 'nosuch'
+0 nowhen -json foo ==> {"v":1,"deleted":1}
+0 nowhen all ==> 
+1 stop x ==> syntax error, enter help stop for usage
+1 stop ==> only allowed in the script of a condition
+1 stack ==> the simulation is not stopped in a process
+1 stack -bad ==> syntax error, enter help stack for usage
+1 stack x ==> syntax error, enter help stack for usage
+1 locals ==> the simulation is not stopped in a process
+1 locals -bad ==> syntax error, enter help locals for usage
+1 locals x ==> syntax error, enter help locals for usage
+1 locals -frame ==> syntax error, enter help locals for usage
+1 locals -frame x ==> expected integer but got "x"
+1 examine ==> syntax error, enter help examine for usage
+1 examine -bad /a/i ==> syntax error, enter help examine for usage
+1 examine -radix ==> syntax error, enter help examine for usage
+1 examine -radix foo /a/i ==> syntax error, enter help examine for usage
+1 examine -limit x /a/i ==> syntax error, enter help examine for usage
+0 examine -limit 5 /a/big ==> "ZZZZZ"...
+0 examine -hex /a/big ==> "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+0 examine -bin /a/big ==> "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+1 examine -unsigned /a/big ==> syntax error, enter help examine for usage
+1 examine -hex /a/rc ==> cannot find name '/a/rc'
+1 examine /a/rc /a/m /a/rr /a/t /a/s /a/c /a/gr /a/gs /a/gt /a/k ==> cannot find name '/a/rc'
+0 examine /a/rr(1) ==> 1
+1 examine /a/rr(9) ==> index 9 is out of range for '/a/rr'
+1 examine /a/m(1,2) ==> invalid index in '/a/m(1,2)'
+1 examine /a/m(1) ==> cannot index '/a/m'
+0 examine /a/rc.r ==> 0.5
+1 examine /a/rc.nosuch ==> cannot find name '/a/rc.nosuch'
+0 examine /a/p/v /a/p/q ==> 4 {(x => -2147483648, y => "UUUU", r => -1.7976931348623157e+308)}
+0 examine /a/g(1)/z ==> 1
+1 examine -json /a/rc /a/rr ==> cannot find name '/a/rc'
+0 examine -all /a ==> '1' 1.5 '0' -2147483648 {} {"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"} {(1, 1, 1, 1)} {3000000 FS} {"hello"} 'q' 1 {"1010"} 0.5 2.5 {"abc"} {5000000 FS} 42 4 {(x => -2147483648, y => "UUUU", r => -1.7976931348623157e+308)}
+1 examine -all -kind foo /a ==> syntax error, enter help examine for usage
+0 examine -all -kind signal,port -r /a ==> '1' 1.5 '0' -2147483648 {} {"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"} {(1, 1, 1, 1)} {3000000 FS} {"hello"} 'q' 1 {"1010"} 0.5 1.5 '0' -2147483648 '1' 0 1
+1 force /a/i ==> syntax error, enter help force for usage
+1 force /a/i x ==> value 'x' is not valid for type STD_LOGIC
+1 force /a/i '1' 5 ==> time '5' has no unit
+1 force /a/i '1' {5 xs} ==> invalid time unit in '5 xs'
+1 force /a/i '1' {5 ns} '0' {3 ns} ==> the times of the values must be in ascending order
+0 force /a/i '1' -repeat {5 ns} ==> 
+1 force -repeat {2 ns} /a/i '1' {0 ns} '0' {3 ns} ==> the repeat time must be longer than the last time in the list
+1 force -cancel x /a/i '1' ==> invalid time 'x'
+0 force /a/r 2.25 ==> 
+1 force /a/r abc ==> value 'abc' is not valid for type REAL
+1 force /a/m 3 ==> value '3' is not valid for type MAT
+1 force /a/rc 3 ==> cannot find name '/a/rc'
+0 force /a/t {3 ns} ==> 
+0 force /a/s "world" ==> 
+0 force /a/c 'x' ==> 
+0 force /a/rr(1) 3.5 ==> 
+0 force /a/big(3) '1' ==> 
+1 force /a/big(3 to 5) "111" ==> invalid time unit in '5)'
+1 force /a/big(5 downto 3) "111" ==> invalid time unit in '3)'
+1 force /a/k 3 ==> '/a/k' is not a signal
+1 force /a/l -2147483649 ==> value '-2147483649' is outside the range of type INTEGER
+1 force /a/l 99999999999999999999 ==> value '99999999999999999999' is not valid for type INTEGER
+0 force /a/l -2147483648 ==> 
+1 force /a/t {9e30 ns} ==> value '9e30 ns' is not valid for type TIME
+1 force /a/p/v 3 ==> '/a/p/v' is not a signal
+1 force /a/l 3000000000 ==> value '3000000000' is outside the range of type INTEGER
+force /i '1', '1' at 15 ns, repeat 5 ns
+force /r 2.25
+force /l -2147483648
+force /big(3) '1'
+force /rr(1) 3.5
+force /t 3000000 FS
+force /s "world"
+force /c 'x'
+force /u/i '1', '1' at 15 ns, repeat 5 ns
+0 force ==> 
+0 force -json ==> {"v":1,"forces":[{"name":"/i","value":"'1'","pending":[{"time":15000000,"value":"'1'"}],"repeat":5000000},{"name":"/r","value":"2.25"},{"name":"/l","value":"-2147483648"},{"name":"/big(3)","value":"'1'"},{"name":"/rr(1)","value":"3.5"},{"name":"/t","value":"3000000 FS"},{"name":"/s","value":"\"world\""},{"name":"/c","value":"'x'"},{"name":"/u/i","value":"'1'","pending":[{"time":15000000,"value":"'1'"}],"repeat":5000000}]}
+1 force -bad ==> syntax error, enter help force for usage
+1 noforce ==> syntax error, enter help noforce for usage
+1 noforce -bad ==> cannot find name '-bad'
+1 noforce /a/nosuch ==> cannot find name '/a/nosuch'
+0 noforce * ==> 
+1 deposit ==> syntax error, enter help deposit for usage
+1 deposit /a/i ==> syntax error, enter help deposit for usage
+1 deposit -bad /a/i '1' ==> syntax error, enter help deposit for usage
+0 deposit /a/r 5.5 ==> 
+0 examine /a/r ==> 1.5
+0 deposit -json /a/l 77 ==> {"v":1,"name":"/a/l","width":1}
+1 readmem ==> syntax error, enter help readmem for usage
+1 readmem -bad x y ==> syntax error, enter help readmem for usage
+1 readmem nosuch.hex /a/big ==> cannot open nosuch.hex: No such file or directory
+1 readmem m.hex /a/i ==> /a/i is not an array
+1 readmem m.hex /a/m ==> /a/m is not an array
+1 readmem m.hex /a/nosuch ==> cannot find name '/a/nosuch'
+1 log -bad ==> syntax error, enter help log for usage
+0 log /a/nosuch ==> 0
+0 log -status ==> none
+0 log ==> 
+0 log -json ==> {"v":1,"now":10000000,"delta":2,"recording":"none","names":[]}
+1 nolog ==> syntax error, enter help nolog for usage
+1 describe ==> syntax error, enter help describe for usage
+1 describe -bad ==> syntax error, enter help describe for usage
+1 describe /a/nosuch ==> cannot find name '/a/nosuch'
+0 describe /a/u/o /a/u/b /a/u/l /a/u/i /a/big /a/rc /a/m /a/rr /a/gr /a/k /a/p/v /a/p/q /a/g(1) /a ==> {name o path /u/o kind signal type REAL} {name b path /u/b kind signal type BIT} {name l path /u/l kind signal type INTEGER} {name i path /u/i kind signal type STD_LOGIC} {name big path /big kind signal type STD_LOGIC_VECTOR} {name rc path /rc/ kind region} {name m path /m kind signal type MAT} {name rr path /rr kind signal type RV} {name gr path /gr kind generic type REAL} {name k path /k kind constant type INTEGER} {name v path /p/v kind variable type INTEGER} {name q path /p/q kind variable type REC} {name g(1) path /g(1)/ kind region} {name a path / kind region}
+0 describe -json -location /a/big /a/rc ==> {"v":1,"objects":[{"name":"big","path":"/big","kind":"signal","type":"STD_LOGIC_VECTOR","mode":"internal","file":"tclcmd1.vhd","line":"39","column":"12"},{"name":"rc","path":"/rc/","kind":"region","file":"tclcmd1.vhd","line":"37","column":"12"}]}
+0 processes ==> {name p path /p state delayed file tclcmd1.vhd line 53} {name _p0 path /u/_p0 state waiting file tclcmd1.vhd line 13}
+0 processes -json ==> {"v":1,"processes":[{"name":"p","path":"/p","state":"delayed","file":"tclcmd1.vhd","line":53},{"name":"_p0","path":"/u/_p0","state":"waiting","file":"tclcmd1.vhd","line":13}]}
+1 processes -bad ==> syntax error, enter help processes for usage
+1 processes a b ==> syntax error, enter help processes for usage
+0 processes /nosuch/* ==> 
+1 coverage ==> syntax error, enter help coverage for usage
+1 coverage save ==> coverage was not enabled when the design was elaborated
+1 coverage foo ==> syntax error, enter help coverage for usage
+1 coverage save -bad ==> syntax error, enter help coverage for usage
+1 find ==> syntax error, enter help find for usage
+1 find foo ==> syntax error, enter help find for usage
+1 find signals ==> syntax error, enter help find for usage
+1 find signals -bad * ==> syntax error, enter help find for usage
+0 find signals -r * ==> /i /r /b /l /m /big /rr /t /s /c /rc/x /rc/y /rc/r /u/o /u/b /u/l /u/i /g(0)/z /g(1)/z
+1 find objects -kind foo /a ==> syntax error, enter help find for usage
+1 find objects -limit x /a ==> syntax error, enter help find for usage
+0 find objects -value -limit 4 /a ==> /i '1' /r 1.5 /b '0' /l -2147483648 /m {} /big {"ZZZZ"...} /rr {(1, ...} /t {3000000 FS} /s {"hell"...} /c 'q' /rc/x 1 /rc/y {"1010"} /rc/r 0.5 /gr 2.5 /gs {"abc"} /gt {5000000 FS} /k 42 /p/v 4 /p/q {(x => -2147483648, ...}
+0 find regions -r * ==> / /rc/ /u/ /g(0)/ /g(1)/
+0 find regions /a/g* ==> /g(0)/ /g(1)/
+1 restart x ==> syntax error, enter help restart for usage
+0 restart ==> 
+1 exit x ==> syntax error, enter help exit for usage
+1 exit -code ==> syntax error, enter help exit for usage
+1 exit -code foo ==> expected integer but got "foo"
+0 describe /a/u /u /a / ==> {name u path /u/ kind region} {name u path /u/ kind region} {name a path / kind region} {name a path / kind region}
+0 describe /a/i /a/big /a/m /a/rr /a/gr /a/k /a/p/v /a/p/q ==> {name i path /i kind signal type STD_LOGIC} {name big path /big kind signal type STD_LOGIC_VECTOR} {name m path /m kind signal type MAT} {name rr path /rr kind signal type RV} {name gr path /gr kind generic type REAL} {name k path /k kind constant type INTEGER} {name v path /p/v kind variable type INTEGER} {name q path /p/q kind variable type REC}
+1 examine /a/m /a/rr /a/t /a/s /a/c /a/gr /a/gs /a/gt /a/k ==> cannot display type MAT
+1 examine -json /a/rr /a/m ==> cannot display type MAT
+0 describe -json -location /a/big ==> {"v":1,"objects":[{"name":"big","path":"/big","kind":"signal","type":"STD_LOGIC_VECTOR","mode":"internal","file":"tclcmd1.vhd","line":"39","column":"12"}]}
+0 find regions /a/u* ==> /u/
+0 find signals /a/r* ==> /r /rr /rc/x /rc/y /rc/r
+0 find signals /a/u/* ==> /u/o /u/b /u/l /u/i
+0 find objects /a/r* ==> /r /rr /rc/x /rc/y /rc/r
+0 find objects /a/u ==> /u/o /u/b /u/l /u/i
+0 examine -all -kind signal /a/u ==> -1.7976931348623157e+308 '0' -2147483648 '0'
+0 run 12 ns ==> 
+0 describe /b/wa /b/wo /b/t0 /b/t1 /b/ta /b/to /b/s0 /b/s1 /b/t /b/uw /b/tr ==> {name wa path /wa kind signal type wand} {name wo path /wo kind signal type wor} {name t0 path /t0 kind signal type tri0} {name t1 path /t1 kind signal type tri1} {name ta path /ta kind signal type triand} {name to path /to kind signal type trior} {name s0 path /s0 kind signal type supply0} {name s1 path /s1 kind signal type supply1} {name t path /t kind signal type tri} {name uw path /uw kind signal type uwire} {name tr path /tr kind signal type trireg}
+0 describe /b/r /b/sr /b/i /b/tm /b/by /b/s /b/q /b/d /b/as /b/col /b/ps /b/us /b/mem /b/m2 /b/ev /b/wide /b/sg /b/ia /b/ra ==> {name r path /r kind signal type real} {name sr path /sr kind signal type shortreal} {name i path /i kind signal type integer} {name tm path /tm kind signal type time} {name by path /by kind signal type byte} {name s path /s kind signal type string} {name q path /q kind variable type {int [$]}} {name d path /d kind variable type {int []}} {name as path /as kind variable type {int [string]}} {name col path /col kind signal type enum} {name ps path /ps kind signal type struct} {name us path /us kind signal type struct} {name mem path /mem kind signal type {logic [7:0] [0:3]}} {name m2 path /m2 kind signal type {logic [7:0] [1:0] [2:0]}} {name ev path /ev kind signal type event} {name wide path /wide kind signal type {bit [69:0]}} {name sg path /sg kind signal type {logic [7:0]}} {name ia path /ia kind signal type {int [0:3]}} {name ra path /ra kind signal type {real [0:1]}}
+1 describe /b/u/PR /b/u/P /b/u/PS /b/u/LP /b/u/a /b/u/y /b/u/w /b/u /b/blk ==> cannot find name '/b/blk'
+0 describe -json /b/m2 /b/as /b/us ==> {"v":1,"objects":[{"name":"m2","path":"/m2","kind":"signal","type":"logic [7:0] [1:0] [2:0]","mode":"internal"},{"name":"as","path":"/as","kind":"variable","type":"int [string]"},{"name":"us","path":"/us","kind":"signal","type":"struct","mode":"internal"}]}
+0 examine /b/wa /b/wo /b/t0 /b/t1 /b/ta /b/to /b/s0 /b/s1 /b/t /b/uw /b/tr ==> z z 0 1 z z 0 1 z 0 x
+0 examine /b/r ==> 1.25
+0 examine /b/sr ==> 0.5
+0 examine /b/i ==> 11111111111111111111111111111101
+0 examine /b/tm ==> 0000000000000000000000000000000000000000000000000000000000000101
+0 examine /b/by ==> 01000001
+0 examine /b/s ==> text
+0 examine /b/q ==> '{1,2,3}
+0 examine /b/d ==> '{0,0}
+0 examine /b/as ==> '{"x":5}
+0 examine /b/col ==> 00000000000000000000000000000001
+0 examine /b/ps ==> 11111
+0 examine /b/us ==> 000000000000000000000000000000110100000000000100000000000000000000000000000000000000000000000000
+0 examine /b/mem ==> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+0 examine /b/mem(1) ==> xxxxxxxx
+0 examine /b/mem\[1\] ==> xxxxxxxx
+0 examine /b/m2 ==> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+0 examine /b/m2(1) ==> xxxxxxxxxxxxxxxxxxxxxxxx
+0 examine /b/m2(1)(2) ==> xxxxxxxx
+0 examine /b/ev ==> 0
+0 examine -hex /b/wide ==> 0000000000000000000000000000000000000000000000000000000000000000000101
+0 examine /b/ia ==> 00000000000000000000000000000001000000000000000000000000000000100000000000000000000000000000001100000000000000000000000000000100
+0 examine /b/ra ==> 0.5 1.5
+0 examine /b/ra(1) ==> 1.5
+0 examine /b/u/PR ==> 1.5
+0 examine /b/u/P ==> 00011111
+0 examine /b/u/PS ==> "hi"
+0 examine /b/u/LP ==> 00000000000000000000000000100000
+0 examine -hex /b/u/LP ==> 0x20
+1 examine /b/blk/loc ==> cannot find name '/b/blk/loc'
+0 examine -all /b/u ==> 0 xxxx z 1.5 00011111 {"hi"} 00000000000000000000000000100000
+0 force /b/r 3.5 ==> 
+0 examine /b/r ==> 3.5
+1 force /b/r abc ==> value 'abc' is not valid for type REAL
+0 force /b/sr 2.5 ==> 
+1 force /b/i -7 ==> value '-7' is not valid for /b/i with 32 bits
+0 force /b/i 'o17 ==> 
+0 force /b/i 32'O17 ==> 
+1 force /b/i 8'q1 ==> value '8'q1' is not valid for /b/i with 32 bits
+0 force /b/a 1'bz ==> 
+1 force /b/mem 3 ==> value '3' is not valid for /b/mem with 32 bits
+0 force /b/mem(1) 8'hA5 ==> 
+0 examine /b/mem(1) ==> 10100101
+0 force /b/s "abc" ==> 
+1 force /b/q 3 ==> '/b/q' is not a signal
+0 force /b/col 0 ==> 
+0 examine /b/col ==> 00000000000000000000000000000000
+1 force /b/col GREEN ==> value 'GREEN' is not valid for /b/col with 32 bits
+0 force /b/ps 5'b10101 ==> 
+1 force /b/us 5 ==> value '5' is not valid for /b/us with 96 bits
+0 force /b/ra(1) 9.5 ==> 
+0 examine /b/ra ==> 0.5 9.5
+1 deposit /b/tm 99 ==> value '99' is not valid for /b/tm with 64 bits
+0 deposit /b/wide 70'h3fffffffffffffffff ==> 
+0 examine -hex /b/wide ==> 0000000000000000000000000000000000000000000000000000000000000000000101
+0 force -json ==> {"v":1,"forces":[{"name":"/a","value":"z"},{"name":"/r","value":"3.5"},{"name":"/sr","value":"2.5"},{"name":"/i","value":"00000000000000000000000000001111"},{"name":"/s","value":"abc"},{"name":"/col","value":"00000000000000000000000000000000"},{"name":"/ps","value":"10101"},{"name":"/mem(1)","value":"10100101"},{"name":"/ra(1)","value":"9.5"}]}
+0 noforce * ==> 
+0 readmem m.hex /b/mem ==> 3
+0 examine /b/mem ==> xxxxxxxx10100101xxxxxxxxxxxxxxxx
+1 readmem m.hex /b/m2 ==> /b/m2 is not a Verilog memory variable with one unpacked dimension
+0 readmem m.hex /b/ia ==> 3
+1 readmem m.hex /b/mem 5 ==> range 5 to 3 is outside the index range 0 to 3 of /b/mem
+0 readmem m.hex /b/mem 3 0 ==> 3
+0 examine /b/mem ==> xxxxxxxx10100101xxxxxxxxxxxxxxxx
+1 readmem m.hex /b/mem x ==> expected integer but got "x"
+1 readmem bad1.hex /b/mem ==> bad1.hex:3: unterminated comment
+1 readmem bad2.hex /b/mem ==> bad2.hex:1: invalid address
+1 readmem bad3.hex /b/mem ==> bad3.hex:1: index 4 is outside the range 0 to 3
+1 readmem bad4.hex /b/mem ==> bad4.hex:1: invalid word 'g' for /b/mem
+0 when {/b/r > 2.0} {} ==> 1
+1 when {/b/s == "text"} {} ==> cannot use '/b/s' in a condition
+1 when {/b/q == 1} {} ==> cannot use '/b/q' in a condition
+0 when {/b/col == GREEN} {} ==> 2
+0 when {/b/mem(1) == 8'h22} {} ==> 3
+0 when {/b/us == 1} {} ==> 4
+0 when {/b/wide == 5} {} ==> 5
+0 when ==> {id 1 condition {/b/r > 2.0} script {} hits 0} {id 2 condition {/b/col == GREEN} script {} hits 0} {id 3 condition {/b/mem(1) == 8'h22} script {} hits 0} {id 4 condition {/b/us == 1} script {} hits 0} {id 5 condition {/b/wide == 5} script {} hits 0}
+0 find objects -value /b ==> /a z /y xxxx /w z /wa z /wo z /t0 0 /t1 1 /ta z /to z /s0 0 /s1 1 /t z /uw 0 /tr x /r 3.5 /sr 2.5 /i 00000000000000000000000000001111 /tm 0000000000000000000000000000000000000000000000000000000000000101 /by 01000001 /s abc /col 00000000000000000000000000000000 /ps 10101 /us 000000000000000000000000000000110100000000000100000000000000000000000000000000000000000000000000 /mem xxxxxxxx10100101xxxxxxxxxxxxxxxx /m2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx /ev 0 /wide 0000000000000000000000000000000000000000000000000000000000000000000101 /sg 11111011 /ia 00000000000000000000000000000001000000000000000000000000000000100000000000000000000000000000001100000000000000000000000000000100 /ra {0.5 9.5} /q '{1,2,3} /d '{0,0} /as '{\"x\":5} /initial#45#2/loc 00000000000000000000000000000100
+0 find objects -value -kind parameter,localparam -r /b ==> /u/pr 1.5 /u/p 00011111 /u/ps {"hi"} /u/lp 00000000000000000000000000100000
+0 find regions /b/* ==> /u/
+0 describe /b/u/PR /b/u/P /b/u/PS /b/u/LP /b/u/a /b/u/y /b/u/w ==> {name pr path /u/pr kind parameter type real} {name p path /u/p kind parameter type {logic [7:0]}} {name ps path /u/ps kind parameter type string} {name lp path /u/lp kind localparam type {logic [31:0]}} {name a path /u/a kind signal type wire} {name y path /u/y kind signal type {logic [3:0]}} {name w path /u/w kind signal type wire}
+0 find objects -value /b/u ==> /u/a 0 /u/y xxxx /u/w z /u/pr 1.5 /u/p 00011111 /u/ps {"hi"} /u/lp 00000000000000000000000000100000

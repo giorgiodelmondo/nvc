@@ -249,12 +249,35 @@ const char *next_option(int *pos, int objc, Tcl_Obj *const objv[])
 
 static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
                                           const char **suffix);
+static shell_region_t *shell_named_region(tcl_shell_t *sh, const char *name);
+
+static const char *shell_below_top(tcl_shell_t *sh, const char *name)
+{
+   // Paths begin below the top level: returns the rest of a path or a
+   // pattern with the name of the top level in front, or NULL
+   ident_t top = sh->regions->obj.name;
+   const size_t len = ident_len(top);
+
+   if (*name == '/')
+      name++;
+
+   if (strncasecmp(name, istr(top), len) != 0)
+      return NULL;
+   else if (name[len] == '\0')
+      return "/";
+   else
+      return name[len] == '/' ? name + len : NULL;
+}
 
 static shell_object_t *get_object(tcl_shell_t *sh, const char *name)
 {
    const char *suffix;
    shell_object_t *obj = shell_find_element(sh, name, &suffix);
    if (obj == NULL || *suffix != '\0') {
+      shell_region_t *r = shell_named_region(sh, name);
+      if (r != NULL)
+         return &(r->obj);
+
       tcl_error(sh, "cannot find name '%s'", name);
       return NULL;
    }
@@ -2889,7 +2912,9 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
       glob = elem;
 
    Tcl_Obj *result = Tcl_NewListObj(0, NULL);
+   int found = 0;
 
+ again:
    switch (what) {
    case SIGNALS:
       {
@@ -2899,6 +2924,7 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
 
             Tcl_Obj *obj = tcl_ident_string(sh->signals[i].obj.path);
             Tcl_ListObjAppendElement(interp, result, obj);
+            found++;
          }
       }
       break;
@@ -2908,14 +2934,20 @@ static int shell_cmd_find(ClientData cd, Tcl_Interp *interp,
          for (int i = 0; i < sh->nregions; i++) {
             if (!ident_glob(sh->regions[i].obj.path, glob, -1))
                continue;
+            else if (i == 0 && glob[0] == '/' && glob[1] != '\0')
+               continue;   // The top level is not below itself
 
             Tcl_Obj *obj = tcl_ident_string(sh->regions[i].obj.path);
             Tcl_ListObjAppendElement(interp, result, obj);
+            found++;
          }
          break;
       }
       break;
    }
+
+   if (found == 0 && (glob = shell_below_top(sh, glob)) != NULL)
+      goto again;
 
    if (json) {
       LOCAL_TEXT_BUF tb = tb_new();
@@ -3377,6 +3409,15 @@ static void *shell_target_value(tcl_shell_t *sh, const shell_target_t *t,
    }
 
    if (type_is_scalar(t->type)) {
+      int64_t low, high;
+      if (!type_is_real(t->type) && !type_is_none(t->type)
+          && folded_bounds(range_of(t->type, 0), &low, &high)
+          && (value.integer < low || value.integer > high)) {
+         tcl_error(sh, "value '%s' is outside the range of type %s", str,
+                   type_pp(t->type));
+         return NULL;
+      }
+
       uint8_t *buf = xmalloc(sizeof(value));
       memcpy(buf, &value, sizeof(value));
       return buf;
@@ -3925,6 +3966,10 @@ static shell_region_t *shell_named_region(tcl_shell_t *sh, const char *name)
       r = shell_find_region(sh, path, len + 1);
    }
 
+   const char *below;
+   if (r == NULL && (below = shell_below_top(sh, name)) != NULL)
+      r = shell_named_region(sh, below);
+
    return r;
 }
 
@@ -3936,6 +3981,11 @@ static bool shell_select_objects(tcl_shell_t *sh, const char *name,
       char *elem LOCAL = shell_element_path(sh, name);
       for (unsigned i = 0; i < sh->nregions; i = sh->regions[i].next)
          shell_select_region(sh, &(sh->regions[i]), sel, elem ?: name, list);
+
+      const char *below;
+      if (list->count == 0 && (below = shell_below_top(sh, name)) != NULL)
+         return shell_select_objects(sh, below, sel, list);
+
       return true;
    }
 
@@ -4981,16 +5031,13 @@ static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
    if (*name != '/' && (obj = shell_find_longest(sh, path, &rest)) != NULL)
       ;
    else {
-      ident_t top = sh->regions->obj.name;
-      const size_t len = ident_len(top);
-      if (strncasecmp(path + 1, istr(top), len) != 0)
+      const char *below = shell_below_top(sh, path);
+      if (below == NULL)
          return NULL;
-      else if (path[len + 1] == '\0')
+      else if (below[1] == '\0')
          return &(sh->regions->obj);
-      else if (path[len + 1] != '/')
-         return NULL;
 
-      if ((obj = shell_find_longest(sh, path + len + 1, &rest)) == NULL)
+      if ((obj = shell_find_longest(sh, below, &rest)) == NULL)
          return NULL;
    }
 
@@ -5550,7 +5597,7 @@ static bool shell_cond_signal(tcl_shell_t *sh, const char *name,
    if (!shell_get_target(sh, name, &t))
       return false;
 
-   if (t.isreal) {
+   if (t.isreal || t.isstring) {
       tcl_error(sh, "cannot use '%s' in a condition", name);
       return false;
    }
@@ -7493,7 +7540,9 @@ static int shell_cmd_exit(ClientData cd, Tcl_Interp *interp,
    bool have_status = false;
    for (const char *opt; (opt = next_option(&pos, objc, objv)); ) {
       if (strcmp(opt, "-code") == 0 && pos < objc) {
-         status = atoi(Tcl_GetString(objv[pos++]));
+         if (Tcl_GetIntFromObj(interp, objv[pos++], &status) != TCL_OK)
+            return TCL_ERROR;
+
          have_status = true;
       }
       else

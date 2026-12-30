@@ -1389,9 +1389,11 @@ static void p_skew_timing_check(void)
    consume(tLPAREN);
    consume(tSKEW);
 
-   p_port_tchk();
-   p_port_tchk();
-   p_rvalue();
+   sdf_entry_t e = { .kind = S_TCHECK_SKEW, .nvalues = 1 };
+   e.ports[0] = p_port_tchk();
+   e.ports[1] = p_port_tchk();
+   e.values[0] = p_rvalue();
+   sdf_add_entry(&e, true);
 
    consume(tRPAREN);
 }

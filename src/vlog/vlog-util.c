@@ -4405,7 +4405,9 @@ static void flow_exit(static_flow_t *f, uint64_t mask, bool has_result)
    const int nports = vlog_ports(f->tf);
    for (int i = 0; i < nports; i++) {
       vlog_node_t p = vlog_port(f->tf, i);
-      if (vlog_subkind(p) != V_PORT_INPUT)
+      if (vlog_kind(p) == V_LOCAL_DECL)
+         continue;   // Formal of a let declaration
+      else if (vlog_subkind(p) != V_PORT_INPUT)
          f->keep |= flow_bit(f, p) & ~mask;
    }
 }

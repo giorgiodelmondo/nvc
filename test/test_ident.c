@@ -234,6 +234,14 @@ START_TEST(test_glob)
    fail_unless(ident_glob(i, "f*b*r", -1));
    fail_if(ident_glob(i, "f*c*r", -1));
    fail_unless(ident_glob(i, "**bar", -1));
+   fail_unless(ident_glob(i, "foobar*", -1));
+   fail_unless(ident_glob(i, "*foobar", -1));
+   fail_unless(ident_glob(i, "foo*bar", -1));
+   fail_unless(ident_glob(i, "*o*a**", -1));
+   fail_unless(ident_glob(i, "foo*xyz", 4));
+   fail_if(ident_glob(i, "foobar*x", -1));
+   fail_if(ident_glob(i, "foo", -1));
+   fail_if(ident_glob(i, "", -1));
 
    i = ident_new("foo:bar:a");
 

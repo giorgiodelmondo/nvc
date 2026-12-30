@@ -37,6 +37,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <inttypes.h>
+#include <math.h>
 
 static vhdl_standard_t  current_std  = STD_08;
 static bool             have_set_std = false;
@@ -356,18 +357,22 @@ bool parse_value(type_t type, const char *str, parsed_value_t *value)
 
          if (is_negative) ++str;
 
-         int64_t sum = 0;
+         bool overflow = false;
+         int64_t sum = 0;   // Negative as this has the larger range
          for (; isdigit_iso88591(*str) || (*str == '_'); str++) {
             if (*str != '_') {
-               sum *= 10;
-               sum += (*str - '0');
+               overflow |= __builtin_mul_overflow(sum, 10, &sum);
+               overflow |= __builtin_sub_overflow(sum, *str - '0', &sum);
                num_digits++;
             }
          }
 
-         value->integer = is_negative ? -sum : sum;
+         if (!is_negative)
+            overflow |= __builtin_sub_overflow(0, sum, &sum);
 
-         if (num_digits == 0)
+         value->integer = sum;
+
+         if (num_digits == 0 || overflow)
             return false;
       }
       break;
@@ -433,7 +438,11 @@ bool parse_value(type_t type, const char *str, parsed_value_t *value)
          for (int i = 0; i < nunits; i++) {
             tree_t u = type_unit(base, i);
             if (tree_ident(u) == id) {
-               value->integer = scale * assume_int(tree_value(u));
+               const double result = scale * assume_int(tree_value(u));
+               if (!(fabs(result) < 0x1p63))
+                  return false;
+
+               value->integer = result;
                break;
             }
          }

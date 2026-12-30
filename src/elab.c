@@ -1738,6 +1738,9 @@ static void elab_sdf_cell(sdf_annotate_t *sa, const sdf_cell_t *cell)
       case S_TCHECK_PERIOD:
          elab_sdf_pulse(sa, "TPERIOD", e);
          break;
+      case S_TCHECK_SKEW:
+         elab_sdf_tcheck(sa, "TSKEW", e, 0);
+         break;
       default:
          warnf("SDF: timing check kind %d of %s is not supported", e->kind,
                istr(sa->path));
@@ -1856,6 +1859,15 @@ static bool elab_sdf_tcheck_matches(vlog_node_t t, const sdf_entry_t *e)
 {
    // The two events of the timing check are the two ports in any order
    vlog_node_t a = vlog_param(t, 0), b = vlog_param(t, 1);
+
+   switch (e->kind) {
+   case S_TCHECK_WIDTH:
+   case S_TCHECK_PERIOD:
+      return elab_sdf_event_matches(a, &(e->ports[0]));   // Only one port
+   default:
+      break;
+   }
+
    return (elab_sdf_event_matches(a, &(e->ports[0]))
            && elab_sdf_event_matches(b, &(e->ports[1])))
       || (elab_sdf_event_matches(a, &(e->ports[1]))
@@ -1931,6 +1943,15 @@ static hash_t *elab_sdf_verilog(vlog_node_t body, ident_t path,
             kinds[nkinds++] = V_TCHECK_RECOVERY;
             kinds[nkinds++] = V_TCHECK_REMOVAL;
             break;
+         case S_TCHECK_WIDTH:
+            kinds[nkinds++] = V_TCHECK_WIDTH;
+            break;
+         case S_TCHECK_PERIOD:
+            kinds[nkinds++] = V_TCHECK_PERIOD;
+            break;
+         case S_TCHECK_SKEW:
+            kinds[nkinds++] = V_TCHECK_SKEW;
+            break;
          default:
             warnf("SDF: timing check kind %d of Verilog instance %s is not "
                   "supported", e->kind, where);
@@ -1975,9 +1996,10 @@ static hash_t *elab_sdf_verilog(vlog_node_t body, ident_t path,
          }
 
          if (!found)
-            warnf("SDF: timing check %s %s does not match a timing check of "
+            warnf("SDF: timing check %s%s%s does not match a timing check of "
                   "Verilog instance %s", istr(e->ports[0].name),
-                  istr(e->ports[1].name), where);
+                  e->ports[1].name ? " " : "",
+                  e->ports[1].name ? istr(e->ports[1].name) : "", where);
       }
    }
 

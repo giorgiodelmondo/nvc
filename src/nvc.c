@@ -235,7 +235,8 @@ static void analyse_file(const char *file, cmd_state_t *state)
          progress("analysed SDF file: %s", file);
 
          if (sdf_file != NULL) {
-            warnf("SDF is not yet supported");
+            warnf("SDF files are not stored in the library, use the "
+                  "$bold$--sdf$$ option with $bold$-e$$");
             sdf_file_free(sdf_file);
          }
       }
@@ -547,10 +548,11 @@ static void parse_cover_options(const char *str, cover_mask_t *mask,
 
    for (const char *start = str; ; str++) {
       if (*str == ',' || *str == '\0') {
-         if (strncmp(start, "ignore-arrays-from-", 19) == 0)
-            *array_limit = parse_int(start + 19);
-         else if (strncmp(start, "threshold-", 10) == 0)
-            *threshold = parse_int(start + 10);
+         char *item LOCAL = xstrndup(start, str - start);
+         if (strncmp(item, "ignore-arrays-from-", 19) == 0)
+            *array_limit = parse_int(item + 19);
+         else if (strncmp(item, "threshold-", 10) == 0)
+            *threshold = parse_int(item + 10);
          else {
             int pos = 0;
             for (; pos < ARRAY_LEN(options); pos++) {
@@ -2219,8 +2221,8 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
                            &index)) != -1) {
       switch (c) {
       case 0: break;  // Set a flag
-      case '?': bad_option("do", argv);
-      case ':': missing_argument("do", argv);
+      case '?': bad_option("interactive", argv);
+      case ':': missing_argument("interactive", argv);
       default:
          if (!shell_wave_option(c, &wo))
             abort();

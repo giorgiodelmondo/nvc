@@ -2080,3 +2080,7 @@ syntax2         verilog
 syntax3         verilog
 select26        verilog,gold
 syntax4         shell
+sdf2            shell
+vsdf2           shell
+tclcmd1         shell,tcl
+cmdline25       shell,tcl

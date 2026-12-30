@@ -658,26 +658,37 @@ int ident_compare(ident_t a, ident_t b)
    return strcmp(a->bytes, b->bytes);
 }
 
-static bool ident_glob_walk(const char *str, const char *g)
-{
-   if (*str == '\0')
-      return *g == '\0';
-   else if (*g == '\0')
-      return false;
-   else if (*g == '*')
-      return ident_glob_walk(str + 1, g)
-         || ident_glob_walk(str + 1, g + 1);
-   else if (*str == *g)
-      return ident_glob_walk(str + 1, g + 1);
-   else
-      return false;
-}
-
 bool ident_glob(ident_t i, const char *glob, int length)
 {
+   // An asterisk matches any number of characters including none
+
    assert(i != NULL);
 
-   return ident_glob_walk(i->bytes, glob);
+   const char *str = i->bytes, *g = glob;
+   const char *end = glob + (length < 0 ? strlen(glob) : length);
+   const char *star = NULL, *retry = NULL;
+
+   while (*str != '\0') {
+      if (g < end && *g == '*') {
+         star = ++g;
+         retry = str;
+      }
+      else if (g < end && *g == *str) {
+         g++;
+         str++;
+      }
+      else if (star != NULL) {
+         g = star;
+         str = ++retry;
+      }
+      else
+         return false;
+   }
+
+   while (g < end && *g == '*')
+      g++;
+
+   return g == end;
 }
 
 ident_t ident_downcase(ident_t i)
