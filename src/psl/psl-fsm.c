@@ -68,7 +68,7 @@ static bool same_guard(psl_guard_t g1, psl_guard_t g2)
       return false;
 
    const guard_binop_t *bop1 = psl_guard_binop(g1);
-   const guard_binop_t *bop2 = psl_guard_binop(g1);
+   const guard_binop_t *bop2 = psl_guard_binop(g2);
 
    if (bop1->kind != bop2->kind)
       return false;
@@ -326,23 +326,25 @@ static fsm_state_t *build_until(psl_fsm_t *fsm, fsm_state_t *state,
    psl_node_t lhs = psl_operand(p, 0);
    psl_node_t rhs = psl_operand(p, 1);
 
+   fsm_state_t *wait = add_state(fsm, p);
+   wait->strong = !!(psl_flags(p) & PSL_F_STRONG);
+   add_edge(fsm, state, wait, EDGE_EPSILON, NULL);
+
+   fsm_state_t *accept = add_state(fsm, p);
+
+   // The accept condition of a state is tested before its other edges
    if (psl_flags(p) & PSL_F_INCLUSIVE) {
       fsm_state_t *test = add_state(fsm, p);
-      add_edge(fsm, state, test, EDGE_EPSILON, lhs);
-
-      fsm_state_t *new = add_state(fsm, p);
-      add_edge(fsm, test, new, EDGE_NEXT, rhs);
-      add_edge(fsm, test, state, EDGE_NEXT, NULL);
-
-      return new;
+      add_edge(fsm, wait, test, EDGE_EPSILON, lhs);
+      add_edge(fsm, test, accept, EDGE_EPSILON, rhs);
+      add_edge(fsm, test, wait, EDGE_NEXT, NULL);
    }
    else {
-      fsm_state_t *new = add_state(fsm, p);
-      add_edge(fsm, state, new, EDGE_NEXT, rhs);
-      add_edge(fsm, state, state, EDGE_NEXT, lhs);
-
-      return new;
+      add_edge(fsm, wait, accept, EDGE_EPSILON, rhs);
+      add_edge(fsm, wait, wait, EDGE_NEXT, lhs);
    }
+
+   return accept;
 }
 
 static fsm_state_t *build_abort(psl_fsm_t *fsm, fsm_state_t *state,
@@ -524,16 +526,20 @@ static fsm_state_t *build_repeat(psl_fsm_t *fsm, fsm_state_t *state,
 
 static fsm_state_t *build_next(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
 {
+   const bool strong = !!(psl_flags(p) & PSL_F_STRONG);
+
    if (psl_has_delay(p)) {
       const int cycles = get_number(psl_tree(psl_delay(p)));
       for (int i = 0; i < cycles; i++) {
          fsm_state_t *new = add_state(fsm, p);
+         new->strong = strong;
          add_edge(fsm, state, new, EDGE_NEXT, NULL);
          state = new;
       }
    }
    else {
       fsm_state_t *new = add_state(fsm, p);
+      new->strong = strong;
       add_edge(fsm, state, new, EDGE_NEXT, NULL);
       state = new;
    }
@@ -564,9 +570,10 @@ static fsm_state_t *build_next_a(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t 
       curr = new;
    }
 
-   curr->guard = guard;
+   fsm_state_t *accept = add_state(fsm, p);
+   add_edge(fsm, curr, accept, EDGE_EPSILON, guard);
 
-   return curr;
+   return accept;
 }
 
 static fsm_state_t *build_next_e(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
@@ -574,38 +581,26 @@ static fsm_state_t *build_next_e(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t 
    psl_node_t guard = psl_value(p);
    bool strong = (psl_flags(p) & PSL_F_STRONG) ? true : false;
 
-   psl_guard_t guard_n = not_guard(guard);
+   fsm_state_t *accept = add_state(fsm, p);
    fsm_state_t *curr = state;
 
    int64_t lo,hi = 0;
    psl_node_t range = psl_delay(p);
    get_range(range, &lo, &hi);
 
-   for (int i = 0; i < lo - 1; i++) {
-      fsm_state_t *new = add_state(fsm, p);
-      new->strong = strong;
-      add_edge(fsm, curr, new, EDGE_NEXT, NULL);
-      curr = new;
+   for (int i = 0; i <= hi; i++) {
+      if (i >= lo)
+         add_edge(fsm, curr, accept, EDGE_EPSILON, guard);
+
+      if (i < hi) {
+         fsm_state_t *new = add_state(fsm, p);
+         new->strong = strong;
+         add_edge(fsm, curr, new, EDGE_NEXT, NULL);
+         curr = new;
+      }
    }
 
-   const int n_states = hi - lo + 1;
-   fsm_state_t LOCAL **states = xmalloc_array(n_states, sizeof(fsm_state_t*));
-
-   for (int i = 0; i < n_states; i++) {
-      states[i] = add_state(fsm, p);
-      states[i]->strong = strong;
-   }
-
-   add_edge(fsm, curr, states[n_states - 1], EDGE_NEXT, guard);
-   add_edge(fsm, curr, states[0], EDGE_NEXT, guard_n);
-
-   for (int i = 0; i < n_states - 1; i++) {
-      add_edge(fsm, states[i], states[n_states - 1], EDGE_NEXT, guard);
-      if (i < n_states - 2)
-         add_edge(fsm, states[i], states[i + 1], EDGE_NEXT, guard_n);
-   }
-
-   return states[n_states - 1];
+   return accept;
 }
 
 static fsm_state_t *build_eventually(psl_fsm_t *fsm, fsm_state_t *state,
@@ -628,21 +623,26 @@ static fsm_state_t *build_eventually(psl_fsm_t *fsm, fsm_state_t *state,
 static fsm_state_t *build_before(psl_fsm_t *fsm, fsm_state_t *state,
                                  psl_node_t p)
 {
+   psl_node_t lhs = psl_operand(p, 0);
+   psl_node_t rhs = psl_operand(p, 1);
+
+   fsm_state_t *wait = add_state(fsm, p);
+   wait->strong = !!(psl_flags(p) & PSL_F_STRONG);
+   add_edge(fsm, state, wait, EDGE_EPSILON, NULL);
+
    fsm_state_t *accept = add_state(fsm, p);
-   fsm_state_t *fail = add_state(fsm, p);
 
-   state->strong = !!(psl_flags(p) & PSL_F_STRONG);
-
+   // The accept condition of a state is tested before its other edges
    if (psl_flags(p) & PSL_F_INCLUSIVE) {
-      add_edge(fsm, state, accept, EDGE_EPSILON, psl_operand(p, 0));
-      add_edge(fsm, state, fail, EDGE_EPSILON, psl_operand(p, 1));
+      add_edge(fsm, wait, accept, EDGE_EPSILON, lhs);
+      add_edge(fsm, wait, wait, EDGE_NEXT, not_guard(rhs));
    }
    else {
-      add_edge(fsm, state, fail, EDGE_EPSILON, psl_operand(p, 1));
-      add_edge(fsm, state, accept, EDGE_EPSILON, psl_operand(p, 0));
+      fsm_state_t *test = add_state(fsm, p);
+      add_edge(fsm, wait, test, EDGE_EPSILON, not_guard(rhs));
+      add_edge(fsm, test, accept, EDGE_EPSILON, lhs);
+      add_edge(fsm, test, wait, EDGE_NEXT, NULL);
    }
-
-   add_edge(fsm, state, state, EDGE_NEXT, NULL);
 
    return accept;
 }
@@ -720,7 +720,6 @@ static void psl_loops_dfs(psl_fsm_t *fsm, fsm_state_t *state,
 {
    mask_set(discovered, state->id);
 
-   bool have_epsilon = false, have_unguarded = false;
    for (fsm_edge_t *e = state->edges; e; e = e->next) {
       if (e->kind != EDGE_EPSILON || mask_test(finished, e->dest->id))
          continue;
@@ -731,15 +730,6 @@ static void psl_loops_dfs(psl_fsm_t *fsm, fsm_state_t *state,
       }
       else
          psl_loops_dfs(fsm, e->dest, discovered, finished);
-
-      if (have_unguarded || (have_epsilon && e->guard == NULL)) {
-         psl_fsm_dump(fsm, "unguarded");
-         fatal_trace("unguarded epsilon edge must be only epsilon edge "
-                     "(%d -> %d)", state->id, e->dest->id);
-      }
-
-      have_epsilon = true;
-      have_unguarded |= (e->guard == NULL);
    }
 
    mask_clear(discovered, state->id);
@@ -774,7 +764,12 @@ static void psl_simplify_dfs(psl_fsm_t *fsm, fsm_state_t *state,
 
          if (e->dest->accept) {
             psl_guard_t guard = and_guard(fsm, e->guard, e->dest->guard);
-            state->guard = or_guard(fsm, state->guard, guard);
+            if (!state->accept)
+               state->guard = guard;
+            else if (state->guard == NULL || guard == NULL)
+               state->guard = NULL;   // Always accepts
+            else
+               state->guard = or_guard(fsm, state->guard, guard);
             state->accept = true;
          }
 

@@ -2030,3 +2030,5 @@ image3          normal
 group1          normal
 casegen1        normal,2008
 protected21     normal,2019
+psl25           normal,psl
+psl26           fail,gold,psl
