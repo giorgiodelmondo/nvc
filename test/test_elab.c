@@ -2699,8 +2699,8 @@ Suite *get_elab_tests(void)
    tcase_add_test(tc, test_assert8);
    tcase_add_test(tc, test_driver1);
    tcase_add_test(tc, test_param1);
-   tcase_add_test(tc_core, test_config4);
-   tcase_add_test(tc_core, test_casegen1);
+   tcase_add_test(tc, test_config4);
+   tcase_add_test(tc, test_casegen1);
    suite_add_tcase(s, tc);
 
    return s;
