@@ -2050,3 +2050,4 @@ pattern8        verilog
 implies1        verilog
 vreana1         shell
 macro10         verilog
+vwidth0         verilog

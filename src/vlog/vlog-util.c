@@ -145,11 +145,23 @@ bool vlog_is_up(vlog_node_t v)
    return left <= right;
 }
 
+static bool get_bound(vlog_node_t v, int64_t *value)
+{
+   if (!vlog_get_const(v, value))
+      return false;
+
+   // The bound W - 1 is -1 when W is an unsigned parameter with value zero
+   if (*value > INT32_MAX && *value <= UINT32_MAX)
+      *value -= INT64_C(1) << 32;
+
+   return true;
+}
+
 bool vlog_bounds(vlog_node_t v, int64_t *left, int64_t *right)
 {
    bool is_defined = true;
-   is_defined &= vlog_get_const(vlog_left(v), left);
-   is_defined &= vlog_get_const(vlog_right(v), right);
+   is_defined &= get_bound(vlog_left(v), left);
+   is_defined &= get_bound(vlog_right(v), right);
    return is_defined;
 }
 
