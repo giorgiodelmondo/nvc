@@ -64,13 +64,13 @@ begin
 
     b6: block is
         component mod1 is
-            generic ( g1 : std_logic );
+            generic ( g1 : time );
             port ( one, two : in std_logic;
                    three : out std_logic );
         end component;
     begin
         u: component mod1
-            generic map ( g1 => '1' )
+            generic map ( g1 => 1 ns )
             port map ( x, y, z );       -- Error
     end block;
 

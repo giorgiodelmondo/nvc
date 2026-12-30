@@ -4925,6 +4925,58 @@ static void elab_verilog_sub_blocks(vlog_node_t v, const elab_ctx_t *ctx)
    ACLEAR(defparams);
 }
 
+static inline tree_t elab_eval_expr(tree_t t, const elab_ctx_t *ctx);
+
+static bool elab_is_logic_type(type_t type)
+{
+   // Types of generics that give a value to a Verilog parameter bit by bit
+
+   if (type_is_array(type)) {
+      if (dimension_of(type) != 1)
+         return false;
+
+      type = type_elem(type);
+   }
+
+   return type_eq(type, std_type(NULL, STD_BIT))
+      || type_eq(type, ieee_type(IEEE_STD_ULOGIC));
+}
+
+static char elab_logic_char(tree_t cg, tree_t value)
+{
+   tree_t lit = tree_kind(value) == T_REF ? tree_ref(value) : value;
+   if (tree_kind(lit) != T_ENUM_LIT)
+      fatal_at(tree_loc(value), "value of generic %pI cannot be folded to a "
+               "constant", tree_ident(cg));
+
+   switch (ident_char(tree_ident(lit), 1)) {
+   case '0': case 'L': return '0';
+   case '1': case 'H': return '1';
+   case 'Z':           return 'z';
+   default:            return 'x';
+   }
+}
+
+static number_t elab_logic_generic(tree_t cg, tree_t value)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   if (tree_kind(value) == T_STRING) {
+      const int nchars = tree_chars(value);
+      if (nchars == 0)
+         fatal_at(tree_loc(value), "value of generic %pI for a Verilog "
+                  "parameter is a null array", tree_ident(cg));
+
+      tb_printf(tb, "%d'b", nchars);
+      for (int i = 0; i < nchars; i++)
+         tb_append(tb, elab_logic_char(cg, tree_char(value, i)));
+   }
+   else
+      tb_printf(tb, "1'b%c", elab_logic_char(cg, value));
+
+   return number_new(tb_get(tb), tree_loc(value));
+}
+
 static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
                                        const elab_ctx_t *ctx)
 {
@@ -4979,7 +5031,10 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
 
       const bool is_string = type_eq(ctype, stype);
 
-      if (!is_string && !type_eq(ctype, itype)) {
+      if (!is_string && !type_eq(ctype, itype)
+          && !type_eq(ctype, std_type(NULL, STD_REAL))
+          && !type_eq(ctype, std_type(NULL, STD_BOOLEAN))
+          && !elab_is_logic_type(ctype)) {
          error_at(tree_loc(cg), "generic %pI should have type %pT to match "
                   "corresponding Verilog parameter", tree_ident(cg), itype);
          return NULL;
@@ -4993,7 +5048,14 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
       if (tree_kind(value) == T_OPEN && tree_has_value(cg))
          value = tree_value(cg);   // Use the default value from the component
 
-      number_t n;
+      if (!is_literal(value) && ctx->scope != NULL) {
+         // For example a generate parameter or an expression with one
+         value = elab_eval_expr(make_ref(cg), ctx);
+      }
+
+      number_t n = {};
+      double dval;
+      bool bval;
       if (is_string) {
          if (tree_kind(value) != T_STRING)
             fatal_at(tree_loc(value), "value of string generic %pI is not "
@@ -5006,11 +5068,26 @@ static vlog_node_t elab_mixed_generics(tree_t comp, vlog_node_t mod,
 
          n = number_from_string(bytes, nchars);
       }
-      else
+      else if (elab_is_logic_type(ctype))
+         n = elab_logic_generic(cg, value);
+      else if (folded_bool(value, &bval))
+         n = number_from_int(bval);
+      else if (!folded_real(value, &dval))
          n = number_from_int(assume_int(value));
 
-      vlog_node_t num = vlog_new(V_NUMBER);
-      vlog_set_number(num, n);
+      vlog_node_t num;
+      if (type_eq(ctype, std_type(NULL, STD_REAL))) {
+         if (!folded_real(value, &dval))
+            fatal_at(tree_loc(value), "value of generic %pI cannot be folded "
+                     "to a real constant", tree_ident(cg));
+
+         num = vlog_new(V_REAL);
+         vlog_set_dval(num, dval);
+      }
+      else {
+         num = vlog_new(V_NUMBER);
+         vlog_set_number(num, n);
+      }
 
       vlog_node_t pa = vlog_new(V_PARAM_ASSIGN);
       vlog_set_value(pa, num);
