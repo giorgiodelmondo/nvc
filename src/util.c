@@ -376,6 +376,11 @@ void try_quick_exit(int status)
    run_exit_fns();
    fflush(NULL);
 
+#ifdef ENABLE_GCOV
+   extern void __gcov_dump(void);
+   __gcov_dump();   // Normally written by a function called at exit
+#endif
+
 #ifdef __MINGW32__
    TerminateProcess(GetCurrentProcess(), status);
 #endif

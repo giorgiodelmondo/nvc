@@ -2058,3 +2058,9 @@ alias17         normal
 value5          normal,2019
 value6          fail,2019,gold
 value7          fail,2019,gold
+stdenv7         normal,2019
+mathfn2         normal,2008
+concat11        verilog
+concat12        verilog,fail,gold
+pattern9        verilog
+switch3         verilog

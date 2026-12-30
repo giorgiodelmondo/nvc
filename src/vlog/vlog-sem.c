@@ -3841,6 +3841,12 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
       if (rmask == TM_ERROR || !vlog_has_left(item))
          continue;   // The default value may apply to nested elements
 
+      if (vlog_kind(vlog_left(item)) == V_EMPTY
+          && vlog_kind(dt) != V_STRUCT_DECL && vlog_is_spread(dt, right)) {
+         vlog_check_dynamic_types(dt, right);   // Inserts all its elements
+         continue;
+      }
+
       // Type of the element or member with this value
       vlog_node_t elem = NULL;
       if (type_key && is_dependent_type(vlog_left(item)))

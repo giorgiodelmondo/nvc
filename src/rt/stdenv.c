@@ -40,11 +40,10 @@
 #include <unistd.h>
 
 #ifdef __MINGW32__
-#include <timezoneapi.h>
-
-#define gmtime_r(t, tm) gmtime_s(tm, t);
-#define localtime_r(t, tm) localtime_s(tm, t);
+#define localtime_r(t, tm) localtime_s(tm, t)
 #endif
+
+#define EPOCH_DAYS 719162   // Days from 1 January 0001 to 1 January 1970
 
 typedef struct {
    int64_t microsecond;
@@ -180,28 +179,87 @@ static ffi_uarray_t *to_absolute_path(const char *input)
       return to_line(buf);
 }
 
-static void to_time_record(const struct tm *tm, int us, time_record_t *tr)
+static int64_t days_before_year(int64_t year)
 {
+   const int64_t y = year - 1;
+   return y*365 + y/4 - y/100 + y/400 - EPOCH_DAYS;
+}
+
+static void to_time_record(int64_t secs, int us, time_record_t *tr)
+{
+   // The C library functions cannot be used for this as on some
+   // platforms these do not handle dates before 1970
+
    assert(us >= 0);
    assert(us < 1000000);
 
+   int64_t days = secs / 86400, rem = secs % 86400;
+   if (rem < 0) {
+      rem += 86400;
+      days--;
+   }
+
+   int64_t year = 1970 + days / 366;
+   if (days < 0)
+      year = 1970 + days / 365 - 1;
+
+   while (days_before_year(year + 1) <= days)
+      year++;
+
+   const int yday = days - days_before_year(year);
+   const bool leap = days_before_year(year + 1) - days_before_year(year) > 365;
+
+   static const int month_days[] = {
+      31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+   };
+
+   int month = 0, mday = yday;
+   for (; month < 11; month++) {
+      const int ndays = month_days[month] + (month == 1 && leap);
+      if (mday < ndays)
+         break;
+
+      mday -= ndays;
+   }
+
    tr->microsecond = us;
-   tr->second      = tm->tm_sec;
-   tr->minute      = tm->tm_min;
-   tr->hour        = tm->tm_hour;
-   tr->day         = tm->tm_mday;
-   tr->month       = tm->tm_mon;
-   tr->year        = 1900 + tm->tm_year;
-   tr->weekday     = tm->tm_wday;
-   tr->dayofyear   = tm->tm_yday;
+   tr->second      = rem % 60;
+   tr->minute      = (rem / 60) % 60;
+   tr->hour        = rem / 3600;
+   tr->day         = mday + 1;
+   tr->month       = month;
+   tr->year        = year;
+   tr->weekday     = ((days + 4) % 7 + 7) % 7;   // 1 January 1970: Thursday
+   tr->dayofyear   = yday;
 }
 
-static time_t to_time_t(const time_record_t *tr)
+static int64_t to_seconds(const time_record_t *tr)
 {
-   const int adj_year = tr->year - 1900;
-   return tr->second + tr->minute*60 + tr->hour*3600 + tr->dayofyear*86400
-      + (adj_year - 70) * 31536000 + ((adj_year - 69) / 4) * 86400
-      - ((adj_year - 1) / 100)*86400 + ((adj_year + 299) / 400) * 86400;
+   return tr->second + tr->minute*60 + tr->hour*3600
+      + (tr->dayofyear + days_before_year(tr->year)) * 86400;
+}
+
+static int64_t get_local_offset(int64_t secs)
+{
+#ifdef __MINGW32__
+   // Negative times are not supported by the C library
+   time_t t = MAX(secs, 86400);
+#else
+   time_t t = secs;
+#endif
+
+   struct tm tm = {};
+   localtime_r(&t, &tm);
+
+   const time_record_t tr = {
+      .second    = tm.tm_sec,
+      .minute    = tm.tm_min,
+      .hour      = tm.tm_hour,
+      .year      = 1900 + tm.tm_year,
+      .dayofyear = tm.tm_yday,
+   };
+
+   return to_seconds(&tr) - t;
 }
 
 DLLEXPORT
@@ -267,104 +325,67 @@ double _std_env_epoch(void)
 DLLEXPORT
 double _std_env_epoch_trec(const time_record_t *tr)
 {
-   const time_t secs = to_time_t(tr);
-   return (double)secs + (double)tr->microsecond / 1e6;
+   return (double)to_seconds(tr) + (double)tr->microsecond / 1e6;
 }
 
 DLLEXPORT
 void _std_env_localtime(double time, time_record_t *tr)
 {
-   double fsecs = floor(time);
-   time_t secs = (time_t)fsecs;
+   const double fsecs = floor(time);
+   const int64_t secs = (int64_t)fsecs;
 
-   struct tm tm;
-   localtime_r(&secs, &tm);
-
-   to_time_record(&tm, (int)(1e6 * (time - fsecs)), tr);
+   to_time_record(secs + get_local_offset(secs), (int)(1e6 * (time - fsecs)),
+                  tr);
 }
 
 DLLEXPORT
 void _std_env_localtime_trec(const time_record_t *tr, time_record_t *result)
 {
-   time_t time = to_time_t(tr);
+   const int64_t secs = to_seconds(tr);
 
-   struct tm tm = {};
-   localtime_r(&time, &tm);
-
-   to_time_record(&tm, tr->microsecond, result);
+   to_time_record(secs + get_local_offset(secs), tr->microsecond, result);
 }
 
 DLLEXPORT
 void _std_env_gmtime(double time, time_record_t *tr)
 {
-   double fsecs = floor(time);
-   time_t secs = (int)fsecs;
+   const double fsecs = floor(time);
 
-   struct tm tm;
-   gmtime_r(&secs, &tm);
-
-   to_time_record(&tm, (int)(1e6 * (time - fsecs)), tr);
+   to_time_record((int64_t)fsecs, (int)(1e6 * (time - fsecs)), tr);
 }
 
 DLLEXPORT
 void _std_env_gmtime_trec(const time_record_t *tr, time_record_t *result)
 {
-   struct tm tm = {};
-   time_t time = to_time_t(tr);
+   // Daylight saving is decided by the date in the record: the first
+   // offset is only an estimate close to a change of the clocks
+   const int64_t local = to_seconds(tr);
+   const int64_t guess = local - get_local_offset(local);
 
-#ifdef __MINGW32__
-   TIME_ZONE_INFORMATION tz;
-   switch (GetTimeZoneInformation(&tz)) {
-   case TIME_ZONE_ID_UNKNOWN:
-      time += tz.Bias * 60;
-      break;
-   case TIME_ZONE_ID_STANDARD:
-      time += (tz.Bias + tz.StandardBias) * 60;
-      break;
-   case TIME_ZONE_ID_DAYLIGHT:
-      time += (tz.Bias + tz.DaylightBias) * 60;
-      break;
-   }
-#else
-   // Call localtime to get GMT offset
-   localtime_r(&time, &tm);
-   time -= tm.tm_gmtoff;
-#endif
-
-   gmtime_r(&time, &tm);
-
-   to_time_record(&tm, tr->microsecond, result);
+   to_time_record(local - get_local_offset(guess), tr->microsecond, result);
 }
 
 DLLEXPORT
 void _std_env_add_trec_real(const time_record_t *tr, double delta,
                             time_record_t *result)
 {
-   const int micro = (int)(fmod(delta, 1.0) * 1e6);
-   const time_t secs = (time_t)trunc(delta);
+   const double whole = floor(delta);
 
-   time_t newsecs = to_time_t(tr) + secs;
-   int newmicro = tr->microsecond + micro;
+   int64_t newsecs = to_seconds(tr) + (int64_t)whole;
+   int newmicro = tr->microsecond + (int)lround((delta - whole) * 1e6);
 
    if (newmicro >= 1000000) {
-      newmicro %= 1000000;
+      newmicro -= 1000000;
       newsecs++;
    }
-   else if (newmicro < 0) {
-      newmicro = 1000000 + newmicro % 100000;
-      newsecs--;
-   }
 
-   struct tm tm = {};
-   gmtime_r(&newsecs, &tm);
-
-   to_time_record(&tm, newmicro, result);
+   to_time_record(newsecs, newmicro, result);
 }
 
 DLLEXPORT
 double _std_env_diff_trec(const time_record_t *tr1, const time_record_t *tr2)
 {
-   const time_t diff = to_time_t(tr1) - to_time_t(tr2);
+   const int64_t diff = to_seconds(tr1) - to_seconds(tr2);
    const int microdiff = tr1->microsecond - tr2->microsecond;
 
    return (double)diff + (double)microdiff / 1e6;

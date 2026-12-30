@@ -475,7 +475,7 @@ AC_ARG_ENABLE([gcov],
   [enable_gcov=$enableval
    if test x$enableval = xyes; then
      NVC_DEBUG_ONLY([--enable-gcov])
-     EXTRA_CFLAGS="$EXTRA_CFLAGS --coverage -fno-inline -Og"
+     EXTRA_CFLAGS="$EXTRA_CFLAGS --coverage -fno-inline -Og -DENABLE_GCOV"
      EXTRA_LDFLAGS="$EXTRA_LDFLAGS --coverage"
    fi],
   [enable_gcov=no])

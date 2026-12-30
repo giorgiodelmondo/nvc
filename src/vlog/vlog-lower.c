@@ -7488,20 +7488,6 @@ static bool vlog_is_whole_default(vlog_node_t dt, int skip, vlog_node_t def)
    return true;
 }
 
-static mir_value_t vlog_lower_type_key(vlog_gen_t *g, vlog_node_t item,
-                                       mir_type_t type)
-{
-   // Value of a member or element with the data type which is the key
-
-   vlog_node_t dt = vlog_get_type(vlog_left(item));
-
-   if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_STRING
-       && vlog_unpacked_dims(dt) == 0)
-      return vlog_lower_string_part(g, vlog_right(item), type);
-   else
-      return vlog_lower_as_type(g, vlog_right(item), type);
-}
-
 static mir_value_t vlog_lower_pattern_value(vlog_gen_t *g, vlog_node_t v,
                                             vlog_node_t dt, mir_type_t type)
 {
@@ -7514,6 +7500,20 @@ static mir_value_t vlog_lower_pattern_value(vlog_gen_t *g, vlog_node_t v,
    }
    else
       return vlog_lower_as_type(g, v, type);
+}
+
+static mir_value_t vlog_lower_type_key(vlog_gen_t *g, vlog_node_t item,
+                                       mir_type_t type)
+{
+   // Value of a member or element with the data type which is the key
+
+   vlog_node_t dt = vlog_get_type(vlog_left(item));
+
+   if (vlog_kind(dt) == V_DATA_TYPE && vlog_subkind(dt) == DT_STRING
+       && vlog_unpacked_dims(dt) == 0)
+      return vlog_lower_string_part(g, vlog_right(item), type);
+   else
+      return vlog_lower_pattern_value(g, vlog_right(item), dt, type);
 }
 
 static mir_value_t vlog_lower_pattern_fill(vlog_gen_t *g, vlog_node_t dt,
@@ -7707,7 +7707,20 @@ static mir_value_t vlog_lower_joined_pattern(vlog_gen_t *g, vlog_node_t v)
 {
    // The size of the concatenation is only checked when it is evaluated
 
-   const array_type_t type = vlog_array_type(v);
+   array_type_t type = vlog_array_type(v);
+
+   // The type of an element does not always have a node in the syntax
+   // tree: use that of an operand, which is equivalent
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t right = vlog_right(vlog_param(v, i));
+      if (vlog_kind(right) != V_PATTERN_EXPR
+          && vlog_is_spread(vlog_type(v), right)) {
+         type.elem = vlog_array_type(right).elem;
+         break;
+      }
+   }
+
    const array_type_t queue = vlog_queue_of(type.elem);
 
    mir_value_t handle = vlog_lower_dynamic_pattern(g, v, type.elem);

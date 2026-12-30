@@ -4729,11 +4729,13 @@ static vlog_node_t array_concatenation(vlog_node_t v, vlog_node_t dt)
 
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
-      vlog_node_t right = vlog_param(v, i);
+      vlog_node_t right = array_concatenation(vlog_param(v, i), elem);
+      if (vlog_kind(right) == V_CONCAT && vlog_params(right) == 0)
+         continue;   // Empty queue does not add an element
 
       vlog_node_t item = vlog_new(V_PATTERN_ITEM);
       vlog_set_loc(item, vlog_loc(right));
-      vlog_set_right(item, array_concatenation(right, elem));
+      vlog_set_right(item, right);
 
       vlog_node_t pos = vlog_new(V_EMPTY);
       vlog_set_loc(pos, vlog_loc(right));

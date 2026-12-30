@@ -2289,10 +2289,10 @@ bool vlog_is_spread(vlog_node_t type, vlog_node_t v)
    // True if the operand of an array concatenation is an array whose
    // elements are inserted
 
-   if (vlog_kind(v) == V_PATTERN_EXPR && vlog_params(v) == 0)
+   const int ndims = total_unpacked_dims(v);
+   if (ndims == 0 && vlog_kind(v) == V_PATTERN_EXPR && vlog_params(v) == 0)
       return true;
 
-   const int ndims = total_unpacked_dims(v);
    return ndims > 0 && ndims == total_unpacked_dims(type);
 }
 
