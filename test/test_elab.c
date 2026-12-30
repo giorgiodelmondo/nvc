@@ -2543,8 +2543,8 @@ START_TEST(test_config4)
 
    const error_t expect[] = {
       { 26, "block G(2) is configured more than once" },
-      {  0, "previous configuration" },
       {  0, "configured again here" },
+      {  0, "previous configuration" },
       { -1, NULL }
    };
    expect_errors(expect);

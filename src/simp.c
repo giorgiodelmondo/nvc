@@ -840,6 +840,12 @@ static void simp_find_calls_cb(tree_t t, void *context)
    APUSH(ctx->bodies, body);
 }
 
+static void simp_nested_body_cb(tree_t t, void *context)
+{
+   simp_all_ctx_t *ctx = context;
+   hset_insert(ctx->seen, t);
+}
+
 static void simp_all_sensitivity(tree_t proc, tree_t wait, tree_t top)
 {
    build_wait(proc, simp_all_sensitivity_cb, wait);
@@ -852,6 +858,10 @@ static void simp_all_sensitivity(tree_t proc, tree_t wait, tree_t top)
       .wait = wait,
       .seen = hset_new(16),
    };
+
+   // Subprograms declared in the process were visited above
+   tree_visit_only(proc, simp_nested_body_cb, &ctx, T_FUNC_BODY);
+   tree_visit_only(proc, simp_nested_body_cb, &ctx, T_PROC_BODY);
 
    tree_visit(proc, simp_find_calls_cb, &ctx);
 
