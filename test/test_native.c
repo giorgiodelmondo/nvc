@@ -49,14 +49,33 @@ static jit_handle_t assemble(jit_t *j, const char *text, const char *name,
    return h;
 }
 
+static bool use_llvm;
+
+static void setup_llvm(void)
+{
+   use_llvm = true;
+}
+
+static void teardown_llvm(void)
+{
+   use_llvm = false;
+}
+
 static jit_t *get_native_jit(void)
 {
    opt_set_int(OPT_JIT_THRESHOLD, 1);
    opt_set_int(OPT_JIT_ASYNC, 0);
 
    jit_t *j = jit_new(NULL, NULL);
-   jit_register_native_plugin(j);
 
+#if defined HAVE_LLVM
+   if (use_llvm) {
+      jit_register_llvm_plugin(j);
+      return j;
+   }
+#endif
+
+   jit_register_native_plugin(j);
    return j;
 }
 
@@ -1387,11 +1406,115 @@ START_TEST(test_sub)
 }
 END_TEST
 
-Suite *get_native_tests(void)
+START_TEST(test_exp_overflow)
 {
-   Suite *s = suite_create("native");
+   // The x86 generator does not check for overflow: run the interpreter
+   jit_t *j = use_llvm ? get_native_jit() : jit_new(NULL, NULL);
 
-   TCase *tc = nvc_unit_test();
+   static const struct {
+      const char *cc;
+      int64_t     base;
+      int64_t     exp;
+      int64_t     result;
+      bool        overflow;
+   } cases[] = {
+      { "O.8",  2, 6, 64, false },
+      { "O.8",  2, 7, 0, true },
+      { "O.8",  -2, 7, -128, false },
+      { "O.8",  5, 0, 1, false },
+      { "O.16", 3, 9, 19683, false },
+      { "O.16", 3, 10, 0, true },
+      { "O.32", 7, 4, 2401, false },
+      { "O.32", -3, 3, -27, false },
+      { "O.32", 2, 31, 0, true },
+      { "O.32", 46341, 2, 0, true },
+      { "O.64", 10, 18, INT64_C(1000000000000000000), false },
+      { "O.64", 10, 19, 0, true },
+      { "C.8",  2, 7, 128, false },
+      { "C.8",  2, 8, 0, true },
+      { "C.16", 2, 15, 32768, false },
+      { "C.16", 256, 2, 0, true },
+      { "C.32", 2, 31, INT64_C(2147483648), false },
+      { "C.32", 65536, 2, 0, true },
+      { "C.64", 3, 40, UINT64_C(12157665459056928801), false },
+      { "C.64", 3, 41, 0, true },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(cases); i++) {
+      char text[256], name[32];
+      checked_sprintf(text, sizeof(text),
+                      "    RECV     R0, #0          \n"
+                      "    RECV     R1, #1          \n"
+                      "    $EXP.%s  R2, R0, R1      \n"
+                      "    CSET     R3              \n"
+                      "    CSEL     R4, #0, R2      \n"
+                      "    SEND     #0, R4          \n"
+                      "    SEND     #1, R3          \n"
+                      "    RET                      \n", cases[i].cc);
+      checked_sprintf(name, sizeof(name), "expo%d", i);
+
+      jit_handle_t h = assemble(j, text, name, "II");
+
+      jit_scalar_t args[2] = {
+         { .integer = cases[i].base }, { .integer = cases[i].exp }
+      };
+      tlab_t *tlab = tlab_acquire(j);
+      jit_scalar_t result[2];
+      fail_unless(jit_vfastcall(j, h, args, 2, result, 2, tlab));
+      tlab_release(j, tlab);
+
+      ck_assert_int_eq(result[1].integer, cases[i].overflow);
+      ck_assert_int_eq(result[0].integer, cases[i].result);
+   }
+
+   jit_free(j);
+}
+END_TEST
+
+START_TEST(test_sadd)
+{
+   // Not implemented by the x86 generator: run the interpreter
+   jit_t *j = use_llvm ? get_native_jit() : jit_new(NULL, NULL);
+
+   const char *text1 =
+      "    RECV      R0, #0          \n"
+      "    RECV      R1, #1          \n"
+      "    $SADD.%d  [R0], R1        \n"
+      "    RET                       \n";
+
+   char text[256];
+   checked_sprintf(text, sizeof(text), text1, 8);
+   jit_handle_t h8 = assemble(j, text, "sadd8", "pI");
+   checked_sprintf(text, sizeof(text), text1, 16);
+   jit_handle_t h16 = assemble(j, text, "sadd16", "pI");
+   checked_sprintf(text, sizeof(text), text1, 32);
+   jit_handle_t h32 = assemble(j, text, "sadd32", "pI");
+
+   uint8_t u8 = 250;
+   jit_call(j, h8, &u8, 4);
+   ck_assert_int_eq(u8, 254);
+   jit_call(j, h8, &u8, 4);
+   ck_assert_int_eq(u8, UINT8_MAX);
+
+   uint16_t u16 = 65530;
+   jit_call(j, h16, &u16, 5);
+   ck_assert_int_eq(u16, 65535);
+   jit_call(j, h16, &u16, 1);
+   ck_assert_int_eq(u16, UINT16_MAX);
+
+   uint32_t u32 = 1;
+   jit_call(j, h32, &u32, 1);
+   ck_assert_int_eq(u32, 2);
+   u32 = UINT32_MAX - 1;
+   jit_call(j, h32, &u32, 5);
+   ck_assert(u32 == UINT32_MAX);
+
+   jit_free(j);
+}
+END_TEST
+
+static void add_native_tests(TCase *tc)
+{
    tcase_add_test(tc, test_add);
    tcase_add_test(tc, test_mul);
    tcase_add_test(tc, test_div);
@@ -1416,7 +1539,25 @@ Suite *get_native_tests(void)
    tcase_add_test(tc, test_memset);
    tcase_add_test(tc, test_move);
    tcase_add_test(tc, test_sub);
+   tcase_add_test(tc, test_exp_overflow);
+   tcase_add_test(tc, test_sadd);
+}
+
+Suite *get_native_tests(void)
+{
+   Suite *s = suite_create("native");
+
+   TCase *tc = nvc_unit_test();
+   add_native_tests(tc);
    suite_add_tcase(s, tc);
+
+#if defined HAVE_LLVM
+   // The same code must give the same results with both generators
+   TCase *tc_llvm = nvc_unit_test();
+   tcase_add_checked_fixture(tc_llvm, setup_llvm, teardown_llvm);
+   add_native_tests(tc_llvm);
+   suite_add_tcase(s, tc_llvm);
+#endif
 
    return s;
 }

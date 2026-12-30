@@ -986,6 +986,265 @@ START_TEST(test_ilog2)
 }
 END_TEST
 
+START_TEST(test_ordinal)
+{
+   ck_assert_str_eq(ordinal_str(1), "first");
+   ck_assert_str_eq(ordinal_str(2), "second");
+   ck_assert_str_eq(ordinal_str(3), "third");
+   ck_assert_str_eq(ordinal_str(4), "4th");
+   ck_assert_str_eq(ordinal_str(11), "11th");
+   ck_assert_str_eq(ordinal_str(12), "12th");
+   ck_assert_str_eq(ordinal_str(13), "13th");
+   ck_assert_str_eq(ordinal_str(21), "21st");
+   ck_assert_str_eq(ordinal_str(22), "22nd");
+   ck_assert_str_eq(ordinal_str(23), "23rd");
+   ck_assert_str_eq(ordinal_str(30), "30th");
+}
+END_TEST
+
+START_TEST(test_xdigit)
+{
+   int count = 0;
+   for (int i = 0; i < 256; i++)
+      count += isxdigit_iso88591(i);
+
+   ck_assert_int_eq(count, 22);
+   fail_unless(isxdigit_iso88591('f'));
+   fail_if(isxdigit_iso88591('g'));
+}
+END_TEST
+
+START_TEST(test_text_buf)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   tb_repeat(tb, 'x', 2000);
+   ck_assert_int_eq(tb_len(tb), 2000);
+   ck_assert_int_eq(strspn(tb_get(tb), "x"), 2000);
+
+   char *p = tb_reserve(tb, 5000);
+   memset(p, 'y', 5000);
+   ck_assert_int_eq(tb_len(tb), 7000);
+   ck_assert_int_eq(strspn(tb_get(tb) + 2000, "y"), 5000);
+
+   tb_rewind(tb);
+   tb_strftime(tb, "G%Y-%m-%d %H:%M:%S", 86400);
+   ck_assert_str_eq(tb_get(tb), "1970-01-02 00:00:00");
+
+   tb_rewind(tb);
+   tb_strftime(tb, "L%Y", 86400 * 30);
+   ck_assert_str_eq(tb_get(tb), "1970");
+}
+END_TEST
+
+START_TEST(test_temp_file)
+{
+   char *name = nvc_temp_file();
+   FILE *f = fopen(name, "w");
+   ck_assert_ptr_nonnull(f);
+   fputs("hello", f);
+   fclose(f);
+   ck_assert_int_eq(remove(name), 0);
+   free(name);
+}
+END_TEST
+
+#ifndef __MINGW32__
+START_TEST(test_run_program)
+{
+   const char *const good[] = { "true", NULL };
+   run_program(good);
+}
+END_TEST
+
+START_TEST(test_run_program_fail)
+{
+   const char *const bad[] = { "false", "arg", NULL };
+   run_program(bad);
+}
+END_TEST
+
+START_TEST(test_pipe)
+{
+   int rfd, wfd;
+   open_pipe(&rfd, &wfd);
+
+   char buf[8] = {};
+   ck_assert_int_eq(write(wfd, "abc", 3), 3);
+   ck_assert_int_eq(read(rfd, buf, sizeof(buf)), 3);
+   ck_assert_str_eq(buf, "abc");
+
+   close(rfd);
+   close(wfd);
+}
+END_TEST
+
+START_TEST(test_decommit)
+{
+   const size_t size = 0x100000;
+   char *mem = nvc_memalign(size, size);
+   memset(mem, 0x55, size);
+   nvc_decommit(mem, size);
+   nvc_munmap(mem, size);
+}
+END_TEST
+#endif
+
+START_TEST(test_hash_members)
+{
+   hash_t *h = hash_new(8);
+   ck_assert_int_eq(hash_members(h), 0);
+
+   for (int i = 1; i <= 50; i++)
+      hash_put(h, VOIDP(i), VOIDP(i));
+
+   ck_assert_int_eq(hash_members(h), 50);
+   hash_put(h, VOIDP(1), VOIDP(5));
+   ck_assert_int_eq(hash_members(h), 50);
+   hash_free(h);
+}
+END_TEST
+
+START_TEST(test_shash_delete)
+{
+   shash_t *h = shash_new(4);
+   char key[16];
+
+   for (int i = 1; i <= 100; i++) {
+      checked_sprintf(key, sizeof(key), "key%d", i);
+      shash_put(h, key, VOIDP(i));
+   }
+
+   shash_put(h, "key5", VOIDP(500));
+   ck_assert_ptr_eq(shash_get(h, "key5"), VOIDP(500));
+
+   for (int i = 1; i <= 100; i += 2) {
+      checked_sprintf(key, sizeof(key), "key%d", i);
+      shash_delete(h, key);
+   }
+
+   shash_delete(h, "nosuch");
+
+   for (int i = 1; i <= 100; i++) {
+      checked_sprintf(key, sizeof(key), "key%d", i);
+      ck_assert_ptr_eq(shash_get(h, key), i % 2 ? NULL : VOIDP(i));
+   }
+
+   shash_free(h);
+}
+END_TEST
+
+static uint32_t collide_hash(const void *key)
+{
+   return (uintptr_t)key & 1;
+}
+
+static bool collide_cmp(const void *a, const void *b)
+{
+   return a == b;
+}
+
+START_TEST(test_ghash_iter)
+{
+   // Many entries with the same hash value
+   ghash_t *h = ghash_new(4, collide_hash, collide_cmp);
+
+   for (int i = 1; i <= 30; i++)
+      ghash_put(h, VOIDP(i), VOIDP(i * 2));
+
+   ghash_delete(h, VOIDP(29));
+   ghash_delete(h, VOIDP(10));
+   ck_assert_ptr_null(ghash_get(h, VOIDP(29)));
+
+   int count = 0;
+   uintptr_t sum = 0;
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN; ghash_iter(h, &it, &key, &value); ) {
+      ck_assert_int_eq((uintptr_t)value, (uintptr_t)key * 2);
+      sum += (uintptr_t)key;
+      count++;
+   }
+
+   ck_assert_int_eq(count, 28);
+   ck_assert_int_eq(sum, 30 * 31 / 2 - 29 - 10);
+
+   ghash_free(h);
+}
+END_TEST
+
+static void workq_cb(void *context, void *arg)
+{
+   int *context_int = context, *arg_int = arg;
+   ck_assert_int_eq(*context_int, 42);
+   atomic_add(arg_int, 1);
+}
+
+static void workq_scan_cb(void *context, void *arg, void *extra)
+{
+   (*(int *)extra)++;
+}
+
+START_TEST(test_workq)
+{
+   int context = 42, values[500] = {}, seen = 0;
+   workq_t *wq = workq_new(&context);
+
+   if (_i == 1)
+      workq_not_thread_safe(wq);
+
+   for (int round = 1; round <= 5; round++) {
+      for (int i = 0; i < ARRAY_LEN(values); i++)
+         workq_do(wq, workq_cb, &(values[i]));
+
+      seen = 0;
+      workq_scan(wq, workq_scan_cb, &seen);
+      ck_assert_int_eq(seen, ARRAY_LEN(values));
+
+      workq_start(wq);
+      workq_drain(wq);
+
+      for (int i = 0; i < ARRAY_LEN(values); i++)
+         ck_assert_int_eq(values[i], round);
+   }
+
+   workq_free(wq);
+}
+END_TEST
+
+START_TEST(test_fbuf_checksum)
+{
+   char *name = nvc_temp_file();
+   uint32_t wsum = 0, rsum = 0;
+
+   fbuf_t *f = fbuf_open(name, FBUF_OUT, FBUF_CS_ADLER32);
+   ck_assert_ptr_nonnull(f);
+   ck_assert_str_eq(fbuf_file_name(f), name);
+   for (int i = 0; i < 20000; i++) {
+      write_u32(i * 77, f);
+      write_u8(i, f);
+      fbuf_put_int(f, -i);
+      write_double(i / 2.0, f);
+   }
+   fbuf_close(f, &wsum);
+
+   f = fbuf_open(name, FBUF_IN, FBUF_CS_ADLER32);
+   ck_assert_ptr_nonnull(f);
+   for (int i = 0; i < 20000; i++) {
+      ck_assert_int_eq(read_u32(f), i * 77);
+      ck_assert_int_eq(read_u8(f), i & 0xff);
+      ck_assert_int_eq(fbuf_get_int(f), -i);
+      ck_assert(read_double(f) == i / 2.0);
+   }
+   fbuf_close(f, &rsum);
+
+   ck_assert_int_eq(wsum, rsum);
+   ck_assert_int_ne(wsum, 0);
+   ck_assert_int_eq(remove(name), 0);
+   free(name);
+}
+END_TEST
+
 Suite *get_misc_tests(void)
 {
    Suite *s = suite_create("misc");
@@ -1002,6 +1261,9 @@ Suite *get_misc_tests(void)
    tcase_add_test(tc_hash, test_chash_rand);
    tcase_add_test(tc_hash, test_chash_cas);
    tcase_add_test(tc_hash, test_ghash_basic);
+   tcase_add_test(tc_hash, test_hash_members);
+   tcase_add_test(tc_hash, test_shash_delete);
+   tcase_add_test(tc_hash, test_ghash_iter);
    suite_add_tcase(s, tc_hash);
 
    TCase *tc_heap = tcase_create("heap");
@@ -1013,6 +1275,17 @@ Suite *get_misc_tests(void)
 
    TCase *tc_util = tcase_create("util");
    tcase_add_test(tc_util, test_strip);
+   tcase_add_test(tc_util, test_ordinal);
+   tcase_add_test(tc_util, test_xdigit);
+   tcase_add_test(tc_util, test_text_buf);
+   tcase_add_test(tc_util, test_temp_file);
+#ifndef __MINGW32__
+   tcase_add_test(tc_util, test_run_program);
+   tcase_add_exit_test(tc_util, test_run_program_fail, EXIT_FAILURE);
+   tcase_add_test(tc_util, test_pipe);
+   tcase_add_test(tc_util, test_decommit);
+#endif
+   tcase_add_test(tc_util, test_fbuf_checksum);
    suite_add_tcase(s, tc_util);
 
    TCase *tc_printf = tcase_create("printf");
@@ -1037,6 +1310,7 @@ Suite *get_misc_tests(void)
    tcase_add_test(tc_thread, test_stop_world);
 #endif
    tcase_add_test(tc_thread, test_barrier);
+   tcase_add_loop_test(tc_thread, test_workq, 0, 2);
    suite_add_tcase(s, tc_thread);
 
    TCase *tc_pool = tcase_create("pool");

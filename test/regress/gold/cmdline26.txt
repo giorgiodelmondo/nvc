@@ -1,0 +1,258 @@
+$ nvc --version
+lvdsim-kernel
+$ nvc -v
+lvdsim-kernel
+$ nvc 
+** Fatal: missing command, try nvc --help for usage
+status 1
+$ nvc --nosuch
+** Fatal: unrecognised global option --nosuch
+status 1
+$ nvc -a
+** Fatal: missing file name
+status 1
+$ nvc -a nosuch.vhd
+** Fatal: opening nosuch.vhd: No such file or directory
+status 1
+$ nvc --work
+** Fatal: global option --work requires an argument
+status 1
+$ nvc -H
+** Fatal: global option -H requires an argument
+status 1
+$ nvc -H 5x
+** Fatal: invalid size '5x' (expected a number with optional k, m, or g suffix)
+status 1
+$ nvc -M 0 --version
+** Fatal: invalid size '0' (must be positive)
+status 1
+$ nvc --std=1850 -a t.vhd
+** Fatal: invalid standard revision: 1850 (allowed 1993, 2000, 2002, 2008, 2019)
+status 1
+$ nvc --messages=foo -a t.vhd
+** Fatal: invalid message style 'foo' (allowed are 'full' and 'compact')
+status 1
+$ nvc --stderr=foo -a t.vhd
+** Fatal: invalid severity level: foo
+status 1
+$ nvc --map=foo -a t.vhd
+** Fatal: invalid library map syntax 'foo': use NAME:PATH
+status 1
+$ nvc --map=foo:bar -a t.vhd
+** Warning: library foo not found at bar
+$ nvc --seed=abc -a t.vhd
+** Fatal: invalid integer: abc
+status 1
+$ nvc --ignore-time -a t.vhd
+$ nvc -H 1g -P x -a t.vhd v.v
+** Warning: the -P option is deprecated and has no effect (the new -H option sets a unified heap size)
+$ nvc --list
+WORK.C                          : Configuration
+WORK.P                          : Package
+WORK.P-body                     : Package body
+WORK.SUB                        : Entity
+WORK.SUB-A                      : Architecture
+WORK.T                          : Entity
+WORK.T-A                        : Architecture
+WORK.V                          : Verilog
+$ nvc --list -x
+** Fatal: unrecognised list option -x
+status 1
+$ nvc --init x
+** Fatal: --init command takes no positional arguments
+status 1
+$ nvc --syntax t.vhd
+** Warning: the --syntax command is deprecated, use -a --no-save instead
+$ nvc --syntax
+** Warning: the --syntax command is deprecated, use -a --no-save instead
+$ nvc --print-deps nosuch
+** Fatal: cannot find unit WORK.NOSUCH in library WORK
+status 1
+$ nvc --make
+** Warning: the --make command is deprecated and may be repurposed in a future release
+** Note: use --print-deps to print Makefile dependencies instead
+** Fatal: WORK.V is not a VHDL design unit
+   > v.v:1
+   |
+ 1 | module v; endmodule
+   | ^^^^^^^^^
+status 1
+$ nvc --preprocess v.v
+module v; endmodule
+$ nvc --preprocess
+** Fatal: no input files
+status 1
+$ nvc --install -x
+** Fatal: unrecognised install option -x
+status 1
+$ nvc --do
+** Fatal: no script file specified
+status 1
+$ nvc --do -x
+** Fatal: unrecognised do option -x
+status 1
+$ nvc --do nosuch.tcl
+** Error: couldn't read file "nosuch.tcl": no such file or directory
+status 1
+$ nvc -e
+** Fatal: missing top-level unit name
+status 1
+$ nvc -e --nosuch t
+** Fatal: unrecognised elaboration option --nosuch
+status 1
+$ nvc -e t extra
+** Fatal: cannot find unit WORK.EXTRA in library WORK
+status 1
+$ nvc -e bad!
+** Fatal: 'bad!' is not a valid design unit name
+status 1
+$ nvc -e -V t
+** Note: initialising
+** Note: loading top-level unit
+** Note: elaborating design
+** Note: saving library
+$ nvc -e --stats t
+
+Design Unit                                         Instances     Unique
+WORK.SUB-A                                                  3          2
+WORK.T-A                                                    1          1
+
+$ nvc -e --dump-llvm t
+$ nvc -e -gnosuch=1 t
+** Warning: generic value for NOSUCH not used
+$ nvc -e -gg=abc t
+** Fatal: (init): failed to parse "abc" as type INTEGER for generic G
+status 1
+$ nvc -e -gg=5 -gg=6 t
+** Fatal: generic g already has value '5'
+status 1
+$ nvc -e -gb=5 t
+** Fatal: (init): failed to parse "5" as type BOOLEAN for generic B
+status 1
+$ nvc -e -gg t
+** Fatal: invalid generic specification 'g' (use -gNAME=VALUE)
+status 1
+$ nvc -e p
+** Fatal: (init): WORK.P is not a suitable top-level unit
+status 1
+$ nvc -e c
+$ nvc -e -gr=2.5 -gb=true -gs=abc -gg=7 t
+$ nvc -r t
+** Note: 1ns+0: g is 7 s is abc
+   Process :t:_p0 at t.vhd:33
+$ nvc -r
+** Fatal: missing top-level unit name
+status 1
+$ nvc -r nosuch
+** Fatal: WORK.NOSUCH not elaborated
+status 1
+$ nvc -r t -r t
+** Note: 1ns+0: g is 7 s is abc
+   Process :t:_p0 at t.vhd:33
+** Fatal: multiple run commands are not supported
+status 1
+$ nvc -r --nosuch t
+** Fatal: unrecognised run option --nosuch
+status 1
+$ nvc -r --stop-time=5 t
+** Fatal: invalid time format: 5
+status 1
+$ nvc -r --stop-time=5xs t
+** Fatal: invalid unit: xs
+status 1
+$ nvc -r --format=foo --wave t
+** Fatal: invalid waveform format: foo
+status 1
+$ nvc -r --exit-severity=foo t
+** Fatal: invalid severity level: foo
+status 1
+$ nvc -r --stop-delta=x t
+** Fatal: invalid integer: x
+status 1
+$ nvc -r --ieee-warnings=foo t
+** Fatal: specify 'on', 'off' or 'off-at-0' instead of 'foo'
+status 1
+$ nvc -r --profile t
+** Warning: the --profile option is deprecated and has no effect
+** Note: 1ns+0: g is 7 s is abc
+   Process :t:_p0 at t.vhd:33
+$ nvc -r --gtkw=x t
+** Warning: --gtkw option has no effect without --wave
+** Note: 1ns+0: g is 7 s is abc
+   Process :t:_p0 at t.vhd:33
+$ nvc -r --wave=x.fst --dump-arrays=3 t
+** Note: 1ns+0: g is 7 s is abc
+   Process :t:_p0 at t.vhd:33
+$ nvc -r --wave=x.vcd --format=vcd t
+** Note: 1ns+0: g is 7 s is abc
+   Process :t:_p0 at t.vhd:33
+$ nvc -e --jit t v
+$ nvc -e --cover=foo t
+** Fatal: unknown coverage type 'foo'
+** Note: valid coverage types are: statement, toggle, branch, and expression
+** Note: selected coverage types should be comma separated e.g --cover=toggle,branch
+status 1
+$ nvc -e --cover=statement,branch t
+$ nvc -r t
+** Note: 1ns+0: g is 1 s is x
+   Process :t:_p0 at t.vhd:33
+$ nvc -c
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+** Fatal: no input coverage database FILE specified
+status 1
+$ nvc -c x.ncdb
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+** Fatal: Could not open coverage database: x.ncdb
+status 1
+$ nvc -c --report rpt t.ncdb
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+** Note: Code coverage report folder: rpt.
+** Note: Code coverage report contains: covered, uncovered, excluded coverage details.
+** Note: code coverage results for: WORK.T
+** Note:      statement:     100.0 % (5/5)
+** Note:      branch:        50.0 % (1/2)
+** Note:      toggle:        N.A.
+** Note:      expression:    N.A.
+$ nvc --cover-merge
+** Fatal: the output database must be specified with --output
+status 1
+$ nvc --cover-merge -o m.db
+** Fatal: no input coverage database specified
+status 1
+$ nvc --cover-merge -V -o m.db t.ncdb t.ncdb
+** Note: initialising
+** Note: loading input coverage database t.ncdb
+** Note: loading input coverage database t.ncdb
+** Note: saving merged coverage database to m.db
+$ nvc --cover-merge -o m.db nosuch.ncdb
+** Fatal: could not open nosuch.ncdb: No such file or directory
+status 1
+$ nvc --cover-export
+** Fatal: the --format option is required
+** Note: pass --format=cobertura for Cobertura XML
+status 1
+$ nvc --cover-export --format=foo t.ncdb
+** Fatal: unknown format 'foo', valid formats are: cobertura, xml, json
+status 1
+$ nvc --cover-export --format=cobertura -o x.xml t.ncdb
+$ nvc --cover-export -x
+** Fatal: unrecognised coverage export option -x
+status 1
+$ nvc --cover-report
+** Fatal: the output directory must be specified with --output
+status 1
+$ nvc --cover-report -V -o rpt2 t.ncdb
+** Note: initialising
+** Note: loading input coverage database t.ncdb
+** Note: generating code coverage report
+** Note: Code coverage report folder: rpt2.
+** Note: Code coverage report contains: covered, uncovered, excluded coverage details.
+** Note: code coverage results for: WORK.T
+** Note:      statement:     100.0 % (5/5)
+** Note:      branch:        50.0 % (1/2)
+$ nvc --cover-report -x
+** Fatal: unrecognised coverage report option -x
+status 1
+$ nvc -e t bad t
+** Fatal: 't bad' is not a valid design unit name
+status 1

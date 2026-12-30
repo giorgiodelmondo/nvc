@@ -2086,3 +2086,11 @@ tclcmd1         shell,tcl
 cmdline25       shell,tcl
 syntax5         shell
 syntax6         shell
+vhpi39          normal,vhpi
+dpi9            verilog,gold,dpi
+plitrace1       shell
+cmdline26       shell
+syntax7         shell
+syntax8         shell
+agg16           normal,2008
+attr27          fail,gold

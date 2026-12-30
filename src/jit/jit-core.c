@@ -1211,6 +1211,7 @@ jit_handle_t jit_assemble(jit_t *j, ident_t name, const char *text)
       { "$MEMSET", MACRO_MEMSET, 1, 2 },
       { "$EXP",    MACRO_EXP,    1, 2 },
       { "$FEXP",   MACRO_FEXP,   1, 2 },
+      { "$SADD",   MACRO_SADD,   0, 2 },
    };
 
    static const struct {
@@ -1361,6 +1362,10 @@ jit_handle_t jit_assemble(jit_t *j, ident_t name, const char *text)
                arg.kind = JIT_VALUE_REG;
                arg.reg  = atoi(tok + 1);
                f->nregs = MAX(arg.reg + 1, f->nregs);
+            }
+            else if (tok[0] == '#' && ir->op == MACRO_EXIT) {
+               arg.kind = JIT_VALUE_EXIT;
+               arg.exit = atoi(tok + 1);
             }
             else if (tok[0] == '#') {
                arg.kind  = JIT_VALUE_INT64;
