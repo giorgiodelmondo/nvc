@@ -2205,6 +2205,7 @@ EXTRA_DIST += \
 	test/regress/psl34.vhd \
 	test/regress/psl35.vhd \
 	test/regress/psl36.vhd \
+	test/regress/psl37.vhd \
 	test/regress/psl2.vhd \
 	test/regress/psl3.vhd \
 	test/regress/psl4.vhd \

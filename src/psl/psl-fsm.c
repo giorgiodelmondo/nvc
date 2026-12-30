@@ -1051,8 +1051,7 @@ static fsm_state_t *build_eventually(psl_fsm_t *fsm, fsm_state_t *state,
    fsm_state_t *final = build_sequence(fsm, start, value);
    fsm_state_t *accept = determinise(fsm, wait, final, p, true);
 
-   add_edge(fsm, state, wait, EDGE_NEXT, NULL);
-   wait->strong = true;
+   add_edge(fsm, state, wait, EDGE_EPSILON, NULL);
 
    return accept;
 }
