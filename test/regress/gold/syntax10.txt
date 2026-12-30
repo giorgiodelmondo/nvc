@@ -1,0 +1,378 @@
+entity t is end; architecture a of t is constant c : integer := 16#zz#; begin  end;
+exit 1
+  :1:65: error: unexpected error while parsing primary, expecting one of ??, (, integer, real, null, identifier, string, bit string or new
+entity t is end; architecture a of t is constant c : bit_vector := Y"12"; begin  end;
+exit 1
+  :1:69: error: unexpected string while parsing constant declaration, expecting one of **, when or ;
+entity t is end; architecture a of t is type r is record a, b : integer; end record; signal s : r; subtype t is s.a'record; begin  end;
+exit 1
+  :1:113: error: record attribute is not supported in VHDL-2008
+  :1:113: error: prefix of RECORD attribute must be a range
+entity t is end; architecture a of t is subtype t is integer'foo; begin  end;
+exit 1
+  :1:54: error: object INTEGER has no attribute FOO
+entity t is end; architecture a of t is signal s : bit; constant c : bit := s'delayed; begin  end;
+exit 0
+entity t is end; architecture a of t is procedure p(signal s : in bit) is variable v : bit := s'delayed(1 ns); begin end; begin  end;
+exit 1
+  :1:95: error: implicit signal DELAYED cannot be used in a subprogram body
+entity t is end; architecture a of t is function "and"(a : integer) return integer is begin return 1; end; begin  end;
+exit 0
+entity t is end; architecture a of t is function "foo"(a : integer) return integer is begin return 1; end; begin  end;
+exit 1
+  :1:50: error: "foo" is not an operator symbol
+entity t is end; architecture a of t is constant c : integer := (1, 2)(0); begin  end;
+exit 1
+  :1:71: error: unexpected ( while parsing constant declaration, expecting one of **, when or ;
+  :1:65: error: type of aggregate cannot be determined from the surrounding context
+entity t is end; architecture a of t is constant c : integer := integer'(5)(1); begin  end;
+exit 1
+  :1:65: error: cannot index non-array type INTEGER
+  :1:65: error: the prefix of an indexed name must be a name or a function call
+entity t is end; architecture a of t is type t is array (1 to 3) of integer; constant c : t := (1 | 2 => 1, others => 2); constant d : t := (1 to 2 => 1, 3 => 5); constant e : t := (c'range => 7); begin p: process begin report t'image(e); wait; end process; end;
+exit 1
+  :1:228: error: cannot use attribute 'IMAGE with non-scalar type T
+entity t is end; architecture a of t is type t is array (1 to 3) of integer; subtype i is integer range 1 to 3; constant c : t := (i => 4); begin p: process begin report integer'image(c(2)); wait; end process; end;
+exit 0
+  :1:164: note: 0ms+0: 4
+entity t is end; architecture a of t is type t is array (character) of integer; constant c : t := ('a' to 'c' => 1, character range 'd' to 'e' => 2, others => 0); begin p: process begin report integer'image(c('e')); wait; end process; end;
+exit 0
+  :1:187: note: 0ms+0: 2
+entity t is end; architecture a of t is type e is (a, b, c); type t is array (e) of integer; signal s : t; begin p: process begin s <= (a => 1, b to c => 2); wait for 1 ns; case s(a) is when 1 => report "one"; when others => null; end case; case e'(b) is when a to b => report "ab"; when c => null; end case; wait; end process; end;
+exit 0
+  :1:197: note: 1ns+0: one
+  :1:271: note: 1ns+0: ab
+entity t is end; architecture a of t is signal s : integer; begin p: process begin case s is when 1 to 0 => null; when 5 downto 3 => null; when others => report "o"; end case; case s is when integer'low to 0 => report "l"; when 1 to integer'high => null; end case; wait; end process; end;
+exit 0
+  :1:155: note: 0ms+0: o
+  :1:212: note: 0ms+0: l
+entity t is end; architecture a of t is signal s : integer; begin p: process begin case s is when 1.5 => null; when others => null; end case; wait; end process; end;
+exit 1
+  :1:99: error: case choice must have type INTEGER but found universal_real
+entity t is end; architecture a of t is signal s : bit_vector(1 to 2); begin p: process begin case s is when "00" | "01" => null; when "1" => null; when others => null; end case; wait; end process; end;
+exit 1
+  :1:136: error: expected 2 elements in string literal but have 1
+entity t is end; architecture a of t is signal s : bit_vector(1 to 2); begin p: process begin case s is when "00" | "01" => null; end case; wait; end process; end;
+exit 1
+  :1:100: error: choices cover only 2 of 4 possible values
+entity t is end; architecture a of t is signal s : bit_vector(1 to 2); constant k : bit_vector(1 to 2) := "00"; constant kk : string(1 to 3) := "a" & "bc"; signal t : string(1 to 3) := "abc"; begin p: process begin case s is when k => report "k"; when ('0', '1') => null; when (1 => '1', others => '0') => null; when ('1' & '1') => null; end case; case t is when kk => report "kk"; when kk(1 to 2) & 'd' => null; when others => null; end case; wait; end process; end;
+exit 0
+  :1:236: note: 0ms+0: k
+  :1:370: note: 0ms+0: kk
+entity t is end; architecture a of t is constant k : bit_vector(1 to 4) := (2 to 3 => '1', others => '0'); signal t : bit_vector(1 to 2) := "11"; begin p: process begin case t is when k(2 to 3) => report "x"; when (1 to 2 => '0') => null; when (2 => '1', 1 => '0') => null; when others => null; end case; wait; end process; end;
+exit 0
+  :1:198: note: 0ms+0: x
+entity t is end; architecture a of t is constant k : bit_vector(1 to 2) := bit_vector'("10"); alias al : bit_vector(1 downto 0) is k; signal t : bit_vector(1 to 2) := "10"; begin p: process begin case t is when al => report "x"; when others => null; end case; wait; end process; end;
+exit 0
+  :1:218: note: 0ms+0: x
+entity t is end; architecture a of t is function f return bit_vector is begin return "10"; end; signal t : bit_vector(1 to 2) := "10"; begin p: process begin case t is when f => report "x"; when others => null; end case; wait; end process; end;
+exit 1
+  :1:174: error: case choice must be locally static
+entity t is end; architecture a of t is use nosuch.all; begin  end;
+exit 1
+  :1:41: error: no visible declaration for NOSUCH
+entity t is end; architecture a of t is use work.nosuch.all; begin  end;
+exit 1
+  :1:41: error: design unit NOSUCH not found in library WORK
+entity t is end; architecture a of t is use std.textio.nosuch; begin  end;
+exit 1
+  :1:41: error: name NOSUCH not found in package STD.TEXTIO
+entity t is end; architecture a of t is use std.standard."foo"; begin  end;
+exit 1
+  :1:41: error: "foo" is not an operator symbol
+  :1:41: error: name "foo" not found in package STD.STANDARD
+entity t is end; architecture a of t is library nosuch; begin  end;
+exit 1
+  :1:41: error: unexpected library while parsing block declarative item, expecting one of signal, type, subtype, file, constant, function, impure, pure, procedure, alias, attribute, for, component, use, shared, disconnect, group or package
+entity t is end; architecture a of t is component c is port (x : in bit); end component; begin u: c port map (x => open); end;
+exit 1
+  :1:116: error: unconnected port X with mode IN must have a default value
+entity t is end; architecture a of t is component c is port (x : in bit; y : out bit); end component; signal s : bit; begin u: c port map (s, y => s, x => s); v: c port map (s, s, s); w: c port map (z => s); end;
+exit 1
+  :1:156: error: formal port X already has an actual
+  :1:181: error: found at least 3 positional actuals but C has only 2 ports
+  :1:200: error: C has no port named Z
+entity t is end; architecture a of t is component c is generic (g : integer); port (x : in bit); end component; signal s : bit; begin u: c port map (s); v: c generic map (1, 2) port map (s); w: c generic map (h => 1) port map (s); end;
+exit 1
+  :1:135: error: missing actual for generic G without a default expression
+  :1:175: error: found at least 2 positional actuals but C has only 1 generic
+  :1:210: error: C has no generic named H
+  :1:192: error: missing actual for generic G without a default expression
+entity t is end; architecture a of t is component c is generic (g : integer); end component; begin u: c generic map (1.5); v: c generic map (g => 1, g => 2); end;
+exit 1
+  :1:118: error: type of actual universal_real does not match type INTEGER of formal generic G
+  :1:150: error: formal generic G already has an actual
+entity t is end; architecture a of t is for u : nosuch use open; begin  end;
+exit 1
+  :1:41: error: no visible declaration for NOSUCH
+  :1:45: error: instance U not found
+entity t is end; architecture a of t is component c is end component; for u : c use entity work.nosuch; begin u: c; end;
+exit 1
+  :1:81: error: design unit NOSUCH not found in library WORK
+entity t is end; architecture a of t is component c is end component; for u : c use open; for v : c use open; begin u: c; end;
+exit 1
+  :1:95: error: instance V not found
+entity t is end; architecture a of t is component c is end component; for all : c use open; for others : c use open; begin u: c; v: c; end;
+exit 0
+entity t is end; architecture a of t is component c is end component; for v, u : c use configuration work.nosuch; begin u: c; v: c; end;
+exit 1
+  :1:84: error: design unit NOSUCH not found in library WORK
+entity t is end; architecture a of t is  begin u: entity work.t2; end;
+exit 1
+  :1:48: error: design unit T2 not found in library WORK
+entity t is end; architecture a of t is  begin u: entity nosuch.t; end;
+exit 1
+  :1:48: error: no visible declaration for NOSUCH.T
+entity t is end; architecture a of t is  begin u: configuration work.nosuch; end;
+exit 1
+  :1:48: error: design unit NOSUCH not found in library WORK
+entity t is end; architecture a of t is  begin u: component nosuch; end;
+exit 1
+  :1:48: error: no visible declaration for NOSUCH
+entity t is end; architecture a of t is  begin u: nosuch port map (1); end;
+exit 1
+  :1:51: error: no visible declaration for NOSUCH
+entity t is end; architecture a of t is  begin nosuch; end;
+exit 1
+  :1:48: error: no visible subprogram declaration for NOSUCH
+entity t is end; architecture a of t is procedure p is begin report "p"; end; begin p; q: p; postponed p; r: postponed p; end;
+exit 0
+  :1:62: note: 0ms+0: p
+  :1:62: note: 0ms+0: p
+  :1:62: note: 0ms+0: p
+  :1:62: note: 0ms+0: p
+entity t is end; architecture a of t is procedure p(signal x : in bit) is begin report "p"; end; signal s : bit; begin p(s); p(x => s); s <= '1' after 1 ns; end;
+exit 0
+  :1:81: note: 0ms+0: p
+  :1:81: note: 0ms+0: p
+  :1:81: note: 1ns+0: p
+  :1:81: note: 1ns+0: p
+entity t is end; architecture a of t is procedure p(x : in bit) is begin report "p"; end; signal s : bit; begin p(s, s); p; p(1); end;
+exit 1
+  :1:118: error: too many positional parameters for subprogram P [BIT]
+  :1:122: error: missing actual for formal parameter X without default value
+  :1:127: error: type of actual universal_integer does not match formal X type BIT
+entity t is end; architecture a of t is function f return integer is begin return 1; end; begin f; end;
+exit 1
+  :1:97: error: function F [return INTEGER] cannot be called as a procedure
+entity t is end; architecture a of t is function f return integer is begin return 1; end; begin p: process begin f; wait; end process; end;
+exit 1
+  :1:114: error: function F [return INTEGER] cannot be called as a procedure
+entity t is end; architecture a of t is function f(x : integer) return integer is begin return x; end; begin p: process begin report integer'image(f); wait; end process; end;
+exit 1
+  :1:134: error: expected type INTEGER for attribute IMAGE parameter but have F [INTEGER return INTEGER]
+entity t is end; architecture a of t is function f(x : integer := 4) return integer is begin return x; end; begin p: process begin report integer'image(f); report integer'image(f(x => 7)); wait; end process; end;
+exit 0
+  :1:132: note: 0ms+0: 4
+  :1:157: note: 0ms+0: 7
+entity t is end; architecture a of t is function f(x : integer) return integer is begin return x; end; function f(x : integer) return real is begin return 1.0; end; begin p: process begin report integer'image(f(1)); report real'image(f(1)); wait; end process; end;
+exit 0
+  :1:189: note: 0ms+0: 1
+  :1:217: note: 0ms+0: 1
+entity t is end; architecture a of t is function f(x : integer) return integer is begin return x; end; function f(x : natural) return integer is begin return x; end; begin  end;
+exit 1
+  :1:104: error: duplicate subprogram body F [NATURAL return INTEGER]
+entity t is end; architecture a of t is type p is protected procedure x; impure function g return integer; end protected; type p is protected body variable v : integer; procedure x is begin v := v + 1; end; impure function g return integer is begin return v; end; end protected body; shared variable s : p; begin q: process begin s.x; s.x; report integer'image(s.g); s.nosuch; wait; end process; end;
+exit 1
+  :1:368: error: protected type P has no method named NOSUCH
+entity t is end; architecture a of t is type p is protected procedure x; impure function g return integer; end protected; type p is protected body variable v : integer := 5; procedure x is begin v := v + 1; end; impure function g return integer is begin return v; end; end protected body; shared variable s : p; begin q: process begin s.x; report integer'image(s.g); s.x; report integer'image(s.g + s.g); wait; end process; end;
+exit 0
+  :1:341: note: 0ms+0: 6
+  :1:373: note: 0ms+0: 14
+entity t is end; architecture a of t is type p is protected procedure x; end protected; shared variable s : p; begin  end;
+exit 1
+  :1:105: error: cannot declare instance of protected type P before its body has been elaborated
+  :1:51: error: missing body for protected type P
+entity t is end; architecture a of t is type p is protected end protected; signal s : p; begin  end;
+exit 1
+  :1:83: error: signals may not have protected type
+  :1:51: error: missing body for protected type P
+entity t is end; architecture a of t is type p is protected body end protected body; begin  end;
+exit 1
+  :1:51: error: no visible declaration for P
+entity t is end; architecture a of t is type p is protected end protected; type p is protected body end protected body; variable v : p; begin  end;
+exit 1
+  :1:121: error: unexpected variable while parsing block declarative item, expecting one of signal, type, subtype, file, constant, function, impure, pure, procedure, alias, attribute, for, component, use, shared, disconnect, group or package
+entity t is end; architecture a of t is type p is protected end protected; type p is protected body end protected body; type a is array (1 to 2) of p; begin  end;
+exit 1
+  :1:121: error: array A cannot have element of protected type
+entity t is end; architecture a of t is type l is access integer; begin q: process variable v : l; begin v := new integer; report integer'image(v.all); v := new integer'(5); report integer'image(v.all); deallocate(v); report boolean'image(v = null); report integer'image(v.all); wait; end process; end;
+exit 1
+  :1:124: note: 0ms+0: -2147483648
+  :1:175: note: 0ms+0: 5
+  :1:219: note: 0ms+0: true
+  fatal: 0ms+0: null access dereference
+entity t is end; architecture a of t is type l is access bit_vector; begin q: process variable v, w : l; begin v := new bit_vector(1 to 3); report to_string(v.all); v := new bit_vector'("101"); w := v; w(2) := '1'; report to_string(v.all) & integer'image(v'length); v := new bit_vector; wait; end process; end;
+exit 1
+  :1:272: error: unconstrained array type BIT_VECTOR not allowed in allocator expression
+entity t is end; architecture a of t is type r; type l is access r; type r is record a : integer; n : l; end record; begin q: process variable v : l; begin v := new r'(1, null); v.n := new r; v.n.a := 7; report integer'image(v.n.a); v.n.n.a := 1; wait; end process; end;
+exit 1
+  :1:205: note: 0ms+0: 7
+  fatal: 0ms+0: null access dereference
+entity t is end; architecture a of t is type r; type l is access r; begin q: process variable v : l; begin v.a := 1; wait; end process; end;
+exit 1
+  :1:108: error: expression with type R cannot be the prefix of a selected name
+entity t is end; architecture a of t is type l is access integer; signal s : l; begin  end;
+exit 1
+  :1:74: error: signals may not have access type
+entity t is end; architecture a of t is type l is access integer; constant s : l := null; begin  end;
+exit 1
+  :1:76: error: constants may not have access type
+entity t is end; architecture a of t is type f is file of integer; file h : f; begin q: process variable i : integer; variable s : file_open_status; begin file_open(s, h, "nosuch.bin", read_mode); report file_open_status'image(s); file_open(h, "x.bin", write_mode); write(h, 5); write(h, 6); file_close(h); file_open(h, "x.bin"); while not endfile(h) loop read(h, i); report integer'image(i); end loop; read(h, i); wait; end process; end;
+exit 1
+  :1:198: note: 0ms+0: name_error
+  :1:369: note: 0ms+0: 5
+  :1:369: note: 0ms+0: 6
+  fatal: 0ms+0: read past the end of file x.bin
+entity t is end; architecture a of t is type f is file of integer; file h : f; begin q: process variable i : integer; begin read(h, i); wait; end process; end;
+exit 1
+  fatal: 0ms+0: read from closed file
+entity t is end; architecture a of t is type f is file of integer; file h : f open read_mode is "nosuch.bin"; begin  end;
+exit 1
+  fatal: (init): failed to open nosuch.bin: No such file or directory
+entity t is end; architecture a of t is type f is file of bit_vector; file h : f; begin q: process variable i : bit_vector(1 to 2); variable n : natural; begin file_open(h, "y.bin", write_mode); write(h, bit_vector'("101")); write(h, bit_vector'("1")); file_close(h); file_open(h, "y.bin", read_mode); read(h, i, n); report integer'image(n) & to_string(i); read(h, i, n); report integer'image(n) & to_string(i); wait; end process; end;
+exit 0
+  :1:318: note: 0ms+0: 310
+  :1:373: note: 0ms+0: 110
+entity t is end; architecture a of t is type r is record a : integer; end record; type f is file of r; file h : f; begin q: process variable i : r := (a => 3); begin file_open(h, "z.bin", write_mode); write(h, i); file_close(h); i.a := 0; file_open(h, "z.bin", append_mode); write(h, i); file_close(h); file_open(h, "z.bin", read_mode); read(h, i); report integer'image(i.a); wait; end process; end;
+exit 0
+  :1:350: note: 0ms+0: 3
+entity t is end; architecture a of t is type f is file of nosuch; begin  end;
+exit 1
+  :1:59: error: no visible declaration for NOSUCH
+entity t is end; architecture a of t is type f is file of f; begin  end;
+exit 1
+  :1:59: error: no visible declaration for F
+entity t is end; architecture a of t is type l is access integer; type f is file of l; begin  end;
+exit 1
+  :1:67: error: files may not be of access type
+entity t is end; architecture a of t is type t is range 1.0 to 5; begin  end;
+exit 1
+  :1:64: error: type of right bound must be of some floating-point type but have universal_integer
+entity t is end; architecture a of t is type t is range 1 to 5.0; begin  end;
+exit 1
+  :1:62: error: type of right bound must be of some integer type but have universal_real
+entity t is end; architecture a of t is type t is range 'a' to 'b'; begin  end;
+exit 1
+  :1:57: error: type of left bound must be of some integer type but have CHARACTER
+entity t is end; architecture a of t is type t is range 10 downto 1; signal s : t; begin p: process begin report t'image(s) & t'image(t'low) & t'image(t'left); s <= t'(11); wait; end process; end;
+exit 1
+  :1:166: error: value 11 outside of T range 10 downto 1 for signal S
+entity t is end; architecture a of t is type t is range 0 to 100 units a; b = 10 a; c = 5 b; end units; begin p: process begin report t'image(3 b) & t'image(c); report integer'image(c / a); report t'image(2.5 * b); report t'image(c / 3); report t'image(t'val(7)); wait; end process; end;
+exit 0
+  :1:128: note: 0ms+0: 30 a50 a
+  :1:162: note: 0ms+0: 50
+  :1:191: note: 0ms+0: 25 a
+  :1:216: note: 0ms+0: 16 a
+  :1:239: note: 0ms+0: 7 a
+entity t is end; architecture a of t is type t is range 0 to 100 units a; b = 10 x; end units; begin  end;
+exit 1
+  :1:79: error: no visible declaration for X
+entity t is end; architecture a of t is type t is (a, b, a); begin  end;
+exit 1
+  :1:58: error: duplicate enumeration literal A
+entity t is end; architecture a of t is type t is (a, 'x', b); begin p: process begin report t'image('x') & t'image(t'succ(a)) & t'image(t'value("b")) & integer'image(t'pos('x')); report t'image(t'value("zz")); wait; end process; end;
+exit 1
+  :1:87: note: 0ms+0: 'x''x'b1
+  :1:52: failure: 0ms+0: "zz" is not a valid enumeration value
+entity t is end; architecture a of t is type t is array (integer range <>, integer range <>) of bit; signal s : t(1 to 2, 3 to 5); begin p: process begin report integer'image(s'length(2)) & integer'image(s'left(2)) & integer'image(s'right(1)); s <= (others => (others => '1')); wait for 1 ns; report bit'image(s(2, 5)); s(2) <= '0'; wait; end process; end;
+exit 1
+  :1:321: error: prefix of indexed name has 2 dimensions but 1 indices given
+entity t is end; architecture a of t is type t is array (integer range <>, integer range <>) of bit; signal s : t; begin  end;
+exit 1
+  :1:109: error: declaration of signal S cannot have unconstrained type T
+entity t is end; architecture a of t is type t is array (integer range <>) of bit; signal s : t(1 to 3)(1 to 2); begin  end;
+exit 1
+  :1:104: error: index constraint cannot be used with non-array type BIT
+entity t is end; architecture a of t is type t is array (1 to 2) of bit; signal s : t(1 to 3); begin  end;
+exit 1
+  :1:86: error: cannot change constraints of constrained array type T
+entity t is end; architecture a of t is type t is array (1 to 2) of bit_vector; signal s : t(open)(1 to 3); begin p: process begin s(1) <= "101"; wait for 1 ns; report to_string(s(1)) & to_string(s(2)); wait; end process; end;
+exit 0
+  :1:162: note: 1ns+0: 101000
+entity t is end; architecture a of t is type r is record a : bit_vector; b : integer; end record; signal s : r(a(1 to 3)); subtype u is r(a(1 to 2)); signal v : u; begin p: process begin s.a <= "101"; wait for 1 ns; report to_string(s.a) & integer'image(v.a'length); wait; end process; end;
+exit 0
+  :1:217: note: 1ns+0: 1012
+entity t is end; architecture a of t is type r is record a : bit_vector; b : integer; end record; signal s : r(b(1 to 3)); begin  end;
+exit 1
+  :1:111: error: field B in record element constraint is already constrained
+entity t is end; architecture a of t is type r is record a : bit_vector; b : integer; end record; signal s : r(z(1 to 3)); begin  end;
+exit 1
+  :1:112: error: record type R has no field named Z
+entity t is end; architecture a of t is type r is record a : bit_vector; b : integer; end record; signal s : r; begin  end;
+exit 1
+  :1:106: error: declaration of signal S cannot have unconstrained type R
+entity t is end; architecture a of t is type r is record a : integer; a : bit; end record; begin  end;
+exit 1
+  :1:71: error: duplicate field name A
+entity t is end; architecture a of t is type r is record a, b : integer; end record; constant c : r := (1, 2, 3); constant d : r := (a => 1); constant e : r := (a => 1, a => 2, b => 3); constant f : r := (others => 1.0); constant g : r := (1, a => 2); begin  end;
+exit 1
+  :1:111: error: 3 positional associations given but record type R only has 2 fields
+  :1:133: error: field B does not have a value
+  :1:170: error: field A was already given a value by earlier named choice
+  :1:216: error: type of value universal_real does not match type INTEGER of field A
+  :1:244: error: field A was already given a value by earlier positional choice
+entity t is end; architecture a of t is type r is record a, b : integer; end record; constant c : r := (a | b => 4); constant d : integer := r'(1, 2).b; begin p: process begin report integer'image(c.b); wait; end process; end;
+exit 1
+  :1:142: error: the prefix of a selected name must be a name or a function call
+entity t is end; architecture a of t is subtype s is integer range 1 to 5; subtype q is s range 2 to 9; begin  end;
+exit 1
+  :1:102: error: right index 9 violates constraint S
+entity t is end; architecture a of t is subtype s is bit_vector(1 to 3); subtype q is s(1 to 2); begin  end;
+exit 1
+  :1:88: error: cannot change constraints of constrained array type S
+entity t is end; architecture a of t is subtype s is integer(1 to 3); begin  end;
+exit 1
+  :1:61: error: index constraint cannot be used with non-array type INTEGER
+entity t is end; architecture a of t is subtype s is resolved integer; function resolved(x : integer) return integer is begin return x; end; begin  end;
+exit 1
+  :1:54: error: no visible subprogram declaration for RESOLVED
+entity t is end; architecture a of t is type v is array (natural range <>) of integer; function rs(x : v) return integer is variable r : integer := 0; begin for i in x'range loop r := r + x(i); end loop; return r; end; signal s : rs integer; subtype u is rs integer range 0 to 9; signal w : u; begin s <= 1; s <= 2; p: process begin wait for 1 ns; report integer'image(s); wait; end process; end;
+exit 1
+  fatal: (init): result of -2147483648 + -2147483648 cannot be represented as INTEGER
+entity t is end; architecture a of t is type v is array (natural range <>) of bit_vector(1 to 2); function rs(x : v) return bit_vector is begin return x(x'left); end; signal s : rs bit_vector(1 to 2); begin s <= "01"; s <= "10"; p: process begin wait for 1 ns; report to_string(s); wait; end process; end;
+exit 0
+  :1:262: note: 1ns+0: 01
+entity t is end; architecture a of t is signal s : bit; begin s <= '1'; s <= '0'; end;
+exit 1
+  fatal: (init): unresolved signal S has multiple sources
+entity t is end; architecture a of t is signal s : bit; begin p: process begin s <= '1', '0' after 1 ns, '1' after 1 ns; wait; end process; end;
+exit 1
+  :1:116: error: assignment delays must be in ascending time order
+entity t is end; architecture a of t is signal s : bit; begin p: process begin s <= '1' after 2 ns, '0' after 1 ns; wait; end process; end;
+exit 1
+  :1:111: error: assignment delays must be in ascending time order
+entity t is end; architecture a of t is signal s : bit; begin p: process variable t : time := 2 ns; begin s <= '1' after t, '0' after 1 ns; wait; end process; end;
+exit 0
+entity t is end; architecture a of t is signal s : bit; begin p: process variable t : time := -2 ns; begin s <= '1' after t; wait; end process; end;
+exit 1
+  fatal: 0ms+0: illegal negative delay -2 ns
+entity t is end; architecture a of t is signal s : bit; begin p: process begin s <= reject 3 ns inertial '1' after 1 ns; wait; end process; end;
+exit 1
+  :1:92: error: rejection limit may not be greater than first assignment delay
+entity t is end; architecture a of t is signal s : bit; begin s <= transport '1' after 1 ns, '0' after 2 ns; p: process(s) begin report bit'image(s); end process; end;
+exit 0
+  :1:130: note: 0ms+0: '0'
+  :1:130: note: 1ns+0: '1'
+  :1:130: note: 2ns+0: '0'
+entity t is end; architecture a of t is signal s : bit; signal g : boolean := true; begin b: block (g) begin s <= guarded '1' after 1 ns; process begin wait for 2 ns; report boolean'image(guard); wait; end process; end block; end;
+exit 0
+  :1:168: note: 2ns+0: true
+entity t is end; architecture a of t is signal s : bit; begin s <= guarded '1'; end;
+exit 1
+  :1:68: error: guarded assignment has no visible guard signal
+entity t is end; architecture a of t is signal s, t : bit; signal n : integer := 1; begin with n select s <= '1' when 1 | 2, '0' when 3 to 5, unaffected when others; t <= '1' when n = 1 else '0' when n = 2 else unaffected; p: process begin wait for 1 ns; report bit'image(s) & bit'image(t); wait; end process; end;
+exit 0
+  :1:256: note: 1ns+0: '1''1'
+entity t is end; architecture a of t is signal s : bit; signal n : integer := 1; begin p: process begin with n select s <= '1' when 1, '0' when others; s <= '1' when n = 2 else '0' when n = 3; wait for 1 ns; report bit'image(s); wait; end process; end;
+exit 0
+  :1:209: note: 1ns+0: '1'
+entity t is end; architecture a of t is signal s : bit_vector(1 to 4); begin p: process variable a, b : bit_vector(1 to 2); begin (a, b) := bit_vector'("0110"); report to_string(a) & to_string(b); (s(1), s(2 to 4)) <= bit_vector'("1100"); wait for 1 ns; report to_string(s); (a(1), a(1)) := bit_vector'("11"); wait; end process; end;
+exit 1
+  :1:283: error: variable subelement is identifed more than once in aggregate target
+entity t is end; architecture a of t is signal s : bit; begin p: process begin force s <= '1'; wait; end process; end;
+exit 1
+  :1:80: error: unexpected force while parsing sequential statement, expecting one of wait, identifier, assert, report, if, null, return, case, while, for, loop, exit, next, with, <<, ( or block
+entity t is end; architecture a of t is signal s : bit; begin p: process begin s <= force '1'; wait for 1 ns; report bit'image(s); s <= release; wait for 1 ns; report bit'image(s); s <= force out '1'; s <= release in; 5 <= force '1'; wait; end process; end;
+exit 1
+  :1:219: error: unexpected integer while parsing sequential statement, expecting one of wait, identifier, assert, report, if, null, return, case, while, for, loop, exit, next, with, <<, ( or block

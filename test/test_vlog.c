@@ -33,6 +33,7 @@
 #include "vpi/vpi-model.h"
 
 #include <inttypes.h>
+#include <stdlib.h>
 
 static vlog_node_t do_parse_only(vlog_kind_t kind)
 {
@@ -4068,6 +4069,151 @@ START_TEST(test_assoc2)
 }
 END_TEST
 
+static int64_t sign_extend(uint64_t value, int size)
+{
+   return size == 64 ? (int64_t)value
+      : (int64_t)(value << (64 - size)) >> (64 - size);
+}
+
+START_TEST(test_vec_ops)
+{
+   // Compare the arithmetic of vectors with that of the C compiler
+
+   static const int sizes[] = { 1, 3, 8, 31, 32, 33, 63, 64 };
+
+   srand(1);
+
+   for (int i = 0; i < ARRAY_LEN(sizes); i++) {
+      const int size = sizes[i];
+      const uint64_t mask = ~UINT64_C(0) >> (64 - size);
+
+      for (int j = 0; j < 500; j++) {
+         uint64_t a = 0, b = 0;
+         for (int k = 0; k < 5; k++) {
+            a = a << 15 ^ rand();
+            b = b << 15 ^ rand();
+         }
+
+         if (j % 4 == 1) b = a;
+         if (j % 4 == 2) b = j % 7;
+         if (j % 32 == 3) a = 0;
+         if (j % 32 == 7) a = mask;
+
+         a &= mask;
+         b &= mask;
+
+         const int64_t sa = sign_extend(a, size), sb = sign_extend(b, size);
+
+         ck_assert_int_eq(vec2_lt(size, &a, &b), a < b);
+         ck_assert_int_eq(vec2_le(size, &a, &b), a <= b);
+         ck_assert_int_eq(vec2_gt(size, &a, &b), a > b);
+         ck_assert_int_eq(vec2_ge(size, &a, &b), a >= b);
+         ck_assert_int_eq(vec2_slt(size, &a, &b), sa < sb);
+         ck_assert_int_eq(vec2_sle(size, &a, &b), sa <= sb);
+         ck_assert_int_eq(vec2_sgt(size, &a, &b), sa > sb);
+         ck_assert_int_eq(vec2_sge(size, &a, &b), sa >= sb);
+         ck_assert_int_eq(vec2_not(size, &a), a == 0);
+         ck_assert_int_eq(vec2_and1(size, &a), a == mask);
+         ck_assert_int_eq(vec2_or1(size, &a), a != 0);
+         ck_assert_int_eq(vec2_xor1(size, &a), __builtin_parityll(a));
+
+#define CHECK(op, expect) do {                          \
+            uint64_t r = a;                             \
+            op(size, &r, &b);                           \
+            ck_assert_uint_eq(r & mask, (expect) & mask);  \
+         } while (0)
+
+         CHECK(vec2_add, a + b);
+         CHECK(vec2_sub, a - b);
+         CHECK(vec2_mul, a * b);
+         CHECK(vec2_and2, a & b);
+         CHECK(vec2_or2, a | b);
+         CHECK(vec2_xor2, a ^ b);
+
+         if (b != 0) {
+            CHECK(vec2_div, a / b);
+            CHECK(vec2_mod, a % b);
+            if (sb != -1) {
+               CHECK(vec2_sdiv, (uint64_t)(sa / sb));
+               CHECK(vec2_smod, (uint64_t)(sa % sb));
+            }
+         }
+#undef CHECK
+      }
+   }
+}
+END_TEST
+
+START_TEST(test_vec_wide)
+{
+   // The same for vectors of more than one word where the result follows
+   // from that of the narrow ones
+
+   static const int sizes[] = { 65, 100, 127, 128, 200 };
+
+   for (int i = 0; i < ARRAY_LEN(sizes); i++) {
+      const int size = sizes[i], nwords = (size + 63) / 64;
+      const uint64_t top = ~UINT64_C(0) >> (-size & 63);
+
+      uint64_t zero[4] = {}, one[4] = { 1 }, ones[4] = {}, a[4];
+      for (int j = 0; j < nwords; j++)
+         ones[j] = j == nwords - 1 ? top : ~UINT64_C(0);
+
+      ck_assert_int_eq(vec2_and1(size, ones), 1);
+      ck_assert_int_eq(vec2_and1(size, one), 0);
+      ck_assert_int_eq(vec2_not(size, zero), 1);
+      ck_assert_int_eq(vec2_not(size, ones), 0);
+
+      ck_assert_int_eq(vec2_gt(size, ones, one), 1);
+      ck_assert_int_eq(vec2_sgt(size, ones, one), 0);
+      ck_assert_int_eq(vec2_slt(size, ones, zero), 1);
+      ck_assert_int_eq(vec2_sgt(size, one, ones), 1);
+      ck_assert_int_eq(vec2_sge(size, one, one), 1);
+
+      // The highest bit only
+      uint64_t high[4] = {};
+      high[nwords - 1] = top ^ (top >> 1);
+      ck_assert_int_eq(vec2_slt(size, high, ones), 1);
+      ck_assert_int_eq(vec2_lt(size, high, ones), 1);
+
+      memcpy(a, ones, sizeof(a));
+      vec2_and2(size, a, one);
+      ck_assert_int_eq(memcmp(a, one, sizeof(a)), 0);
+
+      memcpy(a, ones, sizeof(a));
+      vec2_add(size, a, one);
+      for (int j = 0; j < nwords; j++)
+         ck_assert_uint_eq(a[j] & (j == nwords - 1 ? top : ~UINT64_C(0)), 0);
+
+      // Shift by more than the size
+      const uint64_t much[1] = { size + 1 };
+      memcpy(a, ones, sizeof(a));
+      vec2_shr(size, a, 64, much);
+      ck_assert_int_eq(memcmp(a, zero, sizeof(a)), 0);
+
+      // Division by zero and by X
+      uint64_t b[4] = {};
+      memcpy(a, one, sizeof(a));
+      vec4_sdiv(size, a, b, zero, zero);
+      for (int j = 0; j < size; j++)
+         ck_assert((a[j / 64] >> (j % 64) & 1) && (b[j / 64] >> (j % 64) & 1));
+
+      memcpy(a, one, sizeof(a));
+      memset(b, '\0', sizeof(b));
+      vec4_smod(size, a, b, one, one);
+      for (int j = 0; j < size; j++)
+         ck_assert((a[j / 64] >> (j % 64) & 1) && (b[j / 64] >> (j % 64) & 1));
+
+      ck_assert_int_eq(vec4_logand(size, zero, zero, one, one), LOGIC_0);
+      ck_assert_int_eq(vec4_logand(size, one, zero, one, one), LOGIC_X);
+      ck_assert_int_eq(vec4_logand(size, one, zero, ones, zero), LOGIC_1);
+      ck_assert_int_eq(vec4_logor(size, one, zero, one, one), LOGIC_1);
+      ck_assert_int_eq(vec4_logor(size, zero, zero, one, one), LOGIC_X);
+      ck_assert_int_eq(vec4_logor(size, zero, zero, zero, zero), LOGIC_0);
+   }
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -4220,6 +4366,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_noval1);
    tcase_add_test(tc, test_void2);
    tcase_add_test(tc, test_pprecur1);
+   tcase_add_test(tc, test_vec_ops);
+   tcase_add_test(tc, test_vec_wide);
    suite_add_tcase(s, tc);
 
    return s;

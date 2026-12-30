@@ -279,7 +279,8 @@ static void do_file_list(const char *file, cmd_state_t *state)
 
             while (isalnum_iso88591(*p) || *p == '_') p++;
             const char tail = *p;
-            *p++ = '\0';
+            if (tail != '\0')
+               *p++ = '\0';
             if (envvar_with_braces && tail != '}')
                warnf("missing closing brace for environment variable"
                      " %s\n", start);
@@ -296,7 +297,7 @@ static void do_file_list(const char *file, cmd_state_t *state)
                tb_cat(tb, envvar);
 
             // Do not append the closing brace for valid envvars with braces
-            if (envvar == NULL || tail != '}')
+            if (tail != '\0' && (envvar == NULL || tail != '}'))
                tb_append(tb, tail);
          }
          else

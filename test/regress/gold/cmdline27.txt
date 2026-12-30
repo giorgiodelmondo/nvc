@@ -1,0 +1,225 @@
+$ nvc -a -f good.list
+$ nvc -a -f unset.list
+** Warning: environment variable $NOSUCH not set
+** Fatal: opening $NOSUCH/t.vhd: No such file or directory
+status 1
+$ nvc -a -f open.list
+** Warning: missing closing brace for environment variable DIR
+
+$ nvc -a -f close.list
+** Warning: missing opening brace for environment variable DIR
+
+$ nvc -a -f end.list
+$ nvc -a -f nosuch.list
+** Fatal: failed to open nosuch.list: No such file or directory
+status 1
+$ nvc -a @good.list
+$ nvc -a --warn=error t.vhd
+$ nvc -a --warn=foo t.vhd
+** Fatal: invalid warning option 'foo'
+** Note: valid options are: error
+status 1
+$ nvc -a -Wfoo t.vhd
+** Fatal: invalid warning option 'foo'
+** Note: valid options are: error
+status 1
+$ nvc -a -x t.vhd
+** Fatal: unrecognised analysis option -x
+status 1
+$ nvc -a --error-limit=1 bad.vhd
+** Error: unexpected end of file while parsing entity declaration, expecting one of begin or end
+   > bad.vhd:2
+   |
+ 2 | 
+   |              ^ this token was unexpected
+** Fatal: too many errors, giving up
+status 1
+$ nvc -a --error-limit=x bad.vhd
+** Fatal: invalid integer: x
+status 1
+$ nvc -a -D X=1 -D Y -I . v.v
+$ nvc -a -D
+** Fatal: analysis option -D requires an argument
+status 1
+$ nvc -a --define=
+** Error: "" is not a valid conditional analysis identifier
+** Fatal: missing file name
+status 1
+$ nvc -L nosuch -a t.vhd
+$ nvc -L
+** Fatal: global option -L requires an argument
+status 1
+$ nvc -e t(
+** Fatal: 't(' is not a valid design unit name
+status 1
+$ nvc -e t()
+** Fatal: 't()' is not a valid design unit name
+status 1
+$ nvc -e t(a)x
+** Fatal: 't(a)x' is not a valid design unit name
+status 1
+$ nvc -e t(a)
+$ nvc -e t t2
+** Fatal: cannot find unit WORK.T2 in library WORK
+status 1
+$ nvc -e --cover t
+$ nvc -r t
+** Note: 2ns+0: done
+   Process :t:_p0
+$ nvc --do --nosuch
+** Fatal: unrecognised do option --nosuch
+status 1
+$ nvc --do t nosuch.tcl
+** Error: couldn't read file "nosuch.tcl": no such file or directory
+status 1
+$ nvc -i --nosuch
+** Fatal: unrecognised interactive option --nosuch
+status 1
+$ nvc --interactive --nosuch
+** Fatal: unrecognised global option --interactive
+status 1
+$ nvc --make --nosuch
+** Warning: the --make command is deprecated and may be repurposed in a future release
+** Note: use --print-deps to print Makefile dependencies instead
+** Fatal: unrecognised make option --nosuch
+status 1
+$ nvc --make t
+** Warning: the --make command is deprecated and may be repurposed in a future release
+** Note: use --print-deps to print Makefile dependencies instead
+# Generated
+
+all: WORK.T.elab
+
+_WORK.T.elab.so WORK.T.elab: WORK.T-A
+	nvc -e t
+$ nvc --print-deps --nosuch
+** Fatal: unrecognised make option --nosuch
+status 1
+$ nvc --print-deps t
+# Generated
+
+_WORK.T.elab.so: WORK.T-A
+
+WORK.T.elab: WORK.T-A
+
+WORK.T-A: t.vhd STD.STANDARD
+
+$ nvc --list --nosuch
+** Fatal: unrecognised list option --nosuch
+status 1
+$ nvc --init
+$ nvc --init --nosuch
+** Fatal: unrecognised init option --nosuch
+status 1
+$ nvc --install
+** Error: missing argument to --install command
+** Note: the following packages can be installed:
+status 1
+$ nvc --install nosuch
+** Error: install-nosuch.sh is not an executable script
+** Note: the following packages can be installed:
+status 1
+$ nvc --install --dest
+** Fatal: install option --dest requires an argument
+status 1
+$ nvc --install --nosuch
+** Fatal: unrecognised install option --nosuch
+status 1
+$ nvc --syntax --nosuch
+** Warning: the --syntax command is deprecated, use -a --no-save instead
+** Fatal: unrecognised syntax option --nosuch
+status 1
+$ nvc --syntax bad.vhd
+** Warning: the --syntax command is deprecated, use -a --no-save instead
+** Error: unexpected end of file while parsing entity declaration, expecting one of begin or end
+   > bad.vhd:2
+   |
+ 2 | 
+   |              ^ this token was unexpected
+status 1
+$ nvc --preprocess --nosuch
+** Fatal: unrecognised preprocess option --nosuch
+status 1
+$ nvc --dump
+** Fatal: missing top-level unit name
+status 1
+$ nvc --dump --nosuch t
+** Fatal: unrecognised dump option --nosuch
+status 1
+$ nvc --dump -e t
+** Fatal: missing top-level unit name
+status 1
+$ nvc --dump nosuch
+** Fatal: WORK.NOSUCH not analysed
+status 1
+$ nvc --dump -E w
+** Fatal: WORK.W.elab not analysed
+status 1
+$ nvc --cover-export --nosuch
+** Fatal: unrecognised coverage export option --nosuch
+status 1
+$ nvc --cover-report --nosuch
+** Fatal: unrecognised coverage report option --nosuch
+status 1
+$ nvc --cover-report t.ncdb
+** Fatal: the output directory must be specified with --output
+status 1
+$ nvc --cover-merge --nosuch
+** Fatal: unrecognised coverage merge option --nosuch
+status 1
+$ nvc -c --nosuch
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+** Fatal: unrecognised coverage option --nosuch
+status 1
+$ nvc -c --report
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+** Fatal: coverage option --report requires an argument
+status 1
+$ nvc -c --merge m.covdb -V t.ncdb t.ncdb
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+** Note: initialising
+** Note: Loading input coverage database: t.ncdb
+** Note: Loading input coverage database: t.ncdb
+** Note: Saving merged coverage database to: m.covdb
+$ nvc -c --export x.xml --dont-print covered t.ncdb
+** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
+$ nvc --aotgen
+** Fatal: unrecognised global option --aotgen
+status 1
+$ nvc --nosuch-command
+** Fatal: unrecognised global option --nosuch-command
+status 1
+$ nvc -r --wave --include=*x* --exclude=y t
+** Note: writing FST waveform data to t.fst
+** Note: 2ns+0: done
+   Process :t:_p0
+$ nvc -r --stop-time=1.5ns t
+** Fatal: invalid unit: .5n
+status 1
+$ nvc -r --stop-time=1ns --seed=3 t
+** Fatal: unrecognised run option --seed=3
+status 1
+$ nvc -r --stop-time=99999999999999999hr t
+** Fatal: invalid unit: hr
+status 1
+$ nvc -r --exit-severity=note t
+** Note: 2ns+0: done
+   Note: this will be treated as a fatal error due to --exit-severity=note
+   Process :t:_p0
+status 1
+$ nvc -r --stop-delta=2 --trace t
+TRACE (init): initialise scope WORK.T
+TRACE (init): init signal X count=1 size=1 value=0 flags=0 offset=0
+TRACE (init): reset process :t:_p0
+TRACE (init): drive signal X+0 count=1
+== WORK ======================================================================
+Signal               Width Size Sources Outputs Rank Value
+== WORK.T ====================================================================
+Signal               Width Size Sources Outputs Rank Value
+$ nvc -H 2x -r t
+** Fatal: invalid size '2x' (expected a number with optional k, m, or g suffix)
+status 1
+$ nvc -H 4m -r t
+** Note: 2ns+0: done
+   Process :t:_p0
+$ nvc -M 1k -a t.vhd

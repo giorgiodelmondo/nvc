@@ -2095,3 +2095,12 @@ syntax8         shell
 agg16           normal,2008
 attr27          fail,gold
 dbgout1         shell
+syntax9         shell
+syntax10        shell
+strength3       verilog
+case18          normal,2008
+agg17           normal
+dbgout2         shell
+dump6           shell
+tcl8            shell
+cmdline27       shell

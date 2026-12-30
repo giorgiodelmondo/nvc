@@ -16,6 +16,7 @@
 //
 
 #include "test_util.h"
+#include "fastlz.h"
 #include "fbuf.h"
 #include "hash.h"
 #include "ident.h"
@@ -1245,6 +1246,93 @@ START_TEST(test_fbuf_checksum)
 }
 END_TEST
 
+static void write_fbuf(const char *name, char zip, const uint8_t *payload,
+                       size_t size, size_t origsz, uint32_t csum)
+{
+   const uint8_t header[16] = {
+      'F', 'B', 'U', 'F', zip, FBUF_CS_ADLER32, 0, 0,
+      origsz >> 24, origsz >> 16, origsz >> 8, origsz,
+      csum >> 24, csum >> 16, csum >> 8, csum
+   };
+
+   FILE *f = fopen(name, "wb");
+   ck_assert_ptr_nonnull(f);
+   ck_assert_int_eq(fwrite(header, sizeof(header), 1, f), 1);
+   ck_assert_int_eq(fwrite(payload, size, 1, f), 1);
+   fclose(f);
+}
+
+START_TEST(test_fbuf_formats)
+{
+   // Files without compression and with the compression of old versions
+
+   static const size_t sizes[] = { 1, 7, 8, 100, 4096, 70001 };
+
+   char *name = nvc_temp_file();
+
+   for (int i = 0; i < ARRAY_LEN(sizes); i++) {
+      const size_t size = sizes[i];
+      uint8_t *data = xmalloc(size), *copy = xmalloc(size);
+
+      uint32_t s1 = 1, s2 = 0;
+      for (size_t j = 0; j < size; j++) {
+         data[j] = (j / 5) ^ (j >> 8);
+         s1 = (s1 + data[j]) % 65521;
+         s2 = (s2 + s1) % 65521;
+      }
+
+      const uint32_t expect = s1 << 16 | s2;
+
+      write_fbuf(name, FBUF_ZIP_NONE, data, size, size, expect);
+
+      fbuf_t *f = fbuf_open(name, FBUF_IN, FBUF_CS_ADLER32);
+      ck_assert_ptr_nonnull(f);
+      read_raw(copy, size, f);
+      ck_assert_int_eq(memcmp(data, copy, size), 0);
+
+      uint32_t csum = 0;
+      fbuf_close(f, &csum);
+      ck_assert_uint_eq(csum, expect);
+
+      // The compressor needs at least 16 bytes and each block is at most
+      // 64 kB when it is expanded
+      uint8_t *zip = xmalloc(2 * size + 1024);
+      size_t zsize = 0;
+      for (size_t pos = 0; size >= 16 && pos < size; ) {
+         const size_t chunk = MIN(size - pos, 32768);
+         const int n = fastlz_compress_level(2, data + pos, chunk,
+                                             zip + zsize + 4);
+         ck_assert_int_gt(n, 0);
+         zip[zsize++] = n >> 24;
+         zip[zsize++] = n >> 16;
+         zip[zsize++] = n >> 8;
+         zip[zsize++] = n;
+         zsize += n;
+         pos += chunk;
+      }
+
+      if (zsize > 0) {
+         write_fbuf(name, FBUF_ZIP_FASTLZ, zip, zsize, size, expect);
+
+         f = fbuf_open(name, FBUF_IN, FBUF_CS_ADLER32);
+         ck_assert_ptr_nonnull(f);
+         memset(copy, '\0', size);
+         read_raw(copy, size, f);
+         ck_assert_int_eq(memcmp(data, copy, size), 0);
+         fbuf_close(f, &csum);
+         ck_assert_uint_eq(csum, expect);
+      }
+
+      free(zip);
+      free(data);
+      free(copy);
+   }
+
+   ck_assert_int_eq(remove(name), 0);
+   free(name);
+}
+END_TEST
+
 Suite *get_misc_tests(void)
 {
    Suite *s = suite_create("misc");
@@ -1286,6 +1374,7 @@ Suite *get_misc_tests(void)
    tcase_add_test(tc_util, test_decommit);
 #endif
    tcase_add_test(tc_util, test_fbuf_checksum);
+   tcase_add_test(tc_util, test_fbuf_formats);
    suite_add_tcase(s, tc_util);
 
    TCase *tc_printf = tcase_create("printf");
