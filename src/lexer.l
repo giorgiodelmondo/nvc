@@ -687,6 +687,7 @@ PROTECT           ?i:protect
 <PSL>{ENDPOINT}          { TOKEN(tENDPOINT); }
 
 <VLOG>"module"           { return tMODULE; }
+<VLOG>"macromodule"      { return tMODULE; }
 <VLOG>"endmodule"        { return tENDMODULE; }
 <VLOG>"input"            { return tINPUT; }
 <VLOG>"output"           { return tOUTPUT; }

@@ -2052,3 +2052,4 @@ vreana1         shell
 macro10         verilog
 vwidth0         verilog
 mixed_gen1      mixed
+vsel3           verilog

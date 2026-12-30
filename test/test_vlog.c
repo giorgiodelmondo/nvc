@@ -3598,6 +3598,37 @@ START_TEST(test_class8)
 }
 END_TEST
 
+START_TEST(test_enum3)
+{
+   input_from_file(TESTDIR "/vlog/enum3.sv");
+
+   const error_t expect[] = {
+      {  3, "the value of enum name 'g' cannot have unknown bits as the type "
+        "is two-state" },
+      {  4, "enum name 'k' must have a value as the one before has unknown "
+        "bits" },
+      { 11, "a real value cannot be used as an index" },
+      { 12, "a real value does not have edges" },
+      { 16, "an integer value should have a cast to be assigned to 'v' which "
+        "has an enumerated type" },
+      { 18, "the result of the operation should have a cast to be assigned to "
+        "'v' which has an enumerated type" },
+      { 19, "the result of the operation should have a cast to be assigned to "
+        "'v' which has an enumerated type" },
+      { 20, "an integer value should have a cast to be assigned to 'v' which "
+        "has an enumerated type" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_check(V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_class7)
 {
    input_from_file(TESTDIR "/vlog/class7.sv");
@@ -4078,6 +4109,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_class6);
    tcase_add_test(tc, test_class7);
    tcase_add_test(tc, test_class8);
+   tcase_add_test(tc, test_enum3);
    suite_add_tcase(s, tc);
 
    return s;

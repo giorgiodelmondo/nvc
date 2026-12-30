@@ -438,9 +438,70 @@ static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
    }
 }
 
+static vlog_node_t vlog_enum_variable(vlog_node_t v)
+{
+   // The enumerated type of a variable which is not an array or NULL
+
+   if ((vlog_kind(v) != V_REF && vlog_kind(v) != V_MEMBER_REF)
+       || !vlog_has_ref(v))
+      return NULL;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+      break;
+   default:
+      return NULL;
+   }
+
+   if (vlog_ranges(d) > 0)
+      return NULL;
+
+   vlog_node_t dt = vlog_type(d);
+   while (vlog_kind(dt) == V_TYPE_DECL && vlog_ranges(dt) == 0)
+      dt = vlog_type(dt);
+
+   return vlog_kind(dt) == V_ENUM_DECL ? dt : NULL;
+}
+
+static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
+{
+   // See 1800-2023 section 6.19.3.  This is only a warning as many
+   // programs do without the cast.
+
+   switch (vlog_kind(value)) {
+   case V_NUMBER:
+      break;
+   case V_BINARY:
+      switch (vlog_subkind(value)) {
+      case V_BINARY_PLUS:
+      case V_BINARY_MINUS:
+      case V_BINARY_TIMES:
+      case V_BINARY_DIVIDE:
+      case V_BINARY_MOD:
+         break;
+      default:
+         return;
+      }
+      break;
+   default:
+      return;
+   }
+
+   if (vlog_enum_variable(target) != NULL)
+      warn_at(vlog_loc(value), "an integer value should have a cast to be "
+              "assigned to %pQ which has an enumerated type",
+              vlog_ident(target));
+}
+
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
+   vlog_check_enum_value(left, right);
+
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
    else if (vlog_is_dynamic(left) || vlog_is_dynamic(right))
@@ -773,6 +834,10 @@ static void vlog_check_assign_op_target(vlog_node_t v)
    else if (vlog_is_chandle(target))
       error_at(vlog_loc(target), "a chandle cannot be the target of an "
                "assignment operator");
+   else if (vlog_enum_variable(target) != NULL)
+      warn_at(vlog_loc(v), "the result of the operation should have a cast to "
+              "be assigned to %pQ which has an enumerated type",
+              vlog_ident(target));
 }
 
 static void vlog_check_assign(vlog_node_t v)
@@ -1042,9 +1107,69 @@ static void vlog_check_data_type(vlog_node_t v)
    vlog_check_ranges(v);
 }
 
+static bool vlog_is_two_state(vlog_node_t dt)
+{
+   while (vlog_kind(dt) == V_TYPE_DECL)
+      dt = vlog_type(dt);
+
+   if (vlog_kind(dt) != V_DATA_TYPE || vlog_has_type(dt))
+      return false;
+
+   switch (vlog_subkind(dt)) {
+   case DT_BIT:
+   case DT_BYTE:
+   case DT_SHORTINT:
+   case DT_INT:
+   case DT_LONGINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void vlog_find_unknown_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   *found |= !number_is_defined(vlog_number(v));
+}
+
 static void vlog_check_enum_decl(vlog_node_t v)
 {
    vlog_check_decls(v);
+
+   // See 1800-2023 section 6.19
+
+   const bool two_state = vlog_is_two_state(vlog_type(v));
+   vlog_node_t unknown = NULL;
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (!vlog_has_value(d)) {
+         if (unknown != NULL) {
+            diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(d));
+            diag_printf(diag, "enum name %pQ must have a value as the one "
+                        "before has unknown bits", vlog_ident(d));
+            diag_hint(diag, vlog_loc(unknown), "%pQ declared here",
+                      vlog_ident(unknown));
+            diag_emit(diag);
+            break;
+         }
+
+         continue;
+      }
+
+      vlog_node_t value = vlog_value(d);
+      bool found = false;
+      if (vlog_kind(value) == V_NUMBER || vlog_kind(value) == V_CONCAT)
+         vlog_visit_only(value, vlog_find_unknown_cb, &found, V_NUMBER);
+
+      if (found && two_state)
+         error_at(vlog_loc(value), "the value of enum name %pQ cannot have "
+                  "unknown bits as the type is two-state", vlog_ident(d));
+
+      unknown = found ? d : NULL;
+   }
 }
 
 static void vlog_check_struct_decl(vlog_node_t v)
@@ -2663,8 +2788,17 @@ static type_mask_t vlog_check_bit_select(vlog_node_t v)
             vlog_check_key(dim, p, mask);
       }
    }
-   else
-      vlog_check_params(v);
+   else {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i);
+         const type_mask_t mask = vlog_check_expr_or_array(p);
+         if (mask != TM_ERROR && (mask & TM_REAL)) {
+            error_at(vlog_loc(p), "a real value cannot be used as an index");
+            return TM_ERROR;
+         }
+      }
+   }
 
    if (vlog_is_string_char(v))
       return TM(DT_BYTE);
@@ -2848,6 +2982,9 @@ static type_mask_t vlog_check_event(vlog_node_t v)
       const type_mask_t mask = vlog_check_expr(value);
       if (vlog_subkind(v) != V_EVENT_LEVEL && only_string(mask))
          error_at(vlog_loc(value), "a string does not have edges");
+      else if (vlog_subkind(v) != V_EVENT_LEVEL && (mask & TM_REAL)
+               && mask != TM_ERROR)
+         error_at(vlog_loc(value), "a real value does not have edges");
       else if (mask != TM_ERROR && (mask & TM_CHANDLE))
          error_at(vlog_loc(value), "a chandle cannot be used in an event "
                   "expression");

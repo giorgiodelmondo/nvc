@@ -1260,6 +1260,14 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
    if (right != NULL)
       vlog_set_right(v, right);
 
+   if (vlog_subkind(v) != V_RANGE_CONST
+       && vlog_kind(vlog_right(v)) == V_NUMBER) {
+      number_t n = vlog_number(vlog_right(v));
+      if (!number_is_defined(n) || number_integer(n) <= 0)
+         warn_at(vlog_loc(vlog_right(v)), "the width of a part select should "
+                 "be positive");
+   }
+
    return v;
 }
 

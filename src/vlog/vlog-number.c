@@ -333,7 +333,7 @@ number_t number_new(const char *str, const loc_t *loc)
                bignum_set_abit(result, bit, 1);
             bignum_set_bbit(result, bit, 1);
          }
-         if (*p == '_')
+         while (*p == '_')
             p++;
          if (*p != '\0')
             error_at(loc, "invalid character '%c' in decimal number %s",

@@ -251,6 +251,9 @@ static vlog_strength_t p_strength0(void);
 static vlog_strength_t p_strength1(void);
 static void p_action_block(vlog_node_t parent);
 static void p_property_list_of_arguments(void);
+static vlog_node_t make_binary(vlog_binary_t op, vlog_node_t left,
+                               vlog_node_t right, const loc_t *loc);
+static vlog_node_t make_number(int value, const loc_t *loc);
 static vlog_flags_t p_lifetime(void);
 static vlog_node_t p_dpi_import(bool allowed);
 static void p_dpi_export(void);
@@ -4445,6 +4448,77 @@ static vlog_node_t p_multiple_concatenation(vlog_node_t head)
    return v;
 }
 
+static vlog_node_t p_concatenation_select(vlog_node_t head)
+{
+   // concatenation [ [ range_expression ] ]
+
+   // Written as a shift and a cast as the operand has no declaration.  The
+   // unknown bit gives the value of the bits outside of the concatenation.
+
+   EXTEND("concatenation select");
+
+   consume(tLSQUARE);
+
+   vlog_node_t low = p_expression(), width = NULL;
+   if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
+      const token_t tok = one_of(tCOLON, tINDEXPOS, tINDEXNEG);
+      vlog_node_t right = p_constant_expression();
+      vlog_node_t one = make_number(1, CURRENT_LOC);
+
+      switch (tok) {
+      case tINDEXPOS:
+         width = right;
+         break;
+      case tINDEXNEG:
+         width = right;
+         low = make_binary(V_BINARY_PLUS,
+                           make_binary(V_BINARY_MINUS, low, right, CURRENT_LOC),
+                           one, CURRENT_LOC);
+         break;
+      default:
+         width = make_binary(V_BINARY_PLUS,
+                             make_binary(V_BINARY_MINUS, low, right,
+                                         CURRENT_LOC),
+                             one, CURRENT_LOC);
+         low = right;
+         break;
+      }
+   }
+   else
+      width = make_number(1, CURRENT_LOC);
+
+   consume(tRSQUARE);
+
+   vlog_node_t x = vlog_new(V_NUMBER);
+   vlog_set_loc(x, CURRENT_LOC);
+   vlog_set_number(x, number_new("1'bx", CURRENT_LOC));
+
+   vlog_node_t concat = vlog_new(V_CONCAT);
+   vlog_set_loc(concat, CURRENT_LOC);
+   vlog_add_param(concat, x);
+   vlog_add_param(concat, head);
+
+   vlog_node_t sign = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(sign, well_known(W_DLR_SIGNED));
+   vlog_set_subkind(sign, V_SYSTF_SIGNED);
+   vlog_set_loc(sign, CURRENT_LOC);
+   vlog_add_param(sign, concat);
+
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_subkind(cast, V_CAST_WIDTH);
+   vlog_set_left(cast, width);
+   vlog_set_loc(cast, CURRENT_LOC);
+   vlog_set_value(cast, make_binary(V_BINARY_SHIFT_RA, sign, low,
+                                    CURRENT_LOC));
+
+   vlog_node_t v = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(v, well_known(W_DLR_UNSIGNED));
+   vlog_set_subkind(v, V_SYSTF_UNSIGNED);
+   vlog_set_loc(v, CURRENT_LOC);
+   vlog_add_param(v, cast);
+   return v;
+}
+
 static vlog_node_t p_streaming_concatenation(bool is_lvalue)
 {
    // { stream_operator [ slice_size ] stream_concatenation }
@@ -5423,6 +5497,18 @@ static vlog_node_t p_primary(void)
             head = p_multiple_concatenation(head2);
          else
             head = p_concatenation(head2);
+
+         if (peek() == tLSQUARE) {
+            switch (peek_nth(2)) {
+            case tTIMES:
+            case tPLUS:
+            case tEQ:
+            case tIFIMPL:
+               break;   // Repetition in property
+            default:
+               head = p_concatenation_select(head);
+            }
+         }
       }
       break;
    case tNULL:

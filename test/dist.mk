@@ -2975,6 +2975,7 @@ EXTRA_DIST += \
 	test/vlog/disable1.v \
 	test/vlog/enum1.sv \
 	test/vlog/enum2.sv \
+	test/vlog/enum3.sv \
 	test/vlog/error1.v \
 	test/vlog/force1.v \
 	test/vlog/gate1.v \
