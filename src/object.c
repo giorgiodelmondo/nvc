@@ -922,6 +922,42 @@ static object_t *object_read_ref(fbuf_t *f, const arena_key_t *key_map)
    return (object_t *)((char *)arena->base + offset);
 }
 
+bool object_is_outdated(fbuf_t *f, object_outdated_fn_t fn,
+                        ident_rd_ctx_t ident_ctx)
+{
+   // Read the first part of a design unit and return true if object_read
+   // would fail because another unit was analysed again
+
+   if (read_u32(f) != format_digest)
+      return true;
+
+   fbuf_get_uint(f);   // Standard
+   fbuf_get_uint(f);   // Size
+   fbuf_get_uint(f);   // Flags
+   fbuf_get_uint(f);   // Key
+   ident_read(ident_ctx);
+   fbuf_get_uint(f);   // Largest key
+
+   const int ndeps = fbuf_get_uint(f);
+   for (int i = 0; i < ndeps; i++) {
+      fbuf_get_uint(f);   // Key
+      fbuf_get_uint(f);   // Standard
+      const uint32_t checksum = fbuf_get_uint(f);
+      ident_t dep = ident_read(ident_ctx);
+
+      object_arena_t *a = NULL;
+      for (unsigned j = 1; a == NULL && j < all_arenas.count; j++) {
+         if (dep == object_arena_name(all_arenas.items[j]))
+            a = all_arenas.items[j];
+      }
+
+      if (a != NULL ? a->checksum != checksum : (*fn)(dep))
+         return true;
+   }
+
+   return false;
+}
+
 object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
                       ident_rd_ctx_t ident_ctx, loc_rd_ctx_t *loc_ctx)
 {

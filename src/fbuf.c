@@ -542,6 +542,16 @@ static void fbuf_maybe_flush(fbuf_t *f, size_t more, bool end)
    }
 }
 
+void fbuf_abandon(fbuf_t *f)
+{
+   // Close an input file when only the first part has been read
+
+   assert(f->mode == FBUF_IN);
+
+   f->checksum.expect = checksum_finish(&(f->checksum));
+   fbuf_close(f, NULL);
+}
+
 void fbuf_close(fbuf_t *f, uint32_t *checksum)
 {
    if (f->wbuf != NULL)

@@ -68,6 +68,7 @@ tree_t lib_get_allow_error(lib_t lib, ident_t ident, bool *error);
 tree_t lib_get_qualified(ident_t qual);
 timestamp_t lib_get_mtime(lib_t lib, ident_t ident);
 bool lib_is_dirty(lib_t lib, ident_t ident);
+bool lib_is_outdated(lib_t lib, ident_t ident);
 object_t *lib_load_handler(ident_t qual);
 bool lib_had_errors(lib_t lib, ident_t ident);
 unsigned lib_index_size(lib_t lib);

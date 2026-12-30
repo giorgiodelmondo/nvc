@@ -1066,10 +1066,13 @@ START_TEST(test_tfcall2)
       { 53, "completely declared port 'z' cannot be declared again in a data "
         "type declaration" },
       { 60, "expected at least 1 argument for 'optarg1' but have 0" },
+      { 60, "variable 'r1' is initialised each time the block is entered" },
       { 61, "expected at most 2 argument for 'optarg1' but have 3" },
+      { 61, "variable 'r2' is initialised each time the block is entered" },
       { 64, "'optarg1' argument 'x' cannot be empty as it does not have "
         "a default value" },
       { 71, "expected at least 1 argument for 'optarg2' but have 0" },
+      { 71, "variable 'r' is initialised each time the block is entered" },
       { 72, "missing 'optarg2' argument 'y' without a default value" },
       {  9, "expected 2 arguments for 'sum' but have 1" },
       { 10, "expected 2 arguments for 'sum' but have 3" },
@@ -2828,8 +2831,8 @@ START_TEST(test_blockvar2)
    input_from_file(TESTDIR "/vlog/blockvar2.sv");
 
    const error_t expect[] = {
-      {  4, "variable 'a' is initialised each time the block is "
-        "entered: declare it as static or automatic" },
+      {  4, "variable 'a' is only initialised once: declare it as static "
+        "or automatic" },
       {  9, "variable 'e' is initialised each time the block is "
         "entered: declare it as static or automatic" },
       { -1, NULL }

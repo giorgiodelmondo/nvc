@@ -224,6 +224,7 @@ typedef struct {
 } object_class_t;
 
 typedef object_t *(*object_load_fn_t)(ident_t);
+typedef bool (*object_outdated_fn_t)(ident_t);
 
 __attribute__((noreturn, cold, noinline))
 void object_lookup_failed(object_class_t *class, object_t *obj, imask_t mask);
@@ -252,6 +253,8 @@ void arena_set_obsolete(object_arena_t *arena, bool obsolete);
 
 void object_write(object_t *object, fbuf_t *f, ident_wr_ctx_t ident_ctx,
                   loc_wr_ctx_t *loc_ctx);
+bool object_is_outdated(fbuf_t *f, object_outdated_fn_t fn,
+                        ident_rd_ctx_t ident_ctx);
 object_t *object_read(fbuf_t *f, object_load_fn_t loader,
                       ident_rd_ctx_t ident_ctx, loc_rd_ctx_t *loc_ctx);
 

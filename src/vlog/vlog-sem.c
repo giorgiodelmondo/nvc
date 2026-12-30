@@ -30,6 +30,8 @@
 #include <assert.h>
 #include <stdlib.h>
 
+static unsigned repeat_depth;   // Inside a loop, subroutine or always
+
 typedef uint32_t type_mask_t;
 #define TM(x) (1u << (x))
 #define TM_ERROR  0
@@ -937,6 +939,19 @@ static void vlog_check_net_decl(vlog_node_t v)
    }
 }
 
+static void vlog_check_static_init(vlog_node_t v)
+{
+   // An explicit lifetime is required by 1800-2023 section 6.21
+
+   if (vlog_is_static_init(v))
+      warn_at(vlog_loc(v), "variable %pQ is only initialised once: declare it "
+              "as static or automatic", vlog_ident(v));
+   else
+      warn_at(vlog_loc(v), "variable %pQ is initialised each time the block "
+              "is entered: declare it as static or automatic",
+              vlog_ident(v));
+}
+
 static void vlog_check_var_decl(vlog_node_t v)
 {
    vlog_check_type(v);
@@ -948,8 +963,13 @@ static void vlog_check_var_decl(vlog_node_t v)
       return;
    }
 
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       vlog_check_initial_value(v);
+
+      if (repeat_depth > 0 && vlog_kind(v) == V_LOCAL_DECL
+          && !(vlog_flags(v) & (VLOG_F_AUTOMATIC | VLOG_F_CONST)))
+         vlog_check_static_init(v);
+   }
    else if (vlog_flags(v) & VLOG_F_CONST)
       error_at(vlog_loc(v), "constant %pQ must have an initial value",
                vlog_ident(v));
@@ -2103,15 +2123,6 @@ static void vlog_check_no_timing(vlog_node_t v, bool func)
    }
 }
 
-static void static_init_cb(vlog_node_t v, void *context)
-{
-   // An explicit lifetime is required by 1800-2023 section 6.21
-   if (vlog_has_value(v) && !(vlog_flags(v) & VLOG_F_AUTOMATIC))
-      warn_at(vlog_loc(v), "variable %pQ is initialised each time the block "
-              "is entered: declare it as static or automatic",
-              vlog_ident(v));
-}
-
 static void vlog_check_assert(vlog_node_t v)
 {
    const vlog_assert_kind_t kind = vlog_subkind(v);
@@ -2191,7 +2202,6 @@ static void vlog_check_sample(vlog_node_t v)
 static void vlog_check_always(vlog_node_t v)
 {
    vlog_check_stmts(v);
-   vlog_visit_only(v, static_init_cb, NULL, V_LOCAL_DECL);
 
    switch (vlog_subkind(v)) {
    case V_ALWAYS_COMB:
@@ -4126,15 +4136,21 @@ void vlog_check(vlog_node_t v)
       vlog_check_enum_name(v);
       break;
    case V_ALWAYS:
+      repeat_depth++;
       vlog_check_always(v);
+      repeat_depth--;
       break;
    case V_FINAL:
       vlog_check_stmts(v);
       vlog_check_no_fork(v, "a final procedure");
       break;
    case V_INITIAL:
-   case V_FOREVER:
       vlog_check_stmts(v);
+      break;
+   case V_FOREVER:
+      repeat_depth++;
+      vlog_check_stmts(v);
+      repeat_depth--;
       break;
    case V_PROGRAM:
       vlog_check_decls(v);
@@ -4159,10 +4175,14 @@ void vlog_check(vlog_node_t v)
       vlog_check_param_assign(v);
       break;
    case V_FUNC_DECL:
+      repeat_depth++;
       vlog_check_func_decl(v);
+      repeat_depth--;
       break;
    case V_TASK_DECL:
+      repeat_depth++;
       vlog_check_task_decl(v);
+      repeat_depth--;
       break;
    case V_TIMING:
       vlog_check_timing(v);
@@ -4180,18 +4200,28 @@ void vlog_check(vlog_node_t v)
       vlog_check_case(v);
       break;
    case V_FOR_LOOP:
+      repeat_depth++;
+      vlog_check_for_loop(v);
+      repeat_depth--;
+      break;
    case V_FOR_GENERATE:
       vlog_check_for_loop(v);
       break;
    case V_REPEAT:
+      repeat_depth++;
       vlog_check_repeat(v);
+      repeat_depth--;
       break;
    case V_WHILE:
    case V_DO_WHILE:
+      repeat_depth++;
       vlog_check_while(v);
+      repeat_depth--;
       break;
    case V_FOREACH:
+      repeat_depth++;
       vlog_check_foreach(v);
+      repeat_depth--;
       break;
    case V_BASSIGN:
       vlog_check_bassign(v);

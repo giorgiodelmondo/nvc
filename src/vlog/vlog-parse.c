@@ -182,6 +182,7 @@ static A(pending_check_t)  pending_checks;
 static A(pending_check_t)  ready_checks;
 static A(open_check_t)     open_checks;    // No disable condition
 static A(ident_t)          check_names;
+static hash_t             *unique_names;   // Count of names from a location
 
 static const struct {
    const char *name;
@@ -343,6 +344,9 @@ static bool find_package_cb(lib_t lib, void *context)
 {
    find_package_t *params = context;
    ident_t qual = ident_prefix(lib_name(lib), params->name, '.');
+
+   if (params->interface && lib_is_outdated(lib, qual))
+      return true;   // Most likely a module that is analysed again later
 
    vlog_node_t v = vlog_from_object(lib_get_generic(lib, qual, NULL));
    if (v == NULL)
@@ -640,10 +644,24 @@ static vlog_node_t make_integer_atom_type(data_type_t dt)
    return v;
 }
 
+static ident_t unique_name(const char *prefix, const loc_t *loc)
+{
+   ident_t name =
+      ident_sprintf("%s#%d#%d", prefix, loc->first_line, loc->first_column);
+
+   // Everything in the expansion of a macro has the same location
+   if (unique_names == NULL)
+      unique_names = hash_new(64);
+
+   const uintptr_t nth = (uintptr_t)hash_get(unique_names, name) + 1;
+   hash_put(unique_names, name, (void *)nth);
+
+   return nth > 1 ? ident_sprintf("%s#%d", istr(name), (int)nth) : name;
+}
+
 static ident_t default_label(const char *prefix)
 {
-   return ident_sprintf("%s#%d#%d", prefix, state.last_loc.first_line,
-                        state.last_loc.first_column);
+   return unique_name(prefix, &state.last_loc);
 }
 
 static vlog_gate_kind_t get_gate_kind(token_t tok)
@@ -3015,11 +3033,8 @@ static vlog_node_t static_variable_ref(vlog_node_t tf, ident_t id)
          if (scope == NULL || vlog_has_value(d))
             break;
 
-         const loc_t *loc = vlog_loc(d);
          vlog_change_kind(d, V_VAR_DECL);
-         vlog_set_ident(d, ident_sprintf("%s#%d#%d", istr(id),
-                                         loc->first_line,
-                                         loc->first_column));
+         vlog_set_ident(d, unique_name(istr(id), vlog_loc(d)));
          vlog_add_decl(scope, d);
       }
 
@@ -12411,26 +12426,6 @@ static void check_static_init_cb(vlog_node_t v, void *context)
    }
 }
 
-static void warn_implicit_static(vlog_node_t d, vlog_node_t parent)
-{
-   // 1800-2023 section 6.21: an explicit static keyword is required when an
-   // initial value is specified as this is only assigned once
-
-   const char *where = "block inside a loop";
-   if (vlog_kind(parent) == V_TASK_DECL)
-      where = "static task";
-   else if (vlog_kind(parent) == V_FUNC_DECL)
-      where = "static function";
-   else if (loop_depth == 0)
-      return;   // Normally executed once
-
-   diag_t *w = diag_new(DIAG_WARN, vlog_loc(d));
-   diag_printf(w, "variable %pQ with an initial value in a %s should be "
-               "declared static or automatic", vlog_ident(d), where);
-   diag_hint(w, vlog_loc(d), "a static variable is only initialised once");
-   diag_emit(w);
-}
-
 static void p_list_of_static_decl_assignments(vlog_node_t dt,
                                               vlog_flags_t flags)
 {
@@ -12454,10 +12449,7 @@ static void p_list_of_static_decl_assignments(vlog_node_t dt,
          vlog_visit(vlog_value(v), check_static_init_cb, NULL);
 
       // Must not conflict with other names in the module
-      const loc_t *loc = vlog_loc(v);
-      ident_t unique = ident_sprintf("%s#%d#%d", istr(vlog_ident(v)),
-                                     loc->first_line, loc->first_column);
-      vlog_set_ident(v, unique);
+      vlog_set_ident(v, unique_name(istr(vlog_ident(v)), vlog_loc(v)));
 
       vlog_add_decl(scope, v);
    } while (optional(tCOMMA));
@@ -12536,14 +12528,8 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
             const int ndecls = vlog_decls(parent);
             for (int i = first; i < ndecls; i++) {
                vlog_node_t d = vlog_decl(parent, i);
-               if (vlog_kind(d) != kind)
-                  continue;
-
-               vlog_set_flags(d, flags);
-
-               if (kind == V_LOCAL_DECL && !is_automatic && vlog_has_value(d)
-                   && !(flags & (VLOG_F_AUTOMATIC | VLOG_F_CONST)))
-                  warn_implicit_static(d, parent);
+               if (vlog_kind(d) == kind)
+                  vlog_set_flags(d, flags);
             }
          }
 
@@ -20497,6 +20483,11 @@ vlog_node_t vlog_parse(void)
       return end_of_file();
 
    make_new_arena();
+
+   if (unique_names != NULL) {
+      hash_free(unique_names);
+      unique_names = NULL;
+   }
 
    return p_source_text();
 }

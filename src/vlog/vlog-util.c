@@ -4601,8 +4601,9 @@ static bool is_static_value(vlog_node_t v)
       return vlog_has_ref(v) && is_static_value(vlog_ref(v));
    case V_PARAM_DECL:
    case V_LOCALPARAM:
-   case V_ENUM_NAME:
       return vlog_has_value(v) && is_static_value(vlog_value(v));
+   case V_ENUM_NAME:
+      return true;
    case V_UNARY:
       return is_static_value(vlog_value(v));
    case V_BINARY:

@@ -1050,6 +1050,45 @@ tree_t lib_get_qualified(ident_t qual)
    return tree;
 }
 
+static bool lib_outdated_handler(ident_t qual)
+{
+   ident_t lname = ident_until(qual, '.');
+   lib_t lib = lname != NULL ? lib_find(lname) : NULL;
+   return lib == NULL || lib_is_outdated(lib, qual);
+}
+
+bool lib_is_outdated(lib_t lib, ident_t ident)
+{
+   // True if the unit cannot be loaded as something it depends on was
+   // analysed again.  The unit itself is not loaded.
+
+   if (lib->path == NULL || ghash_get(lib->lookup, ident) != NULL)
+      return false;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   lib_encode_file_name(ident, tb);
+
+   assert(lib->lock_fd != -1);
+   file_read_lock(lib->lock_fd);
+
+   bool result = false;
+   fbuf_t *f = lib_fbuf_open(lib, tb_get(tb), FBUF_IN, FBUF_CS_ADLER32);
+   if (f != NULL) {
+      ident_rd_ctx_t ident_ctx = ident_read_begin(f);
+      loc_rd_ctx_t *loc_ctx = loc_read_begin(f);
+
+      if (read_u8(f) == 'T')
+         result = object_is_outdated(f, lib_outdated_handler, ident_ctx);
+
+      loc_read_end(loc_ctx);
+      ident_read_end(ident_ctx);
+      fbuf_abandon(f);
+   }
+
+   file_unlock(lib->lock_fd);
+   return result;
+}
+
 bool lib_is_dirty(lib_t lib, ident_t ident)
 {
    // True if the unit was analysed in this run and is not saved yet
