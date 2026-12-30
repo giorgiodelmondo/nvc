@@ -12591,8 +12591,8 @@ static psl_node_t p_psl_fl_property(void)
    //   | next FL_Property | next [ Number ] FL_Property
    //   | next! FL_Property | next! [ Number ] FL_Property
    //   | next_event ( Boolean ) ( FL_Property )
-   //   | next_event ( Boolean ) ( FL_Property )
-   //   | next_event! ( Boolean ) [ Number ] ( FL_Property )
+   //   | next_event! ( Boolean ) ( FL_Property )
+   //   | next_event ( Boolean ) [ Number ] ( FL_Property )
    //   | next_event! ( Boolean ) [ Number ] ( FL_Property )
    //   | FL_Property -> FL_Property
    //   | FL_Property <-> FL_Property
@@ -12719,15 +12719,23 @@ static psl_node_t p_psl_fl_property(void)
             psl_set_flag(p, PSL_F_STRONG);
 
          consume(tLPAREN);
-         (void)p_psl_fl_property();
+         psl_node_t event = p_psl_boolean(NULL);
          consume(tRPAREN);
+
+         // Property is delayed until the last cycle of Boolean[->Number]
+         psl_node_t repeat = psl_new(P_REPEAT);
+         psl_set_subkind(repeat, PSL_GOTO_REPEAT);
+         psl_set_value(repeat, event);
 
          if (optional(tLSQUARE)) {
             psl_node_t count = p_hdl_expression(NULL, PSL_TYPE_NUMERIC);
-            psl_set_delay(p, count);
+            psl_set_delay(repeat, count);
 
             consume(tRSQUARE);
          }
+
+         psl_set_loc(repeat, CURRENT_LOC);
+         psl_set_delay(p, repeat);
 
          consume(tLPAREN);
          psl_set_value(p, p_psl_fl_property());

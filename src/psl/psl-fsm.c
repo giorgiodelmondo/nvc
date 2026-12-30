@@ -646,6 +646,37 @@ static fsm_state_t *build_next_e(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t 
    return accept;
 }
 
+static fsm_state_t *build_next_event(psl_fsm_t *fsm, fsm_state_t *state,
+                                     psl_node_t p)
+{
+   if (!psl_has_delay(p) || psl_kind(psl_delay(p)) != P_REPEAT)
+      fatal_at(psl_loc(p), "design unit with PSL next_event must be analysed "
+               "again with this version");
+
+   psl_node_t repeat = psl_delay(p);
+   psl_node_t event = psl_value(repeat);
+
+   int64_t count = 1;
+   if (psl_has_delay(repeat)) {
+      psl_node_t number = psl_delay(repeat);
+      if ((count = get_number(psl_tree(number))) < 1)
+         fatal_at(psl_loc(number), "number of next_event operator must be "
+                  "positive");
+   }
+
+   for (int64_t i = 0; i < count; i++) {
+      fsm_state_t *wait = add_state(fsm, p);
+      wait->strong = !!(psl_flags(p) & PSL_F_STRONG);
+      add_edge(fsm, state, wait, i == 0 ? EDGE_EPSILON : EDGE_NEXT, NULL);
+
+      state = add_state(fsm, p);
+      add_edge(fsm, wait, state, EDGE_EPSILON, event);
+      add_edge(fsm, wait, wait, EDGE_NEXT, not_guard(fsm, event));
+   }
+
+   return build_node(fsm, state, psl_value(p));
+}
+
 static fsm_state_t *build_eventually(psl_fsm_t *fsm, fsm_state_t *state,
                                      psl_node_t p)
 {
@@ -736,6 +767,8 @@ static fsm_state_t *build_node(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
       return build_next_e(fsm, state, p);
    case P_NEXT_A:
       return build_next_a(fsm, state, p);
+   case P_NEXT_EVENT:
+      return build_next_event(fsm, state, p);
    case P_SERE:
       return build_sere(fsm, state, p);
    case P_REPEAT:

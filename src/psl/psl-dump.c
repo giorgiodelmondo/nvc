@@ -120,7 +120,22 @@ static void psl_dump_next_a(psl_node_t p)
 
 static void psl_dump_next_event(psl_node_t p)
 {
-   print_syntax("#next_event (");
+   psl_node_t repeat = psl_delay(p);
+
+   print_syntax("#next_event");
+   if (psl_flags(p) & PSL_F_STRONG)
+      print_syntax("!");
+   print_syntax(" (");
+   psl_dump(psl_value(repeat));
+   print_syntax(")");
+
+   if (psl_has_delay(repeat)) {
+      print_syntax("[");
+      psl_dump(psl_delay(repeat));
+      print_syntax("]");
+   }
+
+   print_syntax(" (");
    psl_dump(psl_value(p));
    print_syntax(")");
 }

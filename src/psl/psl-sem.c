@@ -381,6 +381,20 @@ static void psl_check_next_e(psl_node_t p, nametab_t *tab)
                "operand of this next_e operator is non-Boolean");
 }
 
+static void psl_check_next_event(psl_node_t p, nametab_t *tab)
+{
+   psl_node_t repeat = psl_delay(p);
+   psl_check(repeat, tab);
+
+   int64_t number;
+   if (psl_has_delay(repeat) && folded_int(psl_tree(psl_delay(repeat)), &number)
+       && number < 1)
+      error_at(psl_loc(psl_delay(repeat)), "number of next_event operator "
+               "must be positive");
+
+   psl_check(psl_value(p), tab);
+}
+
 static void psl_check_until(psl_node_t p, nametab_t *tab)
 {
    assert(psl_operands(p) == 2);
@@ -555,8 +569,10 @@ void psl_check(psl_node_t p, nametab_t *tab)
       break;
    case P_NEXT:
    case P_NEXT_A:
-   case P_NEXT_EVENT:
       psl_check_next(p, tab);
+      break;
+   case P_NEXT_EVENT:
+      psl_check_next_event(p, tab);
       break;
    case P_NEXT_E:
       psl_check_next_e(p, tab);
