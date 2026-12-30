@@ -1,0 +1,10 @@
+25ns+1: cover1
+25ns+1: and1
+35ns+1: cover2
+45ns+1: cover3
+45ns+1: within1
+65ns+1: cover1
+65ns+1: or1
+65ns+1: and1
+75ns+1: cover2
+85ns+1: cover3

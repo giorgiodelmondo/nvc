@@ -488,11 +488,11 @@ static bool psl_nullable(psl_node_t p)
             return false;   // The operands overlap for one cycle
 
          for (int i = 0; i < nops; i++) {
-            if (!psl_nullable(psl_operand(p, i)))
-               return false;
+            if (psl_nullable(psl_operand(p, i)) == (kind == PSL_SERE_OR))
+               return kind == PSL_SERE_OR;
          }
 
-         return true;
+         return kind != PSL_SERE_OR;
       }
 
    case P_CLOCKED:
@@ -504,6 +504,58 @@ static bool psl_nullable(psl_node_t p)
    default:
       return false;
    }
+}
+
+static fsm_state_t *build_padded(psl_fsm_t *fsm, fsm_state_t *state,
+                                 psl_node_t p, bool before, bool after)
+{
+   // Any number of cycles, including none, can come before or after
+
+   if (before) {
+      fsm_state_t *wait = add_state(fsm, p);
+      add_edge(fsm, state, wait, EDGE_EPSILON, NULL);
+      add_edge(fsm, wait, wait, EDGE_NEXT, NULL);
+      state = wait;
+   }
+
+   fsm_state_t *start = add_state(fsm, p);
+   add_edge(fsm, state, start, EDGE_EPSILON, NULL);
+
+   fsm_state_t *final = build_sequence(fsm, start, p);
+
+   if (after) {
+      fsm_state_t *wait = add_state(fsm, p);
+      add_edge(fsm, final, wait, EDGE_NEXT, NULL);
+      add_edge(fsm, wait, wait, EDGE_NEXT, NULL);
+
+      if (psl_nullable(p))
+         add_edge(fsm, start, wait, EDGE_EPSILON, NULL);
+
+      fsm_state_t *accept = add_state(fsm, p);
+      add_edge(fsm, final, accept, EDGE_EPSILON, NULL);
+      add_edge(fsm, wait, accept, EDGE_EPSILON, NULL);
+
+      final = accept;
+   }
+
+   return final;
+}
+
+static fsm_state_t *build_intersect(psl_fsm_t *fsm, fsm_state_t *state,
+                                    psl_node_t p, bool l_before, bool l_after,
+                                    bool r_after)
+{
+   assert(psl_operands(p) == 2);
+
+   fsm_state_t *l_initial = add_state(fsm, p);
+   fsm_state_t *l_final =
+      build_padded(fsm, l_initial, psl_operand(p, 0), l_before, l_after);
+
+   fsm_state_t *r_initial = add_state(fsm, p);
+   fsm_state_t *r_final =
+      build_padded(fsm, r_initial, psl_operand(p, 1), false, r_after);
+
+   return intersect_fsm(fsm, state, l_initial, l_final, r_initial, r_final);
 }
 
 static fsm_state_t *build_sere(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
@@ -555,21 +607,44 @@ static fsm_state_t *build_sere(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
          return final;
       }
 
-   case PSL_SERE_EQU_AND:
+   case PSL_SERE_OR:
       {
-         assert(nops == 2);
+         fsm_state_t *final = add_state(fsm, p);
 
-         fsm_state_t *l_initial = add_state(fsm, p);
-         fsm_state_t *l_final =
-            build_sequence(fsm, l_initial, psl_operand(p, 0));
+         for (int i = 0; i < nops; i++) {
+            fsm_state_t *start = add_state(fsm, p);
+            add_edge(fsm, state, start, EDGE_EPSILON, NULL);
 
-         fsm_state_t *r_initial = add_state(fsm, p);
-         fsm_state_t *r_final =
-            build_sequence(fsm, r_initial, psl_operand(p, 1));
+            fsm_state_t *new = build_sequence(fsm, start, psl_operand(p, i));
+            add_edge(fsm, new, final, EDGE_EPSILON, NULL);
+         }
 
-         return intersect_fsm(fsm, state, l_initial, l_final,
-                              r_initial, r_final);
+         return final;
       }
+
+   case PSL_SERE_EQU_AND:
+      return build_intersect(fsm, state, p, false, false, false);
+
+   case PSL_SERE_NEQ_AND:
+      {
+         // Either operand can complete before the other one
+         fsm_state_t *final = add_state(fsm, p);
+
+         for (int i = 0; i < 2; i++) {
+            fsm_state_t *start = add_state(fsm, p);
+            add_edge(fsm, state, start, EDGE_EPSILON, NULL);
+
+            fsm_state_t *new =
+               build_intersect(fsm, start, p, false, i == 0, i == 1);
+            add_edge(fsm, new, final, EDGE_EPSILON, NULL);
+         }
+
+         return final;
+      }
+
+   case PSL_SERE_WITHIN:
+      // Equivalent to {[*]; left; [*]} && {right}
+      return build_intersect(fsm, state, p, true, true, false);
 
    default:
       CANNOT_HANDLE(p);
