@@ -2045,3 +2045,6 @@ psl36           fail,gold,psl
 psl37           normal,psl
 bounds50        normal,2008
 macro9          verilog
+static2         verilog
+pattern8        verilog
+implies1        verilog

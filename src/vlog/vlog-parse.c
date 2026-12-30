@@ -4859,14 +4859,6 @@ static void p_assignment_pattern(vlog_node_t expr)
                break;
             }
          }
-         else if (untyped_pattern && type == NULL && !have_error) {
-            diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
-            diag_printf(d, "sorry, names cannot be used in the assignment "
-                        "pattern of a parameter without its type");
-            diag_hint(d, NULL, "write the type before the pattern");
-            diag_emit(d);
-            have_error = true;
-         }
 
          if (type != NULL && !vlog_has_ref(ref)) {
             // Can be a member with the same name when the type is known
@@ -5672,7 +5664,10 @@ static bool peek_binary_operator(int *prec)
    case tSHIFTRL:
    case tSHIFTLA:
    case tSHIFTRA:    *prec = 9;  return true;
+   case tIFIMPL:     *prec = 0;  return true;
    case tLT:
+      *prec = peek_nth(2) == tIFIMPL ? 0 : 8;   // The operator <->
+      return true;
    case tGT:
    case tLE:
    case tGE:
@@ -5749,6 +5744,39 @@ static vlog_node_t p_inside_expression(vlog_node_t head)
    return v;
 }
 
+static vlog_node_t make_logical_not(vlog_node_t value)
+{
+   vlog_node_t v = vlog_new(V_UNARY);
+   vlog_set_subkind(v, V_UNARY_NOT);
+   vlog_set_value(v, value);
+   vlog_set_loc(v, vlog_loc(value));
+   return v;
+}
+
+static vlog_node_t p_implication(vlog_node_t lhs)
+{
+   // expression -> expression | expression <-> expression
+   //
+   // Same as !a || b and !a == !b, see 1800-2023 section 11.4.7
+
+   BEGIN_WITH_HEAD("implication", lhs);
+
+   const bool equiv = optional(tLT);
+   consume(tIFIMPL);
+
+   optional_attributes();
+
+   vlog_node_t head = p_nonbinary_expression();
+   vlog_node_t rhs = p_binary_expression(head, 0, NULL);   // Right to left
+
+   vlog_node_t v = vlog_new(V_BINARY);
+   vlog_set_subkind(v, equiv ? V_BINARY_LOG_EQ : V_BINARY_LOG_OR);
+   vlog_set_left(v, make_logical_not(lhs));
+   vlog_set_right(v, equiv ? make_logical_not(rhs) : rhs);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
                                        vlog_node_t dt)
 {
@@ -5761,6 +5789,8 @@ static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
          lhs = p_conditional_expression(lhs, dt);
       else if (peek() == tINSIDE)
          lhs = p_inside_expression(lhs);
+      else if (prec1 == 0)
+         lhs = p_implication(lhs);
       else {
          vlog_node_t v = vlog_new(V_BINARY);
          vlog_set_subkind(v, p_binary_operator());
@@ -12381,6 +12411,26 @@ static void check_static_init_cb(vlog_node_t v, void *context)
    }
 }
 
+static void warn_implicit_static(vlog_node_t d, vlog_node_t parent)
+{
+   // 1800-2023 section 6.21: an explicit static keyword is required when an
+   // initial value is specified as this is only assigned once
+
+   const char *where = "block inside a loop";
+   if (vlog_kind(parent) == V_TASK_DECL)
+      where = "static task";
+   else if (vlog_kind(parent) == V_FUNC_DECL)
+      where = "static function";
+   else if (loop_depth == 0)
+      return;   // Normally executed once
+
+   diag_t *w = diag_new(DIAG_WARN, vlog_loc(d));
+   diag_printf(w, "variable %pQ with an initial value in a %s should be "
+               "declared static or automatic", vlog_ident(d), where);
+   diag_hint(w, vlog_loc(d), "a static variable is only initialised once");
+   diag_emit(w);
+}
+
 static void p_list_of_static_decl_assignments(vlog_node_t dt,
                                               vlog_flags_t flags)
 {
@@ -12486,8 +12536,14 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
             const int ndecls = vlog_decls(parent);
             for (int i = first; i < ndecls; i++) {
                vlog_node_t d = vlog_decl(parent, i);
-               if (vlog_kind(d) == kind)
-                  vlog_set_flags(d, flags);
+               if (vlog_kind(d) != kind)
+                  continue;
+
+               vlog_set_flags(d, flags);
+
+               if (kind == V_LOCAL_DECL && !is_automatic && vlog_has_value(d)
+                   && !(flags & (VLOG_F_AUTOMATIC | VLOG_F_CONST)))
+                  warn_implicit_static(d, parent);
             }
          }
 
@@ -13201,8 +13257,9 @@ static void p_dpi_export(void)
    ident_t id = p_identifier();
    consume(tSEMI);
 
-   parse_error(CURRENT_LOC, "sorry, %pQ cannot be called from C as the export "
-               "of functions and tasks is not supported", id);
+   // The design can still be simulated without the C code which calls it
+   warn_at(CURRENT_LOC, "sorry, %pQ cannot be called from C as the export of "
+           "functions and tasks is not supported", id);
 }
 
 static vlog_node_t p_constant_param_expression(void)
@@ -17490,6 +17547,20 @@ static vlog_node_t p_specify_block(void)
    return v;
 }
 
+static vlog_node_t p_connection_expression(void)
+{
+   // The type of an assignment pattern is that of the port which is known
+   // when the module is elaborated
+
+   if (peek() != tTICK || peek_nth(2) != tLBRACE)
+      return p_expression();
+
+   untyped_pattern = true;
+   vlog_node_t v = p_assignment_pattern_expression(NULL);
+   untyped_pattern = false;
+   return v;
+}
+
 static vlog_node_t p_ordered_port_connection(void)
 {
    // { attribute_instance } [ expression ]
@@ -17501,7 +17572,7 @@ static vlog_node_t p_ordered_port_connection(void)
    vlog_node_t v = vlog_new(V_PORT_CONN);
 
    if (not_at_token(tCOMMA, tRPAREN))
-      vlog_set_value(v, p_expression());
+      vlog_set_value(v, p_connection_expression());
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -17532,7 +17603,7 @@ static vlog_node_t p_named_port_connection(void)
    if (optional(tLPAREN)) {
 
       if (peek() != tRPAREN)
-         vlog_set_value(v, p_expression());
+         vlog_set_value(v, p_connection_expression());
 
       consume(tRPAREN);
    }

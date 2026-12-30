@@ -784,6 +784,28 @@ static vlog_node_t bind_pattern(vlog_node_t v, vlog_node_t target)
       return v;
 }
 
+vlog_node_t vlog_bind_connection(vlog_node_t v, vlog_node_t port)
+{
+   // The type of an assignment pattern connected to a port is that of the
+   // port
+
+   if (vlog_kind(v) != V_PATTERN_EXPR || vlog_has_type(v))
+      return v;
+
+   const unsigned base_errors = error_count();
+
+   vlog_node_t conn = vlog_new(V_PORT_CONN);
+   vlog_set_loc(conn, vlog_loc(v));
+   vlog_set_ident(conn, vlog_ident(port));
+   vlog_set_value(conn, bind_pattern(v, port));
+
+   // Could not be checked during analysis
+   if (error_count() == base_errors)
+      vlog_check(conn);
+
+   return error_count() == base_errors ? vlog_value(conn) : NULL;
+}
+
 void vlog_bind_patterns(vlog_node_t v)
 {
    // The target of an assignment or the subroutine in a call has been bound

@@ -21,7 +21,7 @@ initial begin int c; `C(f(3,.c(c)),7) `C(c,9) `C(f(0,1,c),-1)
     fork; #10 `C(n,20) fork #3 n=33; join_none `C(n,20) wait fork; `C(n,33)
  for(int i=0;i<3;i++) fork automatic int k=i; begin #(k+1); m+=k; end
     join_none wait fork; `C(m,1) begin:bl static int st=4; st++; end
-    repeat(2) begin int z=3; z++; `C(z,4) end foreach_t();
+    repeat(2) begin automatic int z=3; z++; `C(z,4) end foreach_t();
     $display("PASSED"); end
 task foreach_t; int a[1:0][1:2]; string s; foreach(a[i,j])
    s={s,$sformatf("%0d%0d ",i,j)}; if (s!="11 12 01 02 ")

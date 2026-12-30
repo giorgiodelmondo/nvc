@@ -2261,6 +2261,8 @@ static void vlog_check_modport_target(vlog_node_t v)
    }
 }
 
+static void vlog_check_untyped_pattern(vlog_node_t v);
+
 static void vlog_check_port_conn(vlog_node_t v)
 {
    if (!vlog_has_value(v))
@@ -2269,6 +2271,8 @@ static void vlog_check_port_conn(vlog_node_t v)
    vlog_node_t value = vlog_value(v);
    if (vlog_kind(value) == V_MOD_REF)
       vlog_check_mod_ref(value);   // Connected to an interface port
+   else if (vlog_kind(value) == V_PATTERN_EXPR && !vlog_has_type(value))
+      vlog_check_untyped_pattern(value);
    else
       vlog_check_conn_value(value);
 }
@@ -2312,8 +2316,12 @@ static void vlog_check_untyped_pattern(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t item = vlog_param(v, i);
-      if (vlog_has_left(item) && !is_data_type(vlog_left(item)))
-         vlog_check_expr(vlog_left(item));
+      if (vlog_has_left(item)) {
+         vlog_node_t key = vlog_left(item);
+         const bool is_member = vlog_kind(key) == V_REF && !vlog_has_ref(key);
+         if (!is_member && !is_data_type(key))
+            vlog_check_expr(key);
+      }
 
       vlog_node_t right = vlog_right(item);
       if (vlog_kind(right) == V_PATTERN_EXPR && !vlog_has_type(right))

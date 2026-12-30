@@ -3125,7 +3125,15 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
 
       const loc_t *loc = vlog_loc(conn ?: star ?: inst);
 
-      if (vlog_ranges(inst) > 0 && (conn != NULL || star != NULL)) {
+      vlog_node_t bound = value;
+      if (conn != NULL)
+         bound = vlog_bind_connection(value, port);
+
+      if (bound == NULL)
+         continue;   // Was an error in the pattern
+      else if (bound != value)
+         value = bound;   // Same value for all instances in an array
+      else if (vlog_ranges(inst) > 0 && (conn != NULL || star != NULL)) {
          value = elab_slice_port(value, port, inst, nth, loc);
          if (value == NULL)
             continue;

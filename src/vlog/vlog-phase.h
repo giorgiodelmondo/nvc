@@ -36,6 +36,7 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v);
 void vlog_apply_bind(vlog_node_t mod, vlog_node_t bind);
 vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst);
 void vlog_bind_patterns(vlog_node_t v);
+vlog_node_t vlog_bind_connection(vlog_node_t v, vlog_node_t port);
 vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id);
 vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
                                    int32_t value, ident_t prefix);

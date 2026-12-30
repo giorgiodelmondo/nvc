@@ -4591,6 +4591,50 @@ static void static_list_add(static_list_t *list, vlog_node_t d)
    list->items[list->count++] = d;
 }
 
+static bool is_static_value(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+   case V_REAL:
+      return true;
+   case V_REF:
+      return vlog_has_ref(v) && is_static_value(vlog_ref(v));
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_ENUM_NAME:
+      return vlog_has_value(v) && is_static_value(vlog_value(v));
+   case V_UNARY:
+      return is_static_value(vlog_value(v));
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_DIVIDE:
+      case V_BINARY_MOD:
+      case V_BINARY_EXP:
+         return false;   // Needs several blocks of code
+      default:
+         return is_static_value(vlog_left(v)) && is_static_value(vlog_right(v));
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_is_static_init(vlog_node_t d)
+{
+   // True if the initial value of a variable in a subroutine or block is
+   // only assigned once: see 1800-2023 section 6.21.  Other expressions are
+   // evaluated each time as they may refer to automatic variables.
+
+   return vlog_kind(d) == V_LOCAL_DECL
+      && !(vlog_flags(d) & VLOG_F_AUTOMATIC)
+      && vlog_has_value(d)
+      && vlog_size(d) == 1
+      && !vlog_is_dynamic(d)
+      && !vlog_is_string(d)
+      && !vlog_has_handles(d)
+      && is_static_value(vlog_value(d));
+}
+
 static void static_locals_cb(vlog_node_t v, void *context)
 {
    switch (vlog_kind(v)) {
@@ -4602,8 +4646,9 @@ static void static_locals_cb(vlog_node_t v, void *context)
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++) {
             vlog_node_t d = vlog_decl(v, i);
-            if (vlog_kind(d) == V_LOCAL_DECL && !vlog_has_value(d)
-                && !(vlog_flags(d) & VLOG_F_AUTOMATIC))
+            if (vlog_kind(d) == V_LOCAL_DECL
+                && !(vlog_flags(d) & VLOG_F_AUTOMATIC)
+                && (!vlog_has_value(d) || vlog_is_static_init(d)))
                static_list_add(context, d);
          }
       }

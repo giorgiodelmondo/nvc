@@ -13114,8 +13114,9 @@ static void vlog_find_shared_cb(vlog_node_t v, void *context)
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++) {
             vlog_node_t d = vlog_decl(v, i);
-            if (vlog_kind(d) == V_LOCAL_DECL && !vlog_has_value(d)
-                && !(vlog_flags(d) & VLOG_F_AUTOMATIC))
+            if (vlog_kind(d) == V_LOCAL_DECL
+                && !(vlog_flags(d) & VLOG_F_AUTOMATIC)
+                && (!vlog_has_value(d) || vlog_is_static_init(d)))
                APUSH(fs->decls, d);
          }
       }
@@ -16090,6 +16091,17 @@ static void vlog_lower_default_init(vlog_gen_t *g, mir_value_t ptr,
       mir_build_store(g->mu, ptr, init);
 }
 
+static void vlog_lower_static_init(vlog_gen_t *g, mir_value_t ptr,
+                                   vlog_node_t d, const type_info_t *ti,
+                                   int nelems)
+{
+   if (vlog_is_static_init(d))
+      mir_build_store(g->mu, ptr,
+                      vlog_lower_initial_value(g, d, vlog_value(d), ti));
+   else
+      vlog_lower_default_init(g, ptr, d, nelems);
+}
+
 static void vlog_lower_static_local(vlog_gen_t *g, vlog_node_t d,
                                     const type_info_t *ti, int nelems)
 {
@@ -16107,7 +16119,7 @@ static void vlog_lower_static_local(vlog_gen_t *g, vlog_node_t d,
       mir_set_cursor(g->mu, entry, 0);
 
    mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
-   vlog_lower_default_init(g, ptr, d, nelems);
+   vlog_lower_static_init(g, ptr, d, ti, nelems);
 
    if (!in_entry)
       mir_set_cursor(g->mu, cur, pos);
@@ -16135,7 +16147,7 @@ static void vlog_lower_static_storage(vlog_gen_t *g, vlog_node_t tf)
       mir_value_t var = mir_add_var(g->mu, type, ti->stamp, name, 0);
       mir_put_object(g->mu, d, var);
 
-      vlog_lower_default_init(g, var, d, nelems);
+      vlog_lower_static_init(g, var, d, ti, nelems);
    }
 }
 
@@ -16178,7 +16190,8 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
 
             const int nelems = vlog_size(d);
 
-            if (vlog_has_value(d)) {
+            if (vlog_has_value(d)
+                && !(is_process && vlog_is_static_init(d))) {
                mir_value_t ptr = vlog_add_local(g, d, ti, nelems, 0);
                mir_value_t init = vlog_lower_initial_value(g, d, vlog_value(d), ti);
                vlog_store_object(g, ptr, nelems, init);
@@ -16191,6 +16204,7 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
             }
          }
          break;
+      case V_PARAM_DECL:   // Same as a local parameter in a block
       case V_LOCALPARAM:
          if (vlog_ranges(d) > 0)
             break;   // References use a constant table
