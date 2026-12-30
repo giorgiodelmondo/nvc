@@ -4136,6 +4136,14 @@ static bool solve_one_param(nametab_t *tab, tree_t p, overload_t *o, bool trial)
             tree_set_name(p, try);
          }
 
+         if (tree_kind(name = tree_name(p)) == T_ARRAY_SLICE
+             && o->candidates.count == 1 && !type_is_none(tree_type(name))) {
+            // The actual has the bounds of the slice and not those of
+            // the whole parameter
+            ATRIM(o->typeset.members, 0);
+            type_set_add(o->nametab, tree_type(name), o->candidates.items[0]);
+         }
+
          pop_scope(o->nametab);
       }
       break;
@@ -5148,12 +5156,8 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
       break;
 
    case ATTR_BASE:
-      if (prefix_type != NULL) {
-         if (type_kind(prefix_type) == T_SUBTYPE)
-            type = type_base(prefix_type);
-         else
-            type = prefix_type;
-      }
+      if (prefix_type != NULL)
+         type = type_base_recur(prefix_type);
       break;
 
    case ATTR_SUBTYPE:

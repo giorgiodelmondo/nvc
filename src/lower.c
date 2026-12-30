@@ -5272,6 +5272,58 @@ static vcode_reg_t lower_attr_param(lower_unit_t *lu, tree_t value,
       return reg;
 }
 
+static vcode_reg_t lower_neighbour_attr(lower_unit_t *lu, tree_t expr)
+{
+   // LRM 08 section 16.2.2: it is an error if the parameter does not
+   // belong to the range of the prefix or is the last value of the range
+
+   tree_t value = tree_value(tree_param(expr, 0));
+   vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
+   vcode_reg_t one_reg = emit_const(vcode_reg_type(arg_reg), 1);
+
+   type_t type = tree_type(expr);
+   const range_kind_t dir = direction_of(type, 0);
+   const attr_kind_t predef = tree_subkind(expr);
+
+   vcode_reg_t left_reg, right_reg, dir_reg;
+   lower_get_scalar_type_bounds(lu, type, &left_reg, &right_reg, &dir_reg);
+
+   if (dir != RANGE_TO && dir != RANGE_DOWNTO) {
+      // The direction is only known at run time
+      vcode_reg_t up_reg = emit_const(vtype_bool(), predef == ATTR_SUCC);
+      if (predef == ATTR_LEFTOF)
+         up_reg = dir_reg;
+      else if (predef == ATTR_RIGHTOF)
+         up_reg = emit_not(dir_reg);
+
+      vcode_reg_t next_reg = emit_select(up_reg, emit_add(arg_reg, one_reg),
+                                         emit_sub(arg_reg, one_reg));
+      lower_check_scalar_bounds(lu, next_reg, type, expr, NULL);
+      return next_reg;
+   }
+
+   const bool up = predef == ATTR_SUCC
+      || (predef == ATTR_LEFTOF && dir == RANGE_DOWNTO)
+      || (predef == ATTR_RIGHTOF && dir == RANGE_TO);
+
+   int64_t low, high, vlow, vhigh;
+   if (folded_bounds(range_of(type, 0), &low, &high)
+       && vcode_reg_bounds(arg_reg, &vlow, &vhigh)
+       && (up ? vlow >= low && vhigh < high : vlow > low && vhigh <= high))
+      ;   // Cannot fail
+   else {
+      vcode_reg_t *last = up == (dir == RANGE_TO) ? &right_reg : &left_reg;
+      vcode_reg_t bound_one_reg = emit_const(vcode_reg_type(*last), 1);
+      *last = up ? emit_sub(*last, bound_one_reg)
+         : emit_add(*last, bound_one_reg);
+
+      vcode_reg_t locus = lower_debug_locus(expr);
+      emit_range_check(arg_reg, left_reg, right_reg, dir_reg, locus, locus);
+   }
+
+   return up ? emit_add(arg_reg, one_reg) : emit_sub(arg_reg, one_reg);
+}
+
 static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
 {
    tree_t name = tree_name(expr);
@@ -5547,38 +5599,10 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
       }
 
    case ATTR_SUCC:
-      {
-         tree_t value = tree_value(tree_param(expr, 0));
-         vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
-         return emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), 1));
-      }
-
    case ATTR_PRED:
-      {
-         tree_t value = tree_value(tree_param(expr, 0));
-         vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
-         return emit_sub(arg_reg, emit_const(vcode_reg_type(arg_reg), 1));
-      }
-
    case ATTR_LEFTOF:
-      {
-         tree_t value = tree_value(tree_param(expr, 0));
-         vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
-
-         type_t type = tree_type(expr);
-         const int dir = (direction_of(type, 0) == RANGE_TO) ? -1 : 1;
-         return emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), dir));
-      }
-
    case ATTR_RIGHTOF:
-      {
-         tree_t value = tree_value(tree_param(expr, 0));
-         vcode_reg_t arg_reg = lower_attr_param(lu, value, NULL, C_CONSTANT);
-
-         type_t type = tree_type(expr);
-         const int dir = (direction_of(type, 0) == RANGE_TO) ? 1 : -1;
-         return emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), dir));
-      }
+      return lower_neighbour_attr(lu, expr);
 
    case ATTR_POS:
       {
@@ -6235,6 +6259,62 @@ static int lower_count_target_parts(tree_t target, int depth)
       return depth == 0 ? 2 : 1;
 }
 
+static tree_t *lower_order_target_assocs(tree_t target)
+{
+   // The associations of an aggregate which is the target of an
+   // assignment in the order of the elements of its type
+
+   type_t type = tree_type(target);
+   const bool is_record = type_is_record(type);
+   const int nassocs = tree_assocs(target);
+
+   tree_t *assocs = xmalloc_array(nassocs, sizeof(tree_t));
+   int64_t *keys LOCAL = xmalloc_array(nassocs, sizeof(int64_t));
+
+   bool downto = false;
+   if (!is_record && type_is_unconstrained(type)) {
+      type_t index_type = index_type_of(type, 0);
+      downto = direction_of(index_type, 0) == RANGE_DOWNTO;
+   }
+   else if (!is_record)
+      downto = direction_of(type, 0) == RANGE_DOWNTO;
+
+   for (int i = 0; i < nassocs; i++) {
+      tree_t a = tree_assoc(target, i);
+      int64_t key = i, high;
+      switch (tree_subkind(a)) {
+      case A_NAMED:
+         if (is_record)
+            key = tree_pos(tree_ref(tree_name(a)));
+         else if (!folded_int(tree_name(a), &key))
+            key = i;   // Must be the only element
+         else if (downto)
+            key = -key;
+         break;
+      case A_RANGE:
+      case A_SLICE:
+         if (!folded_bounds(tree_range(a, 0), &key, &high))
+            key = i;
+         else if (downto)
+            key = -key;
+         break;
+      default:
+         break;
+      }
+
+      int pos = i;
+      for (; pos > 0 && keys[pos - 1] > key; pos--) {
+         keys[pos] = keys[pos - 1];
+         assocs[pos] = assocs[pos - 1];
+      }
+
+      keys[pos] = key;
+      assocs[pos] = a;
+   }
+
+   return assocs;
+}
+
 static void lower_fill_target_parts(lower_unit_t *lu, tree_t target,
                                     part_kind_t kind, target_part_t **ptr)
 {
@@ -6247,7 +6327,7 @@ static void lower_fill_target_parts(lower_unit_t *lu, tree_t target,
       if (kind != PART_ALL) {
          (*ptr)->reg    = VCODE_INVALID_REG;
          (*ptr)->off    = VCODE_INVALID_REG;
-         (*ptr)->target = NULL;
+         (*ptr)->target = target;
          (*ptr)->kind   = kind == PART_FIELD ? PART_PUSH_FIELD : PART_PUSH_ELEM;
          ++(*ptr);
       }
@@ -6255,8 +6335,9 @@ static void lower_fill_target_parts(lower_unit_t *lu, tree_t target,
       vcode_reg_t sum_reg = emit_const(vtype_offset(), 0);
 
       const int nassocs = tree_assocs(target);
+      tree_t *assocs LOCAL = lower_order_target_assocs(target);
       for (int i = 0; i < nassocs; i++) {
-         tree_t value = tree_value(tree_assoc(target, i));
+         tree_t value = tree_value(assocs[i]);
 
          part_kind_t newkind;
          if (is_record)
@@ -6352,9 +6433,19 @@ static void lower_copy_array(lower_unit_t *lu, type_t dst_type, type_t src_type,
    }
 }
 
+static type_t lower_nested_target_type(const target_part_t *p, type_t type)
+{
+   // Type of the part of a value of this type which is assigned to a
+   // nested aggregate
+   if (type_is_array(type) && dimension_of(type) == 1)
+      return type_elem(type);
+   else
+      return tree_type(p->target);
+}
+
 static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
                                     tree_t where, vcode_reg_t rhs,
-                                    type_t rhs_type)
+                                    type_t rhs_type, vcode_reg_t *total)
 {
    int fieldno = 0;
    for (const target_part_t *p = (*ptr)++; p->kind != PART_POP; p = (*ptr)++) {
@@ -6367,8 +6458,22 @@ static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
          fieldno++;
       }
 
-      if (p->kind == PART_PUSH_FIELD || p->kind == PART_PUSH_ELEM) {
-         lower_var_assign_target(lu, ptr, where, src_reg, src_type);
+      if (p->kind == PART_PUSH_FIELD) {
+         lower_var_assign_target(lu, ptr, where, src_reg, src_type, NULL);
+         continue;
+      }
+      else if (p->kind == PART_PUSH_ELEM) {
+         src_reg = lower_array_data(src_reg);
+         src_type = lower_nested_target_type(p, src_type);
+
+         vcode_reg_t count_reg = emit_const(vtype_offset(), 0);
+         lower_var_assign_target(lu, ptr, where, src_reg, src_type, &count_reg);
+         if (type_is_record(src_type))
+            count_reg = emit_const(vtype_offset(), 1);
+
+         rhs = emit_array_ref(src_reg, count_reg);
+         if (total != NULL)
+            *total = emit_add(*total, count_reg);
          continue;
       }
       else if (p->reg == VCODE_INVALID_REG)
@@ -6378,6 +6483,9 @@ static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
          src_type = type_elem(src_type);
 
       type_t type = tree_type(p->target);
+
+      if (p->kind == PART_FIELD && have_uarray_ptr(src_reg))
+         src_reg = emit_load_indirect(src_reg);
 
       if (p->kind != PART_SLICE && type_is_array(type)) {
          vcode_reg_t locus = lower_debug_locus(p->target);
@@ -6413,6 +6521,8 @@ static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
       if (p->kind == PART_ELEM || p->kind == PART_SLICE) {
          assert(vcode_reg_kind(src_reg) == VCODE_TYPE_POINTER);
          rhs = emit_array_ref(src_reg, p->off);
+         if (total != NULL)
+            *total = emit_add(*total, p->off);
       }
    }
 }
@@ -6497,7 +6607,7 @@ static void lower_var_assign(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
       }
 
       ptr = parts;
-      lower_var_assign_target(lu, &ptr, value, rhs, tree_type(value));
+      lower_var_assign_target(lu, &ptr, value, rhs, tree_type(value), NULL);
       assert(ptr == parts + nparts);
    }
    else if (type_is_array(type)) {
@@ -6577,7 +6687,7 @@ static void lower_signal_target_field_cb(lower_unit_t *lu, tree_t field,
 static void lower_signal_assign_target(lower_unit_t *lu, target_part_t **ptr,
                                        tree_t where, vcode_reg_t rhs,
                                        type_t rhs_type, vcode_reg_t reject,
-                                       vcode_reg_t after)
+                                       vcode_reg_t after, vcode_reg_t *total)
 {
    int fieldno = 0;
    for (const target_part_t *p = (*ptr)++; p->kind != PART_POP; p = (*ptr)++) {
@@ -6590,9 +6700,24 @@ static void lower_signal_assign_target(lower_unit_t *lu, target_part_t **ptr,
          fieldno++;
       }
 
-      if (p->kind == PART_PUSH_FIELD || p->kind == PART_PUSH_ELEM) {
+      if (p->kind == PART_PUSH_FIELD) {
          lower_signal_assign_target(lu, ptr, where, src_reg, src_type,
-                                    reject, after);
+                                    reject, after, NULL);
+         continue;
+      }
+      else if (p->kind == PART_PUSH_ELEM) {
+         src_reg = lower_array_data(src_reg);
+         src_type = lower_nested_target_type(p, src_type);
+
+         vcode_reg_t count_reg = emit_const(vtype_offset(), 0);
+         lower_signal_assign_target(lu, ptr, where, src_reg, src_type,
+                                    reject, after, &count_reg);
+         if (type_is_record(src_type))
+            count_reg = emit_const(vtype_offset(), 1);
+
+         rhs = emit_array_ref(src_reg, count_reg);
+         if (total != NULL)
+            *total = emit_add(*total, count_reg);
          continue;
       }
       else if (p->reg == VCODE_INVALID_REG)
@@ -6641,6 +6766,8 @@ static void lower_signal_assign_target(lower_unit_t *lu, target_part_t **ptr,
       if (p->kind == PART_ELEM || p->kind == PART_SLICE) {
          assert(vcode_reg_kind(src_reg) == VCODE_TYPE_POINTER);
          rhs = emit_array_ref(src_reg, p->off);
+         if (total != NULL)
+            *total = emit_add(*total, p->off);
       }
    }
 }
@@ -6777,7 +6904,7 @@ static void lower_signal_assign(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
          }
 
          lower_signal_assign_target(lu, &ptr, wvalue, rhs, wtype,
-                                    reject_reg, delay_reg);
+                                    reject_reg, delay_reg, NULL);
       }
       else
          lower_disconnect_target(lu, &ptr, reject_reg, delay_reg);
@@ -7102,7 +7229,7 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
       vcode_reg_t arg_reg = args.items[arg0 + i];
 
       ptr = parts;
-      lower_var_assign_target(lu, &ptr, value, arg_reg, tree_type(value));
+      lower_var_assign_target(lu, &ptr, value, arg_reg, tree_type(value), NULL);
       assert(ptr == parts + nparts);
    }
 }
@@ -8744,7 +8871,7 @@ static void lower_implicit_delayed(lower_unit_t *lu, object_t *obj)
 
    target_part_t *ptr = parts;
    lower_signal_assign_target(lu, &ptr, decl, value_reg, type,
-                              reject_reg, delay_reg);
+                              reject_reg, delay_reg, NULL);
 
    emit_return(VCODE_INVALID_REG);
 }

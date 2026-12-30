@@ -755,8 +755,8 @@ static void bounds_check_aggregate(tree_t t)
                                ihigh - ilow + 1, count);
                else if (unconstrained && akind == A_SLICE && count > 1) {
                   // VHDL-2008 range association determines index
-                  // direction for unconstrained aggregate
-                  assert(standard() >= STD_08);
+                  // direction for unconstrained aggregate, also made from
+                  // parameters associated by slices in any standard
                   dir = rkind;
                }
             }

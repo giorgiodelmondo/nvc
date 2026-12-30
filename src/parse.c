@@ -2035,10 +2035,8 @@ static type_t apply_base_attribute(tree_t aref)
                   "or subtype declaration");
       return type_new(T_NONE);
    }
-   else if (type_kind(type) == T_SUBTYPE)
-      return type_base(type);
    else
-      return type;
+      return type_base_recur(type);
 }
 
 static type_t apply_index_attribute(tree_t aref)

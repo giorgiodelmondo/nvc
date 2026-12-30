@@ -129,8 +129,10 @@ static tree_t simp_call_args(tree_t t)
 
                if (name_kind == T_RECORD_REF)
                   tree_set_name(a, make_ref(tree_ref(name)));
-               else if (name_kind == T_ARRAY_SLICE)
-                  tree_set_name(a, tree_value(name));
+               else if (name_kind == T_ARRAY_SLICE) {
+                  tree_set_subkind(a, A_SLICE);
+                  tree_add_range(a, tree_range(name, 0));
+               }
                else
                   tree_set_name(a, tree_value(tree_param(name, 0)));
 
@@ -549,7 +551,6 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
             // Try to rewrite expressions like X'RANGE(1)'LEFT to X'LEFT(1)
             switch (tree_subkind(name)) {
             case ATTR_RANGE:
-            case ATTR_BASE:
             case ATTR_REVERSE_RANGE:
                {
                   tree_t prefix = tree_name(name);
