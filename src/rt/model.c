@@ -154,6 +154,8 @@ struct _rt_check {
    uint64_t      matches;
 };
 
+typedef struct _change change_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -234,6 +236,13 @@ typedef struct _rt_model {
    hash_t            *check_map;  // First one in each scope
    hash_t            *samples;
    rt_samples_t      *all_samples;
+   bool               defer_events;
+   change_t          *changes;    // By the running combinational process
+   unsigned           nchanges;
+   unsigned           maxchanges;
+   unsigned char     *old_values;
+   size_t             old_size;
+   size_t             old_max;
 } rt_model_t;
 
 typedef struct {
@@ -241,7 +250,15 @@ typedef struct {
    uint32_t     offset;
 } named_event_t;
 
+typedef struct _change {
+   rt_nexus_t *nexus;
+   uint32_t    width;    // The nexus may be split later
+   size_t      offset;   // Of the old value
+   uint64_t    when;     // Last event before the process
+} change_t;
+
 #define FMT_VALUES_SZ   128
+#define EVENT_DEFERRED  (UINT64_MAX - 1)
 #define NEXUS_INDEX_MIN 8
 #define TRACE_SIGNALS   1
 #define WAVEFORM_CHUNK  256
@@ -293,6 +310,7 @@ static void end_forked_process(rt_model_t *m, rt_proc_t *proc);
 static rt_fork_t *get_fork(rt_proc_t *proc);
 static void flush_reports(rt_model_t *m, rt_proc_t *proc);
 static void keep_violations(rt_model_t *m, rt_proc_t *proc);
+static void notify_changes(rt_model_t *m);
 
 static int fmt_time_r(char *buf, size_t len, int64_t t, const char *sep)
 {
@@ -893,6 +911,8 @@ void model_free(rt_model_t *m)
    free(m->reschedq.tasks);
    free(m->zeroq.tasks);
    free(m->combq.tasks);
+   free(m->changes);
+   free(m->old_values);
    free(m->driverq.tasks);
    free(m->next_driverq.tasks);
 
@@ -1178,7 +1198,7 @@ static void reset_process(rt_model_t *m, rt_proc_t *proc)
 
    // Schedule the process to run immediately
    deferq_t *dq = &m->procq;
-   if (is_comb_proc(proc))
+   if (proc->wakeable.comb)
       dq = &m->combq;   // After the other procedures have started
    else if (proc->wakeable.reschedule)
       dq = &m->reschedq;
@@ -1330,6 +1350,7 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
    thread->active_scope = proc->scope;
 
    m->nruns++;
+   m->defer_events = obj->comb;
 
    // Stateless processes have NULL privdata so pass a dummy pointer
    // value in so it can be distinguished from a reset
@@ -1341,6 +1362,9 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
    if (!jit_call_closure(m->jit, &proc->closure, &result, state,
                          proc->tlab ?: thread->tlab))
       m->force_stop = true;
+
+   if (m->defer_events)
+      notify_changes(m);
 
    if (proc->tlab != NULL && result.pointer == NULL) {
       tlab_release(m->jit, proc->tlab);
@@ -2944,6 +2968,7 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
             p->wakeable.pending   = false;
             p->wakeable.delayed   = false;
             p->wakeable.postponed = !!(tree_flags(t) & TREE_F_POSTPONED);
+            p->wakeable.comb      = is_comb_proc(p);
 
             APUSH(s->procs, p);
          }
@@ -5631,6 +5656,77 @@ static inline void record_update(rt_model_t *m, rt_nexus_t *n,
    idle->updates[idle->count++] = tag_pointer(n, kind);
 }
 
+static void save_change(rt_model_t *m, rt_nexus_t *n)
+{
+   // Called before the first change of a nexus by a combinational process
+
+   const size_t valuesz = n->size * n->width;
+
+   if (m->nchanges == m->maxchanges) {
+      m->maxchanges = MAX(PENDING_MIN, m->maxchanges * 2);
+      m->changes = xrealloc_array(m->changes, m->maxchanges, sizeof(change_t));
+   }
+
+   if (m->old_size + valuesz > m->old_max) {
+      m->old_max = MAX(m->old_size + valuesz, m->old_max * 2);
+      m->old_values = xrealloc(m->old_values, m->old_max);
+   }
+
+   change_t *c = &(m->changes[m->nchanges++]);
+   c->nexus  = n;
+   c->width  = n->width;
+   c->offset = m->old_size;
+   c->when   = n->last_event;
+
+   memcpy(m->old_values + m->old_size, nexus_effective(n), valuesz);
+   m->old_size += valuesz;
+
+   n->last_event = EVENT_DEFERRED;
+}
+
+static void notify_changes(rt_model_t *m)
+{
+   // Two processes which first assign a default value and then another one
+   // would wake each other forever if every assignment was an event, so
+   // compare the values from before and after a combinational process
+
+   m->defer_events = false;
+
+   for (unsigned i = 0; i < m->nchanges; i++) {
+      const change_t *c = &(m->changes[i]);
+      const unsigned char *old = m->old_values + c->offset;
+
+      rt_nexus_t *n = c->nexus;
+      for (int count = c->width; count > 0; n = n->chain) {
+         count -= n->width;
+         assert(count >= 0);
+
+         const size_t valuesz = n->size * n->width;
+
+         if (n->last_event == EVENT_DEFERRED)
+            n->last_event = c->when;
+
+         if (!cmp_bytes(nexus_effective(n), old, valuesz)) {
+            memcpy(nexus_last_value(n), old, valuesz);
+            m->trigger_epoch++;
+
+            n->last_event = m->now;
+            n->event_delta = m->iteration;
+
+            if (n->flags & NET_F_CACHE_EVENT)
+               n->signal->shared.flags |= SIG_F_EVENT_FLAG;
+
+            wakeup_all(m, &(n->pending));
+         }
+
+         old += valuesz;
+      }
+   }
+
+   m->nchanges = 0;
+   m->old_size = 0;
+}
+
 void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                     int offset, size_t count)
 {
@@ -5663,22 +5759,33 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       if (!cmp_bytes(eff, vptr, valuesz)) {
          record_effect(m);
          restore_skipped(m, n);
-         keep_samples(m, n);
-         copy2(last, eff, vptr, valuesz);
-         m->trigger_epoch++;
 
-         // Assigned by a function called from the initial value of a
-         // variable
-         if (m->iteration < 0 && (n->flags & NET_F_HAS_INITIAL))
-            memcpy(nexus_initial(n), vptr, valuesz);
+         if (m->defer_events) {
+            if (n->last_event != EVENT_DEFERRED) {
+               keep_samples(m, n);
+               save_change(m, n);
+            }
 
-         n->last_event = m->now;
-         n->event_delta = m->iteration;
+            memcpy(eff, vptr, valuesz);
+         }
+         else {
+            keep_samples(m, n);
+            copy2(last, eff, vptr, valuesz);
+            m->trigger_epoch++;
 
-         if (n->flags & NET_F_CACHE_EVENT)
-            n->signal->shared.flags |= SIG_F_EVENT_FLAG;
+            // Assigned by a function called from the initial value of a
+            // variable
+            if (m->iteration < 0 && (n->flags & NET_F_HAS_INITIAL))
+               memcpy(nexus_initial(n), vptr, valuesz);
 
-         wakeup_all(m, &(n->pending));
+            n->last_event = m->now;
+            n->event_delta = m->iteration;
+
+            if (n->flags & NET_F_CACHE_EVENT)
+               n->signal->shared.flags |= SIG_F_EVENT_FLAG;
+
+            wakeup_all(m, &(n->pending));
+         }
       }
 
       if (n->flags & NET_F_PENDING) {
@@ -7395,6 +7502,7 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
    p->wakeable.delayed   = false;
 
    setup_process(m, p, tb_get(tb));
+   p->wakeable.comb = is_comb_proc(p);
 
    APUSH(s->procs, p);
 }

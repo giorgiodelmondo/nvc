@@ -53,6 +53,7 @@ typedef struct {
    unsigned        reactive : 1;    // Belongs to a program
    unsigned        armed : 1;       // Sensitivity is never cleared
    unsigned        resumed : 1;     // Run again without the trigger
+   unsigned        comb : 1;        // Procedure always_comb or always_latch
    rt_trigger_t   *trigger;
 } rt_wakeable_t;
 
