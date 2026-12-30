@@ -465,6 +465,15 @@ bool eval_possible(tree_t t, unit_registry_t *ur, mir_context_t *mc)
                return false;
          }
 
+         type_t type = nparams > 0 ? get_type_or_null(tree_name(t)) : NULL;
+         if (type != NULL && type_is_array(type)) {
+            // The error for an invalid dimension is reported later
+            int64_t dim;
+            if (!folded_int(tree_value(tree_param(t, 0)), &dim)
+                || dim < 1 || dim > dimension_of(type))
+               return eval_not_possible(t, "invalid dimension");
+         }
+
          return true;
       }
 

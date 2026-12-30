@@ -1076,6 +1076,9 @@ PROTECT           ?i:protect
 <INITIAL,PSL>{BAD_ID}    { return report_bad_identifier(yytext); }
 <*>{SPACE}               { }
 <*>"\n"                  { /* Must match a single character */ }
+<C_COMMENT><<EOF>>       { error_at(&yylloc, "unterminated block comment");
+                           BEGIN(comment_caller);
+                           return 0; }
 <*><<EOF>>               { return 0; }
 <*>.                     { TOKEN(tERROR); }
 

@@ -23,7 +23,8 @@ expect {find objects -kind generic,constant /uut} \
          /uut/reg/k}
 expect {find objects -kind port -r /} {/uut/q /uut/clk}
 expect {find objects /uut/*t*} \
-    {/uut/state /uut/width /uut/rate /uut/depth /uut/total}
+    {/uut/state /uut/cnt /uut/width /uut/rate /uut/depth /uut/tab\
+         /uut/cost /uut/total}
 expect {find objects /} {/clk /q}
 expect {find objects -r -kind generic /} \
     {/uut/width /uut/name /uut/rate /uut/delay /g(0)/i /g(1)/i}

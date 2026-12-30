@@ -6823,7 +6823,7 @@ START_TEST(test_issue942)
 
    const error_t expect[] = {
       {  8, "interface list cannot be empty" },
-      { 13, "wait statement not allowed in process with sensitvity list" },
+      { 13, "wait statement not allowed in process with sensitivity list" },
       { -1, NULL }
    };
    expect_errors(expect);

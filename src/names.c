@@ -1016,7 +1016,9 @@ static symbol_t *make_visible(scope_t *s, ident_t name, tree_t decl,
          }
          else if (dd->origin == origin) {
             diag_t *d = diag_new(DIAG_ERROR, tree_loc(decl));
-            if (type_strict_eq(tree_type(dd->tree), type))
+            if (!type_is_subprogram(type))
+               diag_printf(d, "%pI already declared in this region", name);
+            else if (type_strict_eq(tree_type(dd->tree), type))
                diag_printf(d, "%pT already declared in this region", type);
             else {
                diag_printf(d, "homograph of %pT already declared in this "

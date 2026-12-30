@@ -1,0 +1,746 @@
+D constant c : bit_vector := 8y"00";
+  1 error: unexpected string while parsing constant declaration, expecting one of **, when or ;
+D constant c : bit_vector := q"00";
+  1 error: unexpected string while parsing constant declaration, expecting one of **, when or ;
+D type t is range 1 to integer'record;
+  1 error: record attribute is not supported in VHDL-2008
+D constant c : integer := work'high;
+  1 error: prefix of 'HIGH attribute does not have a range
+D signal s : bit; subtype t is integer range s'range'record;
+  1 error: record attribute is not supported in VHDL-2008
+D subtype t is nosuch;
+  1 error: no visible declaration for NOSUCH
+D subtype t is integer range 1 to 2.0;
+  1 error: type mismatch in range: left is INTEGER, right is universal_real
+D subtype t is integer range true;
+  1 error: invalid expression in range constraint
+D subtype t is integer range "a" to "b";
+  1 error: type of string literal cannot be determined from the surrounding context
+D type t is range 1.0 to 2;
+  1 error: type of right bound must be of some floating-point type but have universal_integer
+D type t is range 1 to 2.0;
+  1 error: type of right bound must be of some integer type but have universal_real
+D type t is range 1 to 'a';
+  1 error: type of right bound must be of some integer type but have CHARACTER
+D type t is range 'a' to 1;
+  1 error: type of left bound must be of some integer type but have CHARACTER
+D type t is range 1 to 5 units u; v = 2 w; end units;
+  1 error: no visible declaration for W
+D type t is range 1 to 5 units u; u = 2 u; end units;
+  1 error: U already declared in this region
+D type t is (a, b, a);
+  1 error: duplicate enumeration literal A
+D type t is ();
+  1 error: unexpected ) while parsing enumeration literal, expecting identifier
+D type t is array (integer range <>, 1 to 2) of bit;
+  1 error: unexpected integer while parsing type mark, expecting identifier
+D type t is array (real) of bit;
+  1 error: type of range bounds REAL is not discrete
+D type t is array (1 to 2) of bit_vector;
+  0 
+D type t is record a : t; end record;
+  1 error: no visible declaration for T
+D type t is record a : bit; a : bit; end record;
+  1 error: duplicate field name A
+D type t is record a : bit; end record t2;
+  1 error: expected record type definition trailing identifier to match T
+D type t is record a : file_open_kind end record;
+  1 error: unexpected end while parsing element declaration, expecting ;
+D type t is access bit; signal s : t;
+  1 error: signals may not have access type
+D type t is file of bit; variable v : t;
+  1 error: unexpected variable while parsing block declarative item, expecting one of signal, type, subtype, file,
+D type t; constant c : t := 1;
+  1 error: invalid use of incomplete type T
+D type t; signal s : t;
+  1 error: invalid use of incomplete type T
+D type t is file of t2;
+  1 error: no visible declaration for T2
+D file f : integer;
+  1 error: file declarations must have file type
+D file f : std.textio.text open 1 is "x";
+  1 error: open mode must have type FILE_OPEN_KIND
+D file f : std.textio.text is 1;
+  1 error: file name must have type STRING
+D signal s : bit := 1;
+  1 error: type of initial value universal_integer does not match type of declaration BIT
+D signal s : bit := '0' after 1 ns;
+  1 error: unexpected after while parsing signal declaration, expecting one of **, when or ;
+D signal s : bit bus;
+  1 error: guarded signal must have resolved subtype
+D signal s : bit register;
+  1 error: guarded signal must have resolved subtype
+D signal s : bit_vector;
+  1 error: declaration of signal S cannot have unconstrained type BIT_VECTOR
+D signal s : integer range 5 to 1.0;
+  1 error: type mismatch in range: left is INTEGER, right is universal_real
+D constant c : bit;
+  1 error: deferred constant declarations are only permitted in packages
+D constant c : integer := "abc";
+  1 error: type of string literal cannot be determined from the surrounding context
+D variable v : bit;
+  1 error: unexpected variable while parsing block declarative item, expecting one of signal, type, subtype, file,
+D shared variable v : bit;
+  1 error: shared variable V must have protected type
+D shared variable v : nosuch;
+  1 error: no visible declaration for NOSUCH
+D alias a : integer is nosuch;
+  1 error: no visible declaration for NOSUCH
+D signal s : bit; alias a [return bit] : bit is s;
+  1 error: unexpected [ while parsing alias declaration, expecting one of : or is
+D signal s : bit; alias a : integer is s;
+  1 error: type of aliased object BIT does not match expected type INTEGER
+D signal s : bit; alias a [bit] is s;
+  1 error: unexpected [ while parsing alias declaration, expecting one of : or is
+D alias a is 5;
+  1 error: unexpected integer while parsing name, expecting one of string or identifier
+D alias a is work.nosuch.x;
+  1 error: design unit NOSUCH not found in library WORK
+D attribute a : nosuch;
+  1 error: no visible declaration for NOSUCH
+D attribute a : integer; attribute a of nosuch : signal is 1;
+  1 error: no visible declaration for NOSUCH
+D attribute a : integer; signal s : bit; attribute a of s : constant is 1;
+  1 error: class of object S is signal not constant
+D attribute a : integer; signal s : bit; attribute a of s : signal is "x";
+  1 error: type of string literal cannot be determined from the surrounding context
+D signal s : bit; attribute s of s : signal is 1;
+  1 error: name S is not an attribute declaration
+D attribute foo of all : signal is 1;
+  1 error: no visible declaration for FOO
+D component c port (a : in bit) end component;
+  1 error: unexpected end while parsing port clause, expecting ;
+D component c port (a, a : in bit); end component;
+  1 error: A already declared in this region
+D component c is end component d;
+  1 error: expected trailing component declaration label to match C
+D component c port (a : in bit := 1); end component;
+  1 error: type of default value universal_integer does not match type of declaration BIT
+D for u : nosuch use entity work.nosuch;
+  1 error: no visible declaration for NOSUCH
+D for all : nosuch use open;
+  1 error: no visible declaration for NOSUCH
+D group g : t (a);
+  1 error: no visible declaration for T
+D signal s : bit; group g : s (s);
+  1 error: S does not name a group template
+D group t is (signal, nosuch);
+  1 error: unexpected identifier while parsing entity class, expecting one of entity, procedure, type, signal, lab
+D disconnect s : bit after 1 ns;
+  1 error: no visible declaration for S
+D signal s : bit; disconnect s : bit after 1 ns;
+  1 error: signal name S in disconnection specification must denote a guarded signal
+D function f return bit is begin return 1; end function;
+  1 error: expected return type BIT but have universal_integer
+D function f return bit is begin return; end function;
+  1 error: return in function must have an expression
+D function f return bit is begin wait; return '0'; end function;
+  1 error: wait statement not allowed in function body
+D function f return bit is begin return '0'; end function g;
+  1 error: expected trailing subprogram body label to match F
+D function f (x : out bit) return bit is begin return '0'; end function;
+  1 error: function parameters must have mode IN
+D function f (variable x : bit) return bit is begin return '0'; end function;
+  1 error: class of function parameters must be CONSTANT, SIGNAL, or FILE
+D function f (x : bit; x : bit) return bit is begin return x; end function;
+  1 error: X already declared in this region
+D function f (x : bit) return nosuch is begin return x; end function;
+  1 error: no visible declaration for NOSUCH
+D function "foo" (x : bit) return bit is begin return x; end function;
+  1 error: "foo" is not an operator symbol
+D function "and" (x, y, z : bit) return bit is begin return x; end function;
+  1 error: logical operator must have either one or two operands
+D function "not" (x, y : bit) return bit is begin return x; end function;
+  1 error: unary operator must have one operand
+D function "+" return bit is begin return '0'; end function;
+  1 error: binary operator must have two operands
+D procedure "and" (x : bit) is begin end procedure;
+  1 error: procedure name must be an identifier
+D procedure p (x : bit) is begin return 1; end procedure;
+  1 error: cannot return a value from a procedure
+D procedure p (signal x : bit := '0') is begin end procedure;
+  1 error: parameter of class SIGNAL cannot have a default value
+D procedure p (file x : bit) is begin end procedure;
+  1 error: formal parameter X with class FILE must have file type
+D procedure p (constant x : out bit) is begin end procedure;
+  1 error: parameter of class CONSTANT must have mode IN
+D procedure p (x : inout std.textio.text) is begin end procedure;
+  1 error: formal parameter X with file type must have class FILE
+D procedure p is begin p2; end procedure;
+  1 error: no visible subprogram declaration for P2
+D pure function f return integer is begin report "x"; return now; end;
+  1 error: pure function F cannot call impure function NOW
+D shared variable v : integer; pure function f return integer is begin return v; end;
+  1 error: shared variable V must have protected type
+D function f return integer; constant c : integer := f; function f return integer is begin return 1; end;
+  1 error: subprogram F [return INTEGER] called before its body has been elaborated
+D function f return integer;
+  1 error: missing body for function F [return INTEGER]
+D procedure p;
+  1 error: missing body for procedure P []
+D type p is protected procedure q; end protected;
+  1 error: missing body for protected type P
+D type p is protected procedure q; end protected; type p is protected body end protected body;
+  1 error: missing body for procedure Q []
+D type p is protected body end protected body;
+  1 error: no visible declaration for P
+D type p is protected end protected q;
+  1 error: expected trailing protected type declaration label to match P
+D package q is new nosuch;
+  1 error: no visible declaration for NOSUCH
+D package q is new work.nosuch generic map (1);
+  1 error: design unit NOSUCH not found in library WORK
+D package q is end package; package body r is end package body;
+  1 error: no visible declaration for R
+D package q is generic (n : integer); end package;
+  0 
+D package q is generic (n : integer); end package; package r is new q;
+  1 error: missing actual for generic N without a default expression
+D package q is generic (n : integer); end package; package r is new q generic map (m => 1);
+  1 error: R has no generic named M
+D package q is generic (n : integer); end package; package r is new q generic map ("x");
+  1 error: type of string literal cannot be determined from the surrounding context
+D package q is generic (type t); end package; package r is new q generic map (5);
+  1 error: unexpected integer while parsing subtype indication, expecting identifier
+D package q is generic (function f return bit); end package; package r is new q generic map (5);
+  1 error: actual for generic F is not the name of a subprogram
+D package q is generic (function f return bit); end package; package r is new q generic map (nosuch);
+  1 error: no visible subprogram or enumeration literal NOSUCH matches signature [return BIT]
+D package q is generic (n : integer); end package; package r is new q generic map (1, 2);
+  1 error: found at least 2 positional actuals but R has only 1 generic
+D package q is generic (n : integer); end package; package r is new q generic map (n => 1, n => 2);
+  1 error: formal generic N already has an actual
+D use nosuch.all;
+  1 error: no visible declaration for NOSUCH
+D use work.nosuch.all;
+  1 error: design unit NOSUCH not found in library WORK
+D use std.nosuch;
+  1 error: design unit NOSUCH not found in library STD
+D use std.textio.nosuch;
+  1 error: name NOSUCH not found in package STD.TEXTIO
+D use 5;
+  1 error: unexpected integer while parsing use clause, expecting identifier
+D library nosuch_lib;
+  1 error: unexpected library while parsing block declarative item, expecting one of signal, type, subtype, file, 
+D constant c : integer := <<signal .a.b : integer>>;
+  0 
+D constant c : integer := <<nosuch a : integer>>;
+  1 error: unexpected identifier while parsing external name, expecting one of constant, signal or variable
+D constant c : integer := (1 + );
+  1 error: unexpected ) while parsing primary, expecting one of (, integer, real, null, identifier, string, bit st
+D constant c : integer := 1 + "a";
+  1 error: type of string literal cannot be determined from the surrounding context
+D constant c : integer := abs true;
+  1 error: no matching operator "abs" [BOOLEAN return INTEGER]
+D constant c : integer := 1 ** 2.0;
+  1 error: no matching operator "**" [INTEGER, universal_real return INTEGER]
+D constant c : boolean := 1 and 2;
+  1 error: no matching operator "and" [universal_integer, universal_integer, universal_integer, universal_integer 
+D constant c : boolean := 1 nand 2 nand 3;
+  1 error: unexpected nand while parsing constant declaration, expecting one of **, when or ;
+D constant c : boolean := 1 < true;
+  1 error: no matching operator "<" [universal_integer, BOOLEAN return BOOLEAN]
+D constant c : bit_vector(1 to 3) := "10";
+  1 error: expected 3 elements in string literal but have 2
+D constant c : bit_vector(1 to 3) := (1 => '0');
+  1 error: length of value 1 does not match length of target 3 for constant C
+D constant c : bit_vector(1 to 3) := ('0', 1 => '1', others => '0');
+  1 error: named and positional associations cannot be mixed in array aggregates
+D constant c : bit_vector(1 to 3) := (others => '0', others => '1');
+  1 error: only a single others association allowed in aggregate
+D constant c : bit_vector(1 to 3) := (others => '0', 1 => '1');
+  1 error: named association must not follow others association in aggregate
+D constant c : bit_vector(1 to 3) := (1 => '0', 1 => '1', 2 => '0');
+  1 error: value 1 is already covered
+D constant c : bit_vector(1 to 3) := (5 => '0', others => '1');
+  1 error: aggregate choice index 5 outside of NATURAL range 1 to 3
+D constant c : bit_vector := (others => '0');
+  1 error: index range of array aggregate with others choice cannot be determined from the context
+D type r is record a, b : integer; end record; constant c : r := (1, 2, 3);
+  1 error: 3 positional associations given but record type R only has 2 fields
+D type r is record a, b : integer; end record; constant c : r := (a => 1);
+  1 error: field B does not have a value
+D type r is record a, b : integer; end record; constant c : r := (a => 1, z => 2);
+  1 error: record type R has no field named Z
+D type r is record a, b : integer; end record; constant c : r := (a => 1, a => 2, b => 3);
+  1 error: field A was already given a value by earlier named choice
+D type r is record a, b : integer; end record; constant c : r := (1, a => 2);
+  1 error: field A was already given a value by earlier positional choice
+D type r is record a, b : integer; end record; constant c : r := (a to b => 2);
+  1 error: an element association with a choice that is a discrete range is only allowed in an array aggregate
+D type r is record a : integer; end record; constant c : r := (a => 1); constant d : integer := c.z;
+  1 error: record type R has no field named Z
+D type r is record a : bit_vector; end record; signal s : r;
+  1 error: declaration of signal S cannot have unconstrained type R
+D type r is record a : bit_vector; end record; signal s : r(z(1 to 2));
+  1 error: record type R has no field named Z
+D type r is record a : bit; end record; signal s : r(a(1 to 2));
+  1 error: field A in record element constraint is already constrained
+D constant c : integer := integer'nosuch(1);
+  1 error: object INTEGER has no attribute NOSUCH
+D constant c : integer := integer'pos;
+  1 error: attribute POS requires a parameter
+D constant c : integer := integer'pos(1, 2);
+  1 error: unexpected , while parsing attribute name, expecting one of ** or )
+D constant c : integer := integer'pos(true);
+  1 error: expected type INTEGER for attribute POS parameter but have BOOLEAN
+D constant c : integer := bit_vector'length;
+  1 error: value 2147483648 outside of INTEGER range -2147483648 to 2147483647 for constant C
+D constant v : bit_vector(1 to 2) := "10"; constant c : integer := v'length(2);
+  1 error: invalid dimension 2 for type BIT_VECTOR
+D constant v : bit_vector(1 to 2) := "10"; constant c : integer := v'length(true);
+  1 error: dimension parameter of attribute LENGTH must be a locally static expression of type universal_integer
+D constant v : integer := 1; constant c : integer := v'event;
+  1 error: prefix of attribute EVENT must denote a signal
+D constant c : integer := integer'left(1);
+  1 error: prefix of attribute LEFT with dimension is not an array
+D constant c : string := integer'image;
+  1 error: attribute IMAGE requires a parameter
+D constant c : string := integer'image(2.0);
+  1 error: expected type INTEGER for attribute IMAGE parameter but have universal_real
+D constant c : integer := integer'value(5);
+  1 error: expected type STRING for attribute VALUE parameter but have universal_integer
+D type r is record a : bit; end record; constant c : integer := r'left;
+  1 error: prefix does not have attribute LEFT
+D signal s : bit; constant c : bit := s'delayed;
+  0 
+D signal s : bit; signal t : bit := s'driving_value;
+  0 
+D signal s : bit; constant c : integer := s(1);
+  1 error: cannot index non-array type BIT
+D signal s : bit_vector(1 to 2); constant c : bit := s(1, 2);
+  1 error: prefix of indexed name has 1 dimensions but 2 indices given
+D signal s : bit_vector(1 to 2); constant c : bit := s(true);
+  1 error: type of index BOOLEAN does not match type of array dimension NATURAL
+D signal s : bit_vector(1 to 2); constant c : bit := s(5);
+  1 error: array S index 5 outside of NATURAL range 1 to 2
+D signal s : bit_vector(1 to 2); constant c : bit_vector := s(1 to 5);
+  1 error: array S slice right index 5 outside of NATURAL range 1 to 2
+D signal s : bit_vector(1 to 2); constant c : bit_vector := s(2 downto 1);
+  1 error: range direction of slice DOWNTO does not match prefix TO
+D constant c : integer := character(1);
+  1 error: conversion only allowed between closely related types
+D constant c : bit_vector := bit_vector(5);
+  1 error: conversion only allowed between closely related types
+D constant c : integer := integer'(true);
+  1 error: operand of qualified expression must have type INTEGER
+D constant c : integer := new integer;
+  1 error: cannot determine type of allocator expression from the surrounding context
+D type a is access integer; constant c : a := new nosuch;
+  1 error: no visible declaration for NOSUCH
+D constant c : integer := 1.all;
+  1 error: unexpected . while parsing constant declaration, expecting one of **, when or ;
+D constant c : time := 5 foo;
+  1 error: no visible declaration for FOO
+D constant c : integer := 16#xyz#;
+  1 error: unexpected # while parsing constant declaration, expecting one of **, when or ;
+D constant c : integer := 99999999999999999999;
+  1 error: value 99999999999999999999 is outside implementation defined range of universal_integer
+D constant c : integer := 1 mod 0;
+  0 
+D constant c : integer := 2147483648;
+  1 error: value 2147483648 outside of INTEGER range -2147483648 to 2147483647 for constant C
+D subtype s is nosuch_func bit;
+  1 error: no visible subprogram declaration for NOSUCH_FUNC
+D function rs (x : bit) return bit is begin return x; end; subtype s is rs bit;
+  1 error: parameter of resolution function must be an unconstrained array type
+D view v of nosuch is a : in; end view;
+  1 warning: VIEW is a reserved word in VHDL-2019
+D constant c : integer := (1, 2);
+  1 error: type of aggregate cannot be determined from the surrounding context
+D constant c : integer := ?? '1';
+  1 error: type of initial value BOOLEAN does not match type of declaration INTEGER
+D constant c : boolean := bit'subtype'left;
+  1 error: type of initial value BIT does not match type of declaration BOOLEAN
+S if 1 then null; end if;
+  1 error: type of condition must be BOOLEAN but have universal_integer
+S if true then null; end if foo;
+  1 error: unexpected trailing label for if statement without label
+S case 1 is when 1 => null; end case;
+  0 
+S case true is when true => null; when true => null; when others => null; end case;
+  0 
+S case true is when others => null; when false => null; end case;
+  1 error: others choice must appear last
+S case 1 is when "a" => null; when others => null; end case;
+  1 error: type of string literal cannot be determined from the surrounding context
+S case 1.0 is when 1.0 => null; when others => null; end case;
+  1 error: case expression must have a discrete type or one dimensional character array type
+S case bit_vector'("10") is when "1" => null; when others => null; end case;
+  0 
+S case 1 is when 1 to 5 => null; when 3 => null; when others => null; end case;
+  0 
+S case 1 is when 1 to 2.0 => null; when others => null; end case;
+  1 error: type mismatch in range: left is universal_integer, right is universal_real
+S case? 1 is when 1 => null; when others => null; end case;
+  1 error: unexpected ; while parsing case statement, expecting ?
+S while 1 loop end loop;
+  1 error: type of loop condition must be BOOLEAN but is universal_integer
+S for i in 1 to 2.0 loop end loop;
+  1 error: type mismatch in range: left is universal_integer, right is universal_real
+S for i in nosuch loop end loop;
+  1 error: no visible declaration for NOSUCH
+S for i in 1 to 2 loop i := 1; end loop;
+  1 error: target of variable assignment must be a variable name or aggregate
+S for i in bit_vector loop end loop;
+  1 error: cannot use attribute 'RANGE with unconstrained array type BIT_VECTOR
+S exit;
+  1 error: cannot use exit statement outside loop
+S next;
+  1 error: cannot use next statement outside loop
+S l: loop exit m; end loop;
+  1 error: no visible declaration for M
+S l: if true then exit l; end if;
+  1 error: L is not a loop statement
+S loop next foo when true; end loop;
+  1 error: no visible declaration for FOO
+S loop exit when 1; end loop;
+  1 error: type of exit condition must be BOOLEAN but is universal_integer
+S loop end loop foo;
+  1 error: unexpected trailing label for loop statement without label
+S wait for 5;
+  1 error: type of delay must be TIME but have universal_integer
+S wait until 1;
+  1 error: type of condition must be BOOLEAN but have universal_integer
+S wait on 5;
+  1 error: unexpected integer while parsing name, expecting one of string or identifier
+S wait on nosuch;
+  1 error: no visible declaration for NOSUCH
+S assert 1;
+  1 error: type of assertion expression must be BOOLEAN but is universal_integer
+S assert true report 5;
+  1 error: type of message must be STRING but is universal_integer
+S assert true severity 5;
+  1 error: type of severity must be SEVERITY_LEVEL but is universal_integer
+S report 5;
+  1 error: type of message must be STRING but is universal_integer
+S report "x" severity "y";
+  1 error: type of string literal cannot be determined from the surrounding context
+S return 1;
+  1 error: return statement not allowed outside subprogram
+S nosuch;
+  1 error: no visible subprogram declaration for NOSUCH
+S nosuch(1);
+  1 error: no visible subprogram declaration for NOSUCH
+S v := true;
+  1 error: type of value BOOLEAN does not match type of target INTEGER
+S v := '1' after 1 ns;
+  1 error: ambiguous use of enumeration literal '1'
+S nosuch := 1;
+  1 error: no visible declaration for NOSUCH
+S 5 := 1;
+  1 error: unexpected integer while parsing sequential statement, expecting one of wait, identifier, assert, repor
+S k := 1;
+  1 error: target of variable assignment must be a variable name or aggregate
+S s := '1';
+  1 error: target of variable assignment must be a variable name or aggregate
+S v <= 1;
+  1 error: variable V is not a valid target of signal assignment
+S s <= 1;
+  1 error: type of value universal_integer does not match type of target BIT
+S s <= '1' after 1;
+  1 error: type of delay must be TIME but have universal_integer
+S s <= '1' after 2 ns, '0' after 1 ns;
+  1 error: assignment delays must be in ascending time order
+S s <= reject 1 inertial '1';
+  1 error: reject interval must have type TIME but have universal_integer
+S s <= reject 5 ns inertial '1' after 1 ns;
+  1 error: rejection limit may not be greater than first assignment delay
+S s <= guarded '1';
+  1 error: unexpected guarded while parsing primary, expecting one of ??, (, integer, real, null, identifier, stri
+S s <= null;
+  1 error: a null waveform element is only valid when the target is a guarded signal
+S (s, s) <= bit_vector'("10");
+  1 error: signal S is identifed more than once in aggregate target
+S (v, k) := bv;
+  1 error: type of positional association INTEGER does not match aggregate element type BIT or the aggregate type 
+S (v, 5) := bv;
+  1 error: type of positional association INTEGER does not match aggregate element type BIT or the aggregate type 
+S i <= '1';
+  0 
+S s <= force 1;
+  1 error: type of force expression universal_integer does not match type of target BIT
+S s <= release '1';
+  1 error: unexpected identifier while parsing simple force assignment, expecting ;
+S k <= force '1';
+  1 error: ambiguous use of enumeration literal '1'
+S v <= release;
+  1 error: variable V is not a valid target of simple release assignment
+S o := bv;
+  1 error: type of value BIT_VECTOR does not match type of target STRING
+S bv := o;
+  1 error: type of value STRING does not match type of target BIT_VECTOR
+S bv(1 to 5) := "10101";
+  1 error: array BV slice right index 5 outside of NATURAL range 1 to 2
+S bv(true) := '1';
+  1 error: type of index BOOLEAN does not match type of array dimension NATURAL
+S write(l, "x");
+  1 error: no visible subprogram declaration for WRITE
+S std.textio.write(5, 6);
+  1 error: no matching subprogram STD.TEXTIO.WRITE [universal_integer, universal_integer, INTEGER]
+S deallocate(v);
+  1 error: no visible subprogram declaration for DEALLOCATE
+S file_close(v);
+  1 error: no visible subprogram declaration for FILE_CLOSE
+S s'delayed := '1';
+  1 error: target of variable assignment must be a variable name or aggregate
+S s'stable <= true;
+  1 error: target of signal assignment must be a signal name or aggregate
+S null
+  1 error: unexpected wait while parsing null statement, expecting ;
+S begin null; end;
+  1 error: unexpected begin while parsing sequential statement, expecting one of wait, identifier, assert, report,
+S if true then null; else null; else null; end if;
+  1 error: unexpected else while parsing if statement, expecting end
+S pr(1);
+  0 
+S pr(x => 1, x => 2);
+  1 error: formal parameter X already has an associated actual
+S pr(z => 1);
+  1 error: no possible overload of PR has formal Z
+S pr(1, 2, 3);
+  1 error: too many positional parameters for subprogram PR [INTEGER]
+S pr;
+  1 error: missing actual for formal parameter X without default value
+S prs(v);
+  1 error: type of actual INTEGER does not match formal X type BIT
+S pro(1);
+  1 error: actual for formal X with class VARIABLE must be a name denoting a variable
+S pro(k);
+  1 error: actual for formal X with class VARIABLE must be a name denoting a variable
+S fn(1);
+  1 error: function FN [INTEGER return INTEGER] cannot be called as a procedure
+C nosuch;
+  1 error: no visible subprogram declaration for NOSUCH
+C u : nosuch;
+  1 error: no visible subprogram declaration for NOSUCH
+C u : entity work.nosuch;
+  1 error: design unit NOSUCH not found in library WORK
+C u : entity nosuch.nosuch;
+  1 error: no visible declaration for NOSUCH.NOSUCH
+C u : component nosuch;
+  1 error: no visible declaration for NOSUCH
+C u : configuration work.nosuch;
+  1 error: design unit NOSUCH not found in library WORK
+C u : entity work.e(nosuch);
+  1 error: design unit E-NOSUCH not found in library WORK
+C u : entity work.e port map (1);
+  1 error: found at least 1 positional actuals but WORK.E has only 0 ports
+C u : entity work.e generic map (1);
+  1 error: found at least 1 positional actuals but WORK.E has only 0 generics
+C entity work.e;
+  1 error: component instantiation statement must have a label
+C u : cc port map (s, s, s);
+  1 error: found at least 3 positional actuals but CC has only 2 ports
+C u : cc port map (a => s, a => s);
+  1 error: formal port A already has an actual
+C u : cc port map (z => s);
+  1 error: CC has no port named Z
+C u : cc port map (a => 5);
+  1 error: type of actual universal_integer does not match type BIT of formal port A
+C u : cc port map (a => open);
+  0 
+C u : cc port map (b => '1', a => s);
+  0 
+C u : cc port map (b => k, a => s);
+  0 
+C u : cc generic map (n => 1) port map (s, s);
+  1 error: CC has no generic named N
+C u : cc port map (a => s'nosuch, b => s);
+  1 error: object S has no attribute NOSUCH
+C g : if true generate end generate h;
+  1 error: expected trailing if generate statement label to match G
+C g : if 1 generate end generate;
+  1 error: type of condition must be BOOLEAN but have universal_integer
+C g : if s generate end generate;
+  1 error: condition of generate statement must be static
+C g : for i in 1 to 2.0 generate end generate;
+  1 error: type mismatch in range: left is universal_integer, right is universal_real
+C g : for i in 1 to v generate end generate;
+  1 error: range of generate statement must be static
+C g : case 1 generate when 1 => end generate;
+  0 
+C g : case 1 generate when 1 => when 1 => when others => end generate;
+  0 
+C if true generate end generate;
+  1 error: generate statement must have a label
+C case 1 generate when others => end generate;
+  1 error: generate statement must have a label
+C b : block (1) is begin end block;
+  1 error: guard expression must have type BOOLEAN but found universal_integer
+C b : block is begin end block c;
+  1 error: expected trailing block statement label to match B
+C b : block is port (a : in bit); port map (5); begin end block;
+  1 error: type of actual universal_integer does not match type BIT of formal port A
+C s <= '1' when 1 else '0';
+  1 error: type of condition must be BOOLEAN
+C with s select s <= '1' when 1, '0' when others;
+  1 error: case choice must have type BIT but found universal_integer
+C with s select s <= '1' when '1';
+  1 error: missing choice for element '0' of type BIT
+C with nosuch select s <= '1' when '1';
+  1 error: no visible declaration for NOSUCH
+C s <= guarded '1';
+  1 error: guarded assignment has no visible guard signal
+C assert 1;
+  1 error: type of assertion expression must be BOOLEAN but is universal_integer
+C 5;
+  1 error: unexpected integer while parsing concurrent statement, expecting one of process, postponed, component, 
+C s(1);
+  1 error: cannot index non-array type BIT
+C postponed nosuch;
+  1 error: no visible subprogram declaration for NOSUCH
+C process (nosuch) begin end process;
+  1 error: no visible declaration for NOSUCH
+C process (k) begin end process;
+  1 error: name K in sensitivity list is not a signal
+C process (s) begin wait; end process;
+  1 error: wait statement not allowed in process with sensitivity list
+C process (all) begin wait; end process;
+  1 error: wait statement not allowed in process with sensitivity list
+C process begin null; end process foo;
+  1 error: unexpected trailing label for process statement without label
+C p : process begin wait; end process q;
+  1 error: expected trailing process statement label to match P
+C process signal x : bit; begin wait; end process;
+  1 error: unexpected signal while parsing process declarative item, expecting one of (, is, variable, type, subty
+C process begin wait; end postponed process;
+  1 error: unexpected postponed while parsing process statement, expecting process
+C l1 : s <= '1'; l1 : s <= '0';
+  1 error: L1 already declared in this region
+E entity e is end entity f;
+  1 error: expected trailing entity declaration label to match E
+E entity e is port (a : in bit) end entity;
+  1 error: unexpected end while parsing port clause, expecting ;
+E entity e is port (a : nosuch bit); end entity;
+  1 error: no visible subprogram declaration for NOSUCH
+E entity e is port (a : in bit; a : in bit); end entity;
+  1 error: A already declared in this region
+E entity e is port (a : in std.textio.text); end entity;
+  1 error: port A cannot be declared with file type TEXT
+E entity e is generic (a : out integer); end entity;
+  1 error: invalid object class variable for generic A
+E entity e is generic (type t is nosuch); end entity;
+  1 error: unexpected identifier while parsing incomplete type definition, expecting one of private, <>, (, range,
+E entity e is generic (package p is new nosuch generic map (<>)); end entity;
+  1 error: no visible declaration for NOSUCH
+E entity e is generic (function f return bit is nosuch); end entity;
+  1 error: no visible subprogram or enumeration literal NOSUCH matches signature [return BIT]
+E entity e is port (); end entity;
+  1 error: interface list cannot be empty
+E entity e is begin s <= '1'; end entity;
+  1 error: unexpected <= while parsing concurrent procedure call statement, expecting one of ( or ;
+E entity e is end; architecture a of nosuch is begin end;
+  1 error: design unit NOSUCH not found in library WORK
+E architecture a of nosuch is begin end architecture;
+  1 error: design unit NOSUCH not found in library WORK
+E entity e is end; architecture a of e is begin end architecture b;
+  1 error: expected trailing architecture body label to match A
+E package p is end package q;
+  1 error: expected trailing package declaration label to match P
+E package body nosuch is end package body;
+  1 error: design unit NOSUCH not found in library WORK
+E entity e is end; package body e is end package body;
+  1 error: unit WORK.E is not a package
+E package p is constant c : integer; end; package body p is end;
+  1 error: deferred constant C was not given a value in the package body
+E package p is signal s : bit; end; package body p is signal t : bit; end;
+  1 error: unexpected signal while parsing package body declarative item, expecting one of function, procedure, sh
+E package p is function f return bit; end; package body p is end;
+  1 error: missing body for function F [return BIT]
+E configuration c of nosuch is for a end for; end;
+  1 error: design unit NOSUCH not found in library WORK
+E entity e is end; configuration c of e is for nosuch end for; end;
+  1 error: cannot find architecture NOSUCH of entity WORK.E
+E entity e is end; architecture a of e is begin end; configuration c of e is for a for nosuch end for; end for; end;
+  1 error: no visible declaration for NOSUCH
+E entity e is end; architecture a of e is begin end; configuration c of e is for a for u : cc end for; end for; end;
+  1 error: no visible declaration for CC
+E entity e is end; architecture a of e is begin end; configuration c of e is for a end for; end configuration d;
+  1 error: expected trailing configuration declaration label to match C
+E entity e is end; architecture a of e is signal s : bit; begin end; configuration c of e is for a for u : s end for; end for; end;
+  1 error: no visible declaration for S
+E context c is library ieee; use ieee.nosuch.all; end context;
+  1 error: design unit NOSUCH not found in library IEEE
+E context c is end context d;
+  1 error: expected trailing context declaration label to match C
+E context nosuch; entity e is end;
+  1 error: no visible declaration for NOSUCH
+E context work.nosuch; entity e is end;
+  1 error: design unit NOSUCH not found in library WORK
+E entity x is end; context work.x; entity e is end;
+  1 error: design unit WORK.X is not a context declaration
+E library 5;
+  1 error: unexpected integer while parsing library clause, expecting identifier
+E use work;
+  1 error: unexpected ; while parsing use clause, expecting .
+E foo
+  1 error: unexpected identifier while parsing library unit, expecting one of entity, configuration, architecture,
+E entity
+  1 error: unexpected end of file while parsing entity declaration, expecting identifier
+E entity e
+  1 error: unexpected end of file while parsing entity declaration, expecting is
+E entity e is end; entity e is end; ;
+  1 warning: design unit WORK.E replaces a previously analysed unit with the same name
+E entity 5e is end;
+  1 error: unexpected integer while parsing entity declaration, expecting identifier
+E entity e is port (a : in bit); end; architecture a of e is begin a <= '1'; end;
+  1 error: cannot assign to input port A
+E entity e is port (a : out bit); end; architecture x of e is signal s : bit; begin s <= a; process begin a := '1'; wait; end process; end;
+  1 error: target of variable assignment must be a variable name or aggregate
+E entity e is generic (n : integer); end; architecture x of e is begin process begin n := 1; wait; end process; end;
+  1 error: target of variable assignment must be a variable name or aggregate
+E package p is generic (n : integer); end; use work.p.all; entity e is end;
+  1 error: cannot use an uninstantiated package
+E package p is type t is protected end protected; end; package body p is end;
+  1 error: missing body for protected type T
+E entity e is end; architecture a of e is begin `foo end;
+  1 error: unexpected error while parsing concurrent statement, expecting one of process, postponed, component, en
+E /* unterminated
+  1 error: unterminated block comment
+E entity e is end; architecture a of e is constant s : string := "abc
+  1 error: unterminated string literal
+E entity e is end; architecture a of e is constant s : character := '
+  1 error: unexpected ' while parsing primary, expecting one of ??, (, integer, real, null, identifier, string, bi
+E entity \e is end;
+  1 error: unexpected error while parsing entity declaration, expecting identifier
+E `if TOOL_TYPE = "x" then
+  1 error: unterminated conditional analysis block
+E `error "hello"
+  1 error: hello
+E `else
+  1 error: unexpected `else outside conditional analysis block
+E `if nosuch = "x" then `end if
+  1 error: undefined conditional analysis identifier NOSUCH
+E `protect foo
+  1 error: expected begin_protected while parsing conditional directive but found end of file
+D type t is range 0 to 9; constant v : string := "ab"; constant c : integer := v'high(0);
+  1 error: dimension index 0 out of range for type STRING
+D type t is array (1 to 2, 1 to 3) of bit; constant c : integer := t'length(3);
+  1 error: invalid dimension 3 for type T
+D type t is array (1 to 2, 1 to 3) of bit; signal s : t; constant c : integer := s'left(1 + 2);
+  1 error: invalid dimension 3 for type T
+D signal s : bit_vector(1 to 2); constant c : integer := s'length(0);
+  1 error: invalid dimension 0 for type BIT_VECTOR
+E package p is /* comment
+  1 error: unterminated block comment
+E entity e is end; architecture a of e is begin assert false report integer'image(5 end;
+  1 error: unexpected end while parsing attribute name, expecting one of ** or )
+E entity e is port (p : bit); end; architecture a of e is component c port (p : bit); end component; for u : c use entity work.e port map (nosuch); begin u : c port map (p); end;
+  1 error: no visible declaration for NOSUCH
+E entity e is port (p : bit); end; architecture a of e is component c port (p : bit); end component; for u : c use entity work.e port map (p, p); begin u : c port map (p); end;
+  1 error: found at least 2 positional actuals but WORK.E has only 1 port
+E entity e is port (p : bit); end; architecture a of e is component c port (p : bit); end component; for u, u : c use entity work.e; begin u : c port map (p); end;
+  1 error: duplicate specification for instance U
+E entity e is port (p : bit); end; architecture a of e is component c port (p : bit); end component; for x : c use entity work.e; begin u : c port map (p); end;
+  1 error: instance X not found
+E entity e is port (p : bit); end; architecture a of e is component c port (p : bit); end component; for u : c use entity work.nosuch; begin u : c port map (p); end;
+  1 error: design unit NOSUCH not found in library WORK
+E entity e is port (p : bit); end; architecture a of e is component c port (p : bit); end component; for all : c use entity work.e; for all : c use entity work.e; begin u : c port map (p); end;
+  0 
+E entity e is end; architecture a of e is begin b : block is begin end block; end; configuration c of e is for a for nosuch(1) end for; end for; end;
+  1 error: no visible declaration for NOSUCH
+E entity e is end; architecture a of e is begin g : for i in 1 to 2 generate end generate; end; configuration c of e is for a for g(1 to 5) end for; end for; end;
+  0 
+E entity e is end; architecture a of e is begin g : for i in 1 to 2 generate end generate; end; configuration c of e is for a for g(true) end for; end for; end;
+  0 

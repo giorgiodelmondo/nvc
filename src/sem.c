@@ -3468,7 +3468,7 @@ static bool sem_check_wait(tree_t t, nametab_t *tab)
       // No wait statements allowed in process with sensitivity list
       if (tree_triggers(proc) > 0)
          sem_error(t, "wait statement not allowed in process with "
-                  "sensitvity list");
+                  "sensitivity list");
 
       tree_set_flag(proc, TREE_F_HAS_WAIT);
    }
@@ -3496,7 +3496,7 @@ static bool sem_check_assert(tree_t t, nametab_t *tab)
 
       type_t std_string = std_type(NULL, STD_STRING);
       if (!sem_check_type(message, std_string, tab))
-         sem_error(message, "type of message be %pT but is %pT",
+         sem_error(message, "type of message must be %pT but is %pT",
                    std_string, tree_type(message));
    }
 
@@ -3522,7 +3522,7 @@ static bool sem_check_report(tree_t t, nametab_t *tab)
 
    type_t std_string = std_type(NULL, STD_STRING);
    if (!sem_check_type(message, std_string, tab))
-      sem_error(message, "type of message be %pT but is %pT",
+      sem_error(message, "type of message must be %pT but is %pT",
                 std_string, tree_type(message));
 
    if (tree_has_severity(t)) {

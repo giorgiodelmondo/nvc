@@ -533,7 +533,7 @@ START_TEST(test_assert)
 
    const error_t expect[] = {
       { 17, "type of assertion expression must be BOOLEAN" },
-      { 22, "type of message be STRING" },
+      { 22, "type of message must be STRING" },
       { 27, "type of severity must be SEVERITY_LEVEL" },
       { -1, NULL }
    };
