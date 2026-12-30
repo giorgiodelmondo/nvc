@@ -17,8 +17,10 @@
 
 #include "tree.h"
 #include "util.h"
+#include "diag.h"
 #include "object.h"
 #include "common.h"
+#include "type.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -679,6 +681,9 @@ void tree_copy_generics(tree_t t, tree_t from)
 type_t tree_type(tree_t t)
 {
    item_t *item = lookup_item(&tree_object, t, I_TYPE);
+   if (item->object == NULL && error_count() > 0)
+      return type_new(T_NONE);   // Suppress cascading errors
+
    assert(item->object != NULL);
    return container_of(item->object, struct _type, object);
 }

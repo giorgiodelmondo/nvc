@@ -44,6 +44,7 @@ package text_util is
     function next_delimiter (s : string; pos : natural) return string;
     function count_delimiters (s : string) return natural;
     procedure trim_ws (s : in string; first, last : out natural);
+    procedure trim_string (s : in string; first, last : out natural);
     function find_open (s : string) return natural;
     procedure find_close (s : string; pos : natural);
     procedure report_bad_char (s : string; c : character);

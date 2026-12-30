@@ -365,7 +365,8 @@ static bool sem_check_subtype_helper(tree_t decl, type_t type, nametab_t *tab)
    else if (type_is_access(base))
       base = type_designated(base);
 
-   assert(!is_anonymous_subtype(base));
+   while (is_anonymous_subtype(base))
+      base = type_base(base);   // Only after an earlier error
 
    if (type_is_protected(base))
       sem_error(decl, "subtypes may not have protected base types");
@@ -397,8 +398,6 @@ static bool sem_check_subtype_helper(tree_t decl, type_t type, nametab_t *tab)
       type_t elem = type_elem(type);
       if (is_anonymous_subtype(elem)) {
          // Anonymous subtype created for array element constraint
-         assert(standard() >= STD_08);
-
          if (!sem_check_subtype_helper(decl, elem, tab))
             return false;
       }
@@ -1059,6 +1058,8 @@ static bool sem_check_var_decl(tree_t t, nametab_t *tab)
       return false;
    else if (type_is_none(type))
       return false;
+   else if (type_is_file(type))
+      sem_error(t, "variable %pI may not have file type", tree_ident(t));
 
    const bool is_unconstrained = type_is_unconstrained(type);
 
@@ -4514,6 +4515,10 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
          else if (std_2019 && !type_is_representable(named_type))
             sem_error(t, "cannot use attribute '%pI with non-representable "
                       "type %pT", attr, named_type);
+         else if (predef == ATTR_VALUE && !type_has_value_attr(named_type))
+            sem_error(t, "sorry, attribute '%pI is not supported for arrays "
+                      "with more than one dimension or unconstrained elements",
+                      attr);
 
          type_t std_string = std_type(NULL, STD_STRING);
          type_t arg_type = predef == ATTR_IMAGE ? named_type : std_string;
@@ -5314,13 +5319,16 @@ static bool sem_check_generic_actual(formal_map_t *formals, int nformals,
                       "formal generic %pI", tree_type(value), type,
                       tree_ident(decl));
 
-         assert(tree_kind(value) == T_REF);
+         if (tree_kind(value) != T_REF)
+            sem_error(value, "actual for generic %pI is not the name of a "
+                      "subprogram", tree_ident(decl));
 
          if (!tree_has_ref(value))
             return false;
 
          tree_t sub = tree_ref(value);
-         assert(is_subprogram(sub));
+         if (!is_subprogram(sub))
+            return false;   // Alias of a name with an earlier error
 
          const bool pure_formal = !(tree_flags(decl) & TREE_F_IMPURE);
          const bool pure_actual = !(tree_flags(sub) & TREE_F_IMPURE);

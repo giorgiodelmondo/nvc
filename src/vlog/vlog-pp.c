@@ -47,6 +47,7 @@ typedef struct {
 
 typedef A(macro_arg_t) arg_list_t;
 typedef A(loc_t) loc_stack_t;
+typedef A(ident_t) name_stack_t;
 
 typedef struct {
    ident_t     name;
@@ -69,6 +70,7 @@ static pp_mode_t      mode;
 static parse_state_t  state;
 static hash_t        *macro_args = NULL;
 static loc_stack_t    macro_locs;
+static name_stack_t   macro_names;    // Macros which are being expanded
 static int            line_delta;     // Changed by `line
 static int            arg_newlines;   // In the arguments of a macro usage
 static ident_t        open_usage;     // Macro name at the end of a macro text
@@ -1052,6 +1054,16 @@ static void p_named_macro_usage(ident_t name)
       hash_put(macros, name, (m = dummy));
    }
 
+   for (int i = 0; i < macro_names.count; i++) {
+      if (macro_names.items[i] == name) {
+         // See 1800-2023 section 22.5.1
+         error_at(&macro_locs.items[0], "the text of macro %pQ uses the macro "
+                  "itself", name);
+         arg_newlines = saved_newlines;
+         return;
+      }
+   }
+
    hash_t *old_args = macro_args;
    loc_t loc = state.last_loc;
 
@@ -1119,6 +1131,7 @@ static void p_named_macro_usage(ident_t name)
                 loc.first_line, loc.first_column, loc.column_delta);
 
    APUSH(macro_locs, loc);
+   APUSH(macro_names, name);
    push_buffer(tb_get(m->text), tb_len(m->text), FILE_INVALID);
 
    while (not_at_token(tEOF))
@@ -1139,6 +1152,7 @@ static void p_named_macro_usage(ident_t name)
 
    pop_buffer();
    APOP(macro_locs);
+   APOP(macro_names);
 
    if (emit_loc)
       tb_printf(output, "\n`__nvc_pop\n");

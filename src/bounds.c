@@ -1524,7 +1524,8 @@ static void bounds_check_return(tree_t t)
 
 static void bounds_check_generic_map(tree_t t, tree_t unit)
 {
-   const int ngenmaps = tree_genmaps(t);
+   // There can be more elements in the map than generics after an error
+   const int ngenmaps = MIN(tree_genmaps(t), tree_generics(unit));
    for (int i = 0; i < ngenmaps; i++) {
       tree_t m = tree_genmap(t, i);
       assert(tree_subkind(m) == P_POS);

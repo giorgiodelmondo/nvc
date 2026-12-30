@@ -1022,6 +1022,8 @@ static vcode_reg_t lower_scalar_type_left(lower_unit_t *lu, type_t type)
    return left_reg;
 }
 
+static bool lower_can_use_value(type_t type);
+
 static void lower_check_scalar_bounds(lower_unit_t *lu, vcode_reg_t value,
                                       type_t type, tree_t where, tree_t hint)
 {
@@ -3773,11 +3775,16 @@ static vcode_reg_t lower_array_slice(lower_unit_t *lu, tree_t slice,
       return emit_wrap(ptr_reg, &dim0, 1);
 }
 
-static inline void lower_copy_vals(vcode_reg_t *restrict dst,
+static inline void lower_copy_vals(vcode_reg_t *restrict dst, int ndst,
+                                   int64_t off,
                                    const vcode_reg_t *restrict src, int n)
 {
    assert(n >= 0);
-   memcpy(dst, src, n * sizeof(vcode_reg_t));
+
+   // The sizes of the sub-aggregates can be different when an expression
+   // is folded before the bounds are checked
+   if (off >= 0 && off + n <= ndst)
+      memcpy(dst + off, src, n * sizeof(vcode_reg_t));
 }
 
 static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
@@ -3826,7 +3833,7 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
       switch (tree_subkind(a)) {
       case A_POS:
       case A_CONCAT:
-         lower_copy_vals(vals + pos, sub, nsub);
+         lower_copy_vals(vals, *n_elems, pos, sub, nsub);
          pos += nsub;
          break;
 
@@ -3834,15 +3841,14 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
          {
             const int64_t name = assume_int(tree_name(a));
             const int64_t off  = is_downto ? left - name : name - left;
-            lower_copy_vals(vals + (off * nsub), sub, nsub);
+            lower_copy_vals(vals, *n_elems, off * nsub, sub, nsub);
          }
          break;
 
       case A_OTHERS:
-         assert((*n_elems % nsub) == 0);
-         for (int j = 0; j < (*n_elems / nsub); j++) {
+         for (int j = 0; nsub > 0 && j < (*n_elems / nsub); j++) {
             if (vals[j * nsub] == VCODE_INVALID_REG)
-               lower_copy_vals(vals + (j * nsub), sub, nsub);
+               lower_copy_vals(vals, *n_elems, j * nsub, sub, nsub);
          }
          break;
 
@@ -3855,7 +3861,7 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
 
             for (int j = r_low; j <= r_high; j++) {
                const int64_t off = is_downto ? left - j : j - left;
-               lower_copy_vals(vals + (off * nsub), sub, nsub);
+               lower_copy_vals(vals, *n_elems, off * nsub, sub, nsub);
             }
          }
          break;
@@ -3868,7 +3874,7 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
             const int64_t r_left = assume_int(tree_left(r));
             const int64_t off = is_downto ? left - r_left : r_left - left;
 
-            lower_copy_vals(vals + off, sub, nsub);
+            lower_copy_vals(vals, *n_elems, off, sub, nsub);
          }
          break;
       }
@@ -3877,14 +3883,21 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
          free(sub);
    }
 
-#ifdef DEBUG
    for (int i = 0; i < *n_elems; i++) {
-      if (vals[i] == VCODE_INVALID_REG) {
+      if (vals[i] != VCODE_INVALID_REG)
+         continue;
+      else if (lu->mode == LOWER_THUNK) {
+         // Will be an error when the bounds are checked
+         type_t elem = type_elem_recur(type);
+         vals[i] = emit_undefined(lower_type(elem), lower_bounds(elem));
+      }
+#ifdef DEBUG
+      else {
          vcode_dump();
          fatal_trace("missing constant array element %d", i);
       }
-   }
 #endif
+   }
 
    return vals;
 }
@@ -5499,6 +5512,12 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
          tree_t value = tree_value(tree_param(expr, 0));
          type_t value_type = tree_type(value);
 
+         if (!type_is_scalar(name_type) && !lower_can_use_value(name_type))
+            fatal_at(tree_loc(expr), "sorry, attribute '%pI of type %pT is "
+                     "not supported as the bounds of its elements depend on "
+                     "an expression which is not static", tree_ident(expr),
+                     name_type);
+
          vcode_reg_t value_reg = lower_rvalue(lu, value);
 
          if (lower_have_signal(value_reg))
@@ -5510,16 +5529,18 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
          type_t base = type_base_recur(name_type);
          ident_t func = ident_prefix(type_ident(base), ident_new("value"), '$');
          vcode_reg_t args[] = { value_reg };
-         vcode_reg_t reg = emit_fcall(func, lower_type(base),
+         vcode_reg_t reg = emit_fcall(func, lower_func_result_type(base),
                                       lower_bounds(base), args,
                                       ARRAY_LEN(args));
 
          if (type_is_scalar(name_type))
             lower_check_scalar_bounds(lu, reg, name_type, expr, NULL);
-         else if (type_is_array(name_type) && type_const_bounds(name_type)) {
+         else if (type_is_array(name_type)
+                  && !type_is_unconstrained(name_type)) {
             vcode_reg_t locus = lower_debug_locus(expr);
             lower_check_array_sizes(lu, name_type, base, VCODE_INVALID_REG,
                                     reg, locus);
+            return lower_convert_to_subtype(lu, base, name_type, reg);
          }
 
          return reg;
@@ -9452,7 +9473,9 @@ static void lower_record_value_helper(lower_unit_t *lu, type_t type,
       vcode_reg_t nd_reg = emit_fcall(next_delim_fn, strtype,
                                       VCODE_INVALID_STAMP, nd_args, 3);
 
-      type_t ftype = type_base_recur(tree_type(type_field(type, i)));
+      tree_t field = type_field(type, i);
+      type_t subtype = tree_type(field);
+      type_t ftype = type_base_recur(subtype);
 
       ident_t func = ident_prefix(type_ident(ftype), ident_new("value"), '$');
       vcode_reg_t args[] = { nd_reg };
@@ -9468,14 +9491,31 @@ static void lower_record_value_helper(lower_unit_t *lu, type_t type,
 
       vcode_reg_t fptr_reg = emit_record_ref(ptr_reg, i);
       if (type_is_array(ftype)) {
-         vcode_reg_t data_reg = lower_array_data(value_reg);
-         vcode_reg_t count_reg = lower_array_total_len(lu, ftype, value_reg);
-         emit_copy(fptr_reg, data_reg, count_reg);
+         if (type_is_unconstrained(subtype))
+            emit_store_indirect(value_reg, fptr_reg);
+         else {
+            lower_check_array_sizes(lu, subtype, ftype, VCODE_INVALID_REG,
+                                    value_reg, locus);
+
+            vcode_reg_t data_reg = lower_array_data(value_reg);
+            if (type_const_bounds(subtype)) {
+               vcode_reg_t count_reg =
+                  lower_array_total_len(lu, subtype, VCODE_INVALID_REG);
+               emit_copy(fptr_reg, data_reg, count_reg);
+            }
+            else
+               emit_store_indirect(lower_wrap(lu, subtype, data_reg),
+                                   fptr_reg);
+         }
       }
-      else if (type_is_record(ftype))
-         lower_copy_record(lu, ftype, fptr_reg, value_reg, locus);
-      else
+      else if (type_is_record(ftype)) {
+         // The memory was allocated for this value so can be shared
+         emit_copy(fptr_reg, value_reg, VCODE_INVALID_REG);
+      }
+      else {
+         lower_check_scalar_bounds(lu, value_reg, subtype, field, NULL);
          emit_store_indirect(value_reg, fptr_reg);
+      }
    }
 
    vcode_reg_t close_args[] = { text_util_reg, preg, off_reg };
@@ -9503,14 +9543,15 @@ static void lower_array_value_helper(lower_unit_t *lu, type_t type,
 
    ident_t next_delim_fn = ident_new("NVC.TEXT_UTIL.NEXT_DELIMITER(SN)S");
    ident_t count_delim_fn = ident_new("NVC.TEXT_UTIL.COUNT_DELIMITERS(S)N");
-   ident_t trim_ws_fn = ident_new("NVC.TEXT_UTIL.TRIM_WS(SNN)");
+   ident_t trim_ws_fn = ident_new("NVC.TEXT_UTIL.TRIM_STRING(SNN)");
    ident_t find_open_fn = ident_new("NVC.TEXT_UTIL.FIND_OPEN(S)N");
    ident_t find_close_fn = ident_new("NVC.TEXT_UTIL.FIND_CLOSE(SN)");
    ident_t bad_char_fn = ident_new("NVC.TEXT_UTIL.REPORT_BAD_CHAR(SC)");
    vcode_reg_t text_util_reg = emit_link_package(well_known(W_TEXT_UTIL));
 
-   type_t elem = type_base_recur(type_elem_recur(type));
-   vcode_type_t velem = lower_type(elem);
+   type_t subtype = type_elem(type);
+   type_t elem = type_base_recur(subtype);
+   vcode_type_t velem = lower_type(type_elem_recur(type));
    vcode_type_t vbounds = lower_bounds(elem);
 
    if (type_is_character_array(type)) {
@@ -9625,7 +9666,12 @@ static void lower_array_value_helper(lower_unit_t *lu, type_t type,
    vcode_reg_t count_reg =
       emit_cast(voffset, VCODE_INVALID_STAMP, count_result_reg);
 
-   vcode_reg_t mem_reg = emit_alloc(velem, vbounds, count_reg);
+   vcode_reg_t stride_reg = one_reg;
+   if (type_is_array(subtype))
+      stride_reg = lower_array_total_len(lu, subtype, VCODE_INVALID_REG);
+
+   vcode_reg_t total_reg = emit_mul(count_reg, stride_reg);
+   vcode_reg_t mem_reg = emit_alloc(velem, vbounds, total_reg);
 
    vcode_reg_t open_args[] = { text_util_reg, preg };
    vcode_reg_t open_reg = emit_fcall(find_open_fn, vnat, VCODE_INVALID_STAMP,
@@ -9650,12 +9696,21 @@ static void lower_array_value_helper(lower_unit_t *lu, type_t type,
    vcode_reg_t args[] = { nd_reg };
    vcode_reg_t value_reg = emit_fcall(func, lower_func_result_type(elem),
                                       vbounds, args, ARRAY_LEN(args));
-   vcode_reg_t ptr_reg = emit_array_ref(mem_reg, i_reg);
+   vcode_reg_t ptr_reg = emit_array_ref(mem_reg, emit_mul(i_reg, stride_reg));
 
-   if (type_is_record(elem))
-      lower_copy_record(lu, elem, ptr_reg, value_reg, locus);
-   else
+   if (type_is_array(elem)) {
+      lower_check_array_sizes(lu, subtype, elem, VCODE_INVALID_REG,
+                              value_reg, locus);
+      emit_copy(ptr_reg, lower_array_data(value_reg), stride_reg);
+   }
+   else if (type_is_record(elem)) {
+      // The memory was allocated for this value so can be shared
+      emit_copy(ptr_reg, value_reg, VCODE_INVALID_REG);
+   }
+   else {
+      lower_check_scalar_bounds(lu, value_reg, subtype, decl, NULL);
       emit_store_indirect(value_reg, ptr_reg);
+   }
 
    vcode_reg_t next_i_reg = emit_add(i_reg, one_reg);
    emit_store(next_i_reg, i_var);
@@ -9673,15 +9728,59 @@ static void lower_array_value_helper(lower_unit_t *lu, type_t type,
    emit_fcall(find_close_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP,
               close_args, ARRAY_LEN(close_args));
 
-   vcode_dim_t dims[] = {
-      { .left  = emit_const(vtype_offset(), 1),
-        .right = count_reg,
-        .dir   = emit_const(vtype_bool(), RANGE_TO)
-      }
-   };
+   const int ncons = nested_dimension_of(type);
+   vcode_dim_t dims[ncons];
+   dims[0].left  = emit_const(vtype_offset(), 1);
+   dims[0].right = count_reg;
+   dims[0].dir   = emit_const(vtype_bool(), RANGE_TO);
 
-   vcode_reg_t wrap_reg = emit_wrap(mem_reg, dims, 1);
+   int dptr = 1;
+   for (type_t it = subtype; dptr < ncons; it = type_elem(it)) {
+      const int ndims = dimension_of(it);
+      for (int i = 0; i < ndims; i++, dptr++) {
+         tree_t r = range_of(it, i);
+         dims[dptr].left  = lower_range_left(lu, r);
+         dims[dptr].right = lower_range_right(lu, r);
+         dims[dptr].dir   = lower_range_dir(lu, r);
+      }
+   }
+
+   vcode_reg_t wrap_reg = emit_wrap(mem_reg, dims, ncons);
    emit_return(wrap_reg);
+}
+
+static bool lower_can_use_value(type_t type)
+{
+   // The helper functions for the 'VALUE attribute are called without a
+   // context so the bounds of the elements have to be constant
+
+   if (type_is_record(type)) {
+      type_t base = type_base_recur(type);
+      const int nfields = type_fields(base);
+      for (int i = 0; i < nfields; i++) {
+         type_t ftype = tree_type(type_field(base, i));
+         if (type_is_array(ftype) && !type_is_unconstrained(ftype)
+             && !type_const_bounds(ftype))
+            return false;
+         else if (!lower_can_use_value(ftype))
+            return false;
+      }
+
+      return true;
+   }
+   else if (type_is_array(type)) {
+      type_t elem = type_elem(type_base_recur(type));
+      return (!type_is_array(elem) || type_const_bounds(elem))
+         && lower_can_use_value(elem);
+   }
+   else if (type_is_real(type)) {
+      double low, high;
+      return folded_bounds_real(range_of(type, 0), &low, &high);
+   }
+   else {
+      int64_t low, high;
+      return folded_bounds(range_of(type, 0), &low, &high);
+   }
 }
 
 static void lower_value_helper(lower_unit_t *lu, object_t *obj)
@@ -10268,9 +10367,11 @@ static void lower_decl(lower_unit_t *lu, tree_t decl, gen_stack_t *gs)
             unit_registry_defer2(lu->registry, image, lu, MIR_UNIT_FUNCTION,
                                  vhdl_lower_image_helper, obj);
 
-            ident_t value = ident_prefix(id, ident_new("value"), '$');
-            unit_registry_defer(lu->registry, value, lu, emit_function,
-                                lower_value_helper, NULL, obj);
+            if (type_has_value_attr(type) && lower_can_use_value(type)) {
+               ident_t value = ident_prefix(id, ident_new("value"), '$');
+               unit_registry_defer(lu->registry, value, lu, emit_function,
+                                   lower_value_helper, NULL, obj);
+            }
          }
 
          if (!type_is_homogeneous(type) && can_be_signal(type)) {
@@ -13664,7 +13765,10 @@ void unit_registry_defer(unit_registry_t *ur, ident_t ident,
       assert(du->emit_fn == emit_fn);
       assert(du->fn == fn);
       assert(du->cover == cover);
-      assert(du->object == object);
+
+      // Each instance can have a copy of the same type declaration
+      assert(du->object == object || error_count() > 0
+             || tree_kind(tree_from_object(object)) == T_TYPE_DECL);
    }
 #endif
 }

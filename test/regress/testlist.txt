@@ -2053,3 +2053,8 @@ macro10         verilog
 vwidth0         verilog
 mixed_gen1      mixed
 vsel3           verilog
+alias16         normal
+alias17         normal
+value5          normal,2019
+value6          fail,2019,gold
+value7          fail,2019,gold

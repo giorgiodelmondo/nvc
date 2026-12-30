@@ -131,6 +131,9 @@ static type_mask_t get_type_mask(vlog_node_t v)
          else
             return TM_INTEGRAL | TM_CONST;
       }
+   case V_MOD_INST:
+   case V_INTERFACE_PORT:
+      return TM_ERROR;   // Not a value
    default:
       CANNOT_HANDLE(v);
    }
@@ -500,8 +503,6 @@ static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
-   vlog_check_enum_value(left, right);
-
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
    else if (vlog_is_dynamic(left) || vlog_is_dynamic(right))
@@ -752,6 +753,7 @@ static void vlog_check_nbassign(vlog_node_t v)
    vlog_node_t value = vlog_value(v);
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
+   vlog_check_enum_value(target, value);
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
@@ -775,6 +777,7 @@ static void vlog_check_bassign(vlog_node_t v)
 
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
+   vlog_check_enum_value(target, value);
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
@@ -853,6 +856,7 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_check_no_inc_dec(value);
    vlog_check_no_heap_objects(value, "a continuous assignment which waits");
 
+   vlog_check_enum_value(target, value);
    vlog_check_same_type(target, lmask, value, rmask);
 
    if (lmask != TM_ERROR && (lmask & TM_CHANDLE))
@@ -868,6 +872,7 @@ static void vlog_check_force(vlog_node_t v)
    vlog_check_net_lvalue(target, target);
 
    type_mask_t rmask = vlog_check_expr_or_array(value);
+   vlog_check_enum_value(target, value);
    vlog_check_same_type(target, lmask, value, rmask);
 }
 
@@ -901,7 +906,13 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
       return;
 
    const int aranges = vlog_ranges(at);
-   assert(aranges == vlog_ranges(bt));
+   if (aranges != vlog_ranges(bt)) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(b));
+      diag_printf(d, "inconsistent dimensions for %pQ", vlog_ident(b));
+      diag_hint(d, vlog_loc(a), "earlier declaration here");
+      diag_emit(d);
+      return;
+   }
 
    for (int i = 0; i < aranges; i++) {
       vlog_node_t ar = vlog_range(at, i);
@@ -1081,10 +1092,47 @@ static void vlog_check_array_param(vlog_node_t v, vlog_node_t value)
       vlog_check_same_type(v, get_type_mask(vlog_type(v)), value, mask);
 }
 
+typedef struct {
+   vlog_node_t  param;
+   hset_t      *visited;
+   bool         found;
+} self_ref_t;
+
+static void vlog_find_self_ref_cb(vlog_node_t v, void *context)
+{
+   self_ref_t *sr = context;
+   if (!vlog_has_ref(v) || sr->found)
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (d == sr->param)
+      sr->found = true;
+   else if (vlog_kind(d) == V_FUNC_DECL && !hset_contains(sr->visited, d)) {
+      hset_insert(sr->visited, d);
+      vlog_visit_only(d, vlog_find_self_ref_cb, sr, V_REF);
+      vlog_visit_only(d, vlog_find_self_ref_cb, sr, V_USER_FCALL);
+   }
+}
+
+static void vlog_check_self_ref(vlog_node_t v, vlog_node_t value)
+{
+   // The value would be evaluated again and again without an end
+
+   self_ref_t sr = { .param = v, .visited = hset_new(16) };
+   vlog_visit_only(value, vlog_find_self_ref_cb, &sr, V_REF);
+   vlog_visit_only(value, vlog_find_self_ref_cb, &sr, V_USER_FCALL);
+   hset_free(sr.visited);
+
+   if (sr.found)
+      error_at(vlog_loc(value), "the value of parameter %pQ depends on the "
+               "parameter itself", vlog_ident(v));
+}
+
 static void vlog_check_param_decl(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_node_t value = vlog_value(v);
+      vlog_check_self_ref(v, value);
       if (vlog_ranges(v) > 0)
          vlog_check_array_param(v, value);
       else
@@ -1424,7 +1472,11 @@ static void vlog_check_primitive(vlog_node_t udp)
 
       if (vlog_has_ref(p)) {
          vlog_node_t decl = vlog_ref(p);
-         assert(vlog_kind(decl) == V_PORT_DECL);
+         if (vlog_kind(decl) != V_PORT_DECL) {
+            error_at(vlog_loc(p), "%pQ is not declared as a port",
+                     vlog_ident(p));
+            continue;
+         }
 
          if (i == 0 && vlog_subkind(decl) != V_PORT_OUTPUT) {
             diag_t *d = diag_new(DIAG_ERROR, vlog_loc(p));
@@ -1486,6 +1538,7 @@ static void vlog_check_localparam(vlog_node_t v)
 {
    if (vlog_has_value(v)) {
       vlog_node_t value = vlog_value(v);
+      vlog_check_self_ref(v, value);
       if (vlog_ranges(v) > 0)
          vlog_check_array_param(v, value);
       else
@@ -1850,6 +1903,8 @@ static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
 
    for (int i = 0; i < nports; i++) {
       vlog_node_t port = vlog_port(sub, i);
+      if (!vlog_has_ident(port) && error_count() > 0)
+         return true;   // Was an earlier error
 
       if (i < nparams) {
          vlog_node_t p = vlog_param(v, i);
@@ -2675,6 +2730,23 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
    }
    else if (vlog_kind(decl) == V_TYPE_DECL) {
       error_at(vlog_loc(v), "data type %pQ cannot be used in an expression",
+               vlog_ident(decl));
+      return TM_ERROR;
+   }
+   else if (vlog_kind(decl) == V_TASK_DECL) {
+      error_at(vlog_loc(v), "task %pQ does not have a value",
+               vlog_ident(decl));
+      return TM_ERROR;
+   }
+   else if (vlog_kind(decl) == V_SEQ_BLOCK || vlog_kind(decl) == V_FORK
+            || vlog_kind(decl) == V_GEN_BLOCK) {
+      error_at(vlog_loc(v), "block %pQ cannot be used in an expression",
+               vlog_ident(decl));
+      return TM_ERROR;
+   }
+   else if (vlog_kind(decl) == V_MOD_INST
+            || vlog_kind(decl) == V_INTERFACE_PORT) {
+      error_at(vlog_loc(v), "instance %pQ cannot be used in an expression",
                vlog_ident(decl));
       return TM_ERROR;
    }
@@ -4052,6 +4124,10 @@ static type_mask_t vlog_check_method_call(vlog_node_t v)
 static type_mask_t vlog_check_expr_or_array(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
+   case V_USER_TCALL:
+      error_at(vlog_loc(v), "task %pQ cannot be called in an expression",
+               vlog_ident(v));
+      return TM_ERROR;
    case V_METHOD_CALL:
       return vlog_check_method_call(v);
    case V_ARRAY_METHOD:

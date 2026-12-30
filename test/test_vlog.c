@@ -3629,6 +3629,111 @@ START_TEST(test_enum3)
 }
 END_TEST
 
+START_TEST(test_param12)
+{
+   input_from_file(TESTDIR "/vlog/param12.sv");
+
+   const error_t expect[] = {
+      {  2, "the value of parameter 'a' depends on the parameter itself" },
+      {  4, "the value of parameter 'c' depends on the parameter itself" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_strength2)
+{
+   input_from_file(TESTDIR "/vlog/strength2.sv");
+
+   const error_t expect[] = {
+      {  3, "unexpected identifier while parsing drive strength, expecting "
+        "one of supply0, strong0, pull0, weak0, highz0, supply1, strong1, "
+        "pull1, weak1 or highz1" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_noval1)
+{
+   input_from_file(TESTDIR "/vlog/noval1.sv");
+
+   const error_t expect[] = {
+      {  6, "method 'put' is called for an expression which does not have a "
+        "value" },
+      {  5, "block 'blk' cannot be used in an expression" },
+      {  6, "method 'put' does not return a value and cannot be used in an "
+        "expression" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_void2)
+{
+   input_from_file(TESTDIR "/vlog/void2.sv");
+
+   const error_t expect[] = {
+      {  2, "sorry, a void member of a tagged union is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_pprecur1)
+{
+   input_from_file(TESTDIR "/vlog/pprecur1.v");
+
+   const error_t expect[] = {
+      {  9, "the text of macro 'M1' uses the macro itself" },
+      { 10, "the text of macro 'A' uses the macro itself" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   vlog_preprocess(tb, false);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_class7)
 {
    input_from_file(TESTDIR "/vlog/class7.sv");
@@ -4110,6 +4215,11 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_class7);
    tcase_add_test(tc, test_class8);
    tcase_add_test(tc, test_enum3);
+   tcase_add_test(tc, test_param12);
+   tcase_add_test(tc, test_strength2);
+   tcase_add_test(tc, test_noval1);
+   tcase_add_test(tc, test_void2);
+   tcase_add_test(tc, test_pprecur1);
    suite_add_tcase(s, tc);
 
    return s;

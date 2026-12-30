@@ -724,8 +724,6 @@ static bool pp_cond_analysis_expr(void)
 
 static void macro_hint_cb(diag_t *d, void *ctx)
 {
-   assert(macro_stack.count > 0);
-
    for (int i = 0; i < macro_stack.count; i++) {
       const macro_expansion_t *me = &(macro_stack.items[i]);
       if (me->include != NULL)

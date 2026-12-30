@@ -39,10 +39,20 @@ package body text_util is
     function next_delimiter (s : string; pos : natural) return string is
         constant len  : integer := s'length;
         variable nest : natural := 0;
+        variable skip : natural := 0;   -- Until end of character literal
+        variable instr : boolean := false;
         alias ss      : string(1 to len) is s;
     begin
         for i in 1 + pos to len loop
-            if nest = 0 and (ss(i) = ',' or ss(i) = ')') then
+            if skip > 0 then
+                skip := skip - 1;
+            elsif ss(i) = '"' then
+                instr := not instr;
+            elsif instr then
+                next;
+            elsif i + 2 <= len and ss(i) = ''' and ss(i + 2) = ''' then
+                skip := 2;
+            elsif nest = 0 and (ss(i) = ',' or ss(i) = ')') then
                 return ss(1 + pos to i - 1);
             elsif ss(i) = ')' then
                 nest := nest - 1;
@@ -54,15 +64,27 @@ package body text_util is
     end function;
 
     function count_delimiters (s : string) return natural is
+        constant len    : integer := s'length;
         variable nest   : natural := 0;
+        variable skip   : natural := 0;   -- Until end of character literal
+        variable instr  : boolean := false;
         variable result : natural := 1;
+        alias ss        : string(1 to len) is s;
     begin
-        for i in s'range loop
-            if nest = 1 and s(i) = ',' then
+        for i in 1 to len loop
+            if skip > 0 then
+                skip := skip - 1;
+            elsif ss(i) = '"' then
+                instr := not instr;
+            elsif instr then
+                next;
+            elsif i + 2 <= len and ss(i) = ''' and ss(i + 2) = ''' then
+                skip := 2;
+            elsif nest = 1 and ss(i) = ',' then
                 result := result + 1;
-            elsif s(i) = '(' then
+            elsif ss(i) = '(' then
                 nest := nest + 1;
-            elsif s(i) = ')' and nest > 0 then
+            elsif ss(i) = ')' and nest > 0 then
                 nest := nest - 1;
             end if;
         end loop;
@@ -100,6 +122,26 @@ package body text_util is
                 exit;
             end if;
         end loop;
+    end procedure;
+
+    procedure trim_string (s : in string; first, last : out natural) is
+        constant len : integer := s'length;
+        alias ss     : string(1 to len) is s;
+        variable l, r : natural;
+    begin
+        -- Like trim_ws but also removes the quotes around the string
+        trim_ws(s, l, r);
+        if r > l and ss(l + 1) = '"' and ss(r + 1) = '"' then
+            l := l + 1;
+            if l = r then
+                first := 1;             -- Empty string
+                last := 0;
+                return;
+            end if;
+            r := r - 1;
+        end if;
+        first := l;
+        last := r;
     end procedure;
 
     function find_quote (s : string) return natural is

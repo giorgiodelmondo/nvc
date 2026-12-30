@@ -3121,7 +3121,7 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
             break;
          }
 
-         if (is_struct || (vlog_has_type(dt) && n == vlog_ranges(dt)))
+         if (is_struct || n >= vlog_ranges(dt))
             return NULL;
          else
             return vlog_range(dt, n);

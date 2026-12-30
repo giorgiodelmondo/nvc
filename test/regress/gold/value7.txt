@@ -1,0 +1,1 @@
+sorry, attribute 'VALUE of type T_REC is not supported as the bounds of its elements depend on an expression which is not static

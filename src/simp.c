@@ -497,7 +497,9 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
    const attr_kind_t predef = tree_subkind(t);
    switch (predef) {
    case ATTR_POS:
-      {
+      if (tree_params(t) == 0)
+         return t;   // Was an earlier error
+      else {
          tree_t value = tree_value(tree_param(t, 0));
 
          int64_t ipos;
@@ -512,7 +514,8 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
    case ATTR_RIGHTOF:
       {
          type_t type = tree_type(tree_name(t));
-         if (!type_is_discrete(type) || type_is_generic(type))
+         if (!type_is_discrete(type) || type_is_generic(type)
+             || tree_params(t) == 0)
             break;
 
          tree_t value = tree_value(tree_param(t, 0));

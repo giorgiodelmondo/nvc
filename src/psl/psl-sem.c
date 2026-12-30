@@ -207,8 +207,12 @@ static void psl_check_boolean(psl_node_t p, nametab_t *tab)
 {
    tree_t value = solve_psl_condition(tab, psl_tree(p));
 
-   type_t type = tree_type(value);
-   if (type_is_none(type))
+   type_t type = get_type_or_null(value);
+   if (type == NULL) {
+      (void)sem_check(value, tab);   // Not an object, reports an error
+      return;
+   }
+   else if (type_is_none(type))
       return;
 
    psl_set_tree(p, value);   // May be replaced with condition conversion

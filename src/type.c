@@ -867,6 +867,32 @@ bool type_is_representable(type_t t)
       return false;
 }
 
+bool type_has_value_attr(type_t t)
+{
+   // True if the 'VALUE attribute is implemented for the base type of
+   // the representable type
+
+   t = type_base_recur(t);
+
+   if (type_is_record(t)) {
+      const int nfields = type_fields(t);
+      for (int i = 0; i < nfields; i++) {
+         if (!type_has_value_attr(tree_type(type_field(t, i))))
+            return false;
+      }
+
+      return true;
+   }
+   else if (type_is_array(t)) {
+      type_t elem = type_elem(t);
+      return dimension_of(t) == 1
+         && !(type_is_array(elem) && type_is_unconstrained(elem))
+         && type_has_value_attr(elem);
+   }
+   else
+      return true;
+}
+
 bool type_const_bounds(type_t t)
 {
    if (type_is_unconstrained(t))

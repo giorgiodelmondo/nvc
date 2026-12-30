@@ -460,6 +460,8 @@ static tree_t find_binding(tree_t inst)
          parse_error(tree_loc(inst), "%s %pI is not an entity", what, name);
          return NULL;
       }
+      else if (kind == T_ARCH && !tree_has_primary(unit))
+         return NULL;   // Was an earlier error
       break;
    case C_CONFIGURATION:
       if (kind != T_CONFIGURATION) {
@@ -2580,7 +2582,8 @@ static tree_t find_subprogram_body(tree_t decl)
       return NULL;   // Avoid referencing old version of current package
 
    tree_t pack_body, d;
-   if (tree_kind(du) == T_PACK_BODY && tree_primary(du) == pack)
+   if (tree_kind(du) == T_PACK_BODY && tree_has_primary(du)
+       && tree_primary(du) == pack)
       pack_body = du;
    else if ((pack_body = body_of(pack)) == NULL)
       return NULL;
@@ -3097,7 +3100,9 @@ static tree_t p_discrete_range(tree_t head)
       {
          expr1 = solve_types(nametab, expr1, NULL);
 
-         type_t type = tree_type(expr1);
+         type_t type = get_type_or_null(expr1);
+         if (type == NULL)
+            type = type_new(T_NONE);   // For example the name of a library
 
          if (tree_kind(expr1) == T_ATTR_REF)
             return p_range(expr1);   // Special attributes such as 'RANGE
@@ -3385,7 +3390,7 @@ static tree_t p_association_element(tree_t unit, int pos, tree_t formal,
 
    // Make the mapped type available immediately as it may be used in
    // later actuals
-   if (class == C_TYPE && type != NULL)
+   if (class == C_TYPE && type != NULL && type_kind(type) == T_GENERIC)
       map_generic_type(nametab, type, tree_type(value));
 
    tree_set_value(p, value);
@@ -4282,7 +4287,14 @@ static tree_t p_resolution_indication(void)
    if (peek() == tID || standard() < STD_08)
       return p_name(N_SUBPROGRAM);
    else {
-      one_of(tLPAREN, tID);
+      if (one_of(tLPAREN, tID) != tLPAREN) {
+         // Do not call this function again without consuming a token
+         tree_t dummy = tree_new(T_REF);
+         tree_set_ident(dummy, error_marker());
+         tree_set_loc(dummy, CURRENT_LOC);
+         return dummy;
+      }
+
       tree_t rname = p_element_resolution();
       consume(tRPAREN);
       return rname;
@@ -5282,10 +5294,10 @@ static void p_record_mode_view_indication(type_t *type, tree_t *name)
 
    *name = solve_types(nametab, p_name(0), NULL);
 
-   type_t name_type = tree_type(*name);
+   type_t name_type = get_type_or_null(*name);
    if (optional(tOF))
       *type = p_subtype_indication();
-   else if (type_kind(name_type) != T_VIEW) {
+   else if (name_type == NULL || type_kind(name_type) != T_VIEW) {
       parse_error(tree_loc(*name), "name in mode view indication does not "
                   "denote a mode view");
       *type = type_new(T_NONE);
@@ -6763,8 +6775,10 @@ static void p_protected_type_declarative_item(tree_t decl)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(decl, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(decl, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          tree_set_flag(spec, TREE_F_PROTECTED);
@@ -7652,6 +7666,11 @@ static void p_alias_declaration(tree_t parent)
       tree_t decl = tree_ref(value);
       if (is_type_decl(decl))
          type_alias = true;
+      else if (is_design_unit(decl)) {
+         // The name was an expanded name such as WORK.PACK
+         tree_set_flag(t, TREE_F_NONOBJECT_ALIAS);
+         nonobject_alias = true;
+      }
    }
 
    if ((type_alias || nonobject_alias) && has_subtype_indication)
@@ -7948,8 +7967,10 @@ static void p_protected_type_body_declarative_item(tree_t body)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(body, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(body, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          tree_set_flag(spec, TREE_F_PROTECTED);
@@ -8299,8 +8320,10 @@ static void p_entity_declarative_item(tree_t entity)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(entity, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(entity, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          if (peek() == tSEMI)
@@ -8394,8 +8417,10 @@ static void p_subprogram_declarative_item(tree_t sub)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(sub, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(sub, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          tree_set_flag(spec, tree_flags(sub) & TREE_F_PROTECTED);
@@ -8592,8 +8617,10 @@ static void p_process_declarative_item(tree_t proc)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(proc, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(proc, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          if (peek() == tSEMI)
@@ -9743,8 +9770,10 @@ static void p_block_declarative_item(tree_t parent)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(parent, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(parent, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          if (peek() == tSEMI)
@@ -10673,7 +10702,7 @@ static tree_t p_case_statement(ident_t label)
 
    consume(tIS);
 
-   type_t type = tree_type(value);
+   type_t type = get_type_or_null(value) ?: type_new(T_NONE);
    do {
       tree_add_stmt(t, p_case_statement_alternative(type));
    } while (peek() == tWHEN);
@@ -10925,7 +10954,7 @@ static tree_t p_component_instantiation_statement(ident_t label, tree_t name)
 
    tree_t entity = ref ? primary_unit_of(ref) : NULL;
 
-   tree_t spec = query_spec(nametab, t);
+   tree_t spec = label != NULL ? query_spec(nametab, t) : NULL;
    if (spec != NULL)
       tree_set_spec(t, spec);
 
@@ -11592,7 +11621,7 @@ static tree_t p_case_generate_statement(ident_t label)
 
    consume(tGENERATE);
 
-   type_t type = tree_type(value);
+   type_t type = get_type_or_null(value) ?: type_new(T_NONE);
    do {
       tree_add_stmt(g, p_case_generate_alternative(type));
    } while (peek() == tWHEN);
@@ -12437,7 +12466,13 @@ static psl_node_t p_psl_sere(void)
       case tTIMESRPT:
       case tEQRPT:
       case tGOTORPT:
-         head = p_psl_compound_sere(head);
+         {
+            psl_node_t next = p_psl_compound_sere(head);
+            if (next == head)
+               return head;   // No progress, the caller reports the error
+
+            head = next;
+         }
          continue;
       default:
          return head;
@@ -13665,8 +13700,10 @@ static void p_package_body_declarative_item(tree_t parent)
    case tPROCEDURE:
    case tIMPURE:
    case tPURE:
-      if (peek_nth(3) == tIS && peek_nth(4) == tNEW)
-         tree_add_decl(parent, p_subprogram_instantiation_declaration());
+      if (peek_nth(3) == tIS && peek_nth(4) == tNEW) {
+         tree_t decl = p_subprogram_instantiation_declaration();
+         if (decl != NULL) tree_add_decl(parent, decl);
+      }
       else {
          tree_t spec = p_subprogram_specification();
          if (peek() == tSEMI)

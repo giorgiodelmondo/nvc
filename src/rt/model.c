@@ -1012,7 +1012,7 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       else
          m->force_stop = true;
 
-      assert(thread->active_scope == s);
+      assert(thread->active_scope == s || m->force_stop);
       thread->active_scope = NULL;
       return s;
    }

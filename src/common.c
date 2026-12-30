@@ -192,7 +192,7 @@ bool folded_bounds_real(tree_t r, double *low, double *high)
 
 bool folded_bool(tree_t t, bool *b)
 {
-   if (tree_kind(t) == T_REF) {
+   if (tree_kind(t) == T_REF && tree_has_ref(t)) {
       tree_t decl = tree_ref(t);
       if (tree_kind(decl) == T_ENUM_LIT
           && type_ident(tree_type(decl)) == well_known(W_STD_BOOL)) {
@@ -522,7 +522,7 @@ tree_t find_element_mode_indication(tree_t view, tree_t field, bool *converse)
          const int nelems = type_fields(view_type);
          for (int i = 0; i < nelems; i++) {
             tree_t e = type_field(view_type, i);
-            if (tree_ref(e) == field)
+            if (tree_has_ref(e) && tree_ref(e) == field)
                return e;
          }
 
@@ -1042,7 +1042,8 @@ range_kind_t direction_of(type_t type, unsigned dim)
          if (rkind == RANGE_EXPR) {
             // Return a fixed direction if possible
             tree_t value = tree_value(r);
-            assert(tree_kind(value) == T_ATTR_REF);
+            if (tree_kind(value) != T_ATTR_REF)
+               return RANGE_ERROR;   // Was an earlier error
 
             DEBUG_ONLY({
                   const attr_kind_t attr = tree_subkind(value);
@@ -1630,6 +1631,8 @@ tree_t primary_unit_of(tree_t unit)
    case T_ARCH:
    case T_CONFIGURATION:
    case T_PACK_BODY:
+      if (!tree_has_primary(unit) && error_count() > 0)
+         return unit;   // Was an earlier error
       return tree_primary(unit);
    default:
       fatal_trace("invalid kind %s in primary_unit_of",
@@ -2762,7 +2765,8 @@ static range_kind_t get_range_direction(tree_t r)
    // Handle ranges like X'RANGE where X has known direction
 
    tree_t aref = tree_value(r);
-   assert(tree_kind(aref) == T_ATTR_REF);
+   if (tree_kind(aref) != T_ATTR_REF)
+      return RANGE_ERROR;   // Was an earlier error
 
    const attr_kind_t kind = tree_subkind(aref);
    assert(kind == ATTR_RANGE || kind == ATTR_REVERSE_RANGE);
@@ -2876,7 +2880,9 @@ bool calculate_aggregate_bounds(tree_t expr, range_kind_t *kind,
       case A_POS:
          if (i == 0) {
             int64_t ileft;
-            if (folded_int(tree_left(base_r), &ileft))
+            if (dir != RANGE_TO && dir != RANGE_DOWNTO)
+               return false;
+            else if (folded_int(tree_left(base_r), &ileft))
                ilow = ihigh = ileft;
             else
                return false;
@@ -2952,10 +2958,10 @@ type_t calculate_aggregate_subtype(tree_t expr)
    type_t a0_type = NULL;
    if (ndims > 1) {
       a0_type = tree_type(tree_value(tree_assoc(expr, 0)));
-      if (type_is_unconstrained(a0_type))
+      if (!type_is_array(a0_type) || type_is_unconstrained(a0_type))
          return NULL;
-
-      assert(dimension_of(a0_type) == ndims - 1);
+      else if (dimension_of(a0_type) != ndims - 1)
+         return NULL;   // Will be an error in the checks
    }
 
    type_t index_type = index_type_of(type, 0);
@@ -3034,6 +3040,9 @@ bool can_be_signal(type_t type)
 
 type_t merge_constraints(type_t to, type_t from)
 {
+   if (type_is_none(from))
+      return to;   // Was an earlier error
+
    assert(type_is_unconstrained(to));
    assert(type_eq(to, from));
 

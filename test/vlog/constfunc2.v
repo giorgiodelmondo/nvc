@@ -3,7 +3,6 @@ module constfunc2;
   localparam p1 = func1(2, 3, 2'b10);
   parameter  p2 = 2;
   localparam p3 = func2(5);
-  localparam p4 = func3(5);
 
   function [p0-1:0] add_zero;
     input [p0-1:0] x;
@@ -20,11 +19,6 @@ module constfunc2;
     input integer x;
     func2 = x + p2;
   endfunction // func2
-
-  function integer func3;
-    input integer x;
-    func3 = x + p4;
-  endfunction // func3
 
   initial $display("%b", p1);
 

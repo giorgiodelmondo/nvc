@@ -3207,7 +3207,8 @@ static void elab_match_defparams(ident_t name, const elab_ctx_t *ctx,
 
    for (int i = 0; i < ctx->defparams->count; i++) {
       defparam_entry_t e = ctx->defparams->items[i];
-      if (e.defparam->path[e.depth] == name) {
+      if (e.depth < e.defparam->npath
+          && e.defparam->path[e.depth] == name) {
          e.depth++;
          APUSH(*out, e);
       }

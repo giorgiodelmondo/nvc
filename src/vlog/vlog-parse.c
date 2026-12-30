@@ -1477,6 +1477,12 @@ static void p_struct_union_member(vlog_node_t v)
    optional_attributes();
 
    vlog_node_t dt = p_data_type_or_void();
+   if (dt == NULL) {
+      parse_error(&state.last_loc, "sorry, a void member of a tagged union is "
+                  "not supported");
+      dt = logic_type();
+   }
+
    const int first = vlog_decls(v);
 
    do {
@@ -4096,7 +4102,7 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
 
    BEGIN("task or function call");
 
-   if (peek_scope() == 0 && is_let(peek_reference())) {
+   if (peek() == tID && peek_scope() == 0 && is_let(peek_reference())) {
       ident_t id = peek_ident(1);
       vlog_node_t v = p_let_expression();
       parse_error(CURRENT_LOC, "let expression %pQ cannot be used as a "
@@ -4105,7 +4111,7 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
    }
 
    const bool scoped = peek_scope() > 0;
-   vlog_node_t d = peek_reference();
+   vlog_node_t d = peek() == tID ? peek_reference() : NULL;
    if (d != NULL && is_subroutine(d)
        && vlog_ident(d) != peek_ident(peek_scope() + 1)) {
       // Method of the current object or one which is static
@@ -4188,7 +4194,7 @@ static vlog_node_t p_method_call(void)
 {
    // method_call_root . method_call_body
 
-   if (is_instance(peek_reference())) {
+   if (peek() == tID && is_instance(peek_reference())) {
       // Object declared in an interface
       return p_member_select(p_hierarchical_identifier(p_identifier()));
    }
@@ -12027,7 +12033,10 @@ static vlog_node_t p_drive_strength(void)
       }
       break;
    default:
-      should_not_reach_here();
+      expect(tSUPPLY0, tSTRONG0, tPULL0, tWEAK0, tHIGHZ0, tSUPPLY1, tSTRONG1,
+             tPULL1, tWEAK1, tHIGHZ1);
+      s0 = s1 = V_STRENGTH_STRONG;
+      break;
    }
 
    consume(tRPAREN);
@@ -12777,6 +12786,22 @@ static void p_tf_port_list(vlog_node_t tf)
    } while (optional(tCOMMA));
 }
 
+static void name_tf_ports(vlog_node_t tf)
+{
+   // Only the arguments of a prototype may not have a name but this is
+   // not an error as other tools accept it
+
+   if (vlog_dpi_call(tf) != NULL)
+      return;
+
+   const int nports = vlog_ports(tf);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(tf, i);
+      if (!vlog_has_ident(p))
+         vlog_set_ident(p, ident_sprintf("unnamed$%d", i + 1));
+   }
+}
+
 static void p_list_of_tf_variable_identifiers(vlog_node_t tf,
                                               v_port_kind_t kind,
                                               vlog_node_t dt)
@@ -12877,6 +12902,7 @@ static void p_task_body_declaration(vlog_node_t task)
    if (optional(tLPAREN)) {
       if (peek() != tRPAREN)
          p_tf_port_list(task);
+         name_tf_ports(task);
       consume(tRPAREN);
 
       consume(tSEMI);
@@ -13058,6 +13084,7 @@ static void p_function_body_declaration(vlog_node_t func)
    if (optional(tLPAREN)) {
       if (peek() != tRPAREN)
          p_tf_port_list(func);
+         name_tf_ports(func);
       consume(tRPAREN);
 
       consume(tSEMI);

@@ -7839,6 +7839,64 @@ START_TEST(test_config3)
 }
 END_TEST
 
+START_TEST(test_recover1)
+{
+   // These stopped the analysis with an assertion failure
+
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/parse/recover1.vhd");
+
+   const error_t expect[] = {
+      {  3, "design unit RECOVER1_PACK not found in library WORK" },
+      { 22, "no method SUB in protected type COUNTER_T matches signature []" },
+      { 27, "prefix of attribute POS does not have a type" },
+      { 27, "prefix of attribute 'POS must be a type" },
+      { 30, "ambiguous use of enumeration literal '1'" },
+      { 30, "invalid use of entity RECOVER1" },
+      { 34, "second dimension of 2 dimensional array type INT_2D must be "
+        "specified by a sub-aggregate, string, or bit-string literal" },
+      { 36, "prefix of attribute VALUE does not have a type" },
+      { 40, "invalid use of entity RECOVER1" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   tree_t t;
+   while ((t = parse()) != NULL)
+      lib_put(lib_work(), t);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_recover2)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/parse/recover2.vhd");
+
+   const error_t expect[] = {
+      {  9, "invalid use of entity RECOVER2" },
+      { 14, "variable V may not have file type" },
+      { 16, "invalid use of label P1" },
+      { 17, "invalid use of entity RECOVER2" },
+      { 18, "name WORK in discrete range does not refer to a type" },
+      { 20, "invalid use of label G1" },
+      { 28, "unexpected ; while parsing resolution indication, expecting one "
+        "of ( or identifier" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   tree_t t;
+   while ((t = parse()) != NULL)
+      lib_put(lib_work(), t);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_parse_tests(void)
 {
    Suite *s = suite_create("parse");
@@ -8055,6 +8113,8 @@ Suite *get_parse_tests(void)
    tcase_add_test(tc_core, test_universal);
    tcase_add_test(tc_core, test_mixlogic);
    tcase_add_test(tc_core, test_config3);
+   tcase_add_test(tc_core, test_recover1);
+   tcase_add_test(tc_core, test_recover2);
    suite_add_tcase(s, tc_core);
 
    return s;

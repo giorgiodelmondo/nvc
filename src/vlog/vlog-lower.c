@@ -8566,6 +8566,10 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
 
 static mir_value_t vlog_lower_func_call(vlog_gen_t *g, vlog_node_t v)
 {
+   if (!vlog_has_ref(v))
+      fatal_at(vlog_loc(v), "sorry, a function in another instance cannot be "
+               "called in the initial value of a declaration");
+
    vlog_node_t decl = vlog_ref(v);
    if (!vlog_has_ref_ports(decl))
       return vlog_lower_func_args(g, v, NULL);

@@ -253,6 +253,9 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       return FOLD_CONST;
    case V_REF:
       {
+         if (!vlog_has_ref(v))
+            return FOLD_LATER;   // Was an earlier error
+
          vlog_node_t d = vlog_ref(v);
          switch (vlog_kind(d)) {
          case V_LOCALPARAM:

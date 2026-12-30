@@ -553,8 +553,10 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
    const bool is_string = vlog_is_string(prefix);
-   if (type == NULL && !is_string) {  // Was earlier error
-      assert(error_count() > 0);
+   if (type == NULL && !is_string) {
+      if (error_count() == 0)
+         error_at(vlog_loc(v), "method %pQ is called for an expression which "
+                  "does not have a value", vlog_ident(v));
       return;
    }
 

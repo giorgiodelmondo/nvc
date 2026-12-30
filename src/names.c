@@ -1896,7 +1896,11 @@ static tree_t get_container_ref(tree_t t)
    case T_GENERIC_DECL:
       {
          if (tree_class(decl) == C_PACKAGE) {
-            tree_t pack = tree_ref(tree_value(decl));
+            tree_t map = tree_value(decl);
+            if (!tree_has_ref(map))
+               return NULL;   // Was an earlier error
+
+            tree_t pack = tree_ref(map);
             assert(tree_kind(pack) == T_PACKAGE);
             return pack;
          }
@@ -2307,8 +2311,13 @@ static tree_t resolve_record_ref_or_call(nametab_t *tab, tree_t t, bool pcall)
          return NULL;
    }
 
-   type_t prefix_type = tree_type(prefix);
-   if (type_is_none(prefix_type)) {
+   type_t prefix_type = get_type_or_null(prefix);
+   if (prefix_type == NULL) {
+      error_at(tree_loc(prefix), "prefix of selected name is not an object");
+      tree_set_type(t, type_new(T_NONE));
+      return NULL;
+   }
+   else if (type_is_none(prefix_type)) {
       tree_set_type(t, prefix_type);
       return NULL;
    }
@@ -2446,8 +2455,25 @@ static tree_t resolve_selected_name(nametab_t *tab, tree_t t)
       }
 
       tree_t sel = try_resolve_name(tab, sym);
-      if (sel == NULL)
-         should_not_reach_here();
+      if (sel == NULL) {
+         // Overloaded: one of these may be a call without arguments
+         for (int i = 0; sel == NULL && i < sym->ndecls; i++) {
+            tree_t d = get_decl(sym, i)->tree;
+            if (is_subprogram(d) && can_call_no_args(d))
+               sel = d;
+         }
+
+         if (sel == NULL) {
+            error_at(tree_loc(t), "there are several declarations of %pI in "
+                     "%pC %pI and none can be used here", suffix, decl,
+                     tree_ident(decl));
+
+            tree_t dummy = tree_new(T_REF);
+            tree_set_ident(dummy, qual);
+            tree_set_type(dummy, type_new(T_NONE));
+            return dummy;
+         }
+      }
 
       bool is_fcall = false;
       if (is_subprogram(sel))
@@ -2659,6 +2685,8 @@ tree_t resolve_resolution(nametab_t *tab, tree_t rname, type_t type)
       if (type_is_record(type))
          error_at(tree_loc(rname), "sorry, record element resolution is not "
                   "supported yet");
+      else if (type_is_none(type))
+         ;   // Was an earlier error
       else if (!type_is_array(type))
          error_at(tree_loc(rname), "non-composite type %pT may not have "
                   "element resolution indication", type);
@@ -3065,11 +3093,14 @@ static void overload_trace_candidates(overload_t *o, const char *phase)
 static tree_t candidate_subprogram(tree_t d)
 {
    // An alias of a protected type method has the interface of the method
-   return tree_kind(d) == T_PROT_REF ? tree_ref(d) : d;
+   return tree_kind(d) == T_PROT_REF && tree_has_ref(d) ? tree_ref(d) : d;
 }
 
 static int candidate_ports(tree_t d)
 {
+   if (tree_kind(d) == T_PROT_REF && !tree_has_ref(d))
+      return 0;   // Was an earlier error
+
    return tree_ports(candidate_subprogram(d));
 }
 
@@ -3080,7 +3111,8 @@ static tree_t candidate_port(tree_t d, int n)
 
 static tree_flags_t candidate_flags(tree_t d)
 {
-   return tree_flags(candidate_subprogram(d));
+   d = candidate_subprogram(d);
+   return tree_kind(d) == T_PROT_REF ? 0 : tree_flags(d);
 }
 
 static void overload_prune_candidate(overload_t *o, int index)
@@ -3630,7 +3662,9 @@ static void overload_positional_argument(overload_t *o, int pos)
       tree_t d = o->candidates.items[i];
       if (pos < candidate_ports(d)) {
          tree_t p = candidate_port(d, pos);
-         overload_add_argument_type(o, tree_type(p), d);
+         type_t type = get_type_or_null(p);
+         if (type != NULL)   // Otherwise was an earlier error
+            overload_add_argument_type(o, type, d);
          o->candidates.items[wptr++] = d;
       }
       else if (o->initial > 1)
@@ -4459,7 +4493,9 @@ static tree_t solve_pcall(nametab_t *tab, tree_t t)
       return t;
    else if (tree_kind(decl) == T_PROT_REF) {
       // Calling an alias of a protected type method
-      if (kind == T_PROT_PCALL) {
+      if (!tree_has_ref(decl))
+         return t;   // Was an earlier error
+      else if (kind == T_PROT_PCALL) {
          nest_protected_call(t, decl);
          return t;
       }
@@ -4954,6 +4990,32 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
          tree_t name = solve_types(tab, tree_name(t), NULL);
          tree_t deref = implicit_dereference(tab, name);
          tree_set_name(t, (prefix = deref));
+
+         if (get_type_or_null(prefix) != NULL)
+            break;
+
+         // For example the name of a design unit
+         switch (tree_subkind(t)) {
+         case ATTR_IMAGE:
+            if (tree_params(t) == 0)
+               break;
+            // Fall-through
+         case ATTR_POS:
+         case ATTR_VAL:
+         case ATTR_LEFTOF:
+         case ATTR_RIGHTOF:
+         case ATTR_PRED:
+         case ATTR_SUCC:
+         case ATTR_DELAYED:
+         case ATTR_LAST_VALUE:
+         case ATTR_DRIVING_VALUE:
+         case ATTR_CONVERSE:
+         case ATTR_VALUE:
+            error_at(tree_loc(name), "prefix of attribute %pI does not have a "
+                     "type", tree_ident(t));
+            tree_set_type(t, type_new(T_NONE));
+            return t;
+         }
       }
       break;
    }
@@ -5556,7 +5618,8 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
                tree_set_value(a, (value = try));
          }
 
-         if (type_eq(tree_type(value), t1)) {
+         type_t value_type = get_type_or_null(value);
+         if (value_type != NULL && type_eq(value_type, t1)) {
             // VHDL-2008 slice in aggregate
             switch (kind) {
             case A_RANGE: tree_set_subkind(a, A_SLICE); break;
@@ -5690,8 +5753,12 @@ static tree_t solve_all(nametab_t *tab, tree_t t)
 
    tree_t prefix = solve_types(tab, tree_value(t), NULL);
 
-   type_t type = tree_type(prefix);
-   if (type_is_access(type)) {
+   type_t type = get_type_or_null(prefix);
+   if (type == NULL) {
+      error_at(tree_loc(prefix), "prefix of .all is not an object");
+      type = type_new(T_NONE);
+   }
+   else if (type_is_access(type)) {
       type = type_designated(type);
       if (type_is_incomplete(type)
           && (type = resolve_type(tab, type)) == NULL) {
@@ -5766,7 +5833,7 @@ static tree_t solve_inertial(nametab_t *tab, tree_t t)
 {
    tree_t value = _solve_types(tab, tree_value(t));
    tree_set_value(t, value);
-   tree_set_type(t, tree_type(value));
+   tree_set_type(t, get_type_or_null(value) ?: type_new(T_NONE));
    return t;
 }
 
@@ -6028,6 +6095,8 @@ static tree_t try_solve_type(nametab_t *tab, tree_t t)
       return try_solve_array_ref(tab, t);
    case T_RECORD_REF:
       return try_solve_record_ref(tab, t);
+   case T_COND_VALUE:
+      return _solve_types(tab, t);
    default:
       CANNOT_HANDLE(t);
    }
@@ -6103,7 +6172,8 @@ tree_t solve_types(nametab_t *tab, tree_t expr, type_t constraint)
 
 tree_t solve_known_subtype(nametab_t *tab, tree_t expr, tree_t target)
 {
-   assert(tree_has_type(target));
+   if (!tree_has_type(target))
+      return solve_types(tab, expr, NULL);   // Not an object
 
    type_set_t ts = { .target = target };
    type_set_push(tab, &ts);
@@ -6124,7 +6194,7 @@ tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
       type_set_push(tab, &ts);
 
       value = _solve_types(tab, value);
-      value_type = tree_type(value);
+      value_type = get_type_or_null(value);
 
       type_set_pop(tab, &ts);
    }
@@ -6153,8 +6223,11 @@ tree_t solve_condition(nametab_t *tab, tree_t expr)
 
    type_set_pop(tab, &ts1);
 
-   if (try != NULL && type_eq(tree_type(try), boolean))
-      return try;
+   if (try != NULL) {
+      type_t type = get_type_or_null(try);
+      if (type == NULL || type_eq(type, boolean))
+         return try;   // Without a type it is an error found by sem_check
+   }
 
    type_set_t ts2 = {};
    type_set_push(tab, &ts2);
@@ -6182,9 +6255,10 @@ tree_t solve_condition(nametab_t *tab, tree_t expr)
    else
       expr = try;
 
-   type_t type = tree_type(expr);
+   type_t type = get_type_or_null(expr);
 
    const bool do_conversion =
+      type != NULL &&
       !type_eq(type, boolean) &&
       tab->top_type_set->members.count > 0
       && type_set_contains(tab, type);
