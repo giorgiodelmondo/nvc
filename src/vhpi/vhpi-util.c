@@ -138,12 +138,8 @@ int vhpi_is_printable(char ch)
 
 int _vhpi_trace_on(void)
 {
-   static int trace_on = -1;
-
-   if (trace_on == -1)
-      trace_on = opt_get_verbose(OPT_PLI_TRACE, NULL);
-
-   return trace_on;
+   // Not cached as this may be called before the option is set
+   return opt_get_verbose(OPT_PLI_TRACE, NULL);
 }
 
 void vhpi_trace(const char *func, const char *fmt, ...)

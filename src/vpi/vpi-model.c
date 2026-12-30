@@ -683,6 +683,54 @@ static c_constant *build_constant(vlog_node_t v)
    return con;
 }
 
+static PLI_INT32 binary_op_type(vlog_binary_t kind)
+{
+   static const PLI_BYTE8 map[] = {
+      [V_BINARY_OR] = vpiBitOrOp,
+      [V_BINARY_AND] = vpiBitAndOp,
+      [V_BINARY_PLUS] = vpiAddOp,
+      [V_BINARY_MINUS] = vpiSubOp,
+      [V_BINARY_TIMES] = vpiMultOp,
+      [V_BINARY_DIVIDE] = vpiDivOp,
+      [V_BINARY_MOD] = vpiModOp,
+      [V_BINARY_LOG_EQ] = vpiEqOp,
+      [V_BINARY_LOG_NEQ] = vpiNeqOp,
+      [V_BINARY_CASE_EQ] = vpiCaseEqOp,
+      [V_BINARY_CASE_NEQ] = vpiCaseNeqOp,
+      [V_BINARY_LOG_OR] = vpiLogOrOp,
+      [V_BINARY_LOG_AND] = vpiLogAndOp,
+      [V_BINARY_SHIFT_LL] = vpiLShiftOp,
+      [V_BINARY_SHIFT_RL] = vpiRShiftOp,
+      [V_BINARY_SHIFT_LA] = vpiArithLShiftOp,
+      [V_BINARY_SHIFT_RA] = vpiArithRShiftOp,
+      [V_BINARY_LT] = vpiLtOp,
+      [V_BINARY_GT] = vpiGtOp,
+      [V_BINARY_LEQ] = vpiLeOp,
+      [V_BINARY_GEQ] = vpiGeOp,
+      [V_BINARY_EXP] = vpiPowerOp,
+      [V_BINARY_XOR] = vpiBitXorOp,
+      [V_BINARY_XNOR] = vpiBitXNorOp,
+   };
+   return kind < ARRAY_LEN(map) ? map[kind] : 0;
+}
+
+static PLI_INT32 unary_op_type(vlog_unary_t kind)
+{
+   static const PLI_BYTE8 map[] = {
+      [V_UNARY_BITNEG] = vpiBitNegOp,
+      [V_UNARY_NOT] = vpiNotOp,
+      [V_UNARY_NEG] = vpiMinusOp,
+      [V_UNARY_IDENTITY] = vpiPlusOp,
+      [V_UNARY_AND] = vpiUnaryAndOp,
+      [V_UNARY_OR] = vpiUnaryOrOp,
+      [V_UNARY_XOR] = vpiUnaryXorOp,
+      [V_UNARY_NAND] = vpiUnaryNandOp,
+      [V_UNARY_NOR] = vpiUnaryNorOp,
+      [V_UNARY_XNOR] = vpiUnaryXNorOp,
+   };
+   return kind < ARRAY_LEN(map) ? map[kind] : 0;
+}
+
 static c_operation *build_operation(vlog_node_t v)
 {
    c_operation *op = new_object(sizeof(c_operation), vpiOperation);
@@ -703,6 +751,15 @@ static c_operation *build_operation(vlog_node_t v)
       break;
    case V_CONCAT:
       op->subtype = vlog_has_value(v) ? vpiMultiConcatOp : vpiConcatOp;
+      break;
+   case V_BINARY:
+      op->subtype = binary_op_type(vlog_subkind(v));
+      break;
+   case V_UNARY:
+      op->subtype = unary_op_type(vlog_subkind(v));
+      break;
+   case V_COND_EXPR:
+      op->subtype = vpiConditionOp;
       break;
    default:
       break;
@@ -783,6 +840,9 @@ static c_sysFuncCall *build_sysFuncCall(vlog_node_t where, c_callback *callback)
 
 static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
 {
+   if (obj == NULL)
+      return false;   // Cannot iterate over the top level objects
+
    c_tfCall *call = is_tfCall(obj);
    if (call != NULL) {
       switch (type) {

@@ -991,7 +991,7 @@ const char *ordinal_str(int n)
             checked_sprintf(buf, sizeof(buf), "%dst", n);
          else if (n > 20 && n % 10 == 2)
             checked_sprintf(buf, sizeof(buf), "%dnd", n);
-         else if (n > 20 && n % 10 == 2)
+         else if (n > 20 && n % 10 == 3)
             checked_sprintf(buf, sizeof(buf), "%drd", n);
          else
             checked_sprintf(buf, sizeof(buf), "%dth", n);

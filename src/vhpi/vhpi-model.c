@@ -926,6 +926,7 @@ static c_designUnit *is_designUnit(c_vhpiObject *obj)
    switch (obj->kind) {
    case vhpiArchBodyK:
    case vhpiEntityDeclK:
+   case vhpiPackDeclK:
    case vhpiVerilogModuleK:
       return container_of(obj, c_designUnit, region.object);
    default:
@@ -3579,6 +3580,15 @@ static int vhpi_to_string(c_typeDecl *td, int64_t scalar, int num_elems,
    }
 }
 
+static vhpi_ptr_t vhpi_get_value_ptr(c_vhpiObject *obj)
+{
+   // Regions, types and record elements have storage but no value
+   if (is_abstractRegion(obj) || is_typeDecl(obj) || is_elemDecl(obj))
+      return (vhpi_ptr_t){};
+
+   return vhpi_get_ptr(obj);
+}
+
 DLLEXPORT
 int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
 {
@@ -3590,7 +3600,7 @@ int vhpi_get_value(vhpiHandleT expr, vhpiValueT *value_p)
    if (obj == NULL)
       return -1;
 
-   vhpi_ptr_t ptr = vhpi_get_ptr(obj);
+   vhpi_ptr_t ptr = vhpi_get_value_ptr(obj);
    VHPI_DEBUG("ptr kind=%d data=%p offset=%d", ptr.kind, ptr.data, ptr.offset);
 
    if (ptr.kind == PTR_NULL) {
@@ -3865,7 +3875,7 @@ int vhpi_put_value(vhpiHandleT handle,
    if (obj == NULL)
       return 1;
 
-   vhpi_ptr_t ptr = vhpi_get_ptr(obj);
+   vhpi_ptr_t ptr = vhpi_get_value_ptr(obj);
    if (ptr.kind == PTR_NULL) {
       vhpi_error(vhpiFailure, obj_loc(obj), "cannot change value of %s",
                  vhpi_class_str(obj->kind));
@@ -5021,8 +5031,8 @@ static void vhpi_lazy_stmts(c_vhpiObject *obj)
    c_abstractRegion *r = is_abstractRegion(obj);
    assert(r != NULL);
 
-   if (tree_kind(r->object.tree) == T_PACKAGE)
-      return;
+   if (is_designUnit(obj) || tree_kind(r->object.tree) == T_PACKAGE)
+      return;   // Only regions of the elaborated design have statements
 
    const int nstmts = tree_stmts(r->object.tree);
    vhpi_list_reserve(&r->Stmts.list, nstmts);

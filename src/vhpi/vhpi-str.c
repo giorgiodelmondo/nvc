@@ -542,6 +542,21 @@ const char *vhpi_format_str(vhpiFormatT format)
    case vhpiCharVal: return "vhpiCharVal";
    case vhpiObjTypeVal: return "vhpiObjTypeVal";
    case vhpiLogicVecVal: return "vhpiLogicVecVal";
+   case vhpiEnumVecVal: return "vhpiEnumVecVal";
+   case vhpiIntVecVal: return "vhpiIntVecVal";
+   case vhpiRealVecVal: return "vhpiRealVecVal";
+   case vhpiTimeVecVal: return "vhpiTimeVecVal";
+   case vhpiPhysVecVal: return "vhpiPhysVecVal";
+   case vhpiPtrVecVal: return "vhpiPtrVecVal";
+   case vhpiSmallEnumVal: return "vhpiSmallEnumVal";
+   case vhpiSmallEnumVecVal: return "vhpiSmallEnumVecVal";
+   case vhpiLongIntVecVal: return "vhpiLongIntVecVal";
+   case vhpiSmallPhysVal: return "vhpiSmallPhysVal";
+   case vhpiSmallPhysVecVal: return "vhpiSmallPhysVecVal";
+   case vhpiTimeVal: return "vhpiTimeVal";
+   case vhpiPhysVal: return "vhpiPhysVal";
+   case vhpiPtrVal: return "vhpiPtrVal";
+   case vhpiRawDataVal: return "vhpiRawDataVal";
    default: return vhpi_fallback_str(format);
    }
 }
