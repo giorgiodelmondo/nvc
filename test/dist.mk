@@ -73,6 +73,7 @@ EXTRA_DIST += \
 	test/driver/unique2.vhd \
 	test/driver/unique3.vhd \
 	test/dump/psl1.vhd \
+	test/dump/psl2.vhd \
 	test/dump/vhdl1.vhd \
 	test/dump/vhdl2.vhd \
 	test/dump/vhdl3.vhd \

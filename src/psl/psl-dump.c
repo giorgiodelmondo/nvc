@@ -204,15 +204,58 @@ static void psl_dump_repeat(psl_node_t p)
    psl_dump(psl_value(p));
 
    switch (psl_subkind(p)) {
+   case PSL_PLUS_REPEAT:
+      print_syntax("[+]");
+      return;
    case PSL_TIMES_REPEAT:
       print_syntax("[*");
-      if (psl_has_delay(p))
-         psl_dump(psl_delay(p));
-      print_syntax("]");
+      break;
+   case PSL_GOTO_REPEAT:
+      print_syntax("[->");
+      break;
+   case PSL_EQUAL_REPEAT:
+      print_syntax("[=");
       break;
    default:
       should_not_reach_here();
    }
+
+   if (psl_has_delay(p))
+      psl_dump(psl_delay(p));
+   print_syntax("]");
+}
+
+static void psl_dump_eventually(psl_node_t p)
+{
+   print_syntax("#eventually! ");
+   psl_dump(psl_value(p));
+}
+
+static void psl_dump_next_e(psl_node_t p)
+{
+   print_syntax("#next_e%s [", psl_flags(p) & PSL_F_STRONG ? "!" : "");
+   psl_dump(psl_delay(p));
+   print_syntax("] ");
+   psl_dump(psl_value(p));
+}
+
+static void psl_dump_suffix_impl(psl_node_t p)
+{
+   psl_dump(psl_operand(p, 0));
+   print_syntax(psl_subkind(p) == PSL_SUFFIX_OVERLAP ? " |-> (" : " |=> (");
+   psl_dump(psl_operand(p, 1));
+   print_syntax(")");
+}
+
+static void psl_dump_decl(psl_node_t p)
+{
+   if (psl_kind(p) == P_PROPERTY_DECL)
+      print_syntax("#property ");
+   else
+      print_syntax("#sequence ");
+
+   print_syntax("%s #is ", istr(psl_ident(p)));
+   psl_dump(psl_value(p));
 }
 
 static void psl_dump_clock_decl(psl_node_t p)
@@ -369,8 +412,21 @@ void psl_dump(psl_node_t p)
    case P_NEXT_A:
       psl_dump_next_a(p);
       break;
+   case P_NEXT_E:
+      psl_dump_next_e(p);
+      break;
    case P_NEXT_EVENT:
       psl_dump_next_event(p);
+      break;
+   case P_EVENTUALLY:
+      psl_dump_eventually(p);
+      break;
+   case P_SUFFIX_IMPL:
+      psl_dump_suffix_impl(p);
+      break;
+   case P_PROPERTY_DECL:
+   case P_SEQUENCE_DECL:
+      psl_dump_decl(p);
       break;
    case P_UNTIL:
       psl_dump_until(p);

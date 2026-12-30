@@ -490,6 +490,41 @@ START_TEST(test_psl1)
 }
 END_TEST
 
+START_TEST(test_psl2)
+{
+   opt_set_int(OPT_PSL_COMMENTS, 1);
+
+   input_from_file(TESTDIR "/dump/psl2.vhd");
+
+   tree_t a = parse_and_check(T_ENTITY, T_ARCH);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   capture_syntax(tb);
+
+   psl_dump(tree_psl(tree_decl(a, 4)));
+   diff_dump(tb_get(tb), "sequence S1 is {A[+];B[->2];A[=1]}");
+   tb_rewind(tb);
+
+   psl_dump(tree_psl(tree_decl(a, 5)));
+   diff_dump(tb_get(tb), "property P1 is always S1 |=> (eventually! B)");
+   tb_rewind(tb);
+
+   psl_dump(tree_psl(tree_stmt(a, 0)));
+   diff_dump(tb_get(tb), "assert P1/*@(default clock)*/");
+   tb_rewind(tb);
+
+   psl_dump(tree_psl(tree_stmt(a, 1)));
+   diff_dump(tb_get(tb), "assert always S1 |-> (next_event! (A)[2] (B))/*@(default clock)*/");
+   tb_rewind(tb);
+
+   psl_dump(tree_psl(tree_stmt(a, 2)));
+   diff_dump(tb_get(tb), "assert A -> (next_e [1 to 2] B)/*@(default clock)*/");
+   tb_rewind(tb);
+
+   fail_if_errors();
+}
+END_TEST
+
 START_TEST(test_vlog1)
 {
    input_from_file(TESTDIR "/dump/vlog1.v");
@@ -711,6 +746,7 @@ Suite *get_dump_tests(void)
    tcase_add_test(tc_core, test_vhdl4);
    tcase_add_test(tc_core, test_vhdl5);
    tcase_add_test(tc_core, test_psl1);
+   tcase_add_test(tc_core, test_psl2);
    tcase_add_test(tc_core, test_vlog1);
    tcase_add_test(tc_core, test_vhdl6);
    tcase_add_test(tc_core, test_vhdl7);
