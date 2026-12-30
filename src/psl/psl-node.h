@@ -153,6 +153,7 @@ bool psl_has_tree(psl_node_t p);
 void psl_set_tree(psl_node_t p, tree_t t);
 
 psl_node_t psl_value(psl_node_t p);
+bool psl_has_value(psl_node_t p);
 void psl_set_value(psl_node_t p, psl_node_t v);
 
 psl_node_t psl_delay(psl_node_t p);

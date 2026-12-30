@@ -256,6 +256,11 @@ psl_node_t psl_value(psl_node_t p)
    return container_of(item->object, struct _psl_node, object);
 }
 
+bool psl_has_value(psl_node_t p)
+{
+   return lookup_item(&psl_object, p, I_VALUE)->object != NULL;
+}
+
 void psl_set_value(psl_node_t p, psl_node_t v)
 {
    lookup_item(&psl_object, p, I_VALUE)->object = &(v->object);

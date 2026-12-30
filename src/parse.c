@@ -2700,6 +2700,21 @@ static psl_node_t with_default_clock(psl_node_t prop)
    if (psl_kind(prop) == P_CLOCKED)
       return prop;
 
+   if (psl_kind(prop) == P_PROPERTY_INST || psl_kind(prop) == P_SEQUENCE_INST) {
+      // The clock expression of the declaration takes precedence
+      psl_node_t decl = psl_ref(prop);
+      if (psl_has_value(decl) && psl_kind(psl_value(decl)) == P_CLOCKED) {
+         psl_node_t clocked = psl_value(decl);
+
+         psl_node_t p = psl_new(P_CLOCKED);
+         psl_set_value(p, psl_value(clocked));
+         psl_set_tree(p, psl_tree(clocked));
+         psl_set_loc(p, psl_loc(prop));
+
+         return p;
+      }
+   }
+
    psl_node_t def = find_default_clock(nametab);
    if (def == NULL)
       return prop;
@@ -12498,6 +12513,40 @@ static psl_node_t p_psl_repeated_sere(psl_node_t head)
    return p;
 }
 
+static void check_psl_instance(psl_node_t p)
+{
+   psl_node_t decl = psl_ref(p);
+
+   if (!psl_has_value(decl))
+      parse_error(psl_loc(p), "declaration of PSL %s %pI cannot reference "
+                  "itself", psl_kind(decl) == P_PROPERTY_DECL
+                  ? "property" : "sequence", psl_ident(decl));
+   else if (psl_operands(p) > 0 || psl_ports(decl) > 0)
+      parse_error(psl_loc(p), "sorry, PSL declarations with parameters are "
+                  "not supported");
+}
+
+static psl_node_t p_property_instance(tree_t decl)
+{
+   // Name [ ( Actual_Parameter_List ) ]
+
+   BEGIN("PSL Property Instance");
+
+   consume(tID);
+
+   psl_node_t p = psl_new(P_PROPERTY_INST);
+   psl_set_ref(p, tree_psl(decl));
+
+   if (optional(tLPAREN)) {
+      p_psl_actual_parameter_list(p, false);
+      consume(tRPAREN);
+   }
+
+   psl_set_loc(p, CURRENT_LOC);
+   check_psl_instance(p);
+   return p;
+}
+
 static psl_node_t p_sequence_instance(tree_t decl)
 {
    // Name [ ( Actual_Parameter_List ) ]
@@ -12518,6 +12567,10 @@ static psl_node_t p_sequence_instance(tree_t decl)
    }
 
    psl_set_loc(p, CURRENT_LOC);
+
+   if (psl_kind(s_decl) == P_SEQUENCE_DECL)
+      check_psl_instance(p);
+
    return p;
 }
 
@@ -12770,6 +12823,22 @@ static psl_node_t p_psl_fl_property(void)
    case tEQRPT:
       p = p_psl_sequence();
       break;
+
+   case tID:
+      {
+         // Check for property or sequence instance
+         tree_t decl = NULL;
+         query_name(nametab, state.tokenq[state.tokenq_tail].lval.ident, &decl);
+
+         if (decl != NULL && tree_kind(decl) == T_PSL_DECL) {
+            if (psl_kind(tree_psl(decl)) == P_PROPERTY_DECL)
+               p = p_property_instance(decl);
+            else
+               p = p_psl_sequence();
+            break;
+         }
+      }
+      // Fall-through
 
    default:
       p = p_hdl_expression(NULL, PSL_TYPE_BOOLEAN);

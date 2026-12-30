@@ -279,6 +279,20 @@ static void psl_dump_union(psl_node_t p)
    psl_dump(psl_operand(p, 1));
 }
 
+static void psl_dump_instance(psl_node_t p)
+{
+   print_syntax("%s", istr(psl_ident(psl_ref(p))));
+
+   const int n = psl_operands(p);
+   for (int i = 0; i < n; i++) {
+      print_syntax("%s", i > 0 ? ", " : "(");
+      psl_dump(psl_operand(p, i));
+   }
+
+   if (n > 0)
+      print_syntax(")");
+}
+
 static void psl_dump_builtin_fcall(psl_node_t p)
 {
    switch (psl_subkind(p)) {
@@ -393,6 +407,10 @@ void psl_dump(psl_node_t p)
       break;
    case P_UNION:
       psl_dump_union(p);
+      break;
+   case P_PROPERTY_INST:
+   case P_SEQUENCE_INST:
+      psl_dump_instance(p);
       break;
    default:
       print_syntax("\n");

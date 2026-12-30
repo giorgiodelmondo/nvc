@@ -64,14 +64,23 @@ static void psl_check_clock_decl(psl_node_t p)
 
 }
 
-static void psl_check_property_decl(psl_node_t p)
+static void psl_check_decl_value(psl_node_t p, nametab_t *tab)
 {
+   psl_node_t value = psl_value(p);
+   if (psl_kind(value) == P_CLOCKED)
+      psl_check_clocked(value, tab, true);
+   else
+      psl_check(value, tab);
+}
 
+static void psl_check_property_decl(psl_node_t p, nametab_t *tab)
+{
+   psl_check_decl_value(p, tab);
 }
 
 static void psl_check_sequence_decl(psl_node_t p, nametab_t *tab)
 {
-   psl_check(psl_value(p), tab);
+   psl_check_decl_value(p, tab);
 }
 
 static void psl_check_endpoint_decl(psl_node_t p, nametab_t *tab)
@@ -134,13 +143,25 @@ static void psl_check_always(psl_node_t p, nametab_t *tab)
    psl_check(psl_value(p), tab);
 }
 
+static bool psl_is_sequence(psl_node_t p)
+{
+   switch (psl_kind(p)) {
+   case P_HDL_EXPR:
+   case P_SERE:
+   case P_REPEAT:
+   case P_SEQUENCE_INST:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void psl_check_never(psl_node_t p, nametab_t *tab)
 {
    psl_node_t value = psl_value(p);
    psl_check(value, tab);
 
-   const psl_kind_t kind = psl_kind(value);
-   if (kind != P_HDL_EXPR && kind != P_SERE)
+   if (!psl_is_sequence(value))
       error_at(psl_loc(p), "property is not in the simple subset as the "
                "operand of never is not a Boolean or Sequence");
 }
@@ -150,8 +171,7 @@ static void psl_check_eventually(psl_node_t p, nametab_t *tab)
    psl_node_t value = psl_value(p);
    psl_check(value, tab);
 
-   const psl_kind_t kind = psl_kind(value);
-   if (kind != P_HDL_EXPR && kind != P_SERE)
+   if (!psl_is_sequence(value))
       error_at(psl_loc(p), "property is not in the simple subset as the "
                "operand of eventually! is not a Boolean or Sequence");
 }
@@ -281,12 +301,16 @@ static void psl_check_range(psl_node_t p, nametab_t *tab)
 
 static void psl_check_property_inst(psl_node_t p)
 {
-
+   if (psl_kind(psl_value(psl_ref(p))) == P_CLOCKED)
+      error_at(psl_loc(p), "sorry, clock expressions are only supported at the "
+               "outermost level of a property");
 }
 
 static void psl_check_sequence_inst(psl_node_t p)
 {
-
+   if (psl_kind(psl_value(psl_ref(p))) == P_CLOCKED)
+      error_at(psl_loc(p), "sorry, clock expressions are only supported at the "
+               "outermost level of a property");
 }
 
 static void psl_check_sere(psl_node_t p, nametab_t *tab)
@@ -450,8 +474,7 @@ static void psl_check_suffix_impl(psl_node_t p, nametab_t *tab)
    psl_node_t left = psl_operand(p, 0);
    psl_check(left, tab);
 
-   const psl_kind_t lkind = psl_kind(left);
-   if (lkind != P_HDL_EXPR && lkind != P_SERE)
+   if (!psl_is_sequence(left))
       error_at(psl_loc(left), "left hand side of suffix implication operator "
                "must be a Sequence");
 
@@ -535,7 +558,7 @@ void psl_check(psl_node_t p, nametab_t *tab)
       psl_check_clock_decl(p);
       break;
    case P_PROPERTY_DECL:
-      psl_check_property_decl(p);
+      psl_check_property_decl(p, tab);
       break;
    case P_SEQUENCE_DECL:
       psl_check_sequence_decl(p, tab);
