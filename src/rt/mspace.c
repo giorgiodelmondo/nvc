@@ -38,6 +38,7 @@
 #define LINE_SIZE  32
 #define LINE_WORDS (LINE_SIZE / sizeof(intptr_t))
 #define MAX_HEAP   (UINT64_C(0x100000000) * LINE_SIZE)
+#define N_CLASSES  136
 
 STATIC_ASSERT(OVERRUN_MARGIN % LINE_SIZE == 0);
 
@@ -78,6 +79,7 @@ struct _mspace {
    mptr_t            roots;
    mptr_t            free_mptrs;
    free_list_t      *free_list;
+   free_list_t      *first_fit[N_CLASSES];
    uint64_t          create_us;
    mspace_handler_t  handler;
    unsigned          total_gc;
@@ -91,6 +93,23 @@ static intptr_t *stack_limit[MAX_THREADS];
 
 static void mspace_gc(mspace_t *m);
 static bool is_mspace_ptr(mspace_t *m, char *p);
+
+static inline int size_class(size_t nlines)
+{
+   // Four classes for each power of two
+
+   if (nlines < 8)
+      return nlines;
+
+   const int log = 63 - __builtin_clzll(nlines);
+   return log * 4 + ((nlines >> (log - 2)) & 3);
+}
+
+static void reset_first_fit(mspace_t *m)
+{
+   for (int i = 0; i < N_CLASSES; i++)
+      m->first_fit[i] = m->free_list;
+}
 
 mspace_t *mspace_new(size_t size, const mspace_handler_t *h)
 {
@@ -117,6 +136,7 @@ mspace_t *mspace_new(size_t size, const mspace_handler_t *h)
    f->size = m->maxsize - OVERRUN_MARGIN;
 
    m->free_list = f;
+   reset_first_fit(m);
 
    if (h != NULL)
       m->handler = *h;
@@ -174,10 +194,19 @@ static void *mspace_try_alloc(mspace_t *m, size_t size)
 
    SCOPED_LOCK(m->lock);
 
-   for (free_list_t **it = &(m->free_list); *it; it = &((*it)->next)) {
-      assert((*it)->size % LINE_SIZE == 0);
-      if ((*it)->size >= asize) {
-         char *base = (*it)->ptr;
+   // The free blocks only get smaller between two collections so those
+   // that were too small for this class are not visited again
+   const int class = size_class(nlines);
+   free_list_t *it = m->first_fit[class];
+   while (it != NULL && size_class(it->size / LINE_SIZE) < class)
+      it = it->next;
+
+   m->first_fit[class] = it;
+
+   for (; it != NULL; it = it->next) {
+      assert(it->size % LINE_SIZE == 0);
+      if (it->size >= asize) {
+         char *base = it->ptr;
          assert((uintptr_t)base % LINE_SIZE == 0);
          assert(base >= m->space);
          assert(base < m->space + m->maxsize);
@@ -189,15 +218,8 @@ static void *mspace_try_alloc(mspace_t *m, size_t size)
          if (nlines > 1)
             mask_clear_range(&(m->headmask), line + 1, nlines - 1);
 
-         if ((*it)->size == asize) {
-            free_list_t *next = (*it)->next;
-            free(*it);
-            *it = next;
-         }
-         else {
-            (*it)->size -= asize;
-            (*it)->ptr += asize;
-         }
+         it->size -= asize;
+         it->ptr += asize;
 
          // Make sure the first fault to the page is a write to
          // allocate THP on Linux
@@ -494,6 +516,8 @@ static void mspace_gc(mspace_t *m)
          line += clear;
       }
    }
+
+   reset_first_fit(m);
 
    if (opt_get_verbose(OPT_GC_VERBOSE, NULL)) {
       const int ticks = get_timestamp_us() - start_ticks;

@@ -1472,8 +1472,11 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
          const uint64_t *afull = args[0].pointer;
          const uint64_t *bfull = args[1].pointer;
 
-         memcpy(aresult, afull, nwords * sizeof(uint64_t));
-         memcpy(bresult, bfull, nwords * sizeof(uint64_t));
+         if (aresult != afull)
+            memcpy(aresult, afull, nwords * sizeof(uint64_t));
+
+         if (bresult != bfull)
+            memcpy(bresult, bfull, nwords * sizeof(uint64_t));
 
          const int part_size = args[4].integer;
          const int pos       = args[5].integer;

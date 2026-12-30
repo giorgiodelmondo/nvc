@@ -42,7 +42,7 @@ typedef A(jit_value_t) value_list_t;
 
 #define PATCH_CHUNK_SZ  4
 #define MAX_STACK_ALLOC 65536
-#define MAX_VECTOR_ALLOC 8192
+#define MAX_VECTOR_ALLOC 32768
 #define VECTOR_HEAP -1
 #define VECTOR_ALIAS -2
 #define DEDUP_PREFIX    16384
@@ -6214,6 +6214,25 @@ static bool irgen_can_alias(jit_irgen_t *g, mir_block_t b, mir_value_t load,
    return true;
 }
 
+static bool irgen_can_insert(jit_irgen_t *g, const vector_live_t *live,
+                             mir_value_t n, int block, int pos)
+{
+   // True if part of a vector can be replaced in place as this is the
+   // last use of the original
+
+   if (mir_get_op(g->mu, n) != MIR_OP_INSERT)
+      return false;
+
+   mir_value_t part = mir_get_arg(g->mu, n, 0);
+   mir_value_t full = mir_get_arg(g->mu, n, 1);
+
+   return full.tag == MIR_TAG_NODE
+      && !mir_equals(part, full)
+      && live[full.id].block == block
+      && live[full.id].last == pos
+      && g->vecoffs[full.id] >= 0;
+}
+
 static void irgen_vectors(jit_irgen_t *g, int num_nodes)
 {
    // Allocate the vectors over 64 bits on the stack where possible
@@ -6264,7 +6283,14 @@ static void irgen_vectors(jit_irgen_t *g, int num_nodes)
             const int size = irgen_vector_bytes(g, mir_get_type(g->mu, n));
 
             // The memory of a vector used in several blocks is not shared
-            if (live[n.id].last != SHARED) {
+            if (live[n.id].last == SHARED)
+               ;
+            else if (irgen_can_insert(g, live, n, i, j)) {
+               mir_value_t full = mir_get_arg(g->mu, n, 1);
+               g->vecoffs[n.id] = g->vecoffs[full.id];
+               live[full.id].block = NOT_LOCAL;
+            }
+            else {
                for (int k = 0; k < unused.count; k++) {
                   if (unused.items[k].size == size) {
                      g->vecoffs[n.id] = unused.items[k].offset;

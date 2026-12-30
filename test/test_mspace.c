@@ -21,6 +21,7 @@
 #include "rt/mspace.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 START_TEST(test_sanity)
 {
@@ -337,6 +338,37 @@ START_TEST(test_user_mark)
 }
 END_TEST
 
+START_TEST(test_fragments)
+{
+   // Objects of many sizes are allocated between small ones that are kept
+
+   mspace_t *m = mspace_new(256 * 1024, NULL);
+
+   mptr_t keep[64];
+   for (int i = 0; i < ARRAY_LEN(keep); i++) {
+      keep[i] = mptr_new(m, "keep");
+      int *p = mspace_alloc(m, sizeof(int));
+      *p = i;
+      *mptr_get(keep[i]) = p;
+      mspace_alloc(m, 32 + i * 40);   // Garbage
+   }
+
+   for (int i = 0; i < 20000; i++) {
+      const size_t size = 1 + (i * 7919) % 5000;
+      unsigned char *p = mspace_alloc(m, size);
+      ck_assert_ptr_nonnull(p);
+      memset(p, 0xff, size);
+   }
+
+   for (int i = 0; i < ARRAY_LEN(keep); i++) {
+      ck_assert_int_eq(*(int *)*mptr_get(keep[i]), i);
+      mptr_free(m, &keep[i]);
+   }
+
+   mspace_destroy(m);
+}
+END_TEST
+
 Suite *get_mspace_tests(void)
 {
    Suite *s = suite_create("mspace");
@@ -352,6 +384,7 @@ Suite *get_mspace_tests(void)
    tcase_add_test(tc, test_tlab);
    tcase_add_test(tc, test_end_ptr);
    tcase_add_test(tc, test_user_mark);
+   tcase_add_test(tc, test_fragments);
    suite_add_tcase(s, tc);
 
    return s;
