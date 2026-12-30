@@ -139,7 +139,7 @@ $ nvc -e c
 $ nvc -e -gr=2.5 -gb=true -gs=abc -gg=7 t
 $ nvc -r t
 ** Note: 1ns+0: g is 7 s is abc
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 $ nvc -r
 ** Fatal: missing top-level unit name
 status 1
@@ -148,7 +148,7 @@ $ nvc -r nosuch
 status 1
 $ nvc -r t -r t
 ** Note: 1ns+0: g is 7 s is abc
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 ** Fatal: multiple run commands are not supported
 status 1
 $ nvc -r --nosuch t
@@ -175,17 +175,17 @@ status 1
 $ nvc -r --profile t
 ** Warning: the --profile option is deprecated and has no effect
 ** Note: 1ns+0: g is 7 s is abc
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 $ nvc -r --gtkw=x t
 ** Warning: --gtkw option has no effect without --wave
 ** Note: 1ns+0: g is 7 s is abc
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 $ nvc -r --wave=x.fst --dump-arrays=3 t
 ** Note: 1ns+0: g is 7 s is abc
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 $ nvc -r --wave=x.vcd --format=vcd t
 ** Note: 1ns+0: g is 7 s is abc
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 $ nvc -e --jit t v
 $ nvc -e --cover=foo t
 ** Fatal: unknown coverage type 'foo'
@@ -195,7 +195,7 @@ status 1
 $ nvc -e --cover=statement,branch t
 $ nvc -r t
 ** Note: 1ns+0: g is 1 s is x
-   Process :t:_p0 at t.vhd:33
+   Process :t:_p0
 $ nvc -c
 ** Warning: the -c sub-command is deprecated, use --cover-report or --cover-merge instead
 ** Fatal: no input coverage database FILE specified

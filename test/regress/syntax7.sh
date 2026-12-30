@@ -157,13 +157,16 @@ EOF
 
 (cd r; ls *.sv) | xargs -n 20 -P 8 sh one.sh
 
+# The column of an error at run time depends on the options of the build
+
 n=1000
 while IFS= read -r line; do
   n=$((n + 1))
   printf '%s\n' "$line"
   printf 'exit %s\n' "$(cat r/$n.sv.rc)"
   grep -m 6 -E '(error|fatal|failure|warning|note): |Assert|\*\*\*' r/$n.sv.msg \
-    | sed -e 's/^[^ ]*[.]sv:/  :/' || true
+    | sed -e 's/^[^ ]*[.]sv:/  :/' \
+          -e 's/^  :1:[0-9]*: fatal: \([0-9(]\)/  fatal: \1/' || true
 done < c.txt > out.txt
 
 diff -u $TESTDIR/regress/gold/syntax7.txt out.txt

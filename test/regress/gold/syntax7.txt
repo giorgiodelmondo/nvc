@@ -8,7 +8,7 @@ module m; initial #(1.5 + 2) $display($realtime); endmodule
 exit 0
 module m; initial #1e30 $display(1); endmodule
 exit 1
-  :1:19: fatal: 0ms+0: illegal negative delay -9223372036854775808 fs
+  fatal: 0ms+0: illegal negative delay -9223372036854775808 fs
 module m; initial #99999999999999s $display(1); endmodule
 exit 1
   :1:20: error: time value cannot be represented
@@ -51,7 +51,7 @@ exit 1
   :1:39: error: unexpected , while parsing assignment pattern, expecting }
 module m; int a[4]; initial a = '{0{1}}; endmodule
 exit 1
-  :1:35: fatal: (init): replication count of an assignment pattern must be positive
+  fatal: (init): replication count of an assignment pattern must be positive
 module m; typedef int t[2]; t x; initial begin x = t'{3, 4}; $display("%p", x); end endmodule
 exit 0
 module m; let f(x) = x[1:0] + 1; reg [3:0] r = 7; initial $display(f(r)); endmodule
@@ -77,10 +77,10 @@ exit 1
   :1:57: error: no visible declaration for 'c'
 module m; int a[2][3]; initial a = '{'{1, 2, 3}, '{1, 2}}; endmodule
 exit 1
-  :1:50: fatal: (init): expected 3 elements in assignment pattern but have 2
+  fatal: (init): expected 3 elements in assignment pattern but have 2
 module m; int a[2][3]; initial a = '{default: '{0, 1}}; endmodule
 exit 1
-  :1:47: fatal: (init): expected 3 elements in assignment pattern but have 2
+  fatal: (init): expected 3 elements in assignment pattern but have 2
 module m; int a[2][3]; initial begin a = '{default: '{0, 1, 2}}; $display("%p", a); end endmodule
 exit 0
 module m; int a, b; initial begin '{a, b} = '{1, 2, 3}; end endmodule
@@ -257,7 +257,7 @@ exit 0
   :1:37: warning: 0ms+0: elements after the largest index 2 of a bounded queue are discarded
 module m; int q[$:-1]; initial q.push_back(1); endmodule
 exit 1
-  :1:16: fatal: (init): the largest index of a queue cannot be negative
+  fatal: (init): the largest index of a queue cannot be negative
 module m; int q[$] = '{3, 1, 2}; initial begin q.sort(x) with (-x); $display("%p", q); q.rsort; $display("%p", q); q.reverse; q.shuffle; $display(q.sum, q.product, q.and, q.or, q.xor); end endmodule
 exit 0
 module m; int q[$] = '{3, 1, 2}; int r[$]; initial begin r = q.min; $display("%p", r); r = q.max; r = q.unique; r = q.unique_index; r = q.find_last_index with (item > 1); $display("%p", r); end endmodule
@@ -275,32 +275,32 @@ module m; struct {int d[];} s; initial begin s.d = '{1, 2}; $display("%p", s); e
 exit 0
 module m; struct {int d[];} a, b; initial $display(a == b); endmodule
 exit 1
-  :1:52: fatal: (init): sorry, structures and arrays of fixed size which have a dynamic array or a queue inside cannot be compared
+  fatal: (init): sorry, structures and arrays of fixed size which have a dynamic array or a queue inside cannot be compared
 module m; struct {int d[];} a = '{default: 0}; initial $display(a.d.size()); endmodule
 exit 1
-  :1:33: fatal: (init): sorry, a dynamic array or queue which is a member or an element must have a value in this assignment pattern
+  fatal: (init): sorry, a dynamic array or queue which is a member or an element must have a value in this assignment pattern
 module m; struct {int d[]; int x;} a; initial begin a = '{d: '{1, 2}, x: 3}; $display("%p", a); end endmodule
 exit 0
 module m; int d[]; initial $display($bits(d), $size(d), $left(d), $increment(d)); endmodule
 exit 0
 module m; int d[2][]; initial $display($size(d, 2), $size(d)); endmodule
 exit 1
-  :1:40: fatal: (init): the size of dimension 2 may be different for each element of the array
+  fatal: (init): the size of dimension 2 may be different for each element of the array
 module m; int a[2:5][3]; initial $display($left(a), $right(a), $low(a), $high(a, 2), $increment(a), $dimensions(a), $unpacked_dimensions(a)); endmodule
 exit 0
 module m; int a[2:5][3]; int i = 2; initial $display($size(a, i), $size(a, 5), $size(a, 0)); endmodule
 exit 1
-  :1:63: fatal: (init): sorry, the dimension must be a constant
+  fatal: (init): sorry, the dimension must be a constant
 module m; int d[][3]; initial $display($size(d, 2)); endmodule
 exit 0
 module m; int d[][3]; int i = 1; initial $display($size(d, i)); endmodule
 exit 1
-  :1:60: fatal: (init): sorry, the dimension must be a constant
+  fatal: (init): sorry, the dimension must be a constant
 module m; initial $display($typename(int), $typename(logic [3:0])); int q[$]; int a[string]; typedef enum {A, B} e; e x; initial $display($typename(q), $typename(a), $typename(x)); endmodule
 exit 0
 module m; struct packed {logic [1:0] a; bit b;} s; union packed {byte a; logic [7:0] b;} u; class c; endclass c o; initial $display($typename(s), $typename(u), $typename(o)); endmodule
 exit 1
-  :1:161: fatal: (init): sorry, $typename is not supported for this expression
+  fatal: (init): sorry, $typename is not supported for this expression
 module m; typedef logic [3:0] n; n [1:0] w; n a[2]; mailbox #(int) b; int q[$:4]; initial $display($typename(w), $typename(a), $typename(b), $typename(q)); endmodule
 exit 0
 module m; initial $display($bits(int), $bits(logic [3:0]), $bits(1.5)); endmodule

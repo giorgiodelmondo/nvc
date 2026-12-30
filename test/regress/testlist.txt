@@ -2094,3 +2094,4 @@ syntax7         shell
 syntax8         shell
 agg16           normal,2008
 attr27          fail,gold
+dbgout1         shell

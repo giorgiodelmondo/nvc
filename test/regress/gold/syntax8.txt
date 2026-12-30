@@ -297,7 +297,7 @@ exit 1
   :1:82: error: type of severity must be SEVERITY_LEVEL but is universal_integer
 entity t is end; architecture a of t is function f return integer is begin end; signal s : integer := f; begin  end;
 exit 1
-  :1:41: fatal: (init): function F did not return a value
+  fatal: (init): function F did not return a value
 entity t is end; architecture a of t is function f return integer is begin return; end; begin  end;
 exit 1
   :1:76: error: return in function must have an expression
@@ -423,7 +423,7 @@ exit 1
   :1:83: error: prefix of attribute 'SUCC must be a discrete or physical type
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'succ(integer'high)); wait; end process; end;
 exit 1
-  :1:83: fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'SUCC
+  fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'SUCC
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'value("12x")); wait; end process; end;
 exit 1
   :303:20: failure: 0ms+0: found invalid characters "x" after value "12x"
@@ -447,7 +447,7 @@ exit 0
   :1:87: note: 0ms+0: true'0'
 entity t is end; architecture a of t is signal s : bit; begin process begin report boolean'image(s'driving); wait; end process; end;
 exit 1
-  :1:98: fatal: 0ms+0: process :t:_p0 does not contain a driver for S
+  fatal: 0ms+0: process :t:_p0 does not contain a driver for S
 entity t is end; architecture a of t is type r is record a : bit; b : bit_vector(1 to 2); end record; signal s : r; subtype t2 is s'subtype; signal u : s'subtype; begin u.b <= "11"; process begin wait for 1 ns; report to_string(u.b); wait; end process; end;
 exit 0
   :1:212: note: 1ns+0: 11
@@ -480,10 +480,10 @@ exit 1
   :1:83: error: type of string literal cannot be determined from the surrounding context
 entity t is end; architecture a of t is  begin process begin report integer'image(5 mod 0); wait; end process; end;
 exit 1
-  :1:83: fatal: 0ms+0: division by zero
+  fatal: 0ms+0: division by zero
 entity t is end; architecture a of t is  begin process begin report integer'image(2 ** (-1)); wait; end process; end;
 exit 1
-  :1:83: fatal: 0ms+0: negative exponent -1 only allowed for floating-point types
+  fatal: 0ms+0: negative exponent -1 only allowed for floating-point types
 entity t is end; architecture a of t is  begin process begin report real'image(2.0 ** (-1)); wait; end process; end;
 exit 0
   :1:62: note: 0ms+0: 0.5
@@ -533,7 +533,7 @@ exit 1
   :1:69: error: type of message must be STRING but is CHARACTER
 entity t is end; architecture a of t is  begin process type a is access integer; variable v : a; begin report integer'image(v.all); wait; end process; end;
 exit 1
-  :1:125: fatal: 0ms+0: null access dereference
+  fatal: 0ms+0: null access dereference
 entity t is end; architecture a of t is  begin process type a is access integer; variable v : a := new integer'(5); begin report integer'image(v.all); deallocate(v); report boolean'image(v = null); wait; end process; end;
 exit 0
   :1:123: note: 0ms+0: 5
@@ -550,7 +550,7 @@ exit 1
 entity t is end; architecture a of t is  begin process type a is access bit_vector; variable v : a := new bit_vector(1 to 3); begin report integer'image(v'length) & bit'image(v(2)); v(4) := '1'; wait; end process; end;
 exit 1
   :1:133: note: 0ms+0: 3'0'
-  :1:185: fatal: 0ms+0: index 4 outside of NATURAL range 1 to 3
+  fatal: 0ms+0: index 4 outside of NATURAL range 1 to 3
 entity t is end; architecture a of t is  begin process variable v : integer; begin report integer'image(v.all); wait; end process; end;
 exit 1
   :1:105: error: prefix of a selected name with suffix ALL must have access type
@@ -662,10 +662,10 @@ exit 1
   :1:46: error: file declarations must have file type
 entity t is end; architecture a of t is type ft is file of integer; file f : ft open read_mode is "nosuch.txt"; begin  end;
 exit 1
-  :1:74: fatal: (init): failed to open nosuch.txt: No such file or directory
+  fatal: (init): failed to open nosuch.txt: No such file or directory
 entity t is end; architecture a of t is type ft is file of integer; file f : ft; begin process variable v : integer; begin read(f, v); wait; end process; end;
 exit 1
-  :1:124: fatal: 0ms+0: read from closed file
+  fatal: 0ms+0: read from closed file
 entity t is end; architecture a of t is type ft is file of integer; file f : ft; begin process variable v : integer; begin file_open(f, "x.dat", write_mode); write(f, 5); file_close(f); file_open(f, "x.dat"); read(f, v); report integer'image(v) & boolean'image(endfile(f)); wait; end process; end;
 exit 0
   :1:222: note: 0ms+0: 5true
@@ -694,10 +694,10 @@ exit 1
   :1:91: error: (init): type of signal S is INTEGER but external name has BIT
 entity t is end; architecture a of t is  begin process alias a is <<signal @nosuch.p.s : bit>>; begin report bit'image(a); wait; end process; end;
 exit 1
-  :1:56: fatal: (init): required library NOSUCH not found
+  fatal: (init): required library NOSUCH not found
 entity t is end; architecture a of t is  begin process alias a is <<signal ^.s : bit>>; begin report bit'image(a); wait; end process; end;
 exit 1
-  :1:76: fatal: (init): relative pathname has no containing declarative region
+  fatal: (init): relative pathname has no containing declarative region
 entity t is end; architecture a of t is  begin process alias a is <<signal 5 : bit>>; begin wait; end process; end;
 exit 1
   :1:76: error: unexpected integer while parsing external pathname, expecting one of ., ^, identifier or @
@@ -772,79 +772,79 @@ exit 0
   :1:99: note: 0ms+0: 9223372036854775807 fs
 entity t is end; architecture a of t is  begin process variable v : integer := integer'high; begin report integer'image(integer'succ(v)); wait; end process; end;
 exit 1
-  :1:121: fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'SUCC
+  fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'SUCC
 entity t is end; architecture a of t is  begin process variable v : integer := integer'low; begin report integer'image(integer'pred(v)); wait; end process; end;
 exit 1
-  :1:120: fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'PRED
+  fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'PRED
 entity t is end; architecture a of t is  begin process variable v : integer := integer'low; begin report integer'image(integer'leftof(v)); wait; end process; end;
 exit 1
-  :1:120: fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'LEFTOF
+  fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'LEFTOF
 entity t is end; architecture a of t is  begin process variable v : integer := integer'high; begin report integer'image(integer'rightof(v)); wait; end process; end;
 exit 1
-  :1:121: fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'RIGHTOF
+  fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'RIGHTOF
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'pred(integer'low)); wait; end process; end;
 exit 1
-  :1:83: fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'PRED
+  fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'PRED
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'rightof(integer'high)); wait; end process; end;
 exit 1
-  :1:83: fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'RIGHTOF
+  fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'RIGHTOF
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'leftof(integer'low)); wait; end process; end;
 exit 1
-  :1:83: fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'LEFTOF
+  fatal: 0ms+0: value -2147483648 outside of INTEGER range -2147483647 to 2147483647 for attribute 'LEFTOF
 entity t is end; architecture a of t is subtype s is integer range 1 to 3; begin process begin report integer'image(s'succ(3)); wait; end process; end;
 exit 1
-  :1:117: fatal: 0ms+0: value 3 outside of S range 1 to 2 for attribute 'SUCC
+  fatal: 0ms+0: value 3 outside of S range 1 to 2 for attribute 'SUCC
 entity t is end; architecture a of t is subtype s is integer range 1 to 3; begin process variable v : s := 3; begin report integer'image(s'succ(v)); wait; end process; end;
 exit 1
-  :1:138: fatal: 0ms+0: value 3 outside of S range 1 to 2 for attribute 'SUCC
+  fatal: 0ms+0: value 3 outside of S range 1 to 2 for attribute 'SUCC
 entity t is end; architecture a of t is subtype s is integer range 1 to 3; begin process variable v : s := 1; begin report integer'image(s'pred(v)) & integer'image(s'leftof(v)); wait; end process; end;
 exit 1
-  :1:138: fatal: 0ms+0: value 1 outside of S range 2 to 3 for attribute 'PRED
+  fatal: 0ms+0: value 1 outside of S range 2 to 3 for attribute 'PRED
 entity t is end; architecture a of t is subtype s is integer range 3 downto 1; begin process variable v : s := 3; begin report integer'image(s'leftof(v)); wait; end process; end;
 exit 1
-  :1:142: fatal: 0ms+0: value 3 outside of S range 2 downto 1 for attribute 'LEFTOF
+  fatal: 0ms+0: value 3 outside of S range 2 downto 1 for attribute 'LEFTOF
 entity t is end; architecture a of t is type e is (a, b, c); begin process begin report e'image(e'succ(c)); wait; end process; end;
 exit 1
-  :1:97: fatal: 0ms+0: value C outside of E range A to B for attribute 'SUCC
+  fatal: 0ms+0: value C outside of E range A to B for attribute 'SUCC
 entity t is end; architecture a of t is type e is (a, b, c); begin process begin report e'image(e'val(3)); wait; end process; end;
 exit 1
-  :1:97: fatal: 0ms+0: value 3 outside of E range A to C for attribute 'VAL
+  fatal: 0ms+0: value 3 outside of E range A to C for attribute 'VAL
 entity t is end; architecture a of t is type e is (a, b, c); begin process variable v : e := c; begin report e'image(e'succ(v)); wait; end process; end;
 exit 1
-  :1:118: fatal: 0ms+0: value C outside of E range A to B for attribute 'SUCC
+  fatal: 0ms+0: value C outside of E range A to B for attribute 'SUCC
 entity t is end; architecture a of t is type e is (a, b, c); begin process variable v : integer := 3; begin report e'image(e'val(v)); wait; end process; end;
 exit 1
-  :1:124: fatal: 0ms+0: value 3 outside of E range A to C for attribute 'VAL
+  fatal: 0ms+0: value 3 outside of E range A to C for attribute 'VAL
 entity t is end; architecture a of t is type e is (a, b, c); constant k : e := e'succ(c); begin  end;
 exit 1
-  :1:80: fatal: (init): value C outside of E range A to B for attribute 'SUCC
+  fatal: (init): value C outside of E range A to B for attribute 'SUCC
 entity t is end; architecture a of t is type i is range 1 to 5; begin process begin report i'image(i'succ(5)); wait; end process; end;
 exit 1
-  :1:100: fatal: 0ms+0: value 5 outside of I range 1 to 4 for attribute 'SUCC
+  fatal: 0ms+0: value 5 outside of I range 1 to 4 for attribute 'SUCC
 entity t is end; architecture a of t is type i is range 1 to 5; begin process variable v : i := 5; begin report i'image(i'succ(v)); wait; end process; end;
 exit 1
-  :1:121: fatal: 0ms+0: value 5 outside of I range 1 to 4 for attribute 'SUCC
+  fatal: 0ms+0: value 5 outside of I range 1 to 4 for attribute 'SUCC
 entity t is end; architecture a of t is type i is range 1 to 5; begin process begin report i'image(i'val(9)); wait; end process; end;
 exit 1
-  :1:100: fatal: 0ms+0: value 9 outside of I range 1 to 5 for attribute 'VAL
+  fatal: 0ms+0: value 9 outside of I range 1 to 5 for attribute 'VAL
 entity t is end; architecture a of t is type i is range 1 to 5; begin process variable v : integer := 9; begin report i'image(i'val(v)); wait; end process; end;
 exit 1
-  :1:127: fatal: 0ms+0: value 9 outside of I range 1 to 5 for attribute 'VAL
+  fatal: 0ms+0: value 9 outside of I range 1 to 5 for attribute 'VAL
 entity t is end; architecture a of t is  begin process begin report time'image(time'succ(time'high)); wait; end process; end;
 exit 1
-  :1:80: fatal: 0ms+0: value 9223372036854775807 FS outside of TIME range -9223372036854775808 FS to 9223372036854775806 FS for attribute 'SUCC
+  fatal: 0ms+0: value 9223372036854775807 FS outside of TIME range -9223372036854775808 FS to 9223372036854775806 FS for attribute 'SUCC
 entity t is end; architecture a of t is  begin process variable v : time := time'high; begin report time'image(time'succ(v)); wait; end process; end;
 exit 1
-  :1:112: fatal: 0ms+0: value 9223372036854775807 FS outside of TIME range -9223372036854775808 FS to 9223372036854775806 FS for attribute 'SUCC
+  fatal: 0ms+0: value 9223372036854775807 FS outside of TIME range -9223372036854775808 FS to 9223372036854775806 FS for attribute 'SUCC
 entity t is end; architecture a of t is type e is (a); begin process variable v : e; begin report e'image(e'succ(v)); wait; end process; end;
 exit 1
-  :1:107: fatal: 0ms+0: value A outside of E range A to -1 for attribute 'SUCC
+  fatal: 0ms+0: value A outside of E range A to -1 for attribute 'SUCC
 entity t is end; architecture a of t is subtype s is integer range 2 to 2; begin process variable v : s; begin report integer'image(s'pred(v)); wait; end process; end;
 exit 1
-  :1:133: fatal: 0ms+0: value 2 outside of S range 3 to 2 for attribute 'PRED
+  fatal: 0ms+0: value 2 outside of S range 3 to 2 for attribute 'PRED
 entity t is end; architecture a of t is subtype s is integer range 5 to 1; begin process variable v : integer; begin report integer'image(s'pred(v)); wait; end process; end;
 exit 1
-  :1:139: fatal: 0ms+0: value -2147483648 outside of S range 6 to 1 for attribute 'PRED
+  fatal: 0ms+0: value -2147483648 outside of S range 6 to 1 for attribute 'PRED
 entity t is end; architecture a of t is subtype s is integer range 1 to 3; begin process variable v : s := 2; begin report integer'image(s'pred(v)) & integer'image(s'succ(v)) & integer'image(s'leftof(v)) & integer'image(s'rightof(v)); wait; end process; end;
 exit 0
   :1:117: note: 0ms+0: 1313
@@ -855,11 +855,11 @@ entity t is end; architecture a of t is procedure p (v : bit_vector; n : integer
 exit 1
   :1:128: note: 0ms+0: 1331
   :1:128: note: 0ms+0: 3131
-  :1:149: fatal: 0ms+0: value 4 outside of S range 3 downto 1 for attribute 'LEFTOF
+  fatal: 0ms+0: value 4 outside of S range 3 downto 1 for attribute 'LEFTOF
 entity t is end; architecture a of t is procedure p (l, r : integer; n : integer) is subtype s is integer range l to r; begin report integer'image(s'leftof(n)) & integer'image(s'rightof(n)) & integer'image(s'succ(n)) & integer'image(s'pred(n)); end; begin process begin p(1, 3, 2); p(1, 3, 1); wait; end process; end;
 exit 1
   :1:127: note: 0ms+0: 1331
-  :1:148: fatal: 0ms+0: value 1 outside of S range 2 to 3 for attribute 'LEFTOF
+  fatal: 0ms+0: value 1 outside of S range 2 to 3 for attribute 'LEFTOF
 entity t is end; architecture a of t is type e is (a, b, c); begin process begin for i in e'left to b loop report e'image(e'succ(i)); end loop; wait; end process; end;
 exit 0
   :1:108: note: 0ms+0: b
@@ -867,7 +867,7 @@ exit 0
 entity t is end; architecture a of t is type e is (a, b, c); signal s : e := a; begin process begin s <= e'succ(s); wait for 1 ns; report e'image(s); s <= e'pred(s); wait for 1 ns; s <= e'pred(s); wait; end process; end;
 exit 1
   :1:132: note: 1ns+0: b
-  :1:187: fatal: 2ns+0: value A outside of E range B to C for attribute 'PRED
+  fatal: 2ns+0: value A outside of E range B to C for attribute 'PRED
 entity e is end; entity work.x is end;
 exit 1
   :1:29: error: unexpected . while parsing entity declaration, expecting is
@@ -916,7 +916,7 @@ exit 1
   :1:15: error: design unit NOSUCH not found in library IEEE
 use work.all; entity t is end;
 exit 1
-  :1:15: fatal: (init): no suitable architecture for WORK.T
+  fatal: (init): no suitable architecture for WORK.T
 library nosuchlib; entity t is end;
 exit 1
   :1:1: error: library NOSUCHLIB not found
@@ -940,7 +940,7 @@ exit 1
   :1:37: error: no visible declaration for G
 entity t is port (signal a : in bit; b : linkage bit; c : buffer bit := '1'; d : inout bit bus); end;
 exit 1
-  :1:1: fatal: (init): no suitable architecture for WORK.T
+  fatal: (init): no suitable architecture for WORK.T
 entity t is port (constant a : in bit); end;
 exit 1
   :1:28: error: invalid object class constant for port A
@@ -961,7 +961,7 @@ exit 1
   :1:26: error: expected trailing package declaration label to match P
 package p is function f return integer; end; entity t is end;
 exit 1
-  :1:46: fatal: (init): no suitable architecture for WORK.T
+  fatal: (init): no suitable architecture for WORK.T
 package p is constant c : integer; end; package body p is end; entity t is end;
 exit 1
   :1:23: error: deferred constant C was not given a value in the package body
@@ -973,7 +973,7 @@ exit 0
   :1:232: note: 0ms+0: 4
 package p is type t1; type a is access t1; procedure x (v : inout a); end; package body p is type t1 is record q : integer; end record; procedure x (v : inout a) is begin v := new t1'(q => 2); end; end; entity t is end;
 exit 1
-  :1:204: fatal: (init): no suitable architecture for WORK.T
+  fatal: (init): no suitable architecture for WORK.T
 package p is signal s : bit; disconnect s : bit after 1 ns; end; entity t is end;
 exit 1
   :1:41: error: signal name S in disconnection specification must denote a guarded signal
@@ -1037,10 +1037,10 @@ exit 1
   :1:93: error: type of expression in a matching case statement must be BIT, STD_ULOGIC, or a one-dimensional array of these types
 entity t is end; architecture a of t is signal s : bit; begin s <= '1' when s = '0' and now < 1 ns else '0' when s = '1' else unaffected; end;
 exit 1
-  :1:48: fatal: 0ms+10000: limit of 10000 delta cycles reached
+  fatal: 0ms+10000: limit of 10000 delta cycles reached
 entity t is end; architecture a of t is signal s : bit; begin s <= transport '1' after 1 ns; process begin s <= inertial '0' after 1 ns; wait; end process; end;
 exit 1
-  :1:48: fatal: (init): unresolved signal S has multiple sources
+  fatal: (init): unresolved signal S has multiple sources
 entity t is end; architecture a of t is begin process variable v : integer; begin v := 1 when true else 2; with v select v := 5 when 1, 6 when others; report integer'image(v); wait; end process; end;
 exit 0
   :1:152: note: 0ms+0: 5
@@ -1086,7 +1086,7 @@ exit 1
   :1:100: error: array S slice right index 9 outside of POSITIVE range 1 to 3
 entity t is end; architecture a of t is constant s : string := "abc"; begin process begin report s(3 to 2) & "|" & s(s'range) & s(s'reverse_range); wait; end process; end;
 exit 1
-  :1:131: fatal: 0ms+0: range direction of slice DOWNTO does not match prefix TO
+  fatal: 0ms+0: range direction of slice DOWNTO does not match prefix TO
 entity t is end; architecture a of t is procedure p (a : in integer := 4; b : integer := 5) is begin report integer'image(a) & integer'image(b); end; begin p; p(b => 1); p(1); p(open, 7); end;
 exit 0
   :1:102: note: 0ms+0: 45
