@@ -4696,11 +4696,22 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
    vlog_node_t s0 = vlog_stmt(v, 0);
    assert(vlog_kind(s0) == V_GEN_BLOCK);
 
+   ihash_t *seen = ihash_new(16);
+
    while (jit_call_thunk2(ctx->jit, test, context,
                           elab_verilog_for_generate_test_cb, NULL)) {
       int32_t index;
       jit_call_thunk2(ctx->jit, get_var, context,
                       elab_verilog_for_generate_index_cb, &index);
+
+      // See 1800-2023 section 27.4
+      const uint64_t key = (uint32_t)index;
+      if (ihash_get(seen, key) != NULL)
+         fatal_at(vlog_loc(v), "genvar %pQ has the value %d more than once in "
+                  "this loop", ident_rfrom(vlog_ident(genvar), '.')
+                  ?: vlog_ident(genvar), index);
+
+      ihash_put(seen, key, genvar);
 
       // TODO: cache this in elab_instance_t
       vlog_node_t copy = vlog_generate_instance(s0, genvar, index, ctx->dotted);
@@ -4711,6 +4722,7 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
       jit_call_thunk2(ctx->jit, step, context, NULL, NULL);
    }
 
+   ihash_free(seen);
    mir_unit_free(get_var);
    mir_unit_free(init);
    mir_unit_free(test);

@@ -190,8 +190,10 @@ primitive p(output o, input i); table endtable endprimitive module m; endmodule
 1: :1:39: error: unexpected endtable while parsing level symbol, expecting level symbol
 primitive p(output o, input i); initial o = 1; table 0 : 1; endtable endprimitive module m; endmodule
 1: :1:33: error: unexpected initial while parsing combinational UDP body, expecting table
+module m; for (genvar i = 0; i < 4; i = 1 - i) begin end endmodule
+1: :1:11: fatal: (init): genvar 'i' has the value 0 more than once in this loop
 module m; genvar i; for (i = 0; i < 4; i = i) begin end endmodule
-1: fatal: (init): WORK.m%genblk1[0] already registered
+1: :1:21: fatal: (init): genvar 'i' has the value 0 more than once in this loop
 module m; int i; for (i = 0; i < 2; i = i + 1) begin end endmodule
 1: :1:23: error: the variable of a loop generate construct must be a genvar but 'i' is not
 module m; int x; if (x) begin end endmodule

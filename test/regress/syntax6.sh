@@ -100,6 +100,7 @@ primitive p(output reg o, input i, j); table (01) (10) : ? : 1; endtable endprim
 primitive p(input i, output o); table 0 : 1; endtable endprimitive module m; endmodule
 primitive p(output o, input i); table endtable endprimitive module m; endmodule
 primitive p(output o, input i); initial o = 1; table 0 : 1; endtable endprimitive module m; endmodule
+module m; for (genvar i = 0; i < 4; i = 1 - i) begin end endmodule
 module m; genvar i; for (i = 0; i < 4; i = i) begin end endmodule
 module m; int i; for (i = 0; i < 2; i = i + 1) begin end endmodule
 module m; int x; if (x) begin end endmodule
