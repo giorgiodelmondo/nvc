@@ -3838,8 +3838,6 @@ static void irgen_op_last_value(jit_irgen_t *g, mir_value_t n)
 
 static void irgen_op_sched_waveform(jit_irgen_t *g, mir_value_t n)
 {
-   irgen_emit_debuginfo(g, n);   // For negative delays
-
    jit_value_t shared = irgen_get_arg_slot(g, n, 0, 0);
    jit_value_t offset = irgen_get_arg_slot(g, n, 0, 1);
    jit_value_t count  = irgen_get_arg(g, n, 1);
