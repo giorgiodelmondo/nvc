@@ -583,7 +583,7 @@ module m; timeunit 3ns; endmodule
 `define
 1: :1:8: error: unexpected newline while parsing text macro name, expecting one of white space or identifier
 `define f(x
-1: :1:12: error: unexpected newline while parsing text macro name, expecting one of white space, =, , or )
+1: :1:12: error: unexpected end of file while parsing text macro name, expecting one of =, , or )
 `define f(x) x
 1: fatal: cannot find unit WORK.M in library WORK
 `undef

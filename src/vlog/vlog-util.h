@@ -45,6 +45,7 @@ vlog_node_t vlog_slice(vlog_node_t v, unsigned low, unsigned width);
 unsigned vlog_total_elements(vlog_node_t decl);
 int vlog_unpacked_dims(vlog_node_t v);
 vlog_node_t vlog_value_type(vlog_node_t v);
+vlog_node_t vlog_pattern_type(vlog_node_t v);
 vlog_node_t vlog_queue_type(vlog_shape_t s, const loc_t *loc);
 void vlog_add_type_dimensions(vlog_node_t v, vlog_node_t dims);
 bool vlog_type_query(vlog_node_t v, int64_t *result);

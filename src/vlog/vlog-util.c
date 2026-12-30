@@ -37,6 +37,7 @@ static vlog_node_t make_shape_type(vlog_shape_t s, const loc_t *loc,
 static vlog_node_t type_dimension(vlog_node_t v, int nth, vlog_node_t *base);
 static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type);
 static bool is_unpacked_dim(vlog_node_t dim);
+static bool is_twostate_expr(vlog_node_t v);
 
 bool vlog_is_net(vlog_node_t v)
 {
@@ -2555,6 +2556,65 @@ vlog_node_t vlog_value_type(vlog_node_t v)
    }
 }
 
+vlog_node_t vlog_pattern_type(vlog_node_t v)
+{
+   // Type of an assignment pattern which is assigned to V.  Unlike the
+   // type of a value this is known for a part of a packed array too.
+
+   vlog_node_t type = vlog_value_type(v);
+   if (type != NULL || vlog_kind(v) != V_PART_SELECT)
+      return type;
+
+   vlog_node_t base = vlog_value_type(vlog_value(v));
+   if (base != NULL && is_dependent_type(base))
+      return NULL;
+
+   vlog_node_t dt = vlog_new(V_DATA_TYPE);
+   vlog_set_loc(dt, vlog_loc(v));
+   vlog_set_subkind(dt, is_twostate_expr(vlog_value(v)) ? DT_BIT : DT_LOGIC);
+
+   vlog_node_t r = vlog_new(V_DIMENSION);
+   vlog_set_loc(r, vlog_loc(v));
+   vlog_set_subkind(r, V_DIM_PACKED);
+
+   if (vlog_subkind(v) == V_RANGE_CONST) {
+      vlog_set_left(r, vlog_left(v));
+      vlog_set_right(r, vlog_right(v));
+   }
+   else {
+      vlog_node_t one = vlog_new(V_NUMBER);
+      vlog_set_loc(one, vlog_loc(v));
+      vlog_set_number(one, number_from_int(1));
+
+      vlog_node_t left = vlog_new(V_BINARY);
+      vlog_set_loc(left, vlog_loc(v));
+      vlog_set_subkind(left, V_BINARY_MINUS);
+      vlog_set_left(left, vlog_right(v));
+      vlog_set_right(left, one);
+
+      vlog_node_t right = vlog_new(V_NUMBER);
+      vlog_set_loc(right, vlog_loc(v));
+      vlog_set_number(right, number_from_int(0));
+
+      vlog_set_left(r, left);
+      vlog_set_right(r, right);
+   }
+
+   vlog_add_range(dt, r);
+
+   if (base != NULL && vlog_kind(base) == V_DATA_TYPE) {
+      // The other dimensions are those of the elements
+      const int nranges = vlog_ranges(base);
+      for (int i = 1; i < nranges; i++)
+         vlog_add_range(dt, vlog_range(base, i));
+
+      if (vlog_has_type(base))
+         vlog_set_type(dt, vlog_type(base));
+   }
+
+   return dt;
+}
+
 void vlog_add_type_dimensions(vlog_node_t v, vlog_node_t dims)
 {
    // Replace the type of an object by an array type where DIMS has the
@@ -2623,6 +2683,7 @@ static bool is_static_index(vlog_node_t v)
    case V_UNARY:
       return is_static_index(vlog_value(v));
    case V_CAST:
+   case V_MEMBER_REF:
       return is_static_index(vlog_value(v));
    case V_COND_EXPR:
       return is_static_index(vlog_value(v))

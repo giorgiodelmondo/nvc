@@ -4756,7 +4756,7 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
    // the same for the operands of the conditional operator
 
    if (peek() == tTICK)
-      return p_assignment_pattern_expression(dt ? vlog_value_type(dt) : NULL);
+      return p_assignment_pattern_expression(dt ? vlog_pattern_type(dt) : NULL);
    else if (peek() == tNEW && peek_nth(2) == tLSQUARE && dt != NULL)
       return p_dynamic_array_new(vlog_value_type(dt));
    else if (peek() == tNEW && dt != NULL)

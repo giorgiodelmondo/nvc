@@ -514,6 +514,38 @@ static ident_t p_macro_identifier(void)
    return len > 0 ? ident_new_n(text, len) : id;
 }
 
+static void p_formal_argument_space(void)
+{
+   // New lines and comments are allowed between the formal arguments
+
+   for (;;) {
+      const token_t tok = peek();
+      switch (tok) {
+      case tWHITESPACE:
+         consume(tWHITESPACE);
+         break;
+      case tCONTINUATION:
+         consume(tCONTINUATION);
+         break;
+      case tNEWLINE:
+         consume(tNEWLINE);
+         tb_append(output, '\n');
+         break;
+      case tCOMMENT:
+         consume(tCOMMENT);
+         while (mode == PP_C_COMMENT && not_at_token(tEOF)) {
+            if (optional(tNEWLINE))
+               tb_append(output, '\n');
+            else
+               consume(peek());
+         }
+         break;
+      default:
+         return;
+      }
+   }
+}
+
 static macro_arg_t p_formal_argument(void)
 {
    // simple_identifier [ = default_text ]
@@ -522,19 +554,26 @@ static macro_arg_t p_formal_argument(void)
 
    macro_arg_t arg = {};
 
-   optional(tWHITESPACE);
+   p_formal_argument_space();
 
    arg.name = p_identifier();
 
-   optional(tWHITESPACE);
+   p_formal_argument_space();
 
    if (optional(tEQ)) {
       optional(tWHITESPACE);
 
       LOCAL_TEXT_BUF tb = tb_new();
+      const int saved_newlines = arg_newlines;
+      arg_newlines = 0;
+
       while (not_at_token(tCOMMA, tRPAREN))
          p_expression(tb);
 
+      for (; arg_newlines > 0; arg_newlines--)
+         tb_append(output, '\n');
+
+      arg_newlines = saved_newlines;
       arg.def = tb_claim(tb);
    }
 
