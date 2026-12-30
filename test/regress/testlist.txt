@@ -2038,3 +2038,5 @@ psl29           normal,psl
 psl30           fail,gold,psl
 psl31           normal,psl
 psl32           fail,gold,psl
+psl33           normal,psl
+psl34           fail,gold,psl

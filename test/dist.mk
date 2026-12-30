@@ -1478,6 +1478,7 @@ EXTRA_DIST += \
 	test/regress/gold/psl28.txt \
 	test/regress/gold/psl30.txt \
 	test/regress/gold/psl32.txt \
+	test/regress/gold/psl34.txt \
 	test/regress/gold/psl2.txt \
 	test/regress/gold/psl3.txt \
 	test/regress/gold/psl4.txt \
@@ -2199,6 +2200,8 @@ EXTRA_DIST += \
 	test/regress/psl30.vhd \
 	test/regress/psl31.vhd \
 	test/regress/psl32.vhd \
+	test/regress/psl33.vhd \
+	test/regress/psl34.vhd \
 	test/regress/psl2.vhd \
 	test/regress/psl3.vhd \
 	test/regress/psl4.vhd \

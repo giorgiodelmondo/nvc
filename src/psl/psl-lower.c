@@ -197,8 +197,19 @@ static void psl_enter_state(fsm_state_t *state)
    emit_enter_state(emit_const(vint32, state->id), strong_reg);
 }
 
+static void psl_lower_match(lower_unit_t *lu, psl_fsm_t *fsm)
+{
+   if (fsm->kind == FSM_COVER)
+      psl_lower_cover(lu, fsm->src);
+   else if (fsm->kind == FSM_NEVER) {
+      vcode_reg_t false_reg = emit_const(vtype_bool(), 0);
+      vcode_reg_t locus = psl_debug_locus(fsm->src);
+      psl_lower_assert(lu, false_reg, locus, fsm->src);
+   }
+}
+
 static void psl_lower_obligation(lower_unit_t *lu, psl_fsm_t *fsm,
-                                 fsm_state_t *state)
+                                 fsm_state_t *state, vcode_var_t match_var)
 {
    vcode_type_t vbool = vtype_bool();
    vcode_reg_t vfalse = emit_const(vbool, 0);
@@ -219,12 +230,10 @@ static void psl_lower_obligation(lower_unit_t *lu, psl_fsm_t *fsm,
          vcode_select_block(accept_bb);
       }
 
-      if (fsm->kind == FSM_COVER)
-         psl_lower_cover(lu, fsm->src);
-      else if (fsm->kind == FSM_NEVER) {
-         vcode_reg_t locus = psl_debug_locus(fsm->src);
-         psl_lower_assert(lu, vfalse, locus, fsm->src);
-      }
+      if (match_var != VCODE_INVALID_VAR)
+         emit_store(vtrue, match_var);
+      else
+         psl_lower_match(lu, fsm);
 
       if (state->guard == NULL)
          return;
@@ -253,7 +262,7 @@ static void psl_lower_obligation(lower_unit_t *lu, psl_fsm_t *fsm,
       }
 
       if (e->kind == EDGE_FORK)
-         psl_lower_obligation(lu, fsm, e->dest);
+         psl_lower_obligation(lu, fsm, e->dest, match_var);
       else
          psl_enter_state(e->dest);
 
@@ -280,14 +289,15 @@ static void psl_lower_obligation(lower_unit_t *lu, psl_fsm_t *fsm,
 }
 
 static void psl_lower_state(lower_unit_t *lu, psl_fsm_t *fsm,
-                            fsm_state_t *state, vcode_block_t *state_bb)
+                            fsm_state_t *state, vcode_block_t *state_bb,
+                            vcode_var_t match_var)
 {
    emit_comment("Property state %d", state->id);
 
    if (state->initial && psl_fsm_repeating(fsm))
       psl_enter_state(state);
 
-   psl_lower_obligation(lu, fsm, state);
+   psl_lower_obligation(lu, fsm, state, match_var);
 
    emit_return(VCODE_INVALID_REG);
 }
@@ -612,6 +622,16 @@ static void psl_lower_property(lower_unit_t *lu, object_t *obj)
    }
 
    emit_add_trigger(trigger_reg);
+
+   // The same cycle may complete several matches of a sequence but these
+   // should only be reported once
+   vcode_var_t match_var = VCODE_INVALID_VAR;
+   if (psl_fsm_matches(fsm) > 1) {
+      vcode_type_t vbool = vtype_bool();
+      match_var = emit_var(vbool, VCODE_INVALID_STAMP, ident_new("match"), 0);
+      emit_store(emit_const(vbool, 0), match_var);
+   }
+
    emit_jump(prev_bb);
 
    vcode_select_block(case_bb);
@@ -632,7 +652,7 @@ static void psl_lower_property(lower_unit_t *lu, object_t *obj)
    bool strong = false;
    for (fsm_state_t *s = fsm->states; s; s = s->next) {
       vcode_select_block(state_bb[s->id]);
-      psl_lower_state(lu, fsm, s, state_bb);
+      psl_lower_state(lu, fsm, s, state_bb, match_var);
       strong |= s->strong;
    }
 
@@ -651,7 +671,22 @@ static void psl_lower_property(lower_unit_t *lu, object_t *obj)
 
    vcode_select_block(prev_bb);
 
-   const bool has_prev = vcode_count_ops() > 0;
+   if (match_var != VCODE_INVALID_VAR) {
+      // This is always evaluated after all the other states
+      vcode_block_t match_bb = emit_block();
+      vcode_block_t skip_bb = emit_block();
+      emit_cond(emit_load(match_var), match_bb, skip_bb);
+
+      vcode_select_block(match_bb);
+      emit_store(emit_const(vtype_bool(), 0), match_var);
+      psl_lower_match(lu, fsm);
+      emit_jump(skip_bb);
+
+      vcode_select_block(skip_bb);
+   }
+
+   const bool has_prev =
+      match_var != VCODE_INVALID_VAR || vcode_count_ops() > 0;
 
    emit_return(emit_const(vint32, fsm->next_id + 1));
 

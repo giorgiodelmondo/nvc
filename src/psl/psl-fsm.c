@@ -40,7 +40,9 @@
 
 static fsm_state_t *build_node(psl_fsm_t *fsm, fsm_state_t *state,
                                psl_node_t p);
-static void psl_simplify(psl_fsm_t *fsm);
+static fsm_state_t *build_sequence(psl_fsm_t *fsm, fsm_state_t *state,
+                                   psl_node_t p);
+static void psl_simplify(psl_fsm_t *fsm, fsm_state_t *first);
 
 static fsm_state_t *add_state(psl_fsm_t *fsm, psl_node_t where)
 {
@@ -196,9 +198,7 @@ static void connect_abort(psl_fsm_t *fsm, fsm_state_t *from, fsm_state_t *to,
 static void connect_default(psl_fsm_t *fsm, fsm_state_t *from, fsm_state_t *to,
                             bit_mask_t *visited)
 {
-   if (from->edges == NULL)
-      return;   // Final state
-   else if (mask_test_and_set(visited, from->id))
+   if (mask_test_and_set(visited, from->id))
       return;   // Cycle
 
    bool have_def = false;
@@ -223,7 +223,7 @@ static fsm_state_t *intersect_fsm(psl_fsm_t *fsm, fsm_state_t *initial,
    // Remove all epsilon transitions before continuing
    l_final->accept = true;
    r_final->accept = true;
-   psl_simplify(fsm);
+   psl_simplify(fsm, l_initial);
 
    fsm_state_t *final = add_state(fsm, l_final->where);
 
@@ -409,49 +409,6 @@ static fsm_state_t *build_abort(psl_fsm_t *fsm, fsm_state_t *state,
    return final;
 }
 
-static fsm_state_t *build_sere(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
-{
-   const psl_sere_kind_t kind = psl_subkind(p);
-   const int nops = psl_operands(p);
-
-   switch (kind) {
-   case PSL_SERE_FUSION:
-   case PSL_SERE_CONCAT:
-      {
-         for (int i = 0; i < nops; i++) {
-            fsm_state_t *new = build_node(fsm, state, psl_operand(p, i));
-            if (i + 1 < nops && new != state) {
-               const edge_kind_t ekind =
-                  kind == PSL_SERE_FUSION ? EDGE_EPSILON : EDGE_NEXT;
-               state = add_state(fsm, p);
-               add_edge(fsm, new, state, ekind, NULL);
-            }
-            else
-               state = new;
-         }
-
-         return state;
-      }
-
-   case PSL_SERE_EQU_AND:
-      {
-         assert(nops == 2);
-
-         fsm_state_t *l_initial = add_state(fsm, p);
-         fsm_state_t *l_final = build_node(fsm, l_initial, psl_operand(p, 0));
-
-         fsm_state_t *r_initial = add_state(fsm, p);
-         fsm_state_t *r_final = build_node(fsm, r_initial, psl_operand(p, 1));
-
-         return intersect_fsm(fsm, state, l_initial, l_final,
-                              r_initial, r_final);
-      }
-
-   default:
-      CANNOT_HANDLE(p);
-   }
-}
-
 static void get_repeat_bounds(psl_node_t p, int *low, int *high, bool *infinite,
                               bool *noncon, bool *goto_rep)
 {
@@ -490,6 +447,8 @@ static void get_repeat_bounds(psl_node_t p, int *low, int *high, bool *infinite,
             should_not_reach_here();
          }
       }
+      else if (kind == PSL_GOTO_REPEAT)
+         *low = *high = 1;
       else {
          *low = 0;
          *high = INT32_MAX;
@@ -502,7 +461,118 @@ static void get_repeat_bounds(psl_node_t p, int *low, int *high, bool *infinite,
 
    if (*high == INT32_MAX) {
       *infinite = true;
-      *high = *low;
+      *high = MAX(*low, 1);
+   }
+}
+
+static bool psl_nullable(psl_node_t p)
+{
+   // Return true if the sequence also matches the empty path
+
+   switch (psl_kind(p)) {
+   case P_REPEAT:
+      {
+         int low, high;
+         bool infinite, noncon, goto_rep;
+         get_repeat_bounds(p, &low, &high, &infinite, &noncon, &goto_rep);
+
+         return low <= 0 || (!noncon && psl_nullable(psl_value(p)));
+      }
+
+   case P_SERE:
+      {
+         const psl_sere_kind_t kind = psl_subkind(p);
+         const int nops = psl_operands(p);
+
+         if (kind == PSL_SERE_FUSION)
+            return false;   // The operands overlap for one cycle
+
+         for (int i = 0; i < nops; i++) {
+            if (!psl_nullable(psl_operand(p, i)))
+               return false;
+         }
+
+         return true;
+      }
+
+   case P_CLOCKED:
+      return psl_nullable(psl_value(p));
+
+   case P_SEQUENCE_INST:
+      return psl_nullable(psl_value(psl_ref(p)));
+
+   default:
+      return false;
+   }
+}
+
+static fsm_state_t *build_sere(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
+{
+   // The machine for a sequence only accepts matches that are at least
+   // one cycle long: the empty path is handled with psl_nullable
+
+   const psl_sere_kind_t kind = psl_subkind(p);
+   const int nops = psl_operands(p);
+
+   switch (kind) {
+   case PSL_SERE_FUSION:
+      {
+         for (int i = 0; i < nops; i++) {
+            fsm_state_t *new = build_sequence(fsm, state, psl_operand(p, i));
+            if (i + 1 < nops) {
+               state = add_state(fsm, p);
+               add_edge(fsm, new, state, EDGE_EPSILON, NULL);
+            }
+            else
+               state = new;
+         }
+
+         return state;
+      }
+
+   case PSL_SERE_CONCAT:
+      {
+         fsm_state_t *final = add_state(fsm, p);
+
+         int last = nops - 1;
+         while (last > 0 && psl_nullable(psl_operand(p, last)))
+            last--;
+
+         for (int i = 0; i < nops; i++) {
+            fsm_state_t *new = build_sequence(fsm, state, psl_operand(p, i));
+            if (i >= last)
+               add_edge(fsm, new, final, EDGE_EPSILON, NULL);
+
+            if (i + 1 < nops) {
+               fsm_state_t *next = add_state(fsm, p);
+               add_edge(fsm, new, next, EDGE_NEXT, NULL);
+               if (psl_nullable(psl_operand(p, i)))
+                  add_edge(fsm, state, next, EDGE_EPSILON, NULL);
+               state = next;
+            }
+         }
+
+         return final;
+      }
+
+   case PSL_SERE_EQU_AND:
+      {
+         assert(nops == 2);
+
+         fsm_state_t *l_initial = add_state(fsm, p);
+         fsm_state_t *l_final =
+            build_sequence(fsm, l_initial, psl_operand(p, 0));
+
+         fsm_state_t *r_initial = add_state(fsm, p);
+         fsm_state_t *r_final =
+            build_sequence(fsm, r_initial, psl_operand(p, 1));
+
+         return intersect_fsm(fsm, state, l_initial, l_final,
+                              r_initial, r_final);
+      }
+
+   default:
+      CANNOT_HANDLE(p);
    }
 }
 
@@ -514,57 +584,270 @@ static fsm_state_t *build_repeat(psl_fsm_t *fsm, fsm_state_t *state,
 
    get_repeat_bounds(p, &low, &high, &infinite, &noncon, &goto_rep);
 
-   fsm_state_t *skip = (high > low) ? add_state(fsm, p) : NULL;
-   fsm_state_t *initial = state;
-   fsm_state_t *last_but_one = NULL;
-
    psl_node_t seq = psl_value(p);
+   assert(!noncon || psl_kind(seq) == P_HDL_EXPR);
 
-   for (int i = 0; i < high; i++) {
-      bool is_last = (i == high - 1) ? true : false;
+   // Fewer repetitions are enough if the others can match the empty path
+   const bool nullable = psl_nullable(seq);
 
-      last_but_one = state;
-      state = build_node(fsm, state, seq);
+   fsm_state_t *accept = add_state(fsm, p);
+   fsm_state_t *initial = state;
 
-      if (noncon) {
-         fsm_state_t *wait = add_state(fsm, p);
-         psl_guard_t guard = build_else_guard(fsm, last_but_one);
-         add_edge(fsm, last_but_one, wait, EDGE_EPSILON, guard);
-         add_edge(fsm, wait, last_but_one, EDGE_NEXT, NULL);
-      }
+   state = add_state(fsm, p);
+   add_edge(fsm, initial, state, EDGE_EPSILON, NULL);
 
-      if (!is_last) {
-         if (i >= low - 1)
-            add_edge(fsm, state, skip, EDGE_EPSILON, NULL);
+   for (int i = 1; i <= high; i++) {
+      fsm_state_t *new = build_sequence(fsm, state, seq);
 
-         fsm_state_t *curr = state;
+      if (noncon)
+         add_edge(fsm, state, state, EDGE_NEXT, not_guard(fsm, seq));
+
+      if (i >= low || nullable)
+         add_edge(fsm, new, accept, EDGE_EPSILON, NULL);
+
+      if (i < high) {
          state = add_state(fsm, p);
-         add_edge(fsm, curr, state, EDGE_NEXT, NULL);
+         add_edge(fsm, new, state, EDGE_NEXT, NULL);
       }
-      else if (noncon && !goto_rep) {
-         assert(psl_kind(seq) == P_HDL_EXPR);
-         fsm_state_t *aux = add_state(fsm, p);
-         fsm_state_t *dead = add_state(fsm, p);
-         fsm_state_t *wait = add_state(fsm, p);
-         add_edge(fsm, state, aux, EDGE_NEXT, NULL);
-         add_edge(fsm, aux, dead, EDGE_EPSILON, seq);
-         add_edge(fsm, aux, wait, EDGE_EPSILON, build_else_guard(fsm, aux));
-         add_edge(fsm, wait, aux, EDGE_NEXT, NULL);
-         add_edge(fsm, wait, state, EDGE_EPSILON, NULL);
+      else if (infinite)
+         add_edge(fsm, new, state, EDGE_NEXT, NULL);
+   }
+
+   if (noncon && !goto_rep) {
+      // Any number of cycles where the operand is false can follow
+      fsm_state_t *wait = add_state(fsm, p);
+      add_edge(fsm, accept, wait, EDGE_NEXT, NULL);
+
+      if (low <= 0)
+         add_edge(fsm, initial, wait, EDGE_EPSILON, NULL);
+
+      fsm_state_t *final = add_state(fsm, p);
+      add_edge(fsm, accept, final, EDGE_EPSILON, NULL);
+      add_edge(fsm, wait, final, EDGE_EPSILON, not_guard(fsm, seq));
+      add_edge(fsm, wait, wait, EDGE_NEXT, not_guard(fsm, seq));
+
+      return final;
+   }
+
+   return accept;
+}
+
+static fsm_state_t *build_sequence(psl_fsm_t *fsm, fsm_state_t *state,
+                                   psl_node_t p)
+{
+   switch (psl_kind(p)) {
+   case P_HDL_EXPR:
+      {
+         fsm_state_t *new = add_state(fsm, p);
+         add_edge(fsm, state, new, EDGE_EPSILON, p);
+         return new;
+      }
+   case P_SERE:
+      return build_sere(fsm, state, p);
+   case P_REPEAT:
+      return build_repeat(fsm, state, p);
+   case P_CLOCKED:
+      return build_sequence(fsm, state, psl_value(p));
+   case P_SEQUENCE_INST:
+      return build_sequence(fsm, state, psl_value(psl_ref(p)));
+   default:
+      CANNOT_HANDLE(p);
+   }
+}
+
+typedef struct {
+   bit_mask_t   mask;
+   fsm_state_t *into;
+} subset_t;
+
+typedef struct {
+   psl_fsm_t             *fsm;
+   psl_node_t             where;
+   bool                   strong;
+   unsigned               nedges;
+   A(subset_t)            subsets;
+   A(const fsm_edge_t *)  edges;
+   A(psl_guard_t)         known;
+} determinise_t;
+
+static bool eval_guard(determinise_t *d, psl_guard_t g, bool *result)
+{
+   // Try to evaluate the guard with the known values of the expressions,
+   // otherwise add the first one that is needed as false
+
+   if (g == NULL)
+      return (*result = true);
+
+   switch (psl_guard_kind(g)) {
+   case GUARD_BINOP:
+      {
+         const guard_binop_t *bop = psl_guard_binop(g);
+         if (!eval_guard(d, bop->left, result))
+            return false;
+         else if (*result == (bop->kind == BINOP_OR))
+            return true;
+         else
+            return eval_guard(d, bop->right, result);
+      }
+   case GUARD_EXPR:
+   case GUARD_NOT:
+      {
+         const bool invert = psl_guard_kind(g) == GUARD_NOT;
+         psl_guard_t expr = psl_guard_expr(g);
+
+         for (int i = 0; i < d->known.count; i++) {
+            if (d->known.items[i] == expr) {
+               *result = !invert;
+               return true;
+            }
+            else if (d->known.items[i] == not_guard(d->fsm, expr)) {
+               *result = invert;
+               return true;
+            }
+         }
+
+         APUSH(d->known, not_guard(d->fsm, expr));
+         return false;
+      }
+   default:
+      should_not_reach_here();
+   }
+}
+
+static void expand_subset(determinise_t *d, fsm_state_t *into, int nstates)
+{
+   // Add one edge for each distinct result of the guards
+
+   subset_t next = {};
+   mask_init(&next.mask, nstates);
+
+   for (int i = 0; i < d->edges.count; i++) {
+      bool taken;
+      if (!eval_guard(d, d->edges.items[i]->guard, &taken)) {
+         mask_free(&next.mask);
+
+         const int pos = d->known.count - 1;
+         expand_subset(d, into, nstates);
+         assert(d->known.count == pos + 1);
+
+         d->known.items[pos] = not_guard(d->fsm, d->known.items[pos]);
+         expand_subset(d, into, nstates);
+
+         ATRIM(d->known, pos);
+         return;
+      }
+      else if (taken)
+         mask_set(&next.mask, d->edges.items[i]->dest->id);
+   }
+
+   if (mask_popcount(&next.mask) == 0) {
+      mask_free(&next.mask);
+      return;
+   }
+
+   if (d->nedges++ > 2000)
+      fatal_at(psl_loc(d->where), "sorry, this PSL sequence is too complex");
+
+   psl_guard_t guard = NULL;
+   for (int i = 0; i < d->known.count; i++)
+      guard = and_guard(d->fsm, guard, d->known.items[i]);
+
+   for (int i = 0; i < d->subsets.count; i++) {
+      if (mask_eq(&next.mask, &(d->subsets.items[i].mask))) {
+         add_edge(d->fsm, into, d->subsets.items[i].into, EDGE_NEXT, guard);
+         mask_free(&next.mask);
+         return;
       }
    }
 
-   if (skip)
-      add_edge(fsm, skip, state, EDGE_EPSILON, NULL);
+   next.into = add_state(d->fsm, d->where);
+   next.into->strong = d->strong;
+   add_edge(d->fsm, into, next.into, EDGE_NEXT, guard);
+   APUSH(d->subsets, next);
+}
 
-   if (initial != state) {
-      if (low == 0)
-         add_edge(fsm, initial, state, EDGE_EPSILON, NULL);
-      if (infinite)
-         add_edge(fsm, state, last_but_one, EDGE_NEXT, NULL);
+static fsm_state_t *determinise(psl_fsm_t *fsm, fsm_state_t *initial,
+                                fsm_state_t *final, psl_node_t p, bool strong)
+{
+   // Every active state of a property has to succeed but only one of the
+   // possible matches of a sequence has to complete.  Use the subset
+   // construction so that a single state is active for each evaluation.
+
+   final->accept = true;
+   psl_simplify(fsm, initial);
+
+   const int nstates = fsm->next_id;
+   fsm_state_t **states LOCAL = xcalloc_array(nstates, sizeof(fsm_state_t *));
+   for (fsm_state_t *it = initial; it; it = it->next)
+      states[it->id] = it;
+
+   determinise_t d = { .fsm = fsm, .where = p, .strong = strong };
+
+   fsm_state_t *accept = add_state(fsm, p);
+
+   subset_t first = { .into = add_state(fsm, p) };
+   first.into->strong = strong;
+   mask_init(&first.mask, nstates);
+   mask_set(&first.mask, initial->id);
+   APUSH(d.subsets, first);
+
+   for (int i = 0; i < d.subsets.count; i++) {
+      fsm_state_t *into = d.subsets.items[i].into;
+      bool always = false;
+
+      ATRIM(d.edges, 0);
+
+      size_t bit = -1;
+      while (mask_iter(&(d.subsets.items[i].mask), &bit)) {
+         if (states[bit]->accept) {
+            add_edge(fsm, into, accept, EDGE_EPSILON, states[bit]->guard);
+            always |= states[bit]->guard == NULL;
+         }
+
+         for (const fsm_edge_t *e = states[bit]->edges; e; e = e->next) {
+            assert(e->kind == EDGE_NEXT);
+            APUSH(d.edges, e);
+         }
+      }
+
+      if (!always)
+         expand_subset(&d, into, nstates);
+
+      assert(d.known.count == 0);
    }
 
-   return state;
+   initial->accept = false;
+   initial->edges = NULL;
+   add_edge(fsm, initial, first.into, EDGE_EPSILON, NULL);
+
+   for (int i = 0; i < d.subsets.count; i++)
+      mask_free(&(d.subsets.items[i].mask));
+
+   ACLEAR(d.subsets);
+   ACLEAR(d.edges);
+   ACLEAR(d.known);
+
+   return accept;
+}
+
+static fsm_state_t *build_weak_sequence(psl_fsm_t *fsm, fsm_state_t *state,
+                                        psl_node_t p)
+{
+   if (fsm->kind == FSM_COVER || fsm->kind == FSM_NEVER)
+      return build_sequence(fsm, state, p);   // Every match is reported
+   else if (psl_nullable(p)) {
+      fsm_state_t *accept = add_state(fsm, p);
+      add_edge(fsm, state, accept, EDGE_EPSILON, NULL);
+      return accept;
+   }
+
+   fsm_state_t *initial = add_state(fsm, p);
+   fsm_state_t *final = build_sequence(fsm, initial, p);
+   fsm_state_t *accept = determinise(fsm, initial, final, p, false);
+
+   add_edge(fsm, state, initial, EDGE_EPSILON, NULL);
+
+   return accept;
 }
 
 static fsm_state_t *build_next(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
@@ -680,13 +963,18 @@ static fsm_state_t *build_next_event(psl_fsm_t *fsm, fsm_state_t *state,
 static fsm_state_t *build_eventually(psl_fsm_t *fsm, fsm_state_t *state,
                                      psl_node_t p)
 {
+   psl_node_t value = psl_value(p);
+   if (psl_nullable(value))
+      return build_weak_sequence(fsm, state, value);
+
    fsm_state_t *wait = add_state(fsm, p);
-   fsm_state_t *accept = build_node(fsm, wait, psl_value(p));
+   add_edge(fsm, wait, wait, EDGE_NEXT, NULL);
 
-   LOCAL_BIT_MASK visited;
-   mask_init(&visited, fsm->next_id);
+   fsm_state_t *start = add_state(fsm, p);
+   add_edge(fsm, wait, start, EDGE_EPSILON, NULL);
 
-   connect_default(fsm, wait, wait, &visited);
+   fsm_state_t *final = build_sequence(fsm, start, value);
+   fsm_state_t *accept = determinise(fsm, wait, final, p, true);
 
    add_edge(fsm, state, wait, EDGE_NEXT, NULL);
    wait->strong = true;
@@ -724,7 +1012,10 @@ static fsm_state_t *build_before(psl_fsm_t *fsm, fsm_state_t *state,
 static fsm_state_t *build_suffix_impl(psl_fsm_t *fsm, fsm_state_t *state,
                                       psl_node_t p)
 {
-   fsm_state_t *left = build_node(fsm, state, psl_operand(p, 0));
+   fsm_state_t *start = add_state(fsm, p);
+   add_edge(fsm, state, start, EDGE_EPSILON, NULL);
+
+   fsm_state_t *left = build_sequence(fsm, start, psl_operand(p, 0));
    fsm_state_t *right = add_state(fsm, p);
    fsm_state_t *vacuous = add_state(fsm, p);
 
@@ -737,8 +1028,9 @@ static fsm_state_t *build_suffix_impl(psl_fsm_t *fsm, fsm_state_t *state,
 
    LOCAL_BIT_MASK visited;
    mask_init(&visited, fsm->next_id);
+   mask_set(&visited, right->id);
 
-   connect_default(fsm, state, vacuous, &visited);
+   connect_default(fsm, start, vacuous, &visited);
 
    fsm_state_t *final = build_node(fsm, right, psl_operand(p, 1));
    add_edge(fsm, vacuous, final, EDGE_EPSILON, NULL);
@@ -756,11 +1048,7 @@ static fsm_state_t *build_node(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
       fsm->kind = FSM_ALWAYS;
       return build_node(fsm, state, psl_value(p));
    case P_HDL_EXPR:
-      {
-         fsm_state_t *new = add_state(fsm, p);
-         add_edge(fsm, state, new, EDGE_EPSILON, p);
-         return new;
-      }
+      return build_sequence(fsm, state, p);
    case P_NEXT:
       return build_next(fsm, state, p);
    case P_NEXT_E:
@@ -770,9 +1058,9 @@ static fsm_state_t *build_node(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
    case P_NEXT_EVENT:
       return build_next_event(fsm, state, p);
    case P_SERE:
-      return build_sere(fsm, state, p);
    case P_REPEAT:
-      return build_repeat(fsm, state, p);
+   case P_SEQUENCE_INST:
+      return build_weak_sequence(fsm, state, p);
    case P_LOGICAL:
       return build_logical(fsm, state, p);
    case P_UNTIL:
@@ -788,7 +1076,6 @@ static fsm_state_t *build_node(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
    case P_CLOCKED:
       return build_node(fsm, state, psl_value(p));
    case P_PROPERTY_INST:
-   case P_SEQUENCE_INST:
       return build_node(fsm, state, psl_value(psl_ref(p)));
    default:
       CANNOT_HANDLE(p);
@@ -877,17 +1164,19 @@ static void psl_simplify_dfs(psl_fsm_t *fsm, fsm_state_t *state,
    }
 }
 
-static void psl_simplify(psl_fsm_t *fsm)
+static void psl_simplify(psl_fsm_t *fsm, fsm_state_t *first)
 {
+   // Only the states added since the first are complete at this point
+
    LOCAL_BIT_MASK visited;
    mask_init(&visited, fsm->next_id);
 
-   for (fsm_state_t *it = fsm->states; it; it = it->next) {
+   for (fsm_state_t *it = first; it; it = it->next) {
       if (!mask_test(&visited, it->id))
          psl_simplify_dfs(fsm, it, &visited);
    }
 
-   assert(mask_popcount(&visited) == fsm->next_id);
+   assert(mask_popcount(&visited) == fsm->next_id - first->id);
 }
 
 static void psl_prune_dfs(psl_fsm_t *fsm, fsm_state_t *state,
@@ -950,7 +1239,7 @@ psl_fsm_t *psl_fsm_new(psl_node_t p, ident_t label)
    if (verbose)
       psl_fsm_dump(fsm, "initial");
 
-   psl_simplify(fsm);
+   psl_simplify(fsm, fsm->states);
    psl_prune(fsm);
 
    if (verbose)
@@ -969,6 +1258,22 @@ bool psl_fsm_repeating(psl_fsm_t *fsm)
 {
    return fsm->kind == FSM_COVER || fsm->kind == FSM_ALWAYS
       || fsm->kind == FSM_NEVER;
+}
+
+unsigned psl_fsm_matches(psl_fsm_t *fsm)
+{
+   // Return the number of states that can report a match
+
+   if (fsm->kind != FSM_COVER && fsm->kind != FSM_NEVER)
+      return 0;
+
+   unsigned count = 0;
+   for (fsm_state_t *it = fsm->states; it; it = it->next) {
+      if (it->accept)
+         count++;
+   }
+
+   return count;
 }
 
 guard_kind_t psl_guard_kind(psl_guard_t g)
