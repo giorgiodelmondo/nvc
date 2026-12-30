@@ -242,32 +242,36 @@ static void vlog_dump_port_decl(vlog_node_t v, int indent)
    print_syntax(" %s;\n", istr(vlog_ident(v)));
 }
 
+static void vlog_dump_dimension(vlog_node_t d, int indent)
+{
+   print_syntax("[");
+   if (vlog_is_assoc_dim(d)) {
+      if (vlog_has_type(d))
+         vlog_dump(vlog_type(d), indent);
+      else
+         print_syntax("*");
+   }
+   else if (vlog_subkind(d) == V_DIM_QUEUE) {
+      print_syntax("$");
+      if (vlog_has_left(d)) {
+         print_syntax(":");
+         vlog_dump(vlog_left(d), indent);
+      }
+   }
+   else if (vlog_subkind(d) != V_DIM_UNSIZED) {
+      vlog_dump(vlog_left(d), indent);
+      print_syntax(":");
+      vlog_dump(vlog_right(d), indent);
+   }
+   print_syntax("]");
+}
+
 static void vlog_dump_dimensions(vlog_node_t v, int indent)
 {
    const int ndims = vlog_ranges(v);
-   int dim = 0;
-   for (; dim < ndims; dim++) {
-      vlog_node_t d = vlog_range(v, dim);
-      print_syntax(" [");
-      if (vlog_is_assoc_dim(d)) {
-         if (vlog_has_type(d))
-            vlog_dump(vlog_type(d), indent);
-         else
-            print_syntax("*");
-      }
-      else if (vlog_subkind(d) == V_DIM_QUEUE) {
-         print_syntax("$");
-         if (vlog_has_left(d)) {
-            print_syntax(":");
-            vlog_dump(vlog_left(d), indent);
-         }
-      }
-      else if (vlog_subkind(d) != V_DIM_UNSIZED) {
-         vlog_dump(vlog_left(d), indent);
-         print_syntax(":");
-         vlog_dump(vlog_right(d), indent);
-      }
-      print_syntax("]");
+   for (int i = 0; i < ndims; i++) {
+      print_syntax(" ");
+      vlog_dump_dimension(vlog_range(v, i), indent);
    }
 }
 
@@ -447,10 +451,21 @@ static void vlog_dump_assign(vlog_node_t v, int indent)
 
 static void vlog_dump_stmt_or_null(vlog_node_t v, int indent)
 {
-   switch (vlog_stmts(v)) {
+   const int nstmts = vlog_stmts(v);
+   switch (nstmts) {
    case 0:  print_syntax(";"); break;
    case 1:  vlog_dump(vlog_stmt(v, 0), indent); break;
-   default: should_not_reach_here();
+   default:
+      // For example with a check that is made for unique case
+      print_syntax("#begin\n");
+      for (int i = 0; i < nstmts; i++) {
+         tab(indent + 2);
+         vlog_dump(vlog_stmt(v, i), indent + 2);
+         print_syntax("\n");
+      }
+      tab(indent);
+      print_syntax("#end");
+      break;
    }
 }
 
@@ -780,7 +795,7 @@ static void vlog_dump_param_assign(vlog_node_t v, int indent)
          vlog_dump(vlog_value(v), indent);
       print_syntax(")");
    }
-   else
+   else if (vlog_has_value(v))
       vlog_dump(vlog_value(v), indent);
 }
 
@@ -831,6 +846,7 @@ static void vlog_dump_data_type(vlog_node_t v, int indent)
    case DT_BYTE: print_syntax("#byte"); atom = true; break;
    case DT_SHORTINT: print_syntax("#shortint"); atom = true; break;
    case DT_LONGINT: print_syntax("#longint"); atom = true; break;
+   case DT_TIME: print_syntax("#time"); break;
    case DT_EVENT: print_syntax("#event"); break;
    case DT_STRING: print_syntax("#string"); break;
    case DT_SEMAPHORE: print_syntax("semaphore"); break;
@@ -1432,6 +1448,18 @@ static void vlog_dump_tcheck(vlog_node_t v)
       break;
    case V_TCHECK_HOLD:
       print_syntax("$hold(");
+      break;
+   case V_TCHECK_RECOVERY:
+      print_syntax("$recovery(");
+      break;
+   case V_TCHECK_REMOVAL:
+      print_syntax("$removal(");
+      break;
+   case V_TCHECK_WIDTH:
+      print_syntax("$width(");
+      break;
+   case V_TCHECK_PERIOD:
+      print_syntax("$period(");
       break;
    default:
       should_not_reach_here();
@@ -2063,6 +2091,26 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_TCHECK_EVENT:
       vlog_dump_tcheck_event(v);
+      break;
+   case V_DIMENSION:
+      vlog_dump_dimension(v, indent);
+      break;
+   case V_MIN_TYP_MAX:
+      print_syntax("(");
+      vlog_dump(vlog_left(v), 0);
+      print_syntax(":");
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(":");
+      vlog_dump(vlog_right(v), 0);
+      print_syntax(")");
+      break;
+   case V_DEFPARAM:
+      tab(indent);
+      print_syntax("#defparam ");
+      vlog_dump(vlog_target(v), 0);
+      print_syntax(" = ");
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(";\n");
       break;
    default:
       print_syntax("\n");

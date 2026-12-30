@@ -1762,8 +1762,26 @@ static int syntax_cmd(int argc, char **argv, cmd_state_t *state)
 
    for (int i = optind; i < next_cmd; i++) {
       input_from_file(argv[i]);
-      while (parse())
-         ;
+
+      if (source_kind() == SOURCE_VERILOG) {
+         LOCAL_TEXT_BUF tb = tb_new();
+         vlog_preprocess(tb, true);
+
+         file_ref_t file_ref = loc_file_ref(argv[i], NULL);
+         input_from_buffer(tb_get(tb), tb_len(tb), file_ref, SOURCE_VERILOG);
+
+         // Later units need the earlier ones, the library is not saved
+         vlog_node_t module;
+         while ((module = vlog_parse())) {
+            if (error_count() == 0)
+               lib_put_vlog(lib_work(), module);
+         }
+      }
+      else {
+         tree_t unit;
+         while ((unit = parse()))
+            lib_put(lib_work(), unit);
+      }
    }
 
    if (error_count() > 0)

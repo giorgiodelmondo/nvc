@@ -725,15 +725,18 @@ static void p_edge_list(void)
    //       pos_pair { pos_pair }
    //     | neg_pair { neg_pair }
 
-   BEGIN("edge list")
+   BEGIN("edge list");
 
-   p_pos_pair();
-   while (peek_nth(2) == tPOSEDGE)
-      p_pos_pair();
-
-   p_neg_pair();
-   while (peek_nth(2) == tNEGEDGE)
-      p_neg_pair();
+   if (peek_nth(2) == tNEGEDGE) {
+      do {
+         p_neg_pair();
+      } while (peek_nth(2) == tNEGEDGE);
+   }
+   else {
+      do {
+         p_pos_pair();
+      } while (peek_nth(2) == tPOSEDGE);
+   }
 }
 
 static ident_t p_cell_instance(void)

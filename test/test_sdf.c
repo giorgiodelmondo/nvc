@@ -326,6 +326,17 @@ START_TEST(test_parse24)
 }
 END_TEST
 
+START_TEST(test_parse25)
+{
+   input_from_file(TESTDIR "/sdf/parse25.sdf");
+
+   sdf_file_t *file = sdf_parse("dummy.sdf", S_F_MIN_MAX_SPEC_ALL);
+   ck_assert_ptr_nonnull(file);
+
+   fail_if_errors();
+}
+END_TEST
+
 START_TEST(test_values1)
 {
    input_from_file(TESTDIR "/sdf/values1.sdf");
@@ -436,6 +447,7 @@ Suite *get_sdf_tests(void)
    tcase_add_test(tc_core, test_parse22);
    tcase_add_test(tc_core, test_parse23);
    tcase_add_test(tc_core, test_parse24);
+   tcase_add_test(tc_core, test_parse25);
    tcase_add_test(tc_core, test_values1);
    tcase_add_test(tc_core, test_values2);
    suite_add_tcase(s, tc_core);

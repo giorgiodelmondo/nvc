@@ -2064,3 +2064,7 @@ concat11        verilog
 concat12        verilog,fail,gold
 pattern9        verilog
 switch3         verilog
+dump5           shell
+cmdline24       shell
+class16         verilog
+dpi8            verilog,gold,dpi

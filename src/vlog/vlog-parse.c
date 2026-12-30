@@ -12902,9 +12902,10 @@ static void p_task_body_declaration(vlog_node_t task)
    param_kind = V_LOCALPARAM;
 
    if (optional(tLPAREN)) {
-      if (peek() != tRPAREN)
+      if (peek() != tRPAREN) {
          p_tf_port_list(task);
          name_tf_ports(task);
+      }
       consume(tRPAREN);
 
       consume(tSEMI);
@@ -13084,9 +13085,10 @@ static void p_function_body_declaration(vlog_node_t func)
    param_kind = V_LOCALPARAM;
 
    if (optional(tLPAREN)) {
-      if (peek() != tRPAREN)
+      if (peek() != tRPAREN) {
          p_tf_port_list(func);
          name_tf_ports(func);
+      }
       consume(tRPAREN);
 
       consume(tSEMI);

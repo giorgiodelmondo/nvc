@@ -4,7 +4,8 @@ lib_dpi_test_so_SOURCES = \
 	test/dpi/dpi1.c \
 	test/dpi/dpi2.c \
 	test/dpi/dpi3.c \
-	test/dpi/dpi4.c
+	test/dpi/dpi4.c \
+	test/dpi/dpi5.c
 
 lib_dpi_test_so_CFLAGS  = $(SHLIB_CFLAGS) -I$(top_srcdir)/src/vpi $(AM_CFLAGS)
 lib_dpi_test_so_LDFLAGS = $(SHLIB_LDFLAGS) $(AM_LDFLAGS)

@@ -195,8 +195,10 @@ static void dump_expr(tree_t t)
 {
    switch (tree_kind(t)) {
    case T_PROT_FCALL:
-      dump_expr(tree_name(t));
-      print_syntax(".");
+      if (tree_has_name(t)) {
+         dump_expr(tree_name(t));
+         print_syntax(".");
+      }
       // Fall-through
    case T_FCALL:
       if (tree_has_ref(t)) {
@@ -434,6 +436,21 @@ static void dump_expr(tree_t t)
    case T_PSL_UNION:
       psl_dump(tree_psl(t));
       break;
+
+   case T_PROT_REF:
+      dump_expr(tree_value(t));
+      print_syntax(".%s", istr(tree_ident(t)));
+      break;
+
+   case T_ELEM_RESOLUTION:
+      print_syntax("(");
+      for (int i = 0; i < tree_assocs(t); i++) {
+         if (i > 0)
+            print_syntax(", ");
+         dump_expr(tree_value(tree_assoc(t, i)));
+      }
+      print_syntax(")");
+      return;
 
    default:
       cannot_dump(t, "expr");
@@ -1070,6 +1087,25 @@ static void dump_decl(tree_t t, int indent)
       vlog_dump(tree_vlog(t), indent);
       return;
 
+   case T_DISCONNECT:
+      print_syntax("#disconnect %s : ", istr(tree_ident(t)));
+      dump_type(tree_type(t));
+      print_syntax(" #after ");
+      dump_expr(tree_delay(t));
+      print_syntax(";\n");
+      return;
+
+   case T_GROUP_TEMPLATE:
+      print_syntax("#group %s #is ();\n", istr(tree_ident(t)));
+      return;
+
+   case T_GROUP:
+      print_syntax("#group %s", istr(tree_ident(t)));
+      if (tree_has_ref(t))
+         print_syntax(" : %s ()", istr(tree_ident(tree_ref(t))));
+      print_syntax(";\n");
+      return;
+
    default:
       cannot_dump(t, "decl");
    }
@@ -1373,8 +1409,10 @@ static void dump_stmt(tree_t t, int indent)
       break;
 
    case T_PROT_PCALL:
-      dump_expr(tree_name(t));
-      print_syntax(".");
+      if (tree_has_name(t)) {
+         dump_expr(tree_name(t));
+         print_syntax(".");
+      }
       // Fall-through
    case T_PCALL:
       if (tree_has_ref(t)) {
@@ -1595,7 +1633,7 @@ static void dump_context(tree_t t, int indent)
          break;
 
       case T_CONTEXT_REF:
-         print_syntax("#context %s;\n", istr(tree_ident(t)));
+         print_syntax("#context %s;\n", istr(tree_ident(c)));
          break;
 
       default:
@@ -1809,6 +1847,12 @@ void vhdl_dump(tree_t t, int indent)
       break;
    case T_ALTERNATIVE:
       dump_alternative(t, indent);
+      break;
+   case T_CONTEXT:
+      print_syntax("#context %s #is\n", istr(tree_ident(t)));
+      tab(indent + 2);
+      dump_context(t, indent + 2);
+      print_syntax("\n#end #context;\n");
       break;
    default:
       cannot_dump(t, "tree");

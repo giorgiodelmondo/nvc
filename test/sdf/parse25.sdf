@@ -1,0 +1,20 @@
+(DELAYFILE
+    (SDFVERSION "4.0")
+    (CELL
+        (CELLTYPE "AND2")
+        (INSTANCE i_and)
+        (TIMINGENV
+            (ARRIVAL (posedge clk) a (1:2:3) (4) () (5.5))
+            (ARRIVAL b (1) (2) (3) (4))
+            (DEPARTURE (negedge clk) y (1) (2) (3) (4))
+            (DEPARTURE z (1) (2) (3) (4))
+            (SLACK y (1) (2) (3) (4))
+            (SLACK z (1) (2) (3) (4) 10.5)
+            (WAVEFORM clk 10 (posedge 0 1) (negedge 5))
+            (WAVEFORM clk 10.5 (negedge 0) (posedge 5 6)
+                               (negedge 7.5) (posedge -1))
+            (WAVEFORM clk 20 (posedge 0) (negedge 5)
+                             (posedge 10) (negedge 15 16))
+        )
+    )
+)
