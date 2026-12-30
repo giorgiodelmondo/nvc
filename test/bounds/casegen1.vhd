@@ -14,7 +14,7 @@ begin
         when others =>
     end generate;
 
-    g2: case n generate                 -- Error
+    g2: case n generate                 -- Warning
         when 1 =>
         when 2 =>
     end generate;

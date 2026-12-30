@@ -554,6 +554,16 @@ static void report_interval(diag_t *d, type_t type, range_kind_t dir,
       format_type_range(d, type, dir, low, high);
 }
 
+static diag_t *bounds_missing_choice_diag(tree_t t, const loc_t *loc)
+{
+   // A value without a choice in a case generate statement is an error
+   // during elaboration, only warn if other values are not covered
+   if (tree_kind(t) == T_CASE_GENERATE)
+      return diag_new(DIAG_WARN, loc);
+   else
+      return pedantic_diag(loc);
+}
+
 static void bounds_check_missing_choices(tree_t t, type_t type,
                                          type_t index_type, range_kind_t dir,
                                          int64_t tlow, int64_t thigh,
@@ -578,7 +588,7 @@ static void bounds_check_missing_choices(tree_t t, type_t type,
    // Allow downgrade to warning for case statement but not aggregates
    diag_t *d;
    if (index_type == NULL) {
-      if ((d = pedantic_diag(tree_loc(t))) == NULL)
+      if ((d = bounds_missing_choice_diag(t, tree_loc(t))) == NULL)
          return;
    }
    else
@@ -1260,7 +1270,7 @@ static void bounds_check_array_case(tree_t t, type_t type, bool matching)
 
    if (have < expect && expect != -1) {
       const loc_t *loc = tree_loc(tree_value(t));
-      diag_t *d = pedantic_diag(loc);
+      diag_t *d = bounds_missing_choice_diag(t, loc);
       if (d != NULL) {
          diag_printf(d, "choices cover only %"PRIi64" of ", have);
          if (expect > 100000)
