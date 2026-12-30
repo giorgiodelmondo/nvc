@@ -4611,7 +4611,7 @@ static void p_element_association(tree_t agg, tree_t head)
 
    const int nstart = tree_assocs(agg);
 
-   if (scan(tBAR, tASSOC, tTO, tDOWNTO, tOTHERS)) {
+   if (scan(tBAR, tASSOC, tTO, tDOWNTO, tRANGE, tOTHERS)) {
       p_agg_choices(agg, head, NULL);
 
       consume(tASSOC);
@@ -4677,6 +4677,7 @@ static tree_t p_aggregate_or_expression(void)
    case tCOMMA:
    case tTO:
    case tDOWNTO:
+   case tRANGE:
    case tBAR:
       {
          tree_t t = tree_new(T_AGGREGATE);
@@ -4692,7 +4693,7 @@ static tree_t p_aggregate_or_expression(void)
       }
 
    default:
-      expect(tRPAREN, tASSOC, tCOMMA, tTO, tDOWNTO, tBAR);
+      expect(tRPAREN, tASSOC, tCOMMA, tTO, tDOWNTO, tRANGE, tBAR);
       drop_tokens_until(&state, tRPAREN);
       return head;
    }

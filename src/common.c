@@ -1709,6 +1709,24 @@ unsigned get_case_choice_char(tree_t value, int depth)
             case A_OTHERS:
                return assume_int(tree_value(a));
 
+            case A_RANGE:
+               {
+                  tree_t r = tree_range(a, 0);
+                  const int64_t rleft = assume_int(tree_left(r));
+                  const int64_t rright = assume_int(tree_right(r));
+
+                  const int64_t loffset = rebase_index(type, 0, rleft);
+                  const int64_t roffset = rebase_index(type, 0, rright);
+
+                  if (tree_subkind(r) == RANGE_TO ? rleft > rright
+                      : rleft < rright)
+                     ;   // Null range
+                  else if (depth >= MIN(loffset, roffset)
+                           && depth <= MAX(loffset, roffset))
+                     return assume_int(tree_value(a));
+               }
+               break;
+
             case A_SLICE:
                {
                   tree_t base = tree_value(a);
@@ -1723,6 +1741,7 @@ unsigned get_case_choice_char(tree_t value, int depth)
                   if (depth >= loffset && depth <= roffset)
                      return get_case_choice_char(base, depth - loffset);
                }
+               break;
             }
          }
 
@@ -1737,6 +1756,9 @@ unsigned get_case_choice_char(tree_t value, int depth)
          assert(tree_has_value(decl));
          return get_case_choice_char(tree_value(decl), depth);
       }
+
+   case T_QUALIFIED:
+      return get_case_choice_char(tree_value(value), depth);
 
    case T_ARRAY_SLICE:
       {
