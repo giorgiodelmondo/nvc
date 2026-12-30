@@ -1,8 +1,15 @@
-AC_INIT([nvc], [2.0-lvdsim],
+m4_define([nvc_base_version], [1.24])
+m4_define([lvdsim_version], [0.7.1])
+AC_INIT([nvc], m4_defn([nvc_base_version])[-lvdsim-]m4_defn([lvdsim_version]),
         [https://github.com/giorgiodelmondo/lvdSim/issues],
         [nvc],
         [https://www.nickg.me.uk/nvc/])
 AC_PREREQ([2.69])
+
+AC_DEFINE([NVC_BASE_VERSION], ["]nvc_base_version[-devel"],
+          [Version of NVC that this program is based on])
+AC_DEFINE([LVDSIM_VERSION], ["]lvdsim_version["],
+          [Version of the lvdsim kernel])
 
 AC_CANONICAL_HOST
 AC_CANONICAL_TARGET

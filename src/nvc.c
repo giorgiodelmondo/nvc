@@ -79,13 +79,15 @@ typedef struct {
 } cmd_state_t;
 
 const char copy_string[] =
-   "Modified version of NVC 1.24-devel for lvdsim, not the original program\n"
+   "Modified version of NVC " NVC_BASE_VERSION " for lvdsim, not the original "
+   "program\n"
    "Copyright (C) 2011-2026  Nick Gasson\n"
    "This program comes with ABSOLUTELY NO WARRANTY. This is free software, "
    "and\nyou are welcome to redistribute it under certain conditions. See "
    "the GNU\nGeneral Public Licence for details.";
 const char version_string[] =
-   PACKAGE_STRING GIT_SHA_ONLY(" (" GIT_SHA ")")
+   "lvdsim-kernel " LVDSIM_VERSION " (based on NVC " NVC_BASE_VERSION ")"
+   GIT_SHA_ONLY(" (" GIT_SHA ")")
    LLVM_ONLY(" (Using LLVM " LLVM_VERSION ")") DEBUG_ONLY(" [debug]");
 
 static int process_command(int argc, char **argv, cmd_state_t *state);
