@@ -4673,8 +4673,42 @@ static void elab_verilog_if_generate(vlog_node_t v, const elab_ctx_t *ctx)
    }
 }
 
+static void elab_check_genvar_expr_cb(vlog_node_t v, void *context)
+{
+   bool *error = context;
+   if (!vlog_has_ref(v) || *error)
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+      {
+         diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(diag, "cannot reference %s %pQ in constant expression",
+                     vlog_kind(d) == V_VAR_DECL ? "variable" : "net",
+                     vlog_ident(d));
+         diag_hint(diag, vlog_loc(d), "%pQ declared here", vlog_ident(d));
+         diag_emit(diag);
+         *error = true;
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
 {
+   // The functions for the size of an object were already evaluated
+   bool error = false;
+   vlog_visit_only(vlog_left(v), elab_check_genvar_expr_cb, &error, V_REF);
+   vlog_visit_only(vlog_value(v), elab_check_genvar_expr_cb, &error, V_REF);
+   vlog_visit_only(vlog_right(v), elab_check_genvar_expr_cb, &error, V_REF);
+   if (error)
+      return;
+
    mir_unit_t *init = vlog_lower_thunk(ctx->mir, ctx->cloned, vlog_left(v));
    mir_unit_t *test = vlog_lower_thunk(ctx->mir, ctx->cloned, vlog_value(v));
    mir_unit_t *step = vlog_lower_thunk(ctx->mir, ctx->cloned, vlog_right(v));

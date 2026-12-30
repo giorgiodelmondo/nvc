@@ -1356,6 +1356,53 @@ static void scan_skip_ws(scan_src_t *src)
    }
 }
 
+static bool scan_number(scan_src_t *src, bool real, int width, text_buf_t *tb)
+{
+   // Optional sign and decimal digits, or a single X or Z digit, or a real
+   // number, see 1800-2023 section 21.3.4.3
+
+   scan_skip_ws(src);
+
+   enum { SIGN, DIGITS, FRACTION, EXP_SIGN, EXPONENT } state = SIGN;
+   bool any = false;
+
+   while (width-- > 0) {
+      const int ch = scan_getc(src);
+      if (ch == EOF)
+         break;
+      else if ((ch == '+' || ch == '-')
+               && (state == SIGN || state == EXP_SIGN)) {
+         tb_append(tb, ch);
+         state++;
+         continue;
+      }
+      else if (isdigit_iso88591(ch)) {
+         if (state == SIGN || state == EXP_SIGN)
+            state++;
+         any = true;
+      }
+      else if (!real && any && ch == '_')
+         ;
+      else if (!real && !any && strchr("xXzZ?", ch) != NULL) {
+         tb_append(tb, ch);
+         return true;
+      }
+      else if (real && ch == '.' && state <= DIGITS)
+         state = FRACTION;
+      else if (real && any && toupper_iso88591(ch) == 'E'
+               && (state == DIGITS || state == FRACTION))
+         state = EXP_SIGN;
+      else {
+         scan_ungetc(src, ch);
+         break;
+      }
+
+      tb_append(tb, ch);
+   }
+
+   return any;
+}
+
 static bool scan_token(scan_src_t *src, const char *accept, int width,
                        text_buf_t *tb)
 {
@@ -1365,11 +1412,7 @@ static bool scan_token(scan_src_t *src, const char *accept, int width,
 
    int ch;
    while (width-- > 0 && (ch = scan_getc(src)) != EOF) {
-      const bool sign = (ch == '+' || ch == '-') && tb_len(tb) > 0
-         && toupper_iso88591(tb_get(tb)[tb_len(tb) - 1]) != 'E';
-
-      if (accept == NULL ? isspace_iso88591(ch)
-          : (strchr(accept, ch) == NULL || sign)) {
+      if (accept == NULL ? isspace_iso88591(ch) : strchr(accept, ch) == NULL) {
          scan_ungetc(src, ch);
          break;
       }
@@ -1515,7 +1558,7 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
          }
          break;
       case 'd':
-         ok = scan_token(src, "+-0123456789_xXzZ?", width, tb);
+         ok = scan_number(src, false, width, tb);
          break;
       case 'b':
          ok = scan_token(src, "01_xXzZ?", width, tb);
@@ -1534,7 +1577,7 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
       case 'g':
       case 't':
          conv = 'f';
-         ok = scan_token(src, "+-0123456789.eE", width, tb);
+         ok = scan_number(src, true, width, tb);
          break;
       case 's':
          ok = scan_token(src, NULL, width, tb);

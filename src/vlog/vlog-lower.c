@@ -14773,6 +14773,8 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
    vlog_select_t to, from;
    if (!vlog_has_delay(v) && !path_delay
+       && (strength == 0 || (STRENGTH0(strength) != V_STRENGTH_HIGHZ
+                             && STRENGTH1(strength) != V_STRENGTH_HIGHZ))
        && vlog_get_static_nets(g, target, &to)
        && vlog_get_static_nets(g, vlog_value(v), &from)
        && (!vlog_is_twostate(g, target)

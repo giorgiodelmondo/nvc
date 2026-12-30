@@ -167,6 +167,7 @@ typedef struct {
 static A(class_body_t)     class_bodies;
 static A(class_value_t)    class_values;
 static A(class_forward_t)  class_forwards;
+static A(vlog_node_t)      modport_imports;   // Declared after the modport
 static hash_t             *class_outer;    // Class which contains another
 static token_list_t       *recording;
 static token_list_t       *replay;
@@ -6550,8 +6551,13 @@ static vlog_node_t p_variable_lvalue(void)
    }
    else {
       vlog_node_t v;
-      if (scan(tTHIS, tSUPER))
-         v = p_index_select(p_member_select(p_implicit_class_handle()));
+      if (scan(tTHIS, tSUPER)) {
+         vlog_node_t object = p_implicit_class_handle();
+         if (peek() != tDOT)
+            parse_error(&state.last_loc, "this cannot be assigned");
+
+         v = p_index_select(p_member_select(object));
+      }
       else if (peek_scope())
          v = p_package_scoped_select();
       else
@@ -13459,8 +13465,18 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
          vlog_set_value(v, p_pattern_or_expression(v));
       else if (!is_implicit_data_type(datatype))
          vlog_set_value(v, p_mintypmax_expression(datatype));
-      else
-         vlog_set_value(v, p_constant_param_expression());
+      else {
+         vlog_node_t value = p_constant_param_expression();
+         vlog_set_value(v, value);
+
+         // The type is that of the value, see 1800-2023 section 6.20.2
+         if (vlog_ranges(datatype) == 0 && vlog_is_string(value)) {
+            vlog_node_t dt = vlog_new(V_DATA_TYPE);
+            vlog_set_subkind(dt, DT_STRING);
+            vlog_set_loc(dt, vlog_loc(value));
+            vlog_set_type(v, dt);
+         }
+      }
    }
 
    vlog_set_loc(v, CURRENT_LOC);
@@ -19360,7 +19376,12 @@ static vlog_node_t p_modport_tf_port(void)
    vlog_node_t v = vlog_new(V_REF);
    vlog_set_ident(v, p_identifier());
    vlog_set_loc(v, &state.last_loc);
-   vlog_symtab_lookup(symtab, v);
+
+   // The subroutine can be declared later in the interface
+   if (vlog_symtab_query(symtab, vlog_ident(v)) != NULL)
+      vlog_symtab_lookup(symtab, v);
+   else
+      APUSH(modport_imports, v);
 
    if (is_prototype && optional(tLPAREN)) {
       for (int depth = 1; depth > 0 && peek() != tEOF; consume(peek())) {
@@ -19497,6 +19518,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    vlog_symtab_push(symtab, mod);
 
    const unsigned first_item = check_items.count;
+   const unsigned first_import = modport_imports.count;
 
    const unsigned save_count = genblk_count;
    genblk_count = 0;
@@ -19549,6 +19571,10 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
             add_default_port_net(mod, d);
       }
    }
+
+   for (int i = first_import; i < modport_imports.count; i++)
+      vlog_symtab_lookup(symtab, modport_imports.items[i]);
+   ATRIM(modport_imports, first_import);
 
    end_class_scope();
    process_checks(first_item);

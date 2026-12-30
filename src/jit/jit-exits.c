@@ -1941,8 +1941,19 @@ void __nvc_unpack(jit_scalar_t aval, jit_scalar_t bval, jit_scalar_t *args)
    size_t size = args[1].integer;
    uint8_t strength = args[2].integer;
 
-   if (size > 64)
+   if (size > 64) {
       unpack_logic(dest, size, aval.pointer, bval.pointer, strength);
+
+      // A value which is driven with strength highz0 or highz1 is Z
+      const bool highz0 = strength != 0 && ((strength >> 2) & 7) == 0;
+      const bool highz1 = strength != 0 && (strength >> 5) == 0;
+      if (highz0 || highz1) {
+         for (size_t i = 0; i < size; i++) {
+            if ((dest[i] & 3) == (highz0 ? 0 : 1))
+               dest[i] = strength | 2;
+         }
+      }
+   }
    else {
       const uint64_t abits = aval.integer, bbits = bval.integer;
       unpack_logic(dest, size, &abits, &bbits, strength);

@@ -4427,6 +4427,33 @@ static void irgen_op_unpack(jit_irgen_t *g, mir_value_t n)
    else
       bbits = jit_value_from_int64(0);
 
+   const int width = mir_get_size(g->mu, mir_get_type(g->mu, arg));
+   if (width <= 64) {
+      // A value which is driven with strength highz0 or highz1 is Z, wider
+      // vectors are handled by __nvc_unpack
+      const uint8_t enc = strength.int64;
+      const bool highz0 = enc != 0 && ((enc >> 2) & 7) == 0;
+      const bool highz1 = enc != 0 && (enc >> 5) == 0;
+
+      if (highz0) {
+         jit_value_t zeros = irgen_alloc_reg(g, 1);
+         j_xor(g, zeros, abits, jit_value_from_int64(-1));
+         j_or(g, zeros, zeros, bbits);
+         bbits = zeros;
+      }
+      else if (highz1) {
+         jit_value_t ones = irgen_alloc_reg(g, 1);
+         jit_value_t known = irgen_alloc_reg(g, 1);
+         j_and(g, known, abits, bbits);
+         j_or(g, ones, abits, bbits);
+         abits = known;
+         bbits = ones;
+      }
+
+      if (highz0 && mir_is_scalar(g->mu, n))
+         j_and(g, bbits, bbits, jit_value_from_int64(1));
+   }
+
    if (mir_is_scalar(g->mu, n)) {
       jit_value_t result = g->map[n.id];
       j_shl(g, result, bbits, jit_value_from_int64(1));
