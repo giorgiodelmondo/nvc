@@ -1078,6 +1078,28 @@ static vcode_reg_t lower_coerce_arrays(lower_unit_t *lu, type_t from, type_t to,
       return reg;
 }
 
+static vcode_reg_t lower_convert_to_subtype(lower_unit_t *lu, type_t from,
+                                            type_t to, vcode_reg_t reg)
+{
+   // The value of a formal parameter or the result of a function has the
+   // bounds of its declared subtype and not those of the actual or the
+   // returned expression.  The lengths must be checked by the caller.
+
+   if (from != to && vcode_reg_kind(reg) == VCODE_TYPE_UARRAY
+       && !type_const_bounds(to)) {
+      type_t elem = to;
+      while (type_is_array(elem) && !type_is_unconstrained(elem))
+         elem = type_elem(elem);
+
+      if (!type_is_array(elem)) {
+         vcode_reg_t data_reg = lower_array_data(reg);
+         return lower_wrap_with_new_bounds(lu, to, to, data_reg, data_reg);
+      }
+   }
+
+   return lower_coerce_arrays(lu, from, to, reg);
+}
+
 static void lower_resolved_field_cb(lower_unit_t *lu, tree_t field,
                                     vcode_reg_t field_ptr, vcode_reg_t dst_ptr,
                                     vcode_reg_t locus, void *ctx)
@@ -1358,7 +1380,7 @@ static vcode_reg_t lower_subprogram_arg(lower_unit_t *lu, tree_t fcall,
          lower_check_array_sizes(lu, port_type, value_type,
                                  VCODE_INVALID_REG, reg, locus);
       }
-      return lower_coerce_arrays(lu, value_type, port_type, reg);
+      return lower_convert_to_subtype(lu, value_type, port_type, reg);
    }
    else if (class == C_SIGNAL || class == C_FILE)
       return reg;
@@ -6959,7 +6981,8 @@ static void lower_return(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
       else if (type_is_access(type))
          value_reg = lower_incomplete_access(value_reg, type_designated(type));
       else if (type_is_array(type))
-         value_reg = lower_coerce_arrays(lu, type, tree_type(stmt), value_reg);
+         value_reg = lower_convert_to_subtype(lu, type, tree_type(stmt),
+                                              value_reg);
    }
 
    if (is_subprogram(lu->container))
