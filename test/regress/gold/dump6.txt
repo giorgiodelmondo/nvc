@@ -1,0 +1,882 @@
+== GP
+use STD.STANDARD.all;
+
+package WORK.GP is
+  generic (
+    type T is private;
+    -- predefined function "=" : in "=" [T, T return BOOLEAN] := <>;
+    -- predefined function "/=" : in "/=" [T, T return BOOLEAN] := <>;
+    constant N : in INTEGER := 3 );
+  function ID ( constant X : in T ) return T;
+    -- WORK.GP.ID(1T)1T
+end package;
+
+== GI
+use STD.STANDARD.all;
+
+package WORK.GI is
+  -- Instantiated from WORK.GP
+  generic (
+    type T : in INTEGER;
+    -- predefined function "=" : in "=" [INTEGER, INTEGER return BOOLEAN] := <>;
+    -- predefined function "/=" : in "/=" [INTEGER, INTEGER return BOOLEAN] := <>;
+    constant N : in INTEGER := 3 );
+  generic map (INTEGER, "=", "/=", 4);
+  function ID ( constant X : in INTEGER ) return INTEGER;
+    -- WORK.GI.ID(1T)1T
+
+  function ID ( constant X : in INTEGER ) return INTEGER is
+    -- WORK.GI.ID(1T)1T
+  begin
+    return X;
+  end function;
+end package;
+
+== USER
+use STD.STANDARD.all;
+
+package WORK.USER is
+  generic ( package P is new WORK.GP generic map (<>) );
+end package;
+
+== USER2
+use STD.STANDARD.all;
+
+package WORK.USER2 is
+  generic ( package P is new WORK.GP generic map (BIT, "=", "/=", 5) );
+end package;
+
+== CTX
+context WORK.CTX is
+  use STD.STANDARD.all;
+  library IEEE;
+  use IEEE.STD_LOGIC_1164.all;
+  
+  
+end context;
+== T
+use STD.STANDARD.all;
+use STD.STANDARD.all;
+library IEEE;
+use IEEE.STD_LOGIC_1164.all;
+
+entity WORK.T is
+  generic ( constant G : in INTEGER := 1 );
+  port (
+    signal I : in BIT := '0';
+    signal O : out BIT );
+begin
+  process is
+  begin
+    assert ">"(G, 0) report "bad" severity WARNING;
+    wait;   -- static
+  end process;
+end entity;
+
+== T-A
+use STD.STANDARD.all;
+
+architecture WORK.T-A of T is
+  type NODE;
+  type PTR is access NODE;
+  -- predefined "=" [PTR, PTR return BOOLEAN]
+  -- predefined "/=" [PTR, PTR return BOOLEAN]
+  -- predefined DEALLOCATE [PTR]
+  type NODE is record
+    VAL : INTEGER;
+    LINK : PTR;
+  end record;
+  -- predefined "=" [NODE, NODE return BOOLEAN]
+  -- predefined "/=" [NODE, NODE return BOOLEAN]
+  type UN is array (NATURAL range <>) of BIT_VECTOR;
+  -- predefined "=" [UN, UN return BOOLEAN]
+  -- predefined "/=" [UN, UN return BOOLEAN]
+  -- predefined "&" [UN, UN return UN]
+  -- predefined "&" [UN, BIT_VECTOR return UN]
+  -- predefined "&" [BIT_VECTOR, UN return UN]
+  -- predefined "&" [BIT_VECTOR, BIT_VECTOR return UN]
+  -- predefined TO_STRING [UN return STRING]
+  subtype SN is UN(1 to 2)(3 downto 0);
+  subtype SO is UN(open)(3 downto 0);
+  type RS is record
+    F : BIT_VECTOR;
+  end record;
+  -- predefined "=" [RS, RS return BOOLEAN]
+  -- predefined "/=" [RS, RS return BOOLEAN]
+  -- predefined TO_STRING [RS return STRING]
+  subtype RC is RS(F(1 to 2));
+  signal X : INTEGER := 0;
+  signal B : BIT_VECTOR(1 to 4);
+  signal GS : STD_LOGIC;
+  signal SL : STD_LOGIC;
+  disconnect GS : STD_LOGIC after 1000000 FS;
+
+  function TO_BIT ( constant N : in INTEGER ) return BIT is
+    -- WORK.T-A.TO_BIT(I)J
+  begin
+    return '1';
+  end function;
+
+  function TO_INT ( constant N : in BIT ) return INTEGER is
+    -- WORK.T-A.TO_INT(J)I
+  begin
+    return 1;
+  end function;
+
+  component COMP is
+    generic ( constant W : in INTEGER );
+    port (
+      signal P : in INTEGER;
+      signal Q : out BIT );
+  end component;
+  signal BI : BIT;
+
+  procedure P (
+      constant N : in INTEGER;
+      variable R : out INTEGER ) is   -- Never waits
+    -- WORK.T-A.P(II)
+    variable L : PTR := new WORK.T-A.NODE'((1, null));
+    variable M : PTR := new NODE;
+  begin
+    while "/="(L, null) loop
+      L := L.all.LINK;
+      next when "="(N, 1);
+      exit when "="(N, 2);
+    end loop;
+    OUTER: loop
+      loop
+        next OUTER when ">"(N, 5);
+        exit OUTER;
+      end loop;
+    end loop;
+    if "="(N, 3) then
+      return;
+    end if;
+    DEALLOCATE(M);
+    R := 1;
+  end procedure;
+begin
+  postponed process is
+  begin
+    assert ">="(X, 0);
+    wait on X;   -- static
+  end process;
+
+  C1: case G generate
+    when 1 =>
+        signal Z : BIT;
+      begin
+        process is
+        begin
+          Z <= reject 0 ps inertial '1';
+          wait;   -- static
+        end process;
+      end;
+    when ALT: 2 | 3 =>
+      process is
+      begin
+        X <= reject 0 ps inertial 1;
+        wait;   -- static
+      end process;
+    when others =>
+  end generate;
+  I1: if "="(G, 1) generate
+    signal Y : BIT;
+  begin
+    process is
+    begin
+      Y <= reject 0 ps inertial '0';
+      wait;   -- static
+    end process;
+  elsif "="(G, 2) generate
+  else generate
+    process is
+    begin
+      assert FALSE;
+      wait;   -- static
+    end process;
+  end generate;
+
+  U1: component COMP
+    generic map (1)
+    port map (P => TO_INT(BI), TO_INT(Q) => X);
+
+  BG: block is
+    /* implicit */ signal GUARD : BOOLEAN := "="(X, 1);
+  begin
+    process is
+    begin
+      guard_if: if GUARD then
+        GS <= reject 1000000 FS inertial '1' after 1000000 FS;
+      else
+        GS <= reject 0 ps inertial null after 1000000 FS;
+      end if;
+      wait on GUARD;   -- static
+    end process;
+
+    process is
+    begin
+      guard_if: if GUARD then
+        case X is
+          when 1 =>
+            GS <= reject 0 ps inertial '1';
+          when others =>
+            GS <= reject 0 ps inertial '0';
+        end case;
+      else
+        GS <= reject 0 ps inertial null after 1000000 FS;
+      end if;
+      wait on GUARD, X;   -- static
+    end process;
+
+    process is
+    begin
+      guard_if: if GUARD then
+        if "="(X, 1) then
+          GS <= reject 0 ps inertial '0';
+        else
+          GS <= reject 0 ps inertial '1';
+        end if;
+      else
+        GS <= reject 0 ps inertial null after 1000000 FS;
+      end if;
+      wait on GUARD, X;   -- static
+    end process;
+  end block;
+
+  process is
+  begin
+    case X is
+      when 1 | 2 =>
+        B <= reject 0 ps inertial "0001";
+      when others =>
+        B <= reject 0 ps inertial unaffected;
+    end case;
+    wait on X;   -- static
+  end process;
+
+  process is
+    variable V : INTEGER;
+    variable S : BIT_VECTOR(1 to 4);
+  begin
+    case X is
+      when 0 =>
+        V := 1;
+      when others =>
+        V := 2;
+    end case;
+    if "="(X, 1) then
+      V := 3;
+    elsif "="(X, 2) then
+      V := 4;
+    else
+      V := 5;
+    end if;
+    X <= force 3;
+    X <= release;
+    B <= reject 1000000 FS inertial "1010" after 2000000 FS, "0000" after 3000000 FS;
+    B <= reject 0 inertial "1010" after 2000000 FS;
+    if "="(X, 1) then
+    elsif "="(X, 2) then
+    else
+    end if;
+    case X is
+      when 1 | 2 =>
+      when 3 to 5 =>
+      when others =>
+    end case;
+    case? S is
+      when "1001" =>
+      when others =>
+    end case?;
+    S := (1 => '1', 2 to 3 => '0', others => '1');
+    (/* concat */S(1 to 2), /* concat */S(3 to 4)) := STD.STANDARD.BIT_VECTOR'("1100");
+    wait on X until "="(X, 1) for 1000000 FS;
+    report "x" severity NOTE;
+  end process;
+end architecture;
+
+== CF
+configuration WORK.CF of T is
+  for A
+    for U1 : COMP
+      use open;
+    end for;
+  end for;
+end configuration
+
+== PSL
+library W1;
+use STD.STANDARD.all;
+
+architecture W1.P-A of P is
+  signal CLK : BIT;
+  signal A : BIT;
+  signal B : BIT;
+  signal C : BIT;
+  signal D : BIT;
+  signal N : INTEGER;
+  default clock is RISING_EDGE(CLK);
+begin
+  P1: assume always "??"(A) -> (next "??"(B))/*@(default clock)*/;
+  P2: restrict {"??"(A)[*];"??"(B)}/*@(default clock)*/;
+  P3: restrict_guarantee {"??"(A);"??"(B)}/*@(default clock)*/;
+  P4: assume_guarantee always "??"(A)/*@(default clock)*/;
+  P7: assert always "??"(A) -> (next "="(prev(B), B))/*@(default clock)*/;
+  P8: assert always (rose(A) -> (stable(B)) sync_abort "??"(C))/*@(default clock)*/;
+  P9: assert always (fell(A) -> (next! "??"(B)) async_abort "??"(C))/*@(default clock)*/;
+  P10: assert ("??"(A) before "??"(B))/*@(default clock)*/;
+  P11: assert ("??"(A) before_ "??"(B))/*@(default clock)*/;
+  P12: assert ("??"(A) before! "??"(B))/*@(default clock)*/;
+  P13: assert ("??"(A) before!_ "??"(B))/*@(default clock)*/;
+  P14: assert ("??"(A) until_ "??"(B))/*@(default clock)*/;
+  P15: assert ("??"(A) until!_ "??"(B))/*@(default clock)*/;
+  P16: assert always {"??"(A);"??"(B)[*2];"??"(C)[+];"??"(D)[=1 to 2];"??"(A)[->1]} |-> ({"??"(B):"??"(C)})/*@(default clock)*/;
+  P20: cover {"??"(A);"??"(B)}/*@(default clock)*/ report "seen";
+  P21: assert always "="(nondet({1, 2}), 1)/*@(default clock)*/;
+  P22: assert always "="(A union B, '1')/*@(default clock)*/;
+  P23: assert always next_a [1 to 3] "??"(B)/*@(default clock)*/;
+  P24: assert always next_e [1 to 3] "??"(B)/*@(default clock)*/;
+  P25: assert always next_event ("??"(A)) ("??"(B))/*@(default clock)*/;
+  P26: assert always next_event ("??"(A))[2] ("??"(B))/*@(default clock)*/;
+  P27: assert eventually! "??"(A)/*@(default clock)*/;
+end architecture;
+
+== GP body
+use STD.STANDARD.all;
+
+package body WORK.GP-body is
+  function ID ( constant X : in T ) return T is
+    -- WORK.GP.ID(1T)1T
+  begin
+    return X;
+  end function;
+end package body;
+
+== BUS
+interface bus (clk);
+  parameter int W = 4;
+  input logic clk;
+  logic [W - 1:0] d;
+  function int f; -- WORK.BUS.f
+    input int x;
+    return x;
+  endfunction
+  task t;
+  endtask
+  logic clk2;
+  wire /* implicit */ w;
+  modport m (input .d(d), output .clk2(clk2), inout .w(w), import f, import t);
+  wire logic clk;
+endinterface // bus
+
+== PK
+package WORK.PK;
+  function int cf; -- WORK.PK.cf
+    input int a;
+    -- import "DPI-C" context cf
+  endfunction
+  function real pf; -- WORK.PK.pf
+    input real a;
+    -- import "DPI-C" pure pf
+  endfunction
+  typedef struct packed { logic a; logic [2:0] b; } st;
+  typedef union packed { st s; logic [3:0] v; } un;
+  class base;
+    int x;
+    -- base::new
+  endclass
+  function base base::new; -- WORK.PK.base::new
+    input base this;
+    input int a;
+    base::new = this;
+    this.x = a;
+  endfunction
+  class ext extends base;
+    -- ext::new
+  endclass
+  function ext ext::new; -- WORK.PK.ext::new
+    input ext this;
+    input int a;
+    ext::new = this;
+    base::new(super, a + 1);
+  endfunction
+endpackage // WORK.PK
+
+== SUB
+module sub (b, uw, t);
+  bus.m b;
+  input uw;
+  uwire /* implicit */ uw;
+  inout t;
+  tri /* implicit */ t;
+endmodule // sub
+
+== M
+module m (a, b, c, y);
+  input a;
+  input b;
+  input c;
+  output y;
+  logic n1x;
+    import pk::*;
+  uwire /* implicit */ u1;
+  tri /* implicit */ t1;
+  wand /* implicit */ w1;
+  wor /* implicit */ w2;
+  tri0 /* implicit */ t0;
+  tri1 /* implicit */ t2;
+  supply0 /* implicit */ s0;
+  supply1 /* implicit */ s1;
+  wire logic y1;
+  wire logic y2;
+  wire logic y3;
+  wire logic y4;
+  wire logic y5;
+  wire logic y6;
+  wire logic y7;
+  wire /* implicit */ dn;
+  event e;
+  int i;
+  int q [$];
+  int as [string];
+  semaphore sm;
+  real r;
+  real rt;
+  un x;
+  string s;
+  logic rg;
+  int dd [];
+  int aa [*];
+  task tk;
+    input int a1;
+    output int b1;
+    inout int c1;
+    ref int d1;
+    const ref int e1;
+    b1 = a1;
+  endtask
+  function void fv; -- WORK.M.fv
+  endfunction
+  genvar integer gv;
+  wire /* implicit */ a;
+  wire /* implicit */ b;
+  wire /* implicit */ c;
+  wire /* implicit */ y;
+  pmos (strong0,strong1,a,b) gate#28#2 (y1);
+  nmos (strong0,strong1,a,b) gate#28#19 (y1);
+  rnmos (strong0,strong1,a,b) gate#28#36 (y2);
+  rpmos (strong0,strong1,a,b) gate#28#54 (y2);
+  nmos (strong0,strong1,a,b) gate#29#2 (y3);
+  pmos (strong0,strong1,a,c) gate#29#2#p (y3);
+  rnmos (strong0,strong1,a,b) gate#29#22 (y3);
+  rpmos (strong0,strong1,a,c) gate#29#22#p (y3);
+  tran (w1) gate#29#43 (t1);
+  rtran (w1) gate#29#58 (t1);
+  tranif1 (w1,a) gate#30#2 (t1);
+  rtranif0 (w1,a) gate#30#23 (t1);
+  bufif0 #(1, 2, 3) (strong0,strong1,a,b) gate#30#61 (y4);
+  notif1 #2 (strong0,strong1,a,b) g1 (y5);
+  and #(1, 2) (strong0,strong1,a,b,c) g2 (y6);
+  nand (strong0,strong1,a,b) n1 (y7);
+  nor (strong0,strong1,a,b) n2 (y7);
+  xnor (strong0,strong1,a,b) n3 (y7);
+  assign dn = a ~^ b;
+  assign y = (~&({a, b})) ~^ (~|({b, c}));
+  bus #(8) u (a);
+  always_latch begin
+    if (a) rg <= b;
+    @(a, b);
+  end
+  always_comb begin
+    i = a ? 1 : 2;
+    @(a);
+  end
+  always_ff @(posedge a iff b, negedge c) x.v <= 4'd1;
+  initial begin
+    ->> #1 e;
+
+    -> e;
+
+    #1 i = 1;
+    fork : fk
+      int k = 1;
+      #1;
+      begin
+        i++
+      end
+    join_any
+
+    disable fk;
+
+    fork
+    join_none
+
+    wait fork;
+    disable fork;
+
+    for (int j = 0, int l = 1; j < 3; j++, l += 2;) begin
+      if (j == 1) continue;
+      break;
+    end
+    do i-- while (i > 0);
+    while (i < 0) i = i + 1;
+    repeat (2) @(e);
+    forever begin
+      #1;
+      break;
+    end
+    foreach (dd[n]) dd[n] = n;
+    assign rg = 1;
+
+    deassign rg;
+    force rg = 0;
+    release rg;
+    x.s = '{a: 1, b: 2};
+    x.s = '{default: 0};
+    case (i)
+      1: ;
+      2, 3: ;
+      default: ; /* unique0 */
+    endcase
+    casez (x)
+      4'b1zz0: ;
+      default: ; /* priority */
+    endcase
+    casex (x)
+      4'b1xx0: ;
+    endcase
+    case (i) inside
+      [1:3]: ;
+    endcase
+    i = a inside { 0, [2:4] } ? $clog2(8) : 3;
+    s = {"a", "b"};
+    q = '{1, 2};
+    q.push_back(3);
+    begin
+      fork
+        begin
+          repeat (2) @(posedge a);
+          i <= 3;
+        end
+      join_none
+
+    end
+    i = #2 4;
+    begin
+      while ((!(a == 1)) !== 1'b0) @(a);
+      i = 5;
+    end
+    r = cf(1) + pf(2);
+    {x} = {<<8{4'd10}};
+    cf(2);
+    assert (i > 0)
+      ;
+    else
+      $error("no");
+    i = (4'sd3 ** 2) >>> (1 % 3);
+    i = ((((a && b) || ((!c) && (a === b))) || (a !== b)) || (a ==? 1'bz)) || (a !=? 1);
+  end
+  final $display("end");
+  for (gv = 0; gv < 2; gv = gv + 1;) begin
+    wire /* implicit */ z;
+  end
+  begin
+    wire /* implicit */ z;
+  end
+  begin
+    wire /* implicit */ cz;
+  end
+  specify
+    $setup(a, posedge b, 1, n1x);
+    $hold(posedge b, a, 1);
+    $setup(a, posedge b, 1);
+    $hold(posedge b, a, 2);
+    $recovery(posedge b, a, 1);
+    $removal(posedge b, a, 1);
+    $recovery(posedge b, a, 1);
+    $removal(posedge b, a, 2);
+    $period(posedge b, posedge b, 5);
+    $width(posedge b, negedge b, 5, , 1);
+    $skew(posedge b, a, 1);
+  endspecify
+  assign t0 = 0;
+  assign t2 = ~0;
+  pulldown (supply0,supply1) s0#pull (s0);
+  pullup (supply0,supply1) s1#pull (s1);
+endmodule // m
+
+== PR
+primitive pr (q, c, d);
+  output q;
+  logic q;
+  input c;
+  input d;
+  wire /* implicit */ c;
+  wire /* implicit */ d;
+  table
+    :(01):0?:0;
+    (01)1?:1;
+    (10)??:-;
+    ?(??)?:-;
+  endtable
+endprimitive // pr
+
+== elaborated
+entity W2.M.elab is
+end entity;
+
+architecture elab of W2.M.elab is
+begin
+  m: block is
+    -- Scope W2.m (clone of W2.M#0)
+    logic n1x;
+    uwire /* implicit */ u1;
+    tri /* implicit */ t1;
+    wand /* implicit */ w1;
+    wor /* implicit */ w2;
+    tri0 /* implicit */ t0;
+    tri1 /* implicit */ t2;
+    supply0 /* implicit */ s0;
+    supply1 /* implicit */ s1;
+    wire logic y1;
+    wire logic y2;
+    wire logic y3;
+    wire logic y4;
+    wire logic y5;
+    wire logic y6;
+    wire logic y7;
+    wire /* implicit */ dn;
+    event e;
+    int i;
+    int q [$];
+    int as [string];
+    semaphore sm;
+    real r;
+    real rt;
+    un x;
+    string s;
+    logic rg;
+    int dd [];
+    int aa [*];
+    task tk;
+      input int a1;
+      output int b1;
+      inout int c1;
+      ref int d1;
+      const ref int e1;
+      b1 = a1;
+    endtask
+    function void fv; -- W2.M#0.fv
+    endfunction
+    wire /* implicit */ a;
+    wire /* implicit */ b;
+    wire /* implicit */ c;
+    wire /* implicit */ y;
+  begin
+    pmos (strong0,strong1,a,b) gate#28#2 (y1);
+    nmos (strong0,strong1,a,b) gate#28#19 (y1);
+    rnmos (strong0,strong1,a,b) gate#28#36 (y2);
+    rpmos (strong0,strong1,a,b) gate#28#54 (y2);
+    nmos (strong0,strong1,a,b) gate#29#2 (y3);
+    pmos (strong0,strong1,a,c) gate#29#2#p (y3);
+    rnmos (strong0,strong1,a,b) gate#29#22 (y3);
+    rpmos (strong0,strong1,a,c) gate#29#22#p (y3);
+    tran (w1) gate#29#43 (t1);
+    rtran (w1) gate#29#58 (t1);
+    tranif1 (w1,a) gate#30#2 (t1);
+    rtranif0 (w1,a) gate#30#23 (t1);
+    bufif0 #(1, 2, 3) (strong0,strong1,a,b) gate#30#61 (y4);
+    notif1 #2 (strong0,strong1,a,b) g1 (y5);
+    and #(1, 2) (strong0,strong1,a,b,c) g2 (y6);
+    nand (strong0,strong1,a,b) n1 (y7);
+    nor (strong0,strong1,a,b) n2 (y7);
+    xnor (strong0,strong1,a,b) n3 (y7);
+    assign dn = a ~^ b;
+    assign y = (~&({a, b})) ~^ (~|({b, c}));
+
+    always_latch begin
+      if (a) rg <= b;
+      @(a, b);
+    end
+
+    always_comb begin
+      i = a ? 1 : 2;
+      @(a);
+    end
+
+    always_ff @(posedge a iff b, negedge c) x.v <= 4'd1;
+
+    initial begin
+      ->> #1 e;
+
+      -> e;
+
+      #1 i = 1;
+      fork : fk
+        int k = 1;
+        #1;
+        begin
+          i++
+        end
+      join_any
+
+      disable fk;
+
+      fork
+      join_none
+
+      wait fork;
+      disable fork;
+
+      for (int j = 0, int l = 1; j < 3; j++, l += 2;) begin
+        if (j == 1) continue;
+        break;
+      end
+      do i-- while (i > 0);
+      while (i < 0) i = i + 1;
+      repeat (2) @(e);
+      forever begin
+        #1;
+        break;
+      end
+      foreach (dd[n]) dd[n] = n;
+      assign rg = 1;
+
+      deassign rg;
+      force rg = 0;
+      release rg;
+      x.s = '{a: 1, b: 2};
+      x.s = '{default: 0};
+      case (i)
+        1: ;
+        2, 3: ;
+        default: ; /* unique0 */
+      endcase
+      casez (x)
+        4'b1zz0: ;
+        default: ; /* priority */
+      endcase
+      casex (x)
+        4'b1xx0: ;
+      endcase
+      case (i) inside
+        [1:3]: ;
+      endcase
+      i = a inside { 0, [2:4] } ? $clog2(8) : 3;
+      s = {"a", "b"};
+      q = '{1, 2};
+      q.push_back(3);
+      begin
+        fork
+          begin
+            repeat (2) @(posedge a);
+            i <= 3;
+          end
+        join_none
+
+      end
+      i = #2 4;
+      begin
+        while ((!(a == 1)) !== 1'b0) @(a);
+        i = 5;
+      end
+      r = cf(1) + pf(2);
+      {x} = {<<8{4'd10}};
+      cf(2);
+      assert (i > 0)
+        ;
+      else
+        $error("no");
+      i = (4'sd3 ** 2) >>> (1 % 3);
+      i = ((((a && b) || ((!c) && (a === b))) || (a !== b)) || (a ==? 1'bz)) || (a !=? 1);
+    end
+
+    final $display("end");
+
+    $setup(a, posedge b, 1, n1x);
+    $hold(posedge b, a, 1);
+    $setup(a, posedge b, 1);
+    $hold(posedge b, a, 2);
+    $recovery(posedge b, a, 1);
+    $removal(posedge b, a, 1);
+    $recovery(posedge b, a, 1);
+    $removal(posedge b, a, 2);
+    $period(posedge b, posedge b, 5);
+    $width(posedge b, negedge b, 5, , 1);
+    $skew(posedge b, a, 1);
+    assign t0 = 0;
+    assign t2 = ~0;
+    pulldown (supply0,supply1) s0#pull (s0);
+    pullup (supply0,supply1) s1#pull (s1);
+
+    u: block is
+      -- Scope W2.m.u (clone of W2.BUS#0)
+      -- Connect a to clk
+      localparam int W = 8;
+      logic [7:0] d;
+      function int f; -- W2.BUS#0.f
+        input int x;
+        return x;
+      endfunction
+      task t;
+      endtask
+      logic clk2;
+      wire /* implicit */ w;
+      wire logic clk;
+    begin
+    end block;
+
+    gl[0]: block is
+      -- Scope W2.m.gl[0] (clone of W2.m%gl[0])
+      wire /* implicit */ z;
+      localparam integer gv = 0;
+    begin
+    end block;
+
+    gl[1]: block is
+      -- Scope W2.m.gl[1] (clone of W2.m%gl[1])
+      wire /* implicit */ z;
+      localparam integer gv = 1;
+    begin
+    end block;
+
+    gi: block is
+      -- Scope W2.m.gi (clone of W2.m%gi)
+      wire /* implicit */ z;
+    begin
+    end block;
+
+    genblk3: block is
+      -- Scope W2.m.genblk3 (clone of W2.m%genblk3)
+      wire /* implicit */ cz;
+    begin
+    end block;
+  end block;
+
+  pk: block is
+    -- Scope W2.pk (clone of W2.PK#vars)
+    function int cf; -- W2.PK.cf
+      input int a;
+      -- import "DPI-C" context cf
+    endfunction
+    function real pf; -- W2.PK.pf
+      input real a;
+      -- import "DPI-C" pure pf
+    endfunction
+    function base base::new; -- W2.PK.base::new
+      input base this;
+      input int a;
+      base::new = this;
+      this.x = a;
+    endfunction
+    function ext ext::new; -- W2.PK.ext::new
+      input ext this;
+      input int a;
+      ext::new = this;
+      base::new(super, a + 1);
+    endfunction
+  begin
+  end block;
+end architecture;
+

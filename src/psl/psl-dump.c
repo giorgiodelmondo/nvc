@@ -33,18 +33,18 @@ static void psl_dump_assert(psl_node_t p)
 static void psl_dump_assume(psl_node_t p)
 {
    if (psl_subkind(p) == PSL_GUARANTEE)
-      print_syntax("#assume guarantee");
+      print_syntax("#assume_guarantee ");
    else
-      print_syntax("#assume");
+      print_syntax("#assume ");
    psl_dump(psl_value(p));
 }
 
 static void psl_dump_restrict(psl_node_t p)
 {
    if (psl_subkind(p) == PSL_GUARANTEE)
-      print_syntax("#restrict guarantee");
+      print_syntax("#restrict_guarantee ");
    else
-      print_syntax("#restrict");
+      print_syntax("#restrict ");
    psl_dump(psl_value(p));
 }
 
@@ -94,7 +94,7 @@ static void psl_dump_logical(psl_node_t p)
 
 static void psl_dump_next(psl_node_t p)
 {
-   print_syntax("#next ");
+   print_syntax("#next%s ", psl_flags(p) & PSL_F_STRONG ? "!" : "");
 
    if (psl_has_delay(p)) {
       print_syntax("[");
@@ -107,7 +107,7 @@ static void psl_dump_next(psl_node_t p)
 
 static void psl_dump_next_a(psl_node_t p)
 {
-   print_syntax("#next_a ");
+   print_syntax("#next_a%s ", psl_flags(p) & PSL_F_STRONG ? "!" : "");
 
    if (psl_has_delay(p)) {
       print_syntax("[");
@@ -306,8 +306,9 @@ static void psl_dump_value_set(psl_node_t p)
    print_syntax("{");
 
    for (int i = 0; i < psl_operands(p); i++) {
+      if (i > 0)
+         print_syntax(", ");
       psl_dump(psl_operand(p, i));
-      print_syntax(",");
    }
 
    print_syntax("}");
@@ -368,8 +369,9 @@ static void psl_dump_builtin_fcall(psl_node_t p)
    print_syntax("(");
 
    for (int i = 0; i < psl_operands(p); i++) {
+      if (i > 0)
+         print_syntax(", ");
       psl_dump(psl_operand(p, i));
-      print_syntax(",");
    }
 
    print_syntax(")");

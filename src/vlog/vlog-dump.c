@@ -140,8 +140,13 @@ static void vlog_dump_module(vlog_node_t v, int indent)
 
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
       tab(indent + 2);
-      vlog_dump(vlog_stmt(v, i), indent + 2);
+      vlog_dump(s, indent + 2);
+
+      const vlog_kind_t skind = vlog_kind(s);
+      if (skind == V_GEN_BLOCK || skind == V_IF_GENERATE)
+         print_syntax("\n");
    }
 
    print_syntax("#end%s // %s\n\n", kind, istr(vlog_ident2(v)));
@@ -285,6 +290,13 @@ static void vlog_dump_net_decl(vlog_node_t v, int indent)
    case V_NET_TRI:   print_syntax("#tri "); break;
    case V_NET_TRI0:  print_syntax("#tri0 "); break;
    case V_NET_TRI1:  print_syntax("#tri1 "); break;
+   case V_NET_SUPPLY0: print_syntax("#supply0 "); break;
+   case V_NET_SUPPLY1: print_syntax("#supply1 "); break;
+   case V_NET_TRIAND: print_syntax("#triand "); break;
+   case V_NET_TRIOR: print_syntax("#trior "); break;
+   case V_NET_TRIREG: print_syntax("#trireg "); break;
+   case V_NET_WAND:  print_syntax("#wand "); break;
+   case V_NET_WOR:   print_syntax("#wor "); break;
    }
 
    vlog_dump(vlog_type(v), indent);
@@ -606,9 +618,9 @@ static void vlog_dump_binary(vlog_node_t v)
    case V_BINARY_OR:       print_syntax(" | "); break;
    case V_BINARY_AND:      print_syntax(" & "); break;
    case V_BINARY_XOR:      print_syntax(" ^ "); break;
-   case V_BINARY_XNOR:     print_syntax(" ~^ "); break;
-   case V_BINARY_NAND:     print_syntax(" ~& "); break;
-   case V_BINARY_NOR:      print_syntax(" ~| "); break;
+   case V_BINARY_XNOR:     print_syntax(" ~~^ "); break;
+   case V_BINARY_NAND:     print_syntax(" ~~& "); break;
+   case V_BINARY_NOR:      print_syntax(" ~~| "); break;
    case V_BINARY_CASE_EQ:  print_syntax(" === "); break;
    case V_BINARY_CASE_NEQ: print_syntax(" !== "); break;
    case V_BINARY_LOG_EQ:   print_syntax(" == "); break;
@@ -621,6 +633,8 @@ static void vlog_dump_binary(vlog_node_t v)
    case V_BINARY_MINUS:    print_syntax(" - "); break;
    case V_BINARY_TIMES:    print_syntax(" * "); break;
    case V_BINARY_DIVIDE:   print_syntax(" / "); break;
+   case V_BINARY_MOD:      print_syntax(" %% "); break;
+   case V_BINARY_EXP:      print_syntax(" ** "); break;
    case V_BINARY_LT:       print_syntax(" < "); break;
    case V_BINARY_GT:       print_syntax(" > "); break;
    case V_BINARY_LEQ:      print_syntax(" <= "); break;
@@ -640,6 +654,13 @@ static void vlog_dump_unary(vlog_node_t v)
    case V_UNARY_NOT: print_syntax("!"); break;
    case V_UNARY_BITNEG: print_syntax("~~"); break;
    case V_UNARY_NEG: print_syntax("-"); break;
+   case V_UNARY_IDENTITY: print_syntax("+"); break;
+   case V_UNARY_AND: print_syntax("&"); break;
+   case V_UNARY_OR: print_syntax("|"); break;
+   case V_UNARY_XOR: print_syntax("^"); break;
+   case V_UNARY_NAND: print_syntax("~~&"); break;
+   case V_UNARY_NOR: print_syntax("~~|"); break;
+   case V_UNARY_XNOR: print_syntax("~~^"); break;
    }
 
    vlog_dump_paren(vlog_value(v), 0);
@@ -711,14 +732,35 @@ static void vlog_dump_delay_control(vlog_node_t v, int indent)
 
 static void vlog_dump_gate_inst(vlog_node_t v, int indent)
 {
-   switch (vlog_subkind(v)) {
-   case V_GATE_PULLUP: print_syntax("#pullup "); break;
-   case V_GATE_NMOS: print_syntax("#nmos "); break;
-   case V_GATE_PMOS: print_syntax("#pmos "); break;
-   case V_GATE_RNMOS: print_syntax("#rnmos "); break;
-   case V_GATE_RPMOS: print_syntax("#rpmos "); break;
-   case V_GATE_PULLDOWN: print_syntax("#pulldown "); break;
-   }
+   static const char *const names[] = {
+      [V_GATE_PULLDOWN] = "#pulldown ",
+      [V_GATE_PULLUP]   = "#pullup ",
+      [V_GATE_AND]      = "#and ",
+      [V_GATE_NAND]     = "#nand ",
+      [V_GATE_OR]       = "#or ",
+      [V_GATE_NOR]      = "#nor ",
+      [V_GATE_XOR]      = "#xor ",
+      [V_GATE_XNOR]     = "#xnor ",
+      [V_GATE_NOT]      = "#not ",
+      [V_GATE_NOTIF0]   = "#notif0 ",
+      [V_GATE_NOTIF1]   = "#notif1 ",
+      [V_GATE_BUF]      = "#buf ",
+      [V_GATE_BUFIF0]   = "#bufif0 ",
+      [V_GATE_BUFIF1]   = "#bufif1 ",
+      [V_GATE_TRAN]     = "#tran ",
+      [V_GATE_TRANIF0]  = "#tranif0 ",
+      [V_GATE_TRANIF1]  = "#tranif1 ",
+      [V_GATE_RTRAN]    = "#rtran ",
+      [V_GATE_RTRANIF0] = "#rtranif0 ",
+      [V_GATE_RTRANIF1] = "#rtranif1 ",
+      [V_GATE_NMOS]     = "#nmos ",
+      [V_GATE_PMOS]     = "#pmos ",
+      [V_GATE_RNMOS]    = "#rnmos ",
+      [V_GATE_RPMOS]    = "#rpmos ",
+   };
+
+   assert(vlog_subkind(v) < ARRAY_LEN(names));
+   print_syntax(names[vlog_subkind(v)]);
 
    if (vlog_has_delay(v)) {
       vlog_dump(vlog_delay(v), 0);
@@ -885,7 +927,7 @@ static void vlog_dump_while(vlog_node_t v, int indent)
 {
    print_syntax("#while (");
    vlog_dump(vlog_value(v), indent);
-   print_syntax(")");
+   print_syntax(vlog_stmts(v) > 0 ? ") " : ")");
 
    vlog_dump_stmt_or_null(v, indent);
 }
@@ -925,9 +967,22 @@ static void vlog_dump_forever(vlog_node_t v, int indent)
 
 static void vlog_dump_for_init(vlog_node_t v, int indent)
 {
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (i > 0)
+         print_syntax(", ");
+      vlog_dump(vlog_type(d), 0);
+      print_syntax(" %s", istr(vlog_ident(d)));
+      if (vlog_has_value(d)) {
+         print_syntax(" = ");
+         vlog_dump(vlog_value(d), 0);
+      }
+   }
+
    const int nstmts = vlog_stmts(v);
    if (nstmts == 0)
-      print_syntax(";");
+      print_syntax("; ");
    else {
       for (int i = 0; i < nstmts; i++) {
          vlog_dump(vlog_stmt(v, i), indent);
@@ -939,11 +994,9 @@ static void vlog_dump_for_init(vlog_node_t v, int indent)
 static void vlog_dump_for_step(vlog_node_t v, int indent)
 {
    const int nstmts = vlog_stmts(v);
-   if (nstmts == 0)
-      print_syntax(";");
-   else {
+   if (nstmts > 0) {
       for (int i = 0; i < nstmts; i++) {
-         print_syntax(" ");
+         print_syntax(i > 0 ? ", " : " ");
          vlog_dump(vlog_stmt(v, i), indent);
       }
    }
@@ -1008,11 +1061,11 @@ static void vlog_dump_value_range(vlog_node_t v)
 static void vlog_dump_case(vlog_node_t v, int indent)
 {
    static const char *prefix[] = { "", "x", "z", "" };
-   static const char *suffix[] = { "", "", "", " #inside" };
+   static const char *suffix[] = { ")\n", ")\n", ")\n", ") #inside\n" };
 
    print_syntax("#case%s (", prefix[vlog_subkind(v)]);
    vlog_dump(vlog_value(v), indent);
-   print_syntax(")%s\n", suffix[vlog_subkind(v)]);
+   print_syntax(suffix[vlog_subkind(v)]);
 
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++)
@@ -1133,9 +1186,19 @@ static void vlog_dump_hier_ref(vlog_node_t v, int indent)
 
 static void vlog_dump_task_decl(vlog_node_t v, int indent)
 {
-   print_syntax("#task %s(", istr(vlog_ident(v)));
+   print_syntax("#task %s;\n", istr(vlog_ident(v)));
 
-   print_syntax(");\n");
+   const int nports = vlog_ports(v);
+   for (int i = 0; i < nports; i++) {
+      tab(indent + 2);
+      vlog_dump(vlog_port(v, i), indent + 2);
+   }
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      tab(indent + 2);
+      vlog_dump_decl(vlog_decl(v, i), indent + 2);
+   }
 
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++) {
@@ -1430,8 +1493,12 @@ static void vlog_dump_specify(vlog_node_t v, int indent)
    int n_stmts = vlog_stmts(v);
 
    for (int i = 0; i < n_stmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      if (vlog_kind(s) == V_PATH_DECL || vlog_kind(s) == V_PATH_DELAY)
+         continue;
+
       tab(indent + 2);
-      vlog_dump(vlog_stmt(v, i), indent + 2);
+      vlog_dump(s, indent + 2);
    }
 
    tab(indent);
@@ -1646,12 +1713,14 @@ static void vlog_dump_action_block(vlog_node_t v, int indent)
          print_syntax("#else\n");
       }
 
+      tab(indent + 2);
       if (vlog_stmts(c) > 0)
          vlog_dump(vlog_stmt(c, 0), indent + 2);
-      else {
-         tab(indent + 2);
-         print_syntax(";\n");
-      }
+      else
+         print_syntax(";");
+
+      if (i + 1 < nconds)
+         print_syntax("\n");
    }
 }
 
@@ -1691,11 +1760,9 @@ static void vlog_dump_sample(vlog_node_t v, int indent)
 
 static void vlog_dump_assert(vlog_node_t v, int indent)
 {
-   tab(indent);
-
    if (vlog_kind(v) == V_ASSERT && vlog_subkind(v) >= V_ASSERT_UNIQUE) {
       static const char *names[] = { "unique", "unique0", "priority" };
-      print_syntax("; /* %s */\n",
+      print_syntax("; /* %s */",
                    names[vlog_subkind(v) - V_ASSERT_UNIQUE]);
       return;
    }

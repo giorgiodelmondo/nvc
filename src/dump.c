@@ -760,8 +760,14 @@ static void dump_type_decl(tree_t t, int indent)
       }
       print_syntax(")");
    }
-   else if (kind == T_INCOMPLETE)
-      ;
+   else if (type_is_access(type)) {
+      print_syntax("#access ");
+      dump_type(type_designated(type));
+   }
+   else if (type_is_file(type)) {
+      print_syntax("#file #of ");
+      dump_type(type_designated(type));
+   }
    else
       dump_type(type);
 
@@ -781,6 +787,10 @@ static void dump_subtype_decl(tree_t t, int indent)
 
    if (type_has_constraint(type))
       dump_constraint(type_constraint(type));
+   else if (type_kind(type) == T_SUBTYPE && type_is_array(type)
+            && type_has_elem(type)
+            && is_anonymous_subtype(type_elem(type)))
+      print_syntax("(#open)");
 
    dump_elem_constraints(type);
 
@@ -792,6 +802,7 @@ static void dump_component(tree_t t, int indent)
    print_syntax("#component %s #is\n", istr(tree_ident(t)));
    dump_generics(t, indent + 2, ";\n");
    dump_ports(t, indent + 2);
+   tab(indent);
    print_syntax("#end #component;\n");
 }
 
@@ -1122,10 +1133,21 @@ static void dump_decl(tree_t t, int indent)
 static void dump_waveforms(tree_t t)
 {
    const int nwaves = tree_waveforms(t);
+   if (nwaves == 0)
+      print_syntax("#unaffected");
+
    for (int i = 0; i < nwaves; i++) {
       if (i > 0) print_syntax(", ");
       dump_waveform(tree_waveform(t, i));
    }
+}
+
+static void dump_loop_label(tree_t t)
+{
+   // The labels of loops without one are made by the parser
+
+   if (tree_has_ident2(t) && strncmp(istr(tree_ident2(t)), "_L", 2) != 0)
+      print_syntax(" %s", istr(tree_ident2(t)));
 }
 
 static void dump_alternative(tree_t t, int indent)
@@ -1364,7 +1386,8 @@ static void dump_stmt(tree_t t, int indent)
       break;
 
    case T_EXIT:
-      print_syntax("#exit %s", istr(tree_ident2(t)));
+      print_syntax("#exit");
+      dump_loop_label(t);
       if (tree_has_value(t)) {
          print_syntax(" #when ");
          dump_expr(tree_value(t));
@@ -1447,8 +1470,8 @@ static void dump_stmt(tree_t t, int indent)
          for (int i = 0; i < nstmts; i++)
             dump_alternative(tree_stmt(t, i), indent + 2);
 
-         print_syntax("#end #generate");
          tab(indent);
+         print_syntax("#end #generate");
       }
       break;
 
@@ -1464,10 +1487,13 @@ static void dump_stmt(tree_t t, int indent)
          }
          else {
             tab(indent);
-            print_syntax("#else\n");
+            print_syntax("#else #generate\n");
          }
-         for (unsigned i = 0; i < tree_stmts(c); i++)
-            dump_stmt(tree_stmt(c, i), indent + 2);
+
+         if (tree_decls(c) > 0)
+            dump_block(c, indent);
+         else
+            dump_stmts(c, indent + 2);
       }
       tab(indent);
       print_syntax("#end #generate");
@@ -1479,6 +1505,7 @@ static void dump_stmt(tree_t t, int indent)
 
    case T_NEXT:
       print_syntax("#next");
+      dump_loop_label(t);
       if (tree_has_value(t)) {
          print_syntax(" #when ");
          dump_expr(tree_value(t));
@@ -1622,7 +1649,7 @@ static void dump_context(tree_t t, int indent)
          switch (is_well_known(tree_ident(c))) {
          case W_STD:
          case W_WORK:
-            break;
+            continue;
          default:
             print_syntax("#library %s;\n", istr(tree_ident(c)));
          }
