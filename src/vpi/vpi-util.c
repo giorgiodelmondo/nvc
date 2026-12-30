@@ -91,11 +91,13 @@ void vpi_error(PLI_INT32 sev, const loc_t *loc, const char *fmt, ...)
       }
    }
 
-   if (last_prog != NULL && strncmp(last_prog->symbol, "vhpi", 4) == 0)
+   if (last_prog != NULL && last_prog->symbol != NULL
+       && strncmp(last_prog->symbol, "vhpi", 4) == 0)
       diag_hint(d, NULL, "in call to VHPI function $bold$%s$$",
                 last_prog->symbol);
 
-   if (first_lib != NULL)
+   if (first_lib != NULL && first_lib->symbol != NULL
+       && first_lib->srcfile != NULL)
       diag_hint(d, NULL, "called from user function $bold$%s$$ "
                 "at %s:%d", first_lib->symbol,
                 first_lib->srcfile, first_lib->lineno);

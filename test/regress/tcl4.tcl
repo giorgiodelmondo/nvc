@@ -28,7 +28,7 @@ vhpi::assert {[llength $sigs] == 4}
 set clk [vhpi::handle_by_name "clk" $root]
 set dir [vhpi::handle_by_name "dir" $root]
 
-set ctr [vhpi::handle_by_index SigDecls $root 2]
+set ctr [vhpi::handle_by_index SigDecls $root 1]
 vhpi::assert {[vhpi::get_str Name $ctr] == "CTR"}
 
 set int [vhpi::handle_by_name "int" $root]

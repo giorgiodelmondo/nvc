@@ -2947,13 +2947,29 @@ vhpiHandleT vhpi_handle_by_index(vhpiOneToManyT itRel,
       return NULL;
    }
 
-   if (it.single ? index : index >= it.list->count) {
+   c_vhpiObject *found = NULL;
+   if (it.single != NULL)
+      found = index == 0 ? it.single : NULL;
+   else {
+      // Count only the objects which belong to the relation
+      for (int i = 0, nth = 0; i < it.list->count; i++) {
+         c_vhpiObject *elem = it.list->items[i];
+         if (it.filter != NULL && (*it.filter)(elem) == NULL)
+            continue;
+         else if (nth++ == index) {
+            found = elem;
+            break;
+         }
+      }
+   }
+
+   if (found == NULL) {
       vhpi_error(vhpiError, obj_loc(obj), "invalid %s index %d",
                  vhpi_one_to_many_str(itRel), index);
       return NULL;
    }
 
-   return user_handle_for(it.single ?: it.list->items[index]);
+   return user_handle_for(found);
 }
 
 DLLEXPORT

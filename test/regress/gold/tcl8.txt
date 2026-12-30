@@ -1,0 +1,540 @@
+1
+cannot get root instance before simulation has started
+1
+design has not been elaborated
+no al
+no v(1)
+no pr
+== null
+1361: vhpiRootInstK T
+1371: vhpiToolK nvc
+1535: vhpiPackInstK STD:STANDARD
+1535: vhpiPackInstK WORK:P
+1535[0]: vhpiPackInstK STD:STANDARD
+1058 = 5
+== root
+1321: vhpiArchBodyK T-A
+1361: vhpiRootInstK T
+1371: vhpiToolK nvc
+1506: vhpiBlockStmtK H
+1506[0]: vhpiBlockStmtK H
+1510: vhpiCompInstStmtK U
+1510[0]: vhpiCompInstStmtK U
+1515: vhpiConstDeclK K
+1515[0]: vhpiConstDeclK K
+1519: vhpiSigDeclK S1
+1519: vhpiSigDeclK V
+1519: vhpiSigDeclK R
+1519: vhpiSigDeclK M
+1519: vhpiSigDeclK E
+1519: vhpiSigDeclK PH
+1519: vhpiSigDeclK TI
+1519: vhpiSigDeclK SM
+1519: vhpiSigDeclK CH
+1519: vhpiSigDeclK ST
+1519: vhpiConstDeclK K
+1519: vhpiSigDeclK I64
+1519[0]: vhpiSigDeclK S1
+1533: vhpiCompInstStmtK U
+1533: vhpiForGenerateK G(1)
+1533: vhpiForGenerateK G(2)
+1533: vhpiBlockStmtK H
+1533[0]: vhpiCompInstStmtK U
+1546: vhpiSigDeclK S1
+1546: vhpiSigDeclK V
+1546: vhpiSigDeclK R
+1546: vhpiSigDeclK M
+1546: vhpiSigDeclK E
+1546: vhpiSigDeclK PH
+1546: vhpiSigDeclK TI
+1546: vhpiSigDeclK SM
+1546: vhpiSigDeclK CH
+1546: vhpiSigDeclK ST
+1546: vhpiSigDeclK I64
+1546[0]: vhpiSigDeclK S1
+1551: vhpiCompInstStmtK U
+1551: vhpiForGenerateK G(1)
+1551: vhpiForGenerateK G(2)
+1551: vhpiBlockStmtK H
+1551[0]: vhpiCompInstStmtK U
+1043 = 1090
+1301 = T
+1304 = t.vhd
+1305 = :T
+1306 = :T
+1307 = vhpiRootInstK
+1313 = T
+== s1
+1306: vhpiEnumTypeDeclK BIT
+1361: vhpiRootInstK T
+1367: vhpiEnumTypeDeclK BIT
+1371: vhpiToolK nvc
+1372: vhpiEnumTypeDeclK BIT
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = S1
+1304 = t.vhd
+1305 = :T:S1
+1306 = :T:S1
+1307 = vhpiSigDeclK
+1313 = S1
+value 0
+== v
+1306: vhpiArrayTypeDeclK BIT_VECTOR
+1361: vhpiRootInstK T
+1367: vhpiSubtypeDeclK BIT_VECTOR
+1371: vhpiToolK nvc
+1372: vhpiSubtypeDeclK BIT_VECTOR
+1380: vhpiEnumTypeDeclK BIT
+1532: vhpiIndexedNameK V(1)
+1532: vhpiIndexedNameK V(2)
+1532[0]: vhpiIndexedNameK V(1)
+1043 = 1094
+1050 = 1
+1065 = 2
+1068 = 1003
+1301 = V
+1304 = t.vhd
+1305 = :T:V
+1306 = :T:V
+1307 = vhpiSigDeclK
+1313 = V
+value 00
+== r
+1306: vhpiRecordTypeDeclK REC
+1361: vhpiRootInstK T
+1367: vhpiRecordTypeDeclK REC
+1371: vhpiToolK nvc
+1372: vhpiRecordTypeDeclK REC
+1542: vhpiSelectedNameK R.X
+1542: vhpiSelectedNameK R.Y
+1542[0]: vhpiSelectedNameK R.X
+1043 = 1094
+1068 = 1003
+1301 = R
+1304 = t.vhd
+1305 = :T:R
+1306 = :T:R
+1307 = vhpiSigDeclK
+1313 = R
+== m
+1306: vhpiArrayTypeDeclK MAT
+1361: vhpiRootInstK T
+1367: vhpiSubtypeDeclK MAT
+1371: vhpiToolK nvc
+1372: vhpiSubtypeDeclK MAT
+1380: vhpiEnumTypeDeclK BIT
+1532: vhpiIndexedNameK M(1,1)
+1532: vhpiIndexedNameK M(1,2)
+1532: vhpiIndexedNameK M(2,1)
+1532: vhpiIndexedNameK M(2,2)
+1532[0]: vhpiIndexedNameK M(1,1)
+1043 = 1094
+1050 = 2
+1065 = 4
+1068 = 1003
+1301 = M
+1304 = t.vhd
+1305 = :T:M
+1306 = :T:M
+1307 = vhpiSigDeclK
+1313 = M
+value 0000
+== e
+1306: vhpiFloatTypeDeclK REAL
+1361: vhpiRootInstK T
+1367: vhpiFloatTypeDeclK REAL
+1371: vhpiToolK nvc
+1372: vhpiFloatTypeDeclK REAL
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = E
+1304 = t.vhd
+1305 = :T:E
+1306 = :T:E
+1307 = vhpiSigDeclK
+1313 = E
+value 1.5
+== ph
+1306: vhpiPhysTypeDeclK PHYS
+1361: vhpiRootInstK T
+1367: vhpiPhysTypeDeclK PHYS
+1371: vhpiToolK nvc
+1372: vhpiPhysTypeDeclK PHYS
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = PH
+1304 = t.vhd
+1305 = :T:PH
+1306 = :T:PH
+1307 = vhpiSigDeclK
+1313 = PH
+== ti
+1306: vhpiPhysTypeDeclK TIME
+1361: vhpiRootInstK T
+1367: vhpiPhysTypeDeclK TIME
+1371: vhpiToolK nvc
+1372: vhpiPhysTypeDeclK TIME
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = TI
+1304 = t.vhd
+1305 = :T:TI
+1306 = :T:TI
+1307 = vhpiSigDeclK
+1313 = TI
+== sm
+1306: vhpiIntTypeDeclK INTEGER
+1361: vhpiRootInstK T
+1367: vhpiSubtypeDeclK SMALL
+1371: vhpiToolK nvc
+1372: vhpiSubtypeDeclK SMALL
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = SM
+1304 = t.vhd
+1305 = :T:SM
+1306 = :T:SM
+1307 = vhpiSigDeclK
+1313 = SM
+value 2
+== ch
+1306: vhpiEnumTypeDeclK CHARACTER
+1361: vhpiRootInstK T
+1367: vhpiEnumTypeDeclK CHARACTER
+1371: vhpiToolK nvc
+1372: vhpiEnumTypeDeclK CHARACTER
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = CH
+1304 = t.vhd
+1305 = :T:CH
+1306 = :T:CH
+1307 = vhpiSigDeclK
+1313 = CH
+== st
+1306: vhpiArrayTypeDeclK STRING
+1361: vhpiRootInstK T
+1367: vhpiSubtypeDeclK STRING
+1371: vhpiToolK nvc
+1372: vhpiSubtypeDeclK STRING
+1380: vhpiEnumTypeDeclK CHARACTER
+1532: vhpiIndexedNameK ST(1)
+1532: vhpiIndexedNameK ST(2)
+1532: vhpiIndexedNameK ST(3)
+1532: vhpiIndexedNameK ST(4)
+1532: vhpiIndexedNameK ST(5)
+1532: vhpiIndexedNameK ST(6)
+1532: vhpiIndexedNameK ST(7)
+1532: vhpiIndexedNameK ST(8)
+1532: vhpiIndexedNameK ST(9)
+1532: vhpiIndexedNameK ST(10)
+1532: vhpiIndexedNameK ST(11)
+1532: vhpiIndexedNameK ST(12)
+1532: vhpiIndexedNameK ST(13)
+1532: vhpiIndexedNameK ST(14)
+1532: vhpiIndexedNameK ST(15)
+1532: vhpiIndexedNameK ST(16)
+1532: vhpiIndexedNameK ST(17)
+1532: vhpiIndexedNameK ST(18)
+1532: vhpiIndexedNameK ST(19)
+1532: vhpiIndexedNameK ST(20)
+1532[0]: vhpiIndexedNameK ST(1)
+1043 = 1094
+1050 = 1
+1065 = 20
+1068 = 1003
+1301 = ST
+1304 = t.vhd
+1305 = :T:ST
+1306 = :T:ST
+1307 = vhpiSigDeclK
+1313 = ST
+value a string of 20 chars
+== k
+1306: vhpiIntTypeDeclK INTEGER
+1361: vhpiRootInstK T
+1367: vhpiIntTypeDeclK INTEGER
+1371: vhpiToolK nvc
+1372: vhpiIntTypeDeclK INTEGER
+1043 = 1028
+1065 = 1
+1068 = 1001
+1301 = K
+1304 = t.vhd
+1305 = :T:K
+1306 = :T:K
+1307 = vhpiConstDeclK
+1313 = K
+value 9
+== i64
+1306: vhpiArrayTypeDeclK INTEGER_VECTOR
+1361: vhpiRootInstK T
+1367: vhpiSubtypeDeclK INTEGER_VECTOR
+1371: vhpiToolK nvc
+1372: vhpiSubtypeDeclK INTEGER_VECTOR
+1380: vhpiIntTypeDeclK INTEGER
+1532: vhpiIndexedNameK I64(1)
+1532: vhpiIndexedNameK I64(2)
+1532[0]: vhpiIndexedNameK I64(1)
+1043 = 1094
+1050 = 1
+1065 = 2
+1068 = 1003
+1301 = I64
+1304 = t.vhd
+1305 = :T:I64
+1306 = :T:I64
+1307 = vhpiSigDeclK
+1313 = I64
+== r.x
+1306: vhpiIntTypeDeclK INTEGER
+1350: vhpiSigDeclK R
+1361: vhpiRootInstK T
+1367: vhpiIntTypeDeclK INTEGER
+1368: vhpiElemDeclK X
+1371: vhpiToolK nvc
+1372: vhpiIntTypeDeclK INTEGER
+1043 = 1093
+1065 = 1
+1068 = 1003
+1301 = R.X
+1305 = :T:R.X
+1306 = :T:R.X
+1307 = vhpiSelectedNameK
+1313 = R.X
+value -2147483648
+== u
+1321: vhpiArchBodyK SUB-A
+1361: vhpiRootInstK T
+1371: vhpiToolK nvc
+1519: vhpiGenericDeclK G
+1519: vhpiPortDeclK I
+1519: vhpiPortDeclK O
+1519[0]: vhpiGenericDeclK G
+1530: vhpiGenericDeclK G
+1530[0]: vhpiGenericDeclK G
+1539: vhpiPortDeclK I
+1539: vhpiPortDeclK O
+1539[0]: vhpiPortDeclK I
+1034 = 0
+1043 = 1024
+1301 = U
+1304 = t.vhd
+1305 = :T:U
+1306 = :T:U
+1307 = vhpiCompInstStmtK
+1308 = U
+1313 = U
+== u.i
+1306: vhpiEnumTypeDeclK BIT
+1361: vhpiRootInstK T
+1367: vhpiEnumTypeDeclK BIT
+1371: vhpiToolK nvc
+1372: vhpiEnumTypeDeclK BIT
+1043 = 1079
+1049 = 1001
+1065 = 1
+1068 = 1003
+1301 = I
+1304 = t.vhd
+1305 = :T:U:I
+1306 = :T:U:I
+1307 = vhpiPortDeclK
+1313 = I
+value 0
+== g(1)
+1346: vhpiConstDeclK I
+1361: vhpiRootInstK T
+1371: vhpiToolK nvc
+1515: vhpiConstDeclK I
+1515[0]: vhpiConstDeclK I
+1519: vhpiConstDeclK I
+1519: vhpiSigDeclK Z
+1519[0]: vhpiConstDeclK I
+1546: vhpiSigDeclK Z
+1546[0]: vhpiSigDeclK Z
+1010 = 1
+1034 = 0
+1043 = 1048
+1301 = G(1)
+1304 = t.vhd
+1305 = :T:G(1)
+1306 = :T:G(1)
+1307 = vhpiForGenerateK
+1308 = G(1)
+1313 = G(1)
+== g(1).z
+1306: vhpiEnumTypeDeclK BIT
+1361: vhpiRootInstK T
+1367: vhpiEnumTypeDeclK BIT
+1371: vhpiToolK nvc
+1372: vhpiEnumTypeDeclK BIT
+1043 = 1094
+1065 = 1
+1068 = 1003
+1301 = Z
+1304 = t.vhd
+1305 = :T:G(1):Z
+1306 = :T:G(1):Z
+1307 = vhpiSigDeclK
+1313 = Z
+value 0
+== h.b
+1361: vhpiRootInstK T
+1371: vhpiToolK nvc
+1020 = 0
+1034 = 0
+1043 = 1017
+1301 = B
+1304 = t.vhd
+1305 = :T:H:B
+1306 = :T:H:B
+1307 = vhpiBlockStmtK
+1308 = B
+1313 = B
+== type(s1)
+1306: vhpiEnumTypeDeclK BIT
+1361: vhpiRootInstK T
+1367: vhpiEnumTypeDeclK BIT
+1371: vhpiToolK nvc
+1372: vhpiEnumTypeDeclK BIT
+1527: vhpiEnumLiteralK '0'
+1527: vhpiEnumLiteralK '1'
+1527[0]: vhpiEnumLiteralK '0'
+1014 = 0
+1033 = 1
+1038 = 0
+1043 = 1041
+1053 = 2
+1065 = 1
+1301 = BIT
+1304 = lib/std.08/standard.vhd
+1305 = @STD:STANDARD:BIT
+1306 = @STD:STANDARD:BIT
+1307 = vhpiEnumTypeDeclK
+1313 = BIT
+== type(r)
+1306: vhpiRecordTypeDeclK REC
+1361: vhpiRootInstK T
+1367: vhpiRecordTypeDeclK REC
+1371: vhpiToolK nvc
+1372: vhpiRecordTypeDeclK REC
+1540: vhpiElemDeclK X
+1540: vhpiElemDeclK Y
+1540[0]: vhpiElemDeclK X
+1014 = 1
+1033 = 0
+1038 = 0
+1043 = 1087
+1077 = 2
+1301 = REC
+1304 = t.vhd
+1305 = @WORK:P:REC
+1306 = @WORK:P:REC
+1307 = vhpiRecordTypeDeclK
+1313 = REC
+== type(m)
+1306: vhpiArrayTypeDeclK MAT
+1361: vhpiRootInstK T
+1367: vhpiSubtypeDeclK MAT
+1371: vhpiToolK nvc
+1372: vhpiSubtypeDeclK MAT
+1380: vhpiEnumTypeDeclK BIT
+1516: vhpiIntRangeK ?
+1516: vhpiIntRangeK ?
+1516[0]: vhpiIntRangeK ?
+1014 = 1
+1033 = 0
+1038 = 0
+1043 = 1101
+1050 = 2
+1065 = 4
+1301 = MAT
+1304 = t.vhd
+1305 = @WORK:P:MAT
+1306 = @WORK:P:MAT
+1307 = vhpiSubtypeDeclK
+1313 = MAT
+== type(ph)
+1306: vhpiPhysTypeDeclK PHYS
+1361: vhpiRootInstK T
+1367: vhpiPhysTypeDeclK PHYS
+1371: vhpiToolK nvc
+1372: vhpiPhysTypeDeclK PHYS
+1516: vhpiPhysRangeK ?
+1516[0]: vhpiPhysRangeK ?
+1554: vhpiUnitDeclK ?
+1554: vhpiUnitDeclK ?
+1554[0]: vhpiUnitDeclK ?
+1014 = 0
+1033 = 1
+1038 = 0
+1043 = 1078
+1065 = 1
+1301 = PHYS
+1304 = t.vhd
+1305 = @WORK:P:PHYS
+1306 = @WORK:P:PHYS
+1307 = vhpiPhysTypeDeclK
+1313 = PHYS
+== errors
+vhpi::null 1 2 3 4 5 6: wrong # args: should be "vhpi::null "
+vhpi::handle 1 2 3 4 5 6: wrong # args: should be "vhpi::handle relation reference"
+vhpi::handle_by_name 1 2 3 4 5 6: wrong # args: should be "vhpi::handle_by_name name scope"
+vhpi::handle_by_index 1 2 3 4 5 6: wrong # args: should be "vhpi::handle_by_index relation parent index"
+vhpi::iterate 1 2 3 4 5 6: wrong # args: should be "vhpi::iterate relation parent"
+vhpi::get 1 2 3 4 5 6: wrong # args: should be "vhpi::get property object"
+vhpi::get_str 1 2 3 4 5 6: wrong # args: should be "vhpi::get_str property object"
+vhpi::get_value 1 2 3 4 5 6: wrong # args: should be "vhpi::get_value expr"
+vhpi::put_value 1 2 3 4 5 6: wrong # args: should be "vhpi::put_value object value mode"
+vhpi::assert 1 2 3 4 5 6: wrong # args: should be "vhpi::assert expr ?severity? ?message?"
+vhpi::compare_handles 1 2 3 4 5 6: wrong # args: should be "vhpi::compare_handles handle1 handle2"
+vhpi::handle nosuch vhpiSigDeclK: invalid vhpiOneToOneT "nosuch"
+vhpi::handle Type nosuch: invalid VHPI handle "nosuch"
+vhpi::handle 1392 vhpiSigDeclK: relationship 1392 not supported in vhpi_handle
+vhpi::handle 12x vhpiSigDeclK: expected integer but got "12x"
+vhpi::handle_by_name s1 nosuch: invalid VHPI handle "nosuch"
+vhpi::handle_by_name nosuch 0: no design unit instance named nosuch
+vhpi::handle_by_name nosuch vhpiRootInstK: suffix nosuch not found in prefix of class vhpiRootInstK
+vhpi::handle_by_index nosuch vhpiRootInstK 0: invalid vhpiOneToManyT "nosuch"
+vhpi::handle_by_index Decls nosuch 0: invalid VHPI handle "nosuch"
+vhpi::handle_by_index Decls vhpiRootInstK x: expected integer but got "x"
+vhpi::handle_by_index Decls vhpiRootInstK -1: invalid vhpiDecls index -1
+vhpi::handle_by_index SigDecls vhpiRootInstK 99: invalid vhpiSigDecls index 99
+vhpi::handle_by_index ConstDecls vhpiRootInstK 1: invalid vhpiConstDecls index 1
+vhpi::iterate nosuch vhpiRootInstK: invalid vhpiOneToManyT "nosuch"
+vhpi::iterate Decls nosuch: invalid VHPI handle "nosuch"
+vhpi::iterate Decls vhpiSigDeclK: relation vhpiDecls not supported for handle 0xd00000019:{vhpiSigDeclK Name=S1}
+vhpi::get nosuch vhpiSigDeclK: invalid vhpiIntPropertyT "nosuch"
+vhpi::get Size nosuch: invalid VHPI handle "nosuch"
+vhpi::get Size vhpiRootInstK: object does not have property vhpiSizeP
+vhpi::get Size 0: property vhpiSizeP cannot be used with NULL handle
+vhpi::get_str nosuch vhpiSigDeclK: invalid vhpiStrPropertyT "nosuch"
+vhpi::get_str Name nosuch: invalid VHPI handle "nosuch"
+vhpi::get_str Name 0: invalid handle (nil)
+vhpi::get_value nosuch: invalid VHPI handle "nosuch"
+vhpi::get_value vhpiRootInstK: cannot get value of vhpiRootInstK
+vhpi::put_value nosuch 1 Deposit: invalid VHPI handle "nosuch"
+vhpi::put_value vhpiSigDeclK 1 nosuch: invalid vhpiPutValueModeT "nosuch"
+vhpi::put_value vhpiSigDeclK 7 DepositPropagate: invalid logic value '7'
+vhpi::put_value vhpiSigDeclK 1 1: no error: 
+vhpi::put_value vhpiSigDeclK x Deposit: cannot parse REAL as string
+vhpi::put_value vhpiSigDeclK short Deposit: mode vhpiDeposit not supported for vhpiSigDeclK in vhpi_put_value
+vhpi::assert nosuch: invalid bareword "nosuch"
+in expression "nosuch";
+should be "$nosuch" or "{nosuch}" or "nosuch(...)" or ...
+vhpi::assert 0 nosuch: invalid vhpiSeverityT "nosuch"
+vhpi::assert 0 Note {a note}: no error: 
+vhpi::assert 0 Warning {a warning}: no error: 
+vhpi::assert 0 0 {a note by number}: no error: 
+vhpi::assert 0 Error: no error: 
+vhpi::compare_handles nosuch vhpiSigDeclK: invalid VHPI handle "nosuch"
+vhpi::compare_handles vhpiSigDeclK nosuch: invalid VHPI handle "nosuch"
+vhpi::compare_handles vhpiSigDeclK vhpiSigDeclK: no error: 1

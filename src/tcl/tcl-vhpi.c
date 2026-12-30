@@ -504,7 +504,7 @@ static bool get_vhpi_put_value_mode(Tcl_Interp *interp, Tcl_Obj *obj,
       }
    }
 
-   Tcl_Obj *msg = Tcl_ObjPrintf("invalid vhpiSeverityT \"%s\"", str);
+   Tcl_Obj *msg = Tcl_ObjPrintf("invalid vhpiPutValueModeT \"%s\"", str);
    Tcl_SetObjResult(interp, msg);
    return false;
 }
