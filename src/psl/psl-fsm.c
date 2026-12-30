@@ -146,12 +146,27 @@ static inline psl_guard_t and_guard(psl_fsm_t *fsm, psl_guard_t left,
    return make_binop_guard(fsm, BINOP_AND, left, right);
 }
 
-static psl_guard_t not_guard(psl_guard_t g)
+static psl_guard_t not_guard(psl_fsm_t *fsm, psl_guard_t g)
 {
-   assert(psl_guard_kind(g) == GUARD_EXPR);
-
-   psl_node_t p = psl_guard_expr(g);
-   return tag_pointer(p, p == NULL ? GUARD_FALSE : GUARD_NOT);
+   switch (psl_guard_kind(g)) {
+   case GUARD_EXPR:
+      {
+         psl_node_t p = psl_guard_expr(g);
+         return tag_pointer(p, p == NULL ? GUARD_FALSE : GUARD_NOT);
+      }
+   case GUARD_NOT:
+      return psl_guard_expr(g);
+   case GUARD_BINOP:
+      {
+         const guard_binop_t *bop = psl_guard_binop(g);
+         const binop_kind_t kind =
+            bop->kind == BINOP_AND ? BINOP_OR : BINOP_AND;
+         return make_binop_guard(fsm, kind, not_guard(fsm, bop->left),
+                                 not_guard(fsm, bop->right));
+      }
+   default:
+      should_not_reach_here();
+   }
 }
 
 static psl_guard_t build_else_guard(psl_fsm_t *fsm, fsm_state_t *state)
@@ -159,7 +174,7 @@ static psl_guard_t build_else_guard(psl_fsm_t *fsm, fsm_state_t *state)
    psl_guard_t g = NULL;
 
    for (fsm_edge_t *e = state->edges; e; e = e->next)
-      g = and_guard(fsm, g, not_guard(e->guard));
+      g = and_guard(fsm, g, not_guard(fsm, e->guard));
 
    return g;
 }
@@ -312,6 +327,34 @@ static fsm_state_t *build_logical(psl_fsm_t *fsm, fsm_state_t *state,
          }
 
          add_edge(fsm, final, accept, EDGE_EPSILON, NULL);
+         return accept;
+      }
+
+   case PSL_LOGIC_AND:
+      {
+         // Prefer to test a Boolean operand first
+         if (psl_kind(rhs) == P_HDL_EXPR) {
+            psl_node_t tmp = lhs;
+            lhs = rhs;
+            rhs = tmp;
+         }
+
+         if (psl_kind(lhs) == P_HDL_EXPR) {
+            fsm_state_t *right = add_state(fsm, p);
+            add_edge(fsm, state, right, EDGE_EPSILON, lhs);
+            return build_node(fsm, right, rhs);
+         }
+
+         fsm_state_t *accept = add_state(fsm, p);
+
+         for (int i = 0; i < 2; i++) {
+            fsm_state_t *fork = add_state(fsm, p);
+            add_edge(fsm, state, fork, EDGE_FORK, NULL);
+
+            fsm_state_t *final = build_node(fsm, fork, i == 0 ? lhs : rhs);
+            add_edge(fsm, final, accept, EDGE_EPSILON, NULL);
+         }
+
          return accept;
       }
 
@@ -635,11 +678,11 @@ static fsm_state_t *build_before(psl_fsm_t *fsm, fsm_state_t *state,
    // The accept condition of a state is tested before its other edges
    if (psl_flags(p) & PSL_F_INCLUSIVE) {
       add_edge(fsm, wait, accept, EDGE_EPSILON, lhs);
-      add_edge(fsm, wait, wait, EDGE_NEXT, not_guard(rhs));
+      add_edge(fsm, wait, wait, EDGE_NEXT, not_guard(fsm, rhs));
    }
    else {
       fsm_state_t *test = add_state(fsm, p);
-      add_edge(fsm, wait, test, EDGE_EPSILON, not_guard(rhs));
+      add_edge(fsm, wait, test, EDGE_EPSILON, not_guard(fsm, rhs));
       add_edge(fsm, test, accept, EDGE_EPSILON, lhs);
       add_edge(fsm, test, wait, EDGE_NEXT, NULL);
    }
@@ -654,8 +697,10 @@ static fsm_state_t *build_suffix_impl(psl_fsm_t *fsm, fsm_state_t *state,
    fsm_state_t *right = add_state(fsm, p);
    fsm_state_t *vacuous = add_state(fsm, p);
 
+   // The left operand may have more than one match so the obligation to
+   // check the right operand is separate from the rest of the match
    if (psl_subkind(p) == PSL_SUFFIX_OVERLAP)
-      add_edge(fsm, left, right, EDGE_EPSILON, NULL);
+      add_edge(fsm, left, right, EDGE_FORK, NULL);
    else
       add_edge(fsm, left, right, EDGE_NEXT, NULL);
 
@@ -1024,6 +1069,8 @@ void psl_fsm_dump(psl_fsm_t *fsm, const char *tag)
          }
          if (e->kind == EDGE_EPSILON)
             fputs("style=dashed,", f);
+         else if (e->kind == EDGE_FORK)
+            fputs("style=dotted,", f);
          fprintf(f, "];\n");
       }
    }

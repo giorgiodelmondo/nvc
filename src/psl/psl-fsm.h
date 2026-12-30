@@ -24,7 +24,7 @@ typedef struct _fsm_edge fsm_edge_t;
 typedef struct _fsm_state fsm_state_t;
 
 typedef enum {
-   EDGE_NEXT, EDGE_EPSILON
+   EDGE_NEXT, EDGE_EPSILON, EDGE_FORK
 } edge_kind_t;
 
 typedef enum {
