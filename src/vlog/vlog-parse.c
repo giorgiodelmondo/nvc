@@ -212,7 +212,7 @@ static vlog_node_t p_mintypmax_expression(vlog_node_t dt);
 static vlog_node_t p_pattern_or_expression(vlog_node_t dt);
 static vlog_node_t p_primary(void);
 static vlog_node_t p_let_expression(void);
-static void p_let_declaration(void);
+static void p_let_declaration(vlog_node_t parent);
 static bool scan_let_declaration(void);
 static bool is_let(vlog_node_t d);
 static void skip_token(void);
@@ -7940,8 +7940,12 @@ static vlog_node_t p_disable_statement(void)
       return v;
    }
 
+   ident_t name = p_identifier();
+   while (optional(tDOT))
+      name = ident_prefix(name, p_identifier(), '.');
+
    vlog_node_t v = vlog_new(V_DISABLE);
-   vlog_set_ident(v, p_identifier());
+   vlog_set_ident(v, name);
    vlog_set_loc(v, &state.last_loc);
 
    vlog_symtab_lookup(symtab, v);
@@ -9012,7 +9016,7 @@ static bool scan_plain_let(void)
    return true;
 }
 
-static void p_let_declaration(void)
+static void p_let_declaration(vlog_node_t parent)
 {
    // let let_identifier [ ( [ let_port_list ] ) ] = expression ;
 
@@ -9058,6 +9062,10 @@ static void p_let_declaration(void)
 
       vlog_set_loc(v, CURRENT_LOC);
       vlog_symtab_put(symtab, v);
+
+      if (parent != NULL && vlog_kind(parent) == V_PACKAGE)
+         vlog_add_decl(parent, v);   // Can be imported
+
       return;
    }
 
@@ -9566,7 +9574,7 @@ static void p_clocking_declaration(void)
          break;
       default:
          if (scan_let_declaration())
-            p_let_declaration();
+            p_let_declaration(NULL);
          else {
             one_of(tDEFAULT, tINPUT, tOUTPUT, tINOUT, tPROPERTY, tSEQUENCE,
                    tENDCLOCKING);
@@ -12162,7 +12170,10 @@ static void p_net_declaration(vlog_node_t mod)
          if (optional(tVECTORED) || optional(tSCALARED))
             need_packed = true;
 
-         dt = p_data_type_or_implicit();
+         if (peek() == tID && peek_nth(peek_scope() + 2) == tHASH)
+            dt = p_data_type();   // Delay follows the type
+         else
+            dt = p_data_type_or_implicit();
 
          if (need_packed) {
             bool has_packed = false;
@@ -14716,11 +14727,10 @@ static void p_class_method(vlog_node_t class, class_qualifier_t qual)
    if (qual & CQ_VIRTUAL)
       vlog_set_flags(v, VLOG_F_VIRTUAL);
 
-   if (qual & CQ_STATIC) {
-      if (is_new || (qual & CQ_VIRTUAL))
-         parse_error(&state.last_loc, "method %pQ cannot be static", id);
-   }
-   else {
+   if ((qual & CQ_STATIC) && (is_new || (qual & CQ_VIRTUAL)))
+      parse_error(&state.last_loc, "method %pQ cannot be static", id);
+
+   if (is_new || !(qual & CQ_STATIC)) {
       vlog_set_flags(v, VLOG_F_METHOD);
       add_this_port(class, v);
    }
@@ -15139,8 +15149,21 @@ static void p_class_declaration(vlog_node_t parent)
 
    ident_t name = p_identifier();
 
-   if (peek() == tHASH)
+   if (peek() == tHASH) {
       p_class_parameters(name);
+
+      // Avoid further errors for the names of the parameters
+      while (not_at_token(tENDCLASS))
+         skip_token();
+
+      consume(tENDCLASS);
+
+      if (optional(tCOLON))
+         p_identifier();
+
+      vlog_symtab_poison(symtab, name);
+      return;
+   }
 
    vlog_node_t outer = NULL, v = NULL;
    if (vlog_kind(parent) == V_CLASS_DECL)
@@ -15207,7 +15230,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    optional_attributes();
 
    if (scan_let_declaration()) {
-      p_let_declaration();
+      p_let_declaration(parent);
       return;
    }
 
@@ -15309,7 +15332,7 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       break;
    case tID:
       if (scan_let_declaration())
-         p_let_declaration();
+         p_let_declaration(parent);
       else
          p_data_declaration(parent, V_VAR_DECL);
       break;
@@ -17439,6 +17462,72 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
    return second;
 }
 
+static vlog_node_t p_skew_timing_check(void)
+{
+   // $skew ( reference_event , data_event , timing_check_limit
+   //   [ , [ notifier ] ] ) ;
+
+   BEGIN("skew timing check");
+
+   consume(tSYSTASK);
+   consume(tLPAREN);
+
+   vlog_node_t v = vlog_new(V_TCHECK);
+   vlog_set_subkind(v, V_TCHECK_SKEW);
+
+   vlog_add_param(v, p_timing_check_event());
+   consume(tCOMMA);
+   vlog_add_param(v, p_timing_check_event());
+   consume(tCOMMA);
+   vlog_add_param(v, p_timing_check_limit());
+
+   if (optional(tCOMMA)) {
+      if (peek() == tID)
+         vlog_add_param(v, p_notifier());
+   }
+
+   consume(tRPAREN);
+   consume(tSEMI);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t p_skipped_timing_check(void)
+{
+   // $timeskew_timing_check | $fullskew_timing_check
+   //   | $nochange_timing_check
+
+   EXTEND("timing check");
+
+   ident_t id = peek_ident(1);
+   consume(tSYSTASK);
+
+   warn_at(&state.last_loc, "timing check %pQ is not supported and will be "
+           "ignored", id);
+
+   if (peek() == tLPAREN) {
+      int depth = 0;
+      do {
+         const token_t tok = peek();
+         if (tok == tEOF || tok == tSEMI || tok == tENDSPECIFY)
+            break;
+
+         skip_token();
+         depth += (tok == tLPAREN) - (tok == tRPAREN);
+      } while (depth > 0);
+   }
+
+   consume(tSEMI);
+   return NULL;
+}
+
+static bool is_other_timing_check(ident_t id)
+{
+   return id == ident_new("$timeskew") || id == ident_new("$fullskew")
+      || id == ident_new("$nochange");
+}
+
 static vlog_node_t p_system_timing_check(vlog_node_t parent)
 {
    // $setup_timing_check | $hold_timing_check | $setuphold_timing_check
@@ -17462,6 +17551,18 @@ static vlog_node_t p_system_timing_check(vlog_node_t parent)
    case tDLRSETUPHOLD:
    case tDLRRECREM:
       return p_setuphold_or_recrem_timing_check(parent);
+   case tSYSTASK:
+      if (peek_ident(1) == ident_new("$skew"))
+         return p_skew_timing_check();
+      else if (is_other_timing_check(peek_ident(1)))
+         return p_skipped_timing_check();
+      else {
+         consume(tSYSTASK);
+         parse_error(&state.last_loc, "%pQ is not a timing check",
+                     state.last_lval.ident);
+         drop_tokens_until(&state, tSEMI);
+         return NULL;
+      }
    default:
       should_not_reach_here();
    }
@@ -17612,6 +17713,7 @@ static void p_specify_item(vlog_node_t parent)
    case tDLRRECREM:
    case tDLRWIDTH:
    case tDLRPERIOD:
+   case tSYSTASK:
       {
          vlog_node_t tcheck = p_system_timing_check(parent);
          // TODO: Remove once all timing checks are supported.
@@ -18272,7 +18374,7 @@ static bool p_unsupported_item(void)
       }
    }
    else if (scan_let_declaration()) {
-      p_let_declaration();
+      p_let_declaration(NULL);
       return true;
    }
    else if (scan_clocking_declaration()) {

@@ -1236,10 +1236,11 @@ static vlog_node_t simp_force(vlog_node_t v, simp_ctx_t *ctx)
 static vlog_node_t simp_block(vlog_node_t v)
 {
    // A block which is disabled from outside runs in a process of its own
-   // that can be terminated, see 1800-2023 section 9.6.2
+   // that can be terminated, see 1800-2023 section 9.6.2.  The processes
+   // started by a fork are identified by its own number.
 
    const int64_t number = vlog_ival(v);
-   if (number == 0 || !vlog_has_ident(v))
+   if (number == 0 || !vlog_has_ident(v) || vlog_kind(v) == V_FORK)
       return v;
 
    vlog_set_ival(v, 0);
@@ -1250,6 +1251,33 @@ static vlog_node_t simp_block(vlog_node_t v)
    vlog_set_ival(f, number);
    vlog_add_stmt(f, v);
    return f;
+}
+
+static vlog_node_t simp_task_decl(vlog_node_t v)
+{
+   // The same for all statements of a task
+
+   const int64_t number = vlog_ival(v);
+   if (number == 0 || vlog_stmts(v) == 0)
+      return v;
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(b, vlog_loc(v));
+
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++)
+      vlog_add_stmt(b, vlog_stmt(v, i));
+
+   vlog_node_t f = vlog_new(V_FORK);
+   vlog_set_loc(f, vlog_loc(v));
+   vlog_set_subkind(f, V_JOIN_ALL);
+   vlog_set_ival(f, number);
+   vlog_add_stmt(f, b);
+
+   vlog_set_ival(v, 0);
+   vlog_trim_stmts(v);
+   vlog_add_stmt(v, f);
+   return v;
 }
 
 typedef struct {
@@ -1462,6 +1490,8 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
    case V_SEQ_BLOCK:
    case V_FORK:
       return simp_block(v);
+   case V_TASK_DECL:
+      return simp_task_decl(v);
    case V_TIMING:
       return simp_timing(v);
    case V_ALWAYS:

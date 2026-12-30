@@ -95,7 +95,7 @@ typedef enum {
    FORK_REPORT,     // The last process is the report of an assertion
    FORK_END,        // An initial procedure of a program has reached its end
    FORK_KILL,       // Terminate the program which contains the process
-   FORK_BLOCK,      // The last process executes the block with this number
+   FORK_BLOCK,      // The last processes execute the block with this number
    FORK_STOP,       // Terminate the processes which execute a block
 } fork_op_t;
 

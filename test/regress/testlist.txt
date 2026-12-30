@@ -2068,3 +2068,15 @@ dump5           shell
 cmdline24       shell
 class16         verilog
 dpi8            verilog,gold,dpi
+select25        verilog
+genexpr1        normal,2008,gold
+genexpr2        normal,relaxed,gold
+genexpr3        verilog,gold
+disable4        verilog
+disable5        verilog
+specify11       verilog,gold,fail
+syntax1         verilog
+syntax2         verilog
+syntax3         verilog
+select26        verilog,gold
+syntax4         shell

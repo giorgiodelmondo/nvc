@@ -1391,6 +1391,9 @@ static void vlog_check_dpi_call(vlog_node_t v)
 
 static void vlog_check_func_decl(vlog_node_t v)
 {
+   if (!vlog_has_ident2(v))
+      return;   // Let declaration in a package, checked where it is used
+
    vlog_set_flags(v, VLOG_F_CONST);
 
    const int nports = vlog_ports(v);
@@ -4260,6 +4263,7 @@ static void vlog_check_tcheck(vlog_node_t v)
    case V_TCHECK_HOLD:
    case V_TCHECK_WIDTH:
    case V_TCHECK_PERIOD:
+   case V_TCHECK_SKEW:
       {
          vlog_check_tcheck_event(vlog_param(v, 0));
          vlog_check_tcheck_event(vlog_param(v, 1));

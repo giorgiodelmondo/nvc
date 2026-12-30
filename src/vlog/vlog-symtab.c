@@ -198,13 +198,37 @@ void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v)
    st->top = s;
 }
 
+typedef struct {
+   vlog_node_t parent;
+   ident_t     name;
+   vlog_node_t block;
+} find_block_t;
+
+static void find_block_cb(vlog_node_t v, void *context)
+{
+   find_block_t *fb = context;
+
+   switch (vlog_kind(v)) {
+   case V_SEQ_BLOCK:
+   case V_FORK:
+      if (fb->block == NULL && v != fb->parent && vlog_has_ident(v)
+          && vlog_ident(v) == fb->name)
+         fb->block = v;
+      break;
+   default:
+      break;
+   }
+}
+
 static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
 {
    // Find the block named by a disable statement in this scope.  A block
    // which does not contain the statement is given a number to identify the
    // processes that execute it.
 
-   ident_t name = vlog_ident(v);
+   ident_t name = ident_until(vlog_ident(v), '.');
+   ident_t rest = ident_from(vlog_ident(v), '.');
+
    vlog_node_t block = NULL;
    for (int i = 0; i < s->blocks.count && block == NULL; i++) {
       if (vlog_ident(s->blocks.items[i].node) == name)
@@ -222,6 +246,22 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
       return false;
    else if (sym != NULL && sym->node == POISON_NODE)
       return true;
+
+   while (rest != NULL) {
+      // Blocks inside this one
+      find_block_t fb = {
+         .parent = block ?: sym->node,
+         .name   = ident_until(rest, '.')
+      };
+      vlog_visit(fb.parent, find_block_cb, &fb);
+
+      if (fb.block == NULL)
+         return false;
+
+      block = fb.block;
+      name = fb.name;
+      rest = ident_from(rest, '.');
+   }
 
    vlog_node_t d = block ?: sym->node;
    switch (vlog_kind(d)) {
@@ -241,6 +281,20 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
       }
       break;
    case V_TASK_DECL:
+      {
+         for (vlog_scope_t *it = st->top; it != NULL; it = it->parent) {
+            if (it->container == d)
+               return true;   // Inside the task
+            else if (it->container != NULL
+                     && vlog_kind(it->container) == V_FUNC_DECL)
+               return true;   // Cannot wait for a process
+         }
+
+         if (vlog_ival(d) == 0)
+            vlog_set_ival(d, ++(st->ndisable));
+
+         vlog_set_ival(v, vlog_ival(d));
+      }
       break;
    default:
       {

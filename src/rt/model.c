@@ -7965,7 +7965,9 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
       return 1;
 
    case FORK_BLOCK:
-      f->children.items[f->children.count - 1]->fork->block = arg0;
+      assert(arg1 > 0 && arg1 <= f->children.count);
+      for (int i = f->children.count - arg1; i < f->children.count; i++)
+         f->children.items[i]->fork->block = arg0;
       return 0;
 
    case FORK_STOP:
@@ -8183,6 +8185,7 @@ void x_timing_check(int64_t stamp, int64_t limit, object_t *where)
       [V_TCHECK_REMOVAL]  = "$removal",
       [V_TCHECK_WIDTH]    = "$width",
       [V_TCHECK_PERIOD]   = "$period",
+      [V_TCHECK_SKEW]     = "$skew",
    };
 
    rt_model_t *m = get_model();

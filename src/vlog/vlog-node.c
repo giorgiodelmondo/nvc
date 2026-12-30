@@ -157,7 +157,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_VALUE | I_STMTS),
 
    // V_TASK_DECL
-   (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_PORTS | I_FLAGS),
+   (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_PORTS | I_FLAGS | I_IVAL),
 
    // V_FUNC_DECL
    (I_IDENT | I_IDENT2 | I_STMTS | I_DECLS | I_TYPE | I_PORTS | I_FLAGS),
@@ -690,6 +690,13 @@ void vlog_add_cond(vlog_node_t v, vlog_node_t c)
    assert(c != NULL && c->object.kind == V_COND);
    vlog_array_add(lookup_item(&vlog_object, v, I_CONDS), c);
    object_write_barrier(&(v->object), &(c->object));
+}
+
+void vlog_trim_stmts(vlog_node_t v)
+{
+   item_t *item = lookup_item(&vlog_object, v, I_STMTS);
+   if (item->obj_array != NULL)
+      item->obj_array->count = 0;
 }
 
 void vlog_trim_conds(vlog_node_t v, unsigned first, unsigned count)

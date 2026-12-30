@@ -1,0 +1,4 @@
+part select [2:3] has the opposite direction to the declaration and does not select any bits
+0101 xx
+0011 xx zzzz
+1 1

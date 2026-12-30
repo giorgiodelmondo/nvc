@@ -28,6 +28,7 @@
 #include "rt/assert.h"
 #include "rt/defs.h"
 #include "rt/vassoc.h"
+#include "thread.h"
 #include "type.h"
 #include "option.h"
 #include "vlog/vlog-defs.h"
@@ -88,6 +89,7 @@ typedef struct {
    ident_t     name;
    mir_block_t exit_bb;
    mir_value_t mark;      // Set if there may be processes to terminate
+   bool        is_task;   // Left by a return statement
 } block_info_t;
 
 struct _gen_stack {
@@ -138,7 +140,7 @@ typedef struct {
    vlog_gen_t      *parent;
    vlog_node_t      node;
    gen_stack_t     *stack;     // Blocks around the fork
-   A(block_info_t *) targets;  // Blocks which are left from inside it
+   A(block_info_t) targets;    // Blocks which are left from inside it
 } fork_info_t;
 
 typedef struct {
@@ -280,6 +282,7 @@ static mir_value_t vlog_compare_strings(vlog_gen_t *g, vlog_binary_t subk,
                                         mir_value_t left, mir_value_t right);
 static mir_value_t vlog_cast_unsigned(vlog_gen_t *g, mir_value_t value);
 static void vlog_lower_cleanup(vlog_gen_t *g);
+static bool vlog_leave_fork(vlog_gen_t *g, vlog_node_t v, ident_t name);
 
 static mir_type_t vlog_shortreal_type(vlog_gen_t *g)
 {
@@ -1248,7 +1251,7 @@ static mir_value_t vlog_lower_cast(vlog_gen_t *g, mir_type_t type,
       return vlog_string_finish(g);
    }
 
-   const mir_type_t value_type = mir_get_type(g->mu, value);
+   mir_type_t value_type = mir_get_type(g->mu, value);
    const mir_class_t from = mir_get_class(g->mu, value_type);
    const mir_class_t to = mir_get_class(g->mu, type);
 
@@ -1275,14 +1278,25 @@ static mir_value_t vlog_lower_cast(vlog_gen_t *g, mir_type_t type,
       mir_value_t intg = vlog_lower_cast(g, t_int64, value);
       return mir_build_cast(g->mu, type, intg);
    }
-   else if (from == MIR_TYPE_VEC4 && (to == MIR_TYPE_INT
-                                      || to == MIR_TYPE_OFFSET)) {
-      // TODO: how to handle X here
+   else if (from_vec && (to == MIR_TYPE_INT || to == MIR_TYPE_OFFSET)) {
       const int size = mir_get_size(g->mu, value_type);
       const bool issigned = mir_get_signed(g->mu, value_type);
-      mir_type_t t_vec2 = mir_vec2_type(g->mu, size, issigned);
-      mir_value_t vec2 = mir_build_cast(g->mu, t_vec2, value);
-      return mir_build_cast(g->mu, type, vec2);
+      if (size > 64) {
+         // Only the low bits are used
+         value_type = from == MIR_TYPE_VEC4
+            ? mir_vec4_type(g->mu, 64, issigned)
+            : mir_vec2_type(g->mu, 64, issigned);
+         value = mir_build_cast(g->mu, value_type, value);
+      }
+
+      // TODO: how to handle X here
+      if (from == MIR_TYPE_VEC4) {
+         mir_type_t t_vec2 =
+            mir_vec2_type(g->mu, MIN(size, 64), issigned);
+         value = mir_build_cast(g->mu, t_vec2, value);
+      }
+
+      return mir_build_cast(g->mu, type, value);
    }
    else
       return mir_build_cast(g->mu, type, value);
@@ -1303,11 +1317,36 @@ static mir_value_t vlog_lower_test(vlog_gen_t *g, mir_value_t value)
    }
 }
 
+static mir_value_t vlog_lower_offset(vlog_gen_t *g, mir_value_t index)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t cast = vlog_lower_cast(g, t_offset, index);
+
+   mir_type_t t_index = mir_get_type(g->mu, index);
+   if (!mir_is_vector(g->mu, index) || mir_get_size(g->mu, t_index) <= 32)
+      return cast;
+
+   // A large value must stay outside the bounds when only the low bits
+   // are used or the offset is multiplied by the size of an element
+   const int size = mir_get_size(g->mu, t_index);
+   const bool issigned = mir_get_signed(g->mu, t_index);
+   mir_type_t t_small = mir_vec2_type(g->mu, issigned ? 32 : 31, issigned);
+   mir_type_t t_known = vlog_twostate_type(g, size, issigned);
+   mir_value_t known = mir_build_cast(g->mu, t_known, index);
+   mir_value_t small = mir_build_cast(g->mu, t_small, index);
+   mir_value_t same =
+      mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_known, known,
+                       mir_build_cast(g->mu, t_known, small));
+
+   return mir_build_select(g->mu, t_offset, mir_build_test(g->mu, same), cast,
+                           mir_const(g->mu, t_offset, INT32_MAX));
+}
+
 static mir_value_t vlog_lower_array_off(vlog_gen_t *g, vlog_node_t r,
                                         unsigned size, mir_value_t index)
 {
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t cast = vlog_lower_cast(g, t_offset, index);
+   mir_value_t cast = vlog_lower_offset(g, index);
 
    if (r == NULL)   // Packed structure
       return mir_build_sub(g->mu, t_offset,
@@ -1882,12 +1921,6 @@ static mir_value_t vlog_array_index(vlog_gen_t *g, mir_value_t index)
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_value_t unknown = mir_const(g->mu, t_offset, ARRAY_UNKNOWN);
 
-   if (mir_get_size(g->mu, mir_get_type(g->mu, index)) > 64) {
-      // Assume the other bits are zero
-      mir_type_t t_vec4 = mir_vec4_type(g->mu, 64, false);
-      index = mir_build_cast(g->mu, t_vec4, index);
-   }
-
    mir_value_t defined = mir_build_defined(g->mu, index);
 
    int64_t known;
@@ -1895,7 +1928,7 @@ static mir_value_t vlog_array_index(vlog_gen_t *g, mir_value_t index)
       return unknown;
 
    return mir_build_select(g->mu, t_offset, defined,
-                           vlog_lower_cast(g, t_offset, index), unknown);
+                           vlog_lower_offset(g, index), unknown);
 }
 
 static mir_value_t vlog_lower_key(vlog_gen_t *g, vlog_node_t dim,
@@ -2536,6 +2569,22 @@ static mir_value_t vlog_lower_package_var(vlog_gen_t *g, vlog_node_t decl)
    return vlog_link_package_var(g, decl, vlog_ident(decl), type);
 }
 
+static void vlog_warn_reversed(const loc_t *loc, int64_t left, int64_t right)
+{
+   // The same select may be lowered more than once and in many instances
+
+   static uint32_t last = 0;
+   const uint32_t key = (loc->file_ref << 24) ^ (loc->first_line << 8)
+      ^ loc->first_column ^ UINT32_C(0x80000000);
+   if (relaxed_load(&last) == key)
+      return;
+
+   relaxed_store(&last, key);
+
+   warn_at(loc, "part select [%"PRIi64":%"PRIi64"] has the opposite direction "
+           "to the declaration and does not select any bits", left, right);
+}
+
 static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 {
    PUSH_DEBUG_INFO(g->mu, v);
@@ -2801,8 +2850,20 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 
          mir_value_t off = base;
          const unsigned nelems = vlog_size(v);
-         if (kind != V_RANGE_CONST) {
-            const bool is_up = dim != NULL && vlog_is_up(dim);
+         const bool is_up = dim != NULL && vlog_is_up(dim);
+         bool reversed = false;
+         if (kind == V_RANGE_CONST) {
+            // Not an error as the statement may be unreachable for the
+            // values of the parameters
+            int64_t left, right;
+            reversed = vlog_get_const(vlog_left(v), &left)
+               && vlog_get_const(vlog_right(v), &right)
+               && left != right && (left < right) != is_up;
+
+            if (reversed)
+               vlog_warn_reversed(vlog_loc(v), left, right);
+         }
+         else {
             const bool same_dir = (kind == V_RANGE_POS && is_up)
                || (kind == V_RANGE_NEG && !is_up);
 
@@ -2845,6 +2906,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             valid_count = mir_build_select(g->mu, t_offset, known, valid_count,
                                            zero);
          }
+         else if (reversed)
+            valid_count = zero;
 
          mir_value_t value_offset =
             mir_build_sub(g->mu, t_offset, valid_start, off);
@@ -11764,8 +11827,8 @@ static void vlog_lower_jump(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       return;
    }
 
-   fatal_at(vlog_loc(v), "sorry, cannot leave a block which is disabled by "
-            "another process with this statement");
+   if (!vlog_leave_fork(g, v, NULL))
+      should_not_reach_here();
 }
 
 static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
@@ -12744,9 +12807,11 @@ static void vlog_lower_case(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
 static void vlog_lower_return(vlog_gen_t *g, vlog_node_t v)
 {
-   if (g->fork != NULL)
-      fatal_at(vlog_loc(v), "sorry, cannot leave a block which is disabled "
-               "by another process with this statement");
+   if (g->fork != NULL) {
+      if (!vlog_leave_fork(g, v, NULL))
+         should_not_reach_here();
+      return;
+   }
 
    mir_value_t result = MIR_NULL_VALUE;
    if (vlog_has_value(v)) {
@@ -13026,6 +13091,75 @@ static void vlog_lower_terminate(vlog_gen_t *g, fork_op_t op, mir_value_t arg)
    mir_set_cursor(g->mu, next_bb, MIR_APPEND);
 }
 
+static bool vlog_leave_target(vlog_gen_t *g, gen_stack_t *it, vlog_node_t v,
+                              ident_t name, block_info_t *target)
+{
+   // True if this is what a disable, break, continue or return statement
+   // leaves
+
+   switch (vlog_kind(v)) {
+   case V_BREAK:
+      if (it->loop == NULL)
+         return false;
+      else if (mir_is_null(it->loop->exit_bb))
+         it->loop->exit_bb = mir_add_block(g->mu);
+
+      *target = (block_info_t){ .exit_bb = it->loop->exit_bb };
+      return true;
+   case V_CONTINUE:
+      if (it->loop == NULL)
+         return false;
+
+      *target = (block_info_t){ .exit_bb = it->loop->next_bb };
+      return true;
+   case V_RETURN:
+      if (it->block == NULL || !it->block->is_task)
+         return false;
+
+      *target = *(it->block);
+      return true;
+   default:
+      if (it->block == NULL || it->block->name != name)
+         return false;
+
+      *target = *(it->block);
+      return true;
+   }
+}
+
+static bool vlog_leave_fork(vlog_gen_t *g, vlog_node_t v, ident_t name)
+{
+   // Search the blocks which contain the fork that started this process
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   int levels = 1;
+   for (fork_info_t *f = g->fork; f != NULL; f = f->parent->fork, levels++) {
+      mir_value_t nlevels = mir_const(g->mu, t_offset, levels);
+
+      if (name != NULL && vlog_has_ident(f->node)
+          && vlog_ident(f->node) == name) {
+         vlog_lower_fork_control(g, FORK_LEAVE, nlevels, 0);
+         mir_build_return(g->mu, MIR_NULL_VALUE);
+         return true;
+      }
+      else if (vlog_subkind(f->node) != V_JOIN_ALL)
+         break;   // The parent process may be doing something else
+
+      for (gen_stack_t *it = f->stack; it != NULL; it = it->up) {
+         block_info_t target;
+         if (vlog_leave_target(f->parent, it, v, name, &target)) {
+            APUSH(f->targets, target);
+            vlog_lower_fork_control(g, FORK_LEAVE, nlevels, f->targets.count);
+            mir_build_return(g->mu, MIR_NULL_VALUE);
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 {
    if (!vlog_has_ident(v)) {
@@ -13054,31 +13188,8 @@ static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       }
    }
 
-   // Search the blocks which contain the fork that started this process
-
-   mir_type_t t_offset = mir_offset_type(g->mu);
-
-   int levels = 1;
-   for (fork_info_t *f = g->fork; f != NULL; f = f->parent->fork, levels++) {
-      mir_value_t nlevels = mir_const(g->mu, t_offset, levels);
-
-      if (vlog_has_ident(f->node) && vlog_ident(f->node) == name) {
-         vlog_lower_fork_control(g, FORK_LEAVE, nlevels, 0);
-         mir_build_return(g->mu, MIR_NULL_VALUE);
-         return;
-      }
-      else if (vlog_subkind(f->node) != V_JOIN_ALL)
-         break;   // The parent process may be doing something else
-
-      for (gen_stack_t *it = f->stack; it != NULL; it = it->up) {
-         if (it->block != NULL && it->block->name == name) {
-            APUSH(f->targets, it->block);
-            vlog_lower_fork_control(g, FORK_LEAVE, nlevels, f->targets.count);
-            mir_build_return(g->mu, MIR_NULL_VALUE);
-            return;
-         }
-      }
-   }
+   if (vlog_leave_fork(g, v, name))
+      return;
 
    fatal_at(vlog_loc(v), "sorry, cannot disable %pQ from here", name);
 }
@@ -13315,7 +13426,8 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    if (vlog_ival(v) != 0) {
       mir_type_t t_offset = mir_offset_type(g->mu);
       vlog_lower_fork_control(g, FORK_BLOCK,
-                              mir_const(g->mu, t_offset, vlog_ival(v)), 0);
+                              mir_const(g->mu, t_offset, vlog_ival(v)),
+                              nstmts);
    }
 
    int wait_for = 0;
@@ -13355,7 +13467,7 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          mir_build_cond(g->mu, cmp, leave_bb, next_bb);
 
          mir_set_cursor(g->mu, leave_bb, MIR_APPEND);
-         vlog_lower_leave_block(g, info.targets.items[i]);
+         vlog_lower_leave_block(g, &(info.targets.items[i]));
 
          mir_set_cursor(g->mu, next_bb, MIR_APPEND);
       }
@@ -15601,6 +15713,7 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
    case V_TCHECK_REMOVAL:
    case V_TCHECK_WIDTH:
    case V_TCHECK_PERIOD:
+   case V_TCHECK_SKEW:
       {
          assert(vlog_params(tcheck) >= 3);
 
@@ -15613,6 +15726,7 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          // $recovery  stamp   check   stamp         <= check < stamp + limit
          // $width     stamp   check   check - limit <  stamp < check - threshold
          // $period    stamp   check   check - limit <  stamp < check
+         // $skew      stamp   check   check         >  stamp + limit
          //
          // The inequalities convert to:
          //    limit >  check - stamp  >  0
@@ -15702,8 +15816,8 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          mir_value_t repeat =
             mir_build_cmp(g->mu, MIR_CMP_EQ, last_stamp, now);
          mir_value_t prev = mir_build_load(g->mu, prev_var);
-         mir_value_t stamp =
-            mir_build_select(g->mu, t_time, repeat, prev, last_stamp);
+         mir_value_t stamp = tkind == V_TCHECK_SKEW ? last_stamp
+            : mir_build_select(g->mu, t_time, repeat, prev, last_stamp);
          mir_value_t diff_time = mir_build_sub(g->mu, t_time, now, stamp);
 
          mir_value_t limit_val = vlog_lower_rvalue(g, v_limit);
@@ -15717,6 +15831,17 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
             mir_value_t ignore =
                mir_build_cmp(g->mu, MIR_CMP_LEQ, diff_time, threshold);
             ok = mir_build_or(g->mu, ok, ignore);
+         }
+
+         if (tkind == V_TCHECK_SKEW) {
+            // Too late after the reference event unless there was none
+            // or it is at the same time
+            mir_value_t late =
+               mir_build_cmp(g->mu, MIR_CMP_GT, diff_time, limit_time);
+            mir_value_t none =
+               mir_build_cmp(g->mu, MIR_CMP_EQ, stamp, never);
+            ok = mir_build_or(g->mu, mir_build_not(g->mu, late),
+                              mir_build_or(g->mu, none, stamp_cond));
          }
 
          mir_value_t stamp_display = stamp;
@@ -16428,6 +16553,7 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       .name    = vlog_ident(v),
       .exit_bb = g.exit,
       .mark    = vlog_lower_fork_mark(&g, v),
+      .is_task = true,
    };
 
    gen_stack_t top = {};
@@ -16856,8 +16982,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       case V_SPECPARAM:
          break;  // Always inlined for now
       case V_FUNC_DECL:
-         if (vlog_flags(d) & VLOG_F_ABSTRACT)
-            break;
+         if ((vlog_flags(d) & VLOG_F_ABSTRACT) || !vlog_has_ident2(d))
+            break;   // Pure method or let declaration
          else if (!package || (vlog_flags(d) & VLOG_F_METHOD))
             mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'),
                       qual, MIR_UNIT_FUNCTION, vlog_lower_func_decl,
@@ -16966,6 +17092,9 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                break;
             case V_TCHECK_PERIOD:
                name = ident_uniq("$period");
+               break;
+            case V_TCHECK_SKEW:
+               name = ident_uniq("$skew");
                break;
             default:
                should_not_reach_here();

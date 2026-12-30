@@ -1,0 +1,3 @@
+17ns+0: timing check violation: $skew(10ns, 17ns, 5ns)
+19ns+0: timing check violation: $skew(10ns, 19ns, 8ns)
+end 1

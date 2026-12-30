@@ -1,0 +1,123 @@
+1: bad.sv:1:19: error: unexpected - while parsing unsigned number, expecting unsigned number
+2: bad.sv:1:17: error: too many enumeration names
+3: bad.sv:1:31: error: an array has no method named 'foo'
+4: bad.sv:1:38: error: an array of fixed size has no method named 'size'
+5: bad.sv:1:41: error: method 'reverse' cannot have a with clause
+6: bad.sv:1:43: error: method 'find' must have a with clause
+7: bad.sv:1:23: error: no visible declaration for 'xs'
+8: bad.sv:1:20: error: time value cannot be represented
+9: bad.sv:1:16: error: unexpected ( while parsing net declaration, expecting one of highz0, highz1, supply0, supply1, stron
+10: bad.sv:1:24: error: unexpected ) while parsing drive strength, expecting ,
+11: bad.sv:1:29: error: charge strength only allowed with the trireg keyword
+12: bad.sv:1:11: error: unexpected vectored while parsing non-port module item, expecting one of always, always_comb, always
+13: bad.sv:1:16: error: vectored and scalared keywords are only allowed with at least a packed dimension
+14: bad.sv:1:47: error: struct or union has no field 'c'
+15: bad.sv:1:27: error: no visible label 'nothere'
+16: bad.sv:1:31: error: no visible label 'm.a.b'
+17: bad.sv:1:34: error: cannot disable 'x'
+18: bad.sv:1:19: error: break statement can only be used in a loop
+19: bad.sv:1:19: error: return statement can only be used in a subroutine
+20: bad.sv:1:32: error: return statement cannot be used inside a fork
+21: bad.sv:1:27: error: functions cannot contain timing controls
+22: bad.sv:1:11: error: automatic variables cannot be declared outside a procedural block
+23: bad.sv:1:40: error: no visible declaration for 'y'
+24: bad.sv:1:31: error: an imported task cannot be pure
+25: bad.sv:1:39: error: 'a+b' cannot be the name of a function in C
+26: bad.sv:1:22: error: local parameter declaration must have a default value
+27: bad.sv:1:27: error: local parameter must have a value
+28: bad.sv:1:36: error: method 'new' cannot be static
+29: bad.sv:1:37: error: a constructor cannot be virtual
+30: bad.sv:1:33: error: a pure method can only be declared in a virtual class
+31: bad.sv:1:47: error: member 'x' cannot be used here as it is not static
+32: bad.sv:1:45: error: class 'c' does not extend another class
+33: bad.sv:1:27: error: no data type declaration for 'd'
+34: bad.sv:1:34: error: 'd' is not a data type
+35: bad.sv:1:18: error: sorry, covergroups are not supported
+36: bad.sv:1:11: error: a generic interface port can only be declared in the list of ports
+37: bad.sv:1:45: error: the constructor of class 'c' does not have arguments
+38: bad.sv:1:27: error: no body for extern method 'c::f'
+39: bad.sv:1:70: error: class 'c' does not have an extern declaration of function 'g'
+40: bad.sv:1:20: error: no visible declaration for 'a'
+41: bad.sv:1:49: error: a module path must have one, two, three, six or twelve delays but found 4
+42: bad.sv:1:48: error: unexpected ) while parsing skew timing check, expecting one of &&& or ,
+43: bad.sv:1:38: error: unexpected identifier while parsing specify item, expecting one of specparam, (, if, ifnone, $setup,
+44: bad.sv:1:43: error: unexpected error while parsing output symbol, expecting level symbol
+45: bad.sv:1:46: error: unexpected ( while parsing level symbol, expecting level symbol
+46: bad.sv:1:20: error: unexpected wire while parsing UDP port declaration, expecting one of output, input or reg
+47: bad.sv:1:56: error: unexpected endtable while parsing sequential entry, expecting ;
+48: bad.sv:1:84: error: unexpected endmodule while parsing statement, expecting ;
+49: bad.sv:1:69: error: unexpected ) while parsing primary, expecting one of identifier, system task, (, {, number, unsigned
+50: bad.sv:1:68: error: unexpected ) while parsing primary, expecting one of identifier, system task, (, {, number, unsigned
+51: bad.sv:1:59: error: unexpected identifier while parsing clocking declaration, expecting one of default, input, output, i
+52: bad.sv:1:22: error: unexpected ; while parsing expression, expecting one of identifier, string, number, unsigned number,
+53: bad.sv:1:17: error: unexpected identifier while parsing hierarchical instance, expecting (
+54: bad.sv:1:33: error: unexpected ) while parsing pass enable switch instance, expecting ,
+55: bad.sv:1:35: error: unexpected ) while parsing enable gate instance, expecting ,
+56: bad.sv:1:25: error: unexpected ) while parsing N-terminal gate instance, expecting ,
+57: bad.sv:1:57: error: unexpected , while parsing delay2, expecting one of : or )
+58: bad.sv:1:43: error: 'y' does not match label 'x'
+59: bad.sv:1:32: error: block does not have a label
+60: bad.sv:1:24: error: a modport can only be declared in an interface
+61: bad.sv:1:33: error: sorry, export is not supported in a modport
+62: bad.sv:1:11: error: missing semicolon after bind directive
+63: bad.sv:1:1: error: the time precision cannot be larger than the time unit
+64: bad.sv:1:1: error: invalid order of magnitude in `timescale directive
+65: bad.sv:1:12: error: unexpected identifier while parsing timescale compiler directive, expecting one of unsigned number o
+66: bad.sv:1:35: error: unexpected ' while parsing system task or function call, expecting one of , or )
+67: bad.sv:1:34: error: unexpected identifier while parsing system task or function call, expecting one of , or )
+68: bad.sv:2:44: error: unexpected end of file while parsing expression, expecting one of ., identifier, string, number, uns
+69: bad.sv:1:19: error: no visible declaration for 'x'
+70: bad.sv:1:34: error: unexpected endcase while parsing expression, expecting one of default, identifier, string, number, u
+71: bad.sv:1:46: error: multiple default statements within a single case statement
+72: bad.sv:1:28: error: no visible declaration for 'x'
+73: bad.sv:1:29: error: unexpected ; while parsing for variable declaration, expecting =
+74: bad.sv:1:26: error: unexpected unsigned number while parsing variable lvalue, expecting one of { or identifier
+75: bad.sv:1:25: error: unexpected unsigned number while parsing variable lvalue, expecting one of { or identifier
+76: bad.sv:1:25: error: unexpected unsigned number while parsing task or function call, expecting identifier
+77: bad.sv:1:19: error: unexpected int while parsing statement item, expecting one of ;, identifier, @, #, begin, fork, syst
+78: bad.sv:1:25: error: unexpected unsigned number while parsing statement item, expecting one of :, ;, identifier, @, #, be
+79: bad.sv:1:25: error: target cannot be assigned in a procedural block
+80: bad.sv:1:23: error: no visible declaration for 'a'
+81: bad.sv:1:29: error: unexpected ; while parsing hierarchical instance, expecting (
+82: bad.sv:1:11: error: no package named 'foo' in working library
+83: bad.sv:1:18: error: no package named 'foo' in working library
+84: bad.sv:1:18: error: no package named 'foo' in working library
+85: bad.sv:1:51: error: package 'p' does not contain a declaration of 'y'
+86: bad.sv:1:37: error: 'g' does not match function name 'f'
+87: bad.sv:1:29: error: 'g' does not match task name 't'
+88: bad.sv:1:23: error: 'n' does not match module name 'm'
+89: bad.sv:1:35: error: 'b' does not match label 'a'
+90: bad.sv:1:40: error: no visible declaration for 'j'
+91: bad.sv:1:33: error: unexpected ; while parsing expression, expecting one of identifier, string, number, unsigned number,
+92: bad.sv:1:15: error: no visible declaration for 'x'
+93: bad.sv:1:27: error: 'w' cannot be assigned in a procedural block
+94: bad.sv:1:22: error: duplicate declaration of 'a'
+95: bad.sv:1:33: error: 'c' does not appear in module port list
+96: bad.sv:1:19: error: duplicate declaration of 'a'
+97: bad.sv:1:10: error: unexpected . while parsing ANSI port declaration, expecting one of input, inout, output or identifie
+98: bad.sv:1:21: error: sorry, dynamic arrays, queues and associative arrays are not supported here
+99: bad.sv:1:18: error: unexpected *) while parsing expression, expecting one of identifier, string, number, unsigned number
+100: bad.sv:1:16: error: unexpected wire while parsing attribute instance, expecting one of =, , or *)
+101: bad.sv:1:57: error: no visible declaration for 'c'
+102: bad.sv:1:24: error: no visible declaration for 'x'
+103: bad.sv:1:18: error: unexpected ; while parsing statement item, expecting one of identifier, @, #, begin, fork, system ta
+104: bad.sv:1:33: error: a string cannot be an operand of this operator
+105: bad.sv:1:27: error: value of type 'real' cannot be indexed
+106: bad.sv:1:46: error: unexpected unsigned number while parsing event trigger, expecting identifier
+107: bad.sv:1:34: error: value of type 'integral' is not compatible with 'chandle'
+108: bad.sv:1:36: error: cannot assign to constant 'c'
+109: bad.sv:1:44: error: no visible declaration for 'x'
+110: bad.sv:1:31: error: a mailbox has no method named 'foo'
+111: bad.sv:1:38: error: the time units must be declared before any other item
+112: bad.sv:1:11: error: unexpected nettype while parsing non-port module item, expecting one of always, always_comb, always_
+113: bad.sv:1:11: error: sorry, checkers are not supported
+114: bad.sv:1:31: error: no visible declaration for 'a'
+115: bad.sv:1:62: error: no visible declaration for 'x'
+116: bad.sv:1:1: error: sorry, configurations are not supported
+117: bad.sv:1:24: error: unexpected : while parsing expression, expecting one of identifier, string, number, unsigned number,
+118: bad.sv:1:22: error: unexpected ; while parsing expression, expecting one of : or )
+119: bad.sv:1:25: error: unexpected begin while parsing conditional statement, expecting )
+120: bad.sv:2:24: error: unexpected end of file while parsing sequential block, expecting one of : or end
+121: bad.sv:2:7: error: unexpected end of file while parsing module declaration, expecting identifier
+122: bad.sv:1:1: error: unexpected endmodule while parsing description, expecting one of ;, primitive, module, interface, pac
+123: bad.sv:1:21: error: unexpected endmodule while parsing description, expecting one of :, ;, primitive, module, interface,
