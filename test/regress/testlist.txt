@@ -2044,3 +2044,4 @@ psl35           normal,psl
 psl36           fail,gold,psl
 psl37           normal,psl
 bounds50        normal,2008
+macro9          verilog

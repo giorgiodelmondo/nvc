@@ -58,7 +58,7 @@ typedef struct {
 } macro_t;
 
 typedef enum {
-   PP_INITIAL, PP_C_COMMENT,
+   PP_INITIAL, PP_C_COMMENT, PP_STRING,
 } pp_mode_t;
 
 static hash_t        *macros;
@@ -290,8 +290,21 @@ static token_t lex_continuation(scan_buf_t buf)
    return make_token(tTEXT, buf, (yylval_t){ .span = buf });
 }
 
+static bool at_continuation(scan_buf_t buf)
+{
+   char ch;
+   if (!scan_next(&buf, &ch) || ch != '\\' || !scan_next(&buf, &ch))
+      return false;
+
+   return ch == '\n' || (ch == '\r' && scan_peek(buf, &ch) && ch == '\n');
+}
+
 static token_t lex_string(scan_buf_t buf)
 {
+   // The mode is PP_STRING while a string continues on the next line
+
+   mode = PP_INITIAL;
+
    char ch;
    while (scan_peek(buf, &ch)) {
       switch (ch) {
@@ -300,6 +313,15 @@ static token_t lex_string(scan_buf_t buf)
          goto out;
       case '\n':
          return make_token(tTEXT, buf, (yylval_t){ .span = buf });
+      case '\\':
+         if (at_continuation(buf)) {
+            mode = PP_STRING;
+            return make_token(tTEXT, buf, (yylval_t){ .span = buf });
+         }
+         scan_advance(&buf);
+         if (scan_peek(buf, &ch) && ch != '\n' && ch != '\r')
+            scan_advance(&buf);
+         continue;
       default:
          scan_advance(&buf);
          continue;
@@ -315,8 +337,14 @@ static token_t lex_text(scan_buf_t buf)
    char ch;
    while (scan_peek(buf, &ch)) {
       switch (ch) {
+      case '_':
+         // Part of a number but not the start of an identifier
+         if (!isalnum_iso88591(buf.ptr[buf.len - 1])
+             && buf.ptr[buf.len - 1] != '_' && buf.ptr[buf.len - 1] != '?')
+            goto out;
+         // Fall-through
       case '0'...'9':
-      case '?': case '\'': case '_':
+      case '?': case '\'':
       case '+': case '-':  case '*':
          scan_advance(&buf);
          continue;
@@ -386,6 +414,10 @@ static token_t vlogpp_lex(void)
       return lex_c_comment(buf);
 
    char ch;
+   if (mode == PP_STRING && scan_peek(buf, &ch) && ch != '\n' && ch != '\r'
+       && !at_continuation(buf))
+      return lex_string(buf);
+
    if (!scan_next(&buf, &ch))
       return tEOF;
 
@@ -613,7 +645,8 @@ static void p_text_macro_definition(void)
       case tCONTINUATION:
          consume(tok);
          consume(tNEWLINE);
-         tb_append(m->text, '\n');
+         if (mode != PP_STRING)
+            tb_append(m->text, '\n');
          tb_append(output, '\n');
          break;
       case tCOMMENT:
@@ -736,6 +769,13 @@ static void p_expression(text_buf_t *tb)
 
    if (p_argument_space(tb))
       return;
+   else if (peek() == tCONTINUATION) {
+      // The parts of a string on several lines are joined
+      consume(tCONTINUATION);
+      consume(tNEWLINE);
+      arg_newlines++;
+      return;
+   }
 
    switch (one_of(tTEXT, tLPAREN, tLBRACE, tLSQUARE, tWHITESPACE, tID,
                   tSTRING, tMACROUSAGE, tCOMMA, tEQ, tMACROQUOTE,
