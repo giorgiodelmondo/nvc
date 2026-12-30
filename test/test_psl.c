@@ -138,6 +138,7 @@ START_TEST(test_sem1)
       { 39, "expression must be a PSL Number but have type BIT" },
       { 40, "no visible declaration for FOO" },
       { 40, "no visible declaration for Z" },
+      { 40, "sorry, PSL procedural blocks are not supported" },
       { 41, "PSL endpoint declarations are not supported" },
       { -1, NULL }
    };
@@ -154,6 +155,14 @@ START_TEST(test_parse3)
    opt_set_int(OPT_PSL_COMMENTS, 1);
 
    input_from_file(TESTDIR "/psl/parse3.vhd");
+
+   const error_t expect[] = {
+      { 32, "sorry, PSL fairness directives are not supported" },
+      { 33, "sorry, PSL fairness directives are not supported" },
+      { 34, "sorry, PSL fairness directives are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
 
    tree_t a = parse_and_check(T_ENTITY, T_ARCH);
 
@@ -174,7 +183,7 @@ START_TEST(test_parse3)
    psl_node_t p4 = tree_psl(tree_stmt(a, 15));
    fail_unless(psl_kind(p4) == P_FAIRNESS);
 
-   fail_if_errors();
+   check_expected_errors();
 }
 END_TEST
 
@@ -185,7 +194,15 @@ START_TEST(test_parse4)
    input_from_file(TESTDIR "/psl/parse4.vhd");
 
    const error_t expect[] = {
+      { 19, "sorry, PSL declarations with parameters are not supported" },
+      { 20, "sorry, PSL declarations with parameters are not supported" },
+      { 27, "sorry, PSL declarations with parameters are not supported" },
+      { 28, "sorry, PSL declarations with parameters are not supported" },
+      { 46, "sorry, PSL procedural blocks are not supported" },
+      { 49, "sorry, PSL procedural blocks are not supported" },
       { 54, "P1 is not a PSL sequence" },
+      { 57, "sorry, PSL declarations with parameters are not supported" },
+      { 57, "sorry, PSL parameterized sequences are not supported" },
       { 60, "unexpected ; while parsing architecture statement part" },
       { -1, NULL }
    };
@@ -388,6 +405,7 @@ START_TEST(test_sem2)
 
    const error_t expect[] = {
       { 13, "expression must be a PSL Bit but have type INTEGER" },
+      { 15, "sorry, this built-in function is not supported" },
       { 16, "expression must be static" },
       { 17, "PSL union operands must be the same type" },
       {  0, "have BIT and INTEGER" },
@@ -417,6 +435,41 @@ START_TEST(test_issue1694)
 }
 END_TEST
 
+START_TEST(test_sem3)
+{
+   opt_set_int(OPT_PSL_COMMENTS, 1);
+
+   input_from_file(TESTDIR "/psl/sem3.vhd");
+
+   const error_t expect[] = {
+      { 10, "declaration of PSL sequence S2 cannot reference itself" },
+      { 13, "declaration of PSL property P2 cannot reference itself" },
+      { 15, "expression must be a PSL Boolean but have type "
+        "universal_integer" },
+      { 24, "sorry, PSL declarations with parameters are not supported" },
+      { 25, "sorry, PSL declarations with parameters are not supported" },
+      { 26, "sorry, clock expressions are only supported at the outermost" },
+      { 26, "sorry, always and never are only supported at the outermost" },
+      { 27, "sorry, always and never are only supported at the outermost" },
+      { 28, "sorry, always and never are only supported at the outermost" },
+      { 29, "sorry, always and never are only supported at the outermost" },
+      { 30, "sorry, always and never are only supported at the outermost" },
+      { 31, "sorry, always and never are only supported at the outermost" },
+      { 34, "number of next_event operator must be positive" },
+      { 35, "sorry, PSL next_a is supported only with expression" },
+      { 36, "sorry, PSL fairness directives are not supported" },
+      { 37, "sorry, PSL procedural blocks are not supported" },
+      { 38, "sorry, this built-in function is not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_psl_tests(void)
 {
    Suite *s = suite_create("psl");
@@ -433,6 +486,7 @@ Suite *get_psl_tests(void)
    tcase_add_test(tc_core, test_clock1);
    tcase_add_test(tc_core, test_sem2);
    tcase_add_test(tc_core, test_issue1694);
+   tcase_add_test(tc_core, test_sem3);
    suite_add_tcase(s, tc_core);
 
    return s;

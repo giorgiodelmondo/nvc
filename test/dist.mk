@@ -668,6 +668,7 @@ EXTRA_DIST += \
 	test/psl/parse5.vhd \
 	test/psl/sem1.vhd \
 	test/psl/sem2.vhd \
+	test/psl/sem3.vhd \
 	test/questa.sh \
 	test/regress/access10.vhd \
 	test/regress/access11.vhd \

@@ -431,6 +431,12 @@ START_TEST(test_psl1)
 
    input_from_file(TESTDIR "/dump/psl1.vhd");
 
+   const error_t expect[] = {
+      { 20, "sorry, PSL procedural blocks are not supported" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
    tree_t a = parse_and_check(T_ENTITY, T_ARCH);
 
    LOCAL_TEXT_BUF tb = tb_new();
@@ -480,7 +486,7 @@ START_TEST(test_psl1)
              "]]/*@(default clock)*/");
    tb_rewind(tb);
 
-   fail_if_errors();
+   check_expected_errors();
 }
 END_TEST
 

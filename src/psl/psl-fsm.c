@@ -951,8 +951,7 @@ static fsm_state_t *build_next(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
 static fsm_state_t *build_next_a(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
 {
    psl_node_t guard = psl_value(p);
-   if (psl_kind(guard) != P_HDL_EXPR)
-      fatal_at(psl_loc(p), "sorry, PSL next_a is supported only with expression");
+   assert(psl_kind(guard) == P_HDL_EXPR);
 
    bool strong = (psl_flags(p) & PSL_F_STRONG) ? true : false;
    fsm_state_t *curr = state;

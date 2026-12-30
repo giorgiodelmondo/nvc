@@ -12513,17 +12513,26 @@ static psl_node_t p_psl_repeated_sere(psl_node_t head)
    return p;
 }
 
-static void check_psl_instance(psl_node_t p)
+static psl_node_t check_psl_instance(psl_node_t p)
 {
    psl_node_t decl = psl_ref(p);
 
-   if (!psl_has_value(decl))
+   if (!psl_has_value(decl)) {
       parse_error(psl_loc(p), "declaration of PSL %s %pI cannot reference "
                   "itself", psl_kind(decl) == P_PROPERTY_DECL
                   ? "property" : "sequence", psl_ident(decl));
+
+      psl_node_t dummy = psl_new(P_HDL_EXPR);
+      psl_set_type(dummy, PSL_TYPE_BOOLEAN);
+      psl_set_tree(dummy, error_expr());
+      psl_set_loc(dummy, psl_loc(p));
+      return dummy;
+   }
    else if (psl_operands(p) > 0 || psl_ports(decl) > 0)
       parse_error(psl_loc(p), "sorry, PSL declarations with parameters are "
                   "not supported");
+
+   return p;
 }
 
 static psl_node_t p_property_instance(tree_t decl)
@@ -12543,8 +12552,7 @@ static psl_node_t p_property_instance(tree_t decl)
    }
 
    psl_set_loc(p, CURRENT_LOC);
-   check_psl_instance(p);
-   return p;
+   return check_psl_instance(p);
 }
 
 static psl_node_t p_sequence_instance(tree_t decl)
@@ -12569,7 +12577,7 @@ static psl_node_t p_sequence_instance(tree_t decl)
    psl_set_loc(p, CURRENT_LOC);
 
    if (psl_kind(s_decl) == P_SEQUENCE_DECL)
-      check_psl_instance(p);
+      return check_psl_instance(p);
 
    return p;
 }

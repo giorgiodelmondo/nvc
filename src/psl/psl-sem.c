@@ -64,6 +64,30 @@ static void psl_check_clock_decl(psl_node_t p)
 
 }
 
+static bool psl_is_repeating(psl_node_t p)
+{
+   switch (psl_kind(p)) {
+   case P_ALWAYS:
+   case P_NEVER:
+      return true;
+   case P_CLOCKED:
+      return psl_is_repeating(psl_value(p));
+   case P_ABORT:
+      return psl_is_repeating(psl_operand(p, 0));
+   case P_PROPERTY_INST:
+      return psl_is_repeating(psl_value(psl_ref(p)));
+   default:
+      return false;
+   }
+}
+
+static void psl_check_nested(psl_node_t p)
+{
+   if (psl_is_repeating(p))
+      error_at(psl_loc(p), "sorry, always and never are only supported at the "
+               "outermost level of a property");
+}
+
 static void psl_check_decl_value(psl_node_t p, nametab_t *tab)
 {
    psl_node_t value = psl_value(p);
@@ -75,6 +99,9 @@ static void psl_check_decl_value(psl_node_t p, nametab_t *tab)
 
 static void psl_check_property_decl(psl_node_t p, nametab_t *tab)
 {
+   if (psl_ports(p) > 0)
+      return;   // Cannot be instantiated
+
    psl_check_decl_value(p, tab);
 }
 
@@ -130,7 +157,7 @@ static void psl_check_restrict(psl_node_t p, nametab_t *tab)
 
 static void psl_check_fairness(psl_node_t p)
 {
-
+   error_at(psl_loc(p), "sorry, PSL fairness directives are not supported");
 }
 
 static void psl_check_cover(psl_node_t p, nametab_t *tab)
@@ -327,6 +354,8 @@ static void psl_check_param_sere(psl_node_t p, nametab_t *tab)
       psl_check(psl_operand(p, i), tab);
 
    psl_check(psl_value(p), tab);
+
+   error_at(psl_loc(p), "sorry, PSL parameterized sequences are not supported");
 }
 
 static void psl_check_repeat(psl_node_t p, nametab_t *tab)
@@ -362,6 +391,9 @@ static void psl_check_logical(psl_node_t p, nametab_t *tab)
    psl_node_t right = psl_operand(p, 1);
    psl_check(right, tab);
 
+   psl_check_nested(left);
+   psl_check_nested(right);
+
    switch (psl_subkind(p)) {
    case PSL_LOGIC_IFF:
       if (psl_kind(right) != P_HDL_EXPR)
@@ -391,6 +423,19 @@ static void psl_check_next(psl_node_t p, nametab_t *tab)
       psl_check(psl_delay(p), tab);
 
    psl_check(psl_value(p), tab);
+   psl_check_nested(psl_value(p));
+}
+
+static void psl_check_next_a(psl_node_t p, nametab_t *tab)
+{
+   psl_check(psl_delay(p), tab);
+
+   psl_node_t value = psl_value(p);
+   psl_check(value, tab);
+
+   if (psl_kind(value) != P_HDL_EXPR)
+      error_at(psl_loc(p), "sorry, PSL next_a is supported only with "
+               "expression");
 }
 
 static void psl_check_next_e(psl_node_t p, nametab_t *tab)
@@ -417,6 +462,7 @@ static void psl_check_next_event(psl_node_t p, nametab_t *tab)
                "must be positive");
 
    psl_check(psl_value(p), tab);
+   psl_check_nested(psl_value(p));
 }
 
 static void psl_check_until(psl_node_t p, nametab_t *tab)
@@ -480,6 +526,7 @@ static void psl_check_suffix_impl(psl_node_t p, nametab_t *tab)
 
    psl_node_t right = psl_operand(p, 1);
    psl_check(right, tab);
+   psl_check_nested(right);
 }
 
 static void psl_check_param_decl(psl_node_t p, nametab_t *tab)
@@ -490,6 +537,8 @@ static void psl_check_param_decl(psl_node_t p, nametab_t *tab)
 static void psl_check_proc_block(psl_node_t p, nametab_t *tab)
 {
    psl_check(psl_value(p), tab);
+
+   error_at(psl_loc(p), "sorry, PSL procedural blocks are not supported");
 }
 
 static void psl_check_clocked(psl_node_t p, nametab_t *tab, bool toplevel)
@@ -509,6 +558,14 @@ static void psl_check_builtin_fcall(psl_node_t p, nametab_t *tab)
    const int nparams = psl_operands(p);
    for (int i = 0; i < nparams; i++)
       psl_check(psl_operand(p, i), tab);
+
+   switch (psl_subkind(p)) {
+   case PSL_BUILTIN_NEXT:
+   case PSL_BUILTIN_ENDED:
+   case PSL_BUILTIN_NONDET_VECTOR:
+      error_at(psl_loc(p), "sorry, this built-in function is not supported");
+      break;
+   }
 }
 
 static void psl_check_union(psl_node_t p, nametab_t *tab)
@@ -591,8 +648,10 @@ void psl_check(psl_node_t p, nametab_t *tab)
       psl_check_logical(p, tab);
       break;
    case P_NEXT:
-   case P_NEXT_A:
       psl_check_next(p, tab);
+      break;
+   case P_NEXT_A:
+      psl_check_next_a(p, tab);
       break;
    case P_NEXT_EVENT:
       psl_check_next_event(p, tab);
