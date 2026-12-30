@@ -2493,8 +2493,11 @@ static PLI_INT32 clog2_tf(PLI_BYTE8 *userdata)
    assert(call != NULL);
 
    vpiHandle argv = vpi_iterate(vpiArgument, call);
-   vpiHandle arg = vpi_scan(argv);
-   assert(arg != NULL);
+   vpiHandle arg = argv != NULL ? vpi_scan(argv) : NULL;
+   if (arg == NULL) {
+      errorf("$clog2 must have an argument");
+      jit_abort_with_status(1);
+   }
 
    // The argument is unsigned and can have any width: see 1800-2023
    // section 20.8.1

@@ -2085,3 +2085,4 @@ vsdf2           shell
 tclcmd1         shell,tcl
 cmdline25       shell,tcl
 syntax5         shell
+syntax6         shell

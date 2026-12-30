@@ -1,0 +1,636 @@
+module m; int d[]; initial d.push_back(1); endmodule
+1: :1:30: error: method 'push_back' can only be used with a queue
+module m; int d[]; initial $display(d.exists(1)); endmodule
+1: :1:39: error: an array has no method named 'exists'
+module m; int q[$]; initial q.delete() with (item); endmodule
+1: :1:40: error: method 'delete' cannot have a with clause
+module m; int q[$][$]; initial $display(q.sum() with (item.index(2))); endmodule
+1: :1:66: error: sorry, only the index of the first dimension is supported
+module m; initial begin static int a; automatic int b; static int c = b; end endmodule
+1: :1:71: error: initial value of static variable cannot reference automatic variable 'b'
+module m; int x; initial std::randomize(x, 5); endmodule
+1: :1:44: error: argument of randomize must be the name of a variable
+module m; localparam p = 1; initial void'(std::randomize(p)); endmodule
+1: :1:58: error: argument of randomize must be the name of a variable
+module m; int d[]; int x; initial x = {<<8{d, 5 with [1:2]}}; endmodule
+1: :1:47: error: sorry, streaming concatenations with an array range are not supported
+module m; int x; initial x = x::y; endmodule
+1: :1:30: error: no package named 'x' in working library
+module m; typedef int t; initial $display(t::y); endmodule
+1: :1:43: error: no package named 't' in working library
+class c; endclass module m; initial $display(c::y); endmodule
+1: :1:49: error: class 'c' has no field named 'y'
+class c; int x; endclass module m; initial $display(c::x); endmodule
+1: :1:56: error: member 'x' cannot be used here as it is not static
+module m; initial $display($unit::nosuch); endmodule
+1: :1:35: error: no declaration of 'nosuch' in the compilation unit scope
+package p; endpackage module m; initial $display(p::nosuch); endmodule
+1: :1:53: error: package 'p' does not contain a declaration of 'nosuch'
+module m; int a[3]; initial a = '{2{1}, 5}; endmodule
+1: :1:39: error: unexpected , while parsing assignment pattern, expecting }
+module m; int a[3]; initial a = '{1, 2}; endmodule
+1: :1:33: fatal: (init): expected 3 elements in assignment pattern but have 2
+module m; int a[3] = '{1, 2, 3, 4}; endmodule
+1: :1:22: fatal: (init): expected 3 elements in assignment pattern but have 4
+module m; int a[2][2]; initial a = '{'{1, 2}, '{1}}; endmodule
+1: :1:47: fatal: (init): expected 2 elements in assignment pattern but have 1
+module m; int a[2]; initial a = '{x: 1}; endmodule
+1: :1:35: error: cannot use structure pattern key with this data type
+module m; int a[2]; initial a = '{0: 1}; endmodule
+1: :1:33: fatal: (init): missing value in assignment pattern and there is no default
+module m; int a[2]; initial a = '{5: 1, default: 0}; endmodule
+1: :1:35: fatal: (init): assignment pattern key is not a valid constant index
+module m; struct {int a; int b;} s; initial s = '{a: 1}; endmodule
+1: :1:49: fatal: (init): missing value in assignment pattern and there is no default
+module m; struct {int a; int b;} s; initial s = '{1, 2, 3}; endmodule
+1: :1:49: fatal: (init): expected 2 elements in assignment pattern but have 3
+module m; int x; initial x = '{1, 2}; endmodule
+1: :1:30: fatal: (init): expected 32 elements in assignment pattern but have 2
+module m; logic x; assign x = '{default: 5}; endmodule
+1: :1:31: error: the type of an assignment pattern must be a structure or array
+module m; task t; endtask initial void'(t()); endmodule
+1: :1:41: error: 't' is not a function
+module m; task t; endtask int x; initial x = t(); endmodule
+1: :1:46: error: 't' is not a function
+module m; function void f; endfunction int x; initial x = f(); endmodule
+1: :1:59: error: void function 'f' cannot be used in an expression
+module m; function int f; endfunction initial f; endmodule
+0: :1:47: warning: ignoring result of function 'f' called as a statement
+module m; int x; initial x(); endmodule
+1: :1:26: error: 'x' is not a task
+module m; int x; initial x.y(); endmodule
+1: :1:26: error: 'x' has no method named 'y'
+module m; wire w; initial w = 1; endmodule
+1: :1:27: error: 'w' cannot be assigned in a procedural block
+module m; reg r; assign r = 1; assign r = 0; endmodule
+1: :1:39: error: (init): variable 'r' is driven by a continuous assignment and cannot also be driven by another
+module m; string s; initial foreach (s[i, j]) $display(i); endmodule
+1: :1:38: error: foreach loop over a string must have one variable
+module m; int x; initial foreach (x[i]) $display(i); endmodule
+0: 
+module m; int a[2]; initial foreach (a[i, j]) $display(i); endmodule
+0: 
+module m; int a[*]; initial foreach (a[i]) $display(i); endmodule
+1: :1:40: error: a foreach loop cannot be used with a wildcard index
+module m; initial foreach (nosuch[i]) $display(i); endmodule
+1: :1:28: error: no visible declaration for 'nosuch'
+module m; event e; initial e = 1; endmodule
+1: :1:28: error: named event 'e' cannot be used in this context
+module m; event e; initial $display(e[0]); endmodule
+1: :1:37: error: named event 'e' cannot be used in this context
+module m; int x; initial -> x; endmodule
+1: :1:29: error: the target of an event trigger must be a named event
+module m; event e[2]; initial @(e); endmodule
+1: :1:33: error: an array of named events cannot be used as a whole here
+module m; chandle c; initial @(c) ; endmodule
+1: :1:32: error: a chandle cannot be used in an event expression
+module m; chandle c; initial c = 5; endmodule
+1: :1:34: error: value of type 'integral' is not compatible with 'chandle'
+module m(input chandle c); endmodule
+1: :1:24: error: port 'c' cannot have chandle type
+module m; semaphore s; initial @(s); endmodule
+0: 
+module m; semaphore s = new; initial s.nosuch(); endmodule
+1: :1:38: error: a semaphore has no method named 'nosuch'
+module m; semaphore s = new; initial s.put(1, 2); endmodule
+1: :1:38: error: wrong number of arguments for method 'put'
+module m; mailbox b = new; initial b.put(); endmodule
+1: :1:36: error: wrong number of arguments for method 'put'
+module m; mailbox #(int) b = new; string s; initial b.put(s); endmodule
+1: :1:59: error: value of type 'string' is not compatible with 'int'
+module m; initial $display(m); endmodule
+1: :1:28: error: no visible declaration for 'm'
+module s; endmodule module m; s u(); initial $display(u); endmodule
+1: :1:55: error: 'u' is an instance and cannot be used in an expression
+module s; endmodule module m; s u(); initial $display(u.x); endmodule
+1: :1:55: error: (init): name 'x' not found in 'u'
+module s(input a); endmodule module m; s u(1, 2); endmodule
+1: :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
+module s(input a); endmodule module m; s u(.b(1)); endmodule
+1: :1:42: warning: (init): missing port connection for 'a'
+module s(input a); endmodule module m; s u(.a(1), .a(1)); endmodule
+1: :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
+module s(input a); endmodule module m; s u(.a(1), 2); endmodule
+1: :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
+module s(input a); endmodule module m; s u(.*); endmodule
+1: :1:42: error: (init): missing port connection for 'a'
+module s(output a); endmodule module m; s u(1); endmodule
+1: :1:45: error: (init): expression cannot be driven by continuous assignment from port 'a'
+module s(output a); endmodule module m; reg r; s u(r + 1); endmodule
+1: :1:52: error: (init): expression cannot be driven by continuous assignment from port 'a'
+module s #(parameter p = 1); endmodule module m; s #(1, 2) u(); endmodule
+1: :1:50: error: (init): module s has 1 parameter but 2 values given
+module s #(parameter p = 1); endmodule module m; s #(.q(1)) u(); endmodule
+1: :1:54: error: (init): module s has no parameter 'q'
+module s #(parameter p = 1); endmodule module m; int x; s #(x) u(); endmodule
+1: :1:61: error: cannot reference variable 'x' in constant expression
+module s #(parameter p); endmodule module m; s u(); endmodule
+1: :1:46: error: (init): missing value for parameter p
+module s #(parameter type t); endmodule module m; s #(5) u(); endmodule
+1: :1:55: error: (init): the value of parameter 't' must be a data type
+module s #(parameter p = 1); endmodule module m; s u(); defparam u.q = 1; endmodule
+1: :1:66: error: (init): module 's' has no parameter 'q'
+module s #(parameter p = 1); endmodule module m; s u(); defparam v.p = 1; endmodule
+1: :1:66: error: (init): cannot find instance for parameter override of 'p'
+module m; s u(); endmodule
+1: :1:11: error: (init): module 's' not found in library WORK
+module m; m u(); endmodule
+1: :1:13: error: (init): maximum instantiation depth of 500 reached
+module m; int x; int x; endmodule
+1: :1:22: error: duplicate declaration of 'x'
+module m; wire w; reg w; endmodule
+1: :1:23: error: duplicate declaration of 'w'
+module m; initial begin : b end initial begin : b end endmodule
+1: :1:41: error: duplicate declaration of 'b'
+module m(a); input a; input a; endmodule
+1: :1:29: error: duplicate declaration of 'a'
+module m(a); endmodule
+1: :1:10: error: missing port declaration for 'a'
+module m; input a; endmodule
+1: :1:17: error: 'a' does not appear in module port list
+module m(input [3:0] a); wire [4:0] a; endmodule
+1: :1:31: error: inconsistent dimensions for 'a'
+module m; and #(1, 2, 3, 4) g(a, b); endmodule
+1: :1:21: error: unexpected , while parsing delay2, expecting one of : or )
+module m; wire a; not g(a); endmodule
+1: :1:26: error: unexpected ) while parsing N-terminal gate instance, expecting ,
+module m; wire a; bufif0 g(a, 1); endmodule
+1: :1:32: error: unexpected ) while parsing enable gate instance, expecting ,
+module m; wire a; nmos g(a, 1); endmodule
+1: :1:30: error: unexpected ) while parsing enable gate instance, expecting ,
+module m; wire a; nmos (strong0, strong1) g(a, 1, 1); endmodule
+1: :1:25: error: unexpected strong0 while parsing net lvalue, expecting one of { or identifier
+module m; wire [3:0] a; wire b; not g[1:0](a, b); endmodule
+1: :1:37: fatal: (init): output terminal width 4 does not match 2 instances in array of gates 'g'
+module m; wire [3:0] a; wire b; tran g[1:0](a, b); endmodule
+1: :1:45: fatal: (init): terminal width 4 does not match 2 instances of switch 'g'
+module m; wire a, b; tran g(a, 1'b1); endmodule
+1: :1:32: error: unexpected number while parsing net lvalue, expecting one of { or identifier
+module m; wire a, b; pullup g(a, b); endmodule
+1: :1:32: error: unexpected , while parsing pull gate instance, expecting )
+module m; wire a, b; tranif1 #(1, 2, 3) g(a, b, 1); endmodule
+1: :1:36: error: unexpected , while parsing delay2, expecting one of : or )
+module m; wire a; pulldown (strong1) g(a); endmodule
+1: :1:36: error: unexpected ) while parsing pulldown strength, expecting ,
+primitive p(output o, input i); table 0 : 1; endtable endprimitive module m; wire a; p g(a); endmodule
+0: :1:88: warning: (init): missing port connection for 'i'
+primitive p(output o, input i); table 0 : 2; endtable endprimitive module m; endmodule
+1: :1:43: error: unexpected error while parsing output symbol, expecting level symbol
+primitive p(output o, input i); table 0 0 : 1; endtable endprimitive module m; endmodule
+1: :1:39: error: expected 2 symbols in UDP table entry but have 3
+primitive p(output o, input i); table 0 : ? : 1; endtable endprimitive module m; endmodule
+1: :1:43: error: '?' is not a valid output symbol
+primitive p(output reg o, input i); table (01) : 1; endtable endprimitive module m; endmodule
+1: :1:51: error: unexpected ; while parsing sequential entry, expecting :
+primitive p(output reg o, input i, j); table (01) (10) : ? : 1; endtable endprimitive module m; endmodule
+1: :1:54: error: a sequential input list may have at most one edge indicator
+primitive p(input i, output o); table 0 : 1; endtable endprimitive module m; endmodule
+1: :1:13: error: unexpected input while parsing UDP output declaration, expecting output
+primitive p(output o, input i); table endtable endprimitive module m; endmodule
+1: :1:39: error: unexpected endtable while parsing level symbol, expecting level symbol
+primitive p(output o, input i); initial o = 1; table 0 : 1; endtable endprimitive module m; endmodule
+1: :1:33: error: unexpected initial while parsing combinational UDP body, expecting table
+module m; genvar i; for (i = 0; i < 4; i = i) begin end endmodule
+1: fatal: (init): WORK.m%genblk1[0] already registered
+module m; int i; for (i = 0; i < 2; i = i + 1) begin end endmodule
+1: :1:23: error: the variable of a loop generate construct must be a genvar but 'i' is not
+module m; int x; if (x) begin end endmodule
+1: :1:22: error: cannot reference variable 'x' in constant expression
+module m; int x; case (x) 1: begin end endcase endmodule
+1: :1:18: error: cannot reference variable 'x' in constant expression
+module m; if (1) begin : b end else begin : b end endmodule
+0: 
+module m; generate if (1) begin : b end : c endgenerate endmodule
+1: :1:43: error: 'c' does not match label 'b'
+module m; wire [2:0] w[2]; assign w = 5; endmodule
+1: :1:39: error: an unpacked array is not compatible with a value which is not an array
+module m; int a[2], b[3]; initial a = b; endmodule
+1: :1:39: error: array with 3 elements is not compatible with an array with 2 elements
+module m; int a[2]; string b[2]; initial a = b; endmodule
+1: :1:46: error: the elements of the arrays have different types
+module m; int a[2]; initial a = 5; endmodule
+1: :1:33: error: an unpacked array is not compatible with a value which is not an array
+module m; int a[2]; initial $display(a + 1); endmodule
+1: :1:38: error: an unpacked array cannot be an operand of this operator
+module m; int a[2]; initial if (a) ; endmodule
+1: :1:33: error: sorry, an unpacked array cannot be used as a whole here
+module m; int q[$]; initial $display(q + 1); endmodule
+1: :1:38: error: an unpacked array cannot be an operand of this operator
+module m; string s; initial s = s + 1; endmodule
+1: :1:33: error: a string cannot be an operand of this operator
+module m; string s; initial s[0:1] = 5; endmodule
+1: :1:29: error: value of type 'string' cannot be indexed
+module m; real r; initial r[0] = 1; endmodule
+1: :1:27: error: value of type 'real' cannot be indexed
+module m; real r; initial $display(r % 2.0); endmodule
+1: :1:36: error: invalid operands for binary expression
+module m; real r; initial $display(r & 1); endmodule
+1: :1:36: error: invalid operands for binary expression
+module m; real r; initial $display({r, 1'b1}); endmodule
+1: :1:37: error: value of type 'real' cannot be used in a concatenation
+module m; real r; initial r <<= 1; endmodule
+1: :1:27: error: the operands of this assignment operator cannot have real type
+module m; real r; initial case (r) inside 1: ; endcase endmodule
+0: 
+module m; struct packed {string s;} x; endmodule
+1: :1:33: error: member 's' of a packed structure cannot have string type
+module m; struct packed {int a[2];} x; endmodule
+1: :1:30: error: member 'a' of a packed structure cannot be an unpacked array
+module m; union packed {int a; byte b;} x; endmodule
+1: :1:37: fatal: (init): member 'b' of a packed union has 8 bits but 'a' has 32
+module m; union {int a; string b;} x; endmodule
+1: :1:11: fatal: (init): sorry, unpacked union types are not supported
+module m; struct {int a;} x; initial $display(x.b); endmodule
+1: :1:47: error: struct has no field named 'b'
+module m; struct {int a;} x; initial x = 5; endmodule
+1: :1:42: error: value of type 'integral' is not compatible with 'struct'
+module m; struct {int a;} x; initial $display(x + 1); endmodule
+1: :1:47: error: invalid operands for binary expression
+module m; enum {A, B} e; initial e = 5; endmodule
+0: :1:38: warning: an integer value should have a cast to be assigned to 'e' which has an enumerated type
+module m; enum bit {A, B, C} e; endmodule
+0: 
+module m; enum {A = 1, B = 1} e; endmodule
+1: :1:24: error: enum names 'A' and 'B' both have value 1
+module m; enum {A = 1, B, C = 2} e; endmodule
+1: :1:27: error: enum names 'B' and 'C' both have value 2
+module m; enum real {A} e; endmodule
+1: :1:16: error: unexpected real while parsing enum base type, expecting identifier
+module m; typedef nosuch t; endmodule
+1: :1:19: error: no data type declaration for 'nosuch'
+module m; nosuch x; endmodule
+1: :1:19: error: unexpected ; while parsing hierarchical instance, expecting (
+module m; int x = nosuch; endmodule
+1: :1:19: error: no visible declaration for 'nosuch'
+module m; initial nosuch; endmodule
+1: :1:19: warning: no visible declaration for 'nosuch', it must be declared in an enclosing instance
+module m; initial $display(nosuch(1)); endmodule
+1: :1:28: warning: no visible declaration for 'nosuch', it must be declared in an enclosing instance
+module m; initial $nosuch; endmodule
+1: :1:19: warning: system task or function '$nosuch' is not supported unless it is provided by a VPI plugin
+module m; int x; initial x = $nosuch(1); endmodule
+1: :1:30: warning: system task or function '$nosuch' is not supported unless it is provided by a VPI plugin
+module m; int x; initial x = $clog2; endmodule
+1: :1:30: error: 0ms+0: $clog2 must have an argument
+module m; int x; initial x = $clog2(1, 2); endmodule
+0: 
+module m; int x; initial x = $bits(); endmodule
+1: :1:30: error: system function '$bits' takes one argument
+module m; initial $display($size(5)); endmodule
+0: 
+module m; int a[2]; initial $display($size(a, 5)); endmodule
+0: 
+module m; int a[2]; initial $display($typename(nosuch)); endmodule
+1: :1:48: error: no visible declaration for 'nosuch'
+module m; initial $readmemh("x"); endmodule
+1: :1:19: fatal: 0ms+0: missing argument for $readmemh
+module m; int x; initial $readmemh("x", x); endmodule
+1: :1:26: fatal: 0ms+0: second argument of $readmemh must be a memory
+module m; initial $cast(5, 6); endmodule
+1: :1:25: error: target cannot be assigned in a procedural block
+module m; int x; initial x = 8'd5'(3); endmodule
+0: 
+module m; int x, n; initial x = n'(3); endmodule
+1: :1:33: error: cannot reference variable 'n' in constant expression
+module m; int x; initial x = 0'(3); endmodule
+1: :1:30: error: the size of a cast must be a positive integer
+module m; int x; initial x = {0{1'b1}}; endmodule
+0: 
+module m; int x; initial x = {-1{1'b1}}; endmodule
+0: 
+module m; int x; initial x = {x{1'b1}}; endmodule
+1: :1:31: error: cannot reference variable 'x' in constant expression
+module m; int x; initial x = {5}; endmodule
+0: 
+module m; int x; initial x = 0'h5; endmodule
+0: :1:30: warning: excess digits in hex constant 0'h5
+module m; int x; initial x = 4'h; endmodule
+1: :1:31: error: unexpected ' while parsing statement item, expecting ;
+module m; int x; initial x = 4'q5; endmodule
+1: :1:31: error: unexpected ' while parsing statement item, expecting ;
+module m; int x; initial x = 2'b12; endmodule
+1: :1:30: error: invalid character '2' in binary number 2'b12
+module m; int x; initial x = 'dx1; endmodule
+1: :1:30: error: invalid character '1' in decimal number 'dx1
+module m; int x; initial x[5:x] = 1; endmodule
+1: :1:30: error: cannot reference variable 'x' in constant expression
+module m; int x; initial x[3+:x] = 1; endmodule
+1: :1:31: error: cannot reference variable 'x' in constant expression
+module m; int x; initial $display(x[1][2]); endmodule
+1: :1:35: error: too many index expressions for 'x' which has 1 dimension
+module m; int x; initial x++ = 5; endmodule
+1: :1:30: error: unexpected = while parsing statement item, expecting ;
+module m; int x; initial 5 = x; endmodule
+1: :1:26: error: unexpected unsigned number while parsing statement item, expecting one of ;, identifier, @, #, begin, fork, system task, void, if, forever, while, repeat, do, for, wait, case, casex, casez, ->, ->>, assign, deassign, force, release, return, assert, assume, cover, restrict, unique, unique0, priority, break, continue, foreach, ++ or --
+module m; int x; initial {x, 5} = 1; endmodule
+1: :1:30: error: unexpected unsigned number while parsing variable lvalue, expecting one of { or identifier
+module m; int x; initial x = (x = 5; endmodule
+1: :1:36: error: unexpected ; while parsing expression, expecting )
+module m; int x; initial x += ; endmodule
+1: :1:31: error: unexpected ; while parsing expression, expecting one of identifier, string, number, unsigned number, real, system task, (, {, null, -, ~, !, &, |, ^, ~&, ~|, ++, ~^ or --
+module m; int x; always_comb #1 x = 1; endmodule
+1: :1:30: error: always_comb and always_latch procedures cannot contain timing controls
+module m; int x; always_comb x = 1; always_comb x = 2; endmodule
+1: :1:49: error: (init): variable 'x' is driven by an always_comb procedure and cannot also be driven by another
+module m; int x; always_ff @(posedge x) begin @(x); end endmodule
+0: 
+module m; always_latch fork join endmodule
+1: :1:24: error: always_comb and always_latch procedures cannot contain timing controls
+module m; final #1; endmodule
+1: :1:17: error: final procedures cannot contain timing controls
+module m; function int f; f = 1; return; endfunction endmodule
+1: :1:34: error: return statement in a non-void function must have an expression
+module m; function void f; return 1; endfunction endmodule
+1: :1:28: error: return statement in a void function cannot have an expression
+module m; function int f(output int x); endfunction int y; initial y = f(5); endmodule
+1: :1:74: error: target cannot be assigned in a procedural block
+module m; function int f(ref int x); endfunction int y; initial y = f(5); endmodule
+1: :1:71: error: the argument for 'x' must be a variable, an element of an unpacked array, or a member of an unpacked structure as it is passed by reference
+module m; function int f(int x); endfunction int y; initial y = f(); endmodule
+1: :1:65: error: expected 1 argument for 'f' but have 0
+module m; function int f(int x); endfunction int y; initial y = f(1, 2); endmodule
+1: :1:65: error: expected 1 argument for 'f' but have 2
+module m; function int f(int x); endfunction int y; initial y = f(.y(1)); endmodule
+1: :1:71: error: 'f' does not have an argument named 'y'
+module m; function int f(int x); endfunction int y; initial y = f(.x(1), .x(2)); endmodule
+1: :1:78: error: argument 'x' already has a value
+module m; function int f(int x); endfunction int y; initial y = f(.x(1), 2); endmodule
+1: :1:74: error: positional argument cannot follow an argument associated by name
+module m; function int f; endfunction : g endmodule
+1: :1:41: error: 'g' does not match function name 'f'
+module m; endmodule : n
+1: :1:23: error: 'n' does not match module name 'm'
+module m; function int f; endfunction function int f; endfunction endmodule
+1: :1:52: error: duplicate declaration of 'f'
+module m; localparam p = p; endmodule
+1: :1:26: error: no visible declaration for 'p'
+module m; localparam p; endmodule
+1: :1:22: error: local parameter declaration must have a default value
+module m; int x; localparam p = x; endmodule
+1: :1:29: error: cannot reference variable 'x' in constant expression
+module m; function int f; int y; f = y / 0; endfunction localparam p = f(); wire [p:0] w; endmodule
+0: 
+module m; function int f; forever ; endfunction endmodule
+0: 
+module m; wire [1000000000:0] w; endmodule
+1: :1:31: fatal: (init): sorry, 'w' has 1000000001 bits which is more than the maximum supported 536870912
+module m; wire [-1:0][3:0] w; initial $display(w[5]); endmodule
+0: 
+module m; int x; wire [x:0] w; endmodule
+1: :1:24: error: cannot reference variable 'x' in constant expression
+module m; wire [2.5:0] w; endmodule
+0: 
+module m; wire [1'bx:0] w; endmodule
+0: 
+module m; int a[-1]; endmodule
+1: :1:16: error: size of array dimension must be positive but is -1
+module m; int a[0]; endmodule
+1: :1:16: error: size of array dimension must be positive but is 0
+module m; int a[1'bx]; endmodule
+0: 
+module m; int q[$:-1]; endmodule
+0: 
+module m; initial #(-1) ; endmodule
+1: :1:19: fatal: 0ms+0: illegal negative delay -1 fs
+module m; initial wait; endmodule
+1: :1:23: error: unexpected ; while parsing wait statement, expecting one of fork or (
+module m; initial wait fork endmodule
+1: :1:29: error: unexpected endmodule while parsing wait statement, expecting ;
+module m; initial fork join_nosuch endmodule
+1: :1:24: error: no visible declaration for 'join_nosuch'
+module m; initial repeat endmodule
+1: :1:26: error: unexpected endmodule while parsing loop statement, expecting (
+module m; initial for (int i = 0; i < 2) ; endmodule
+1: :1:40: error: unexpected ) while parsing loop statement, expecting ;
+module m; initial case (1) endcase endmodule
+1: :1:28: error: unexpected endcase while parsing expression, expecting one of default, identifier, string, number, unsigned number, real, system task, (, {, null, -, ~, !, &, |, ^, ~&, ~|, ++, ~^ or --
+module m; initial case (1) default: ; default: ; endcase endmodule
+1: :1:39: error: multiple default statements within a single case statement
+module m; initial unique if (1) ; else nosuch; endmodule
+1: :1:40: warning: no visible declaration for 'nosuch', it must be declared in an enclosing instance
+module m; initial @(posedge 1.5) ; endmodule
+1: :1:29: error: a real value does not have edges
+module m; initial @nosuch ; endmodule
+1: :1:20: error: no visible declaration for 'nosuch'
+module m; initial @(*) ; always @(posedge) ; endmodule
+1: :1:42: error: unexpected ) while parsing expression, expecting one of identifier, string, number, unsigned number, real, system task, (, {, null, -, ~, !, &, |, ^, ~&, ~|, ++, ~^ or --
+interface i; endinterface module m; i u; endmodule
+1: :1:40: error: unexpected ; while parsing hierarchical instance, expecting (
+interface i; int x; modport p(input y); endinterface module m; i u(); endmodule
+1: :1:37: error: no visible declaration for 'y'
+interface i; int x; modport p(input x); endinterface module s(i.q b); endmodule module m; i u(); s v(u); endmodule
+1: :1:65: error: (init): interface 'i' has no modport 'q'
+interface i; int x; modport p(input x); endinterface module s(i.p b); initial b.x = 1; endmodule module m; i u(); s v(u); endmodule
+1: :1:79: error: (init): 'x' cannot be assigned as it is an input of modport 'p'
+interface i; endinterface module s(i b); endmodule module m; s v(); endmodule
+1: :1:64: error: (init): interface port 'b' of module 's' is not connected
+interface i; endinterface module s(i b); endmodule module m; int x; s v(x); endmodule
+1: :1:73: error: (init): port 'b' must be connected to an instance of an interface
+interface i; endinterface interface j; endinterface module s(i b); endmodule module m; j u(); s v(u); endmodule
+1: :1:99: error: (init): port 'b' is of interface 'i' but the connection is an instance of 'j'
+interface i; modport p(import f); endinterface module m; i u(); endmodule
+1: :1:31: error: no visible declaration for 'f'
+interface i; int x; modport p(import x); endinterface module m; i u(); endmodule
+1: :1:38: error: 'x' is not a task or function
+class c; endclass module m; c o = new(5); endmodule
+1: :1:38: error: the constructor of class 'c' does not have arguments
+class c; function new(int x); endfunction endclass module m; c o = new; endmodule
+1: :1:68: error: expected 1 argument for 'c::new' but have 0
+class c; int x; int x; endclass module m; endmodule
+1: :1:21: error: duplicate declaration of 'x'
+class c; int x; endclass module m; c o; initial o.y = 5; endmodule
+1: :1:51: error: class 'c' has no field named 'y'
+class c; local int x; endclass module m; c o = new; initial o.x = 5; endmodule
+1: :1:63: error: cannot use local member 'x' of class 'c' here
+class c; protected int x; endclass module m; c o = new; initial o.x = 5; endmodule
+1: :1:67: error: cannot use protected member 'x' of class 'c' here
+class c; const int x = 1; endclass module m; c o = new; initial o.x = 5; endmodule
+0: 
+class c; function void f; endfunction endclass module m; c o; initial o.g(); endmodule
+1: :1:73: error: class 'c' has no field named 'g'
+class c; function void f; endfunction endclass module m; c o; int x; initial x = o.f(); endmodule
+1: :1:82: error: void function 'c::f' cannot be used in an expression
+class c extends nosuch; endclass module m; endmodule
+1: :1:17: error: no data type declaration for 'nosuch'
+class c extends c; endclass module m; endmodule
+1: :1:17: error: class 'c' must be declared before it can be extended
+class a; endclass class c extends a; function new; this.x = 1; super.new(); endfunction endclass module m; endmodule
+1: :1:57: error: class 'c' has no field named 'x'
+class c; function new; super.new(); endfunction endclass module m; endmodule
+1: :1:30: error: class 'c' does not extend another class
+class a; function new(int x); endfunction endclass class c extends a; endclass module m; endmodule
+1: :1:58: error: expected 1 argument for 'a::new' but have 0
+class a; virtual function int f; endfunction endclass class c extends a; function void f; endfunction endclass module m; endmodule
+1: :1:74: error: the declaration of 'f' is not the same as that of the virtual method in class 'a'
+class a; virtual function int f(int x); endfunction endclass class c extends a; function int f(string x); endfunction endclass module m; endmodule
+1: :1:96: error: argument 'x' of 'f' is not the same as in the virtual method of class 'a'
+class a; virtual function int f(int x); endfunction endclass class c extends a; function int f(int x, int y); endfunction endclass module m; endmodule
+1: :1:81: error: the declaration of 'f' is not the same as that of the virtual method in class 'a'
+class a; pure virtual function int f; endclass module m; endmodule
+1: :1:23: error: a pure method can only be declared in a virtual class
+virtual class a; pure function int f; endclass module m; endmodule
+1: :1:23: error: a pure method must be virtual
+virtual class a; endclass module m; a o = new; endmodule
+1: :1:43: error: cannot create an object of virtual class 'a'
+virtual class a; pure virtual function int f; endclass class c extends a; endclass module m; endmodule
+1: :1:62: error: class 'c' does not have a body for pure method 'f'
+class a; endclass class b; endclass module m; a x; b y; initial x = y; endmodule
+1: :1:69: error: value of type 'b' is not compatible with 'a'
+class a; endclass module m; a x; initial x = 5; endmodule
+1: :1:46: error: value of type 'integral' is not compatible with 'class'
+class a; endclass module m; a x; initial $display(x + 1); endmodule
+1: :1:51: error: invalid operands for binary expression
+class a; extern function int f; endclass module m; endmodule
+1: :1:17: error: no body for extern method 'a::f'
+class a; endclass function int a::f; endfunction module m; endmodule
+1: :1:35: error: class 'a' does not have an extern declaration of function 'f'
+class a; extern function int f; endclass function void a::f; endfunction module m; endmodule
+0: 
+class a; static int x; function int f; return this.x; endfunction static function int g; return this.x; endfunction endclass module m; endmodule
+1: :1:97: error: this can only be used in a method of a class which is not static
+class a; int x; static function int g; return x; endfunction endclass module m; endmodule
+1: :1:47: error: member 'x' cannot be used here as it is not static
+module m; initial $display(this); endmodule
+1: :1:28: error: this can only be used in a method of a class which is not static
+module m; initial $display(super.x); endmodule
+1: :1:28: error: super can only be used in a method of a class which is not static
+module m; initial $display(null + 1); endmodule
+1: :1:28: fatal: (init): sorry, null cannot be used here
+interface class c; endclass module m; endmodule
+1: :1:11: error: unexpected class while parsing interface declaration, expecting identifier
+class c #(int p = 1); endclass module m; endmodule
+1: :1:9: error: sorry, class 'c' cannot have parameters
+class c; function int f; endfunction : g endclass module m; endmodule
+1: :1:40: error: 'g' does not match function name 'f'
+class c; endclass : d module m; endmodule
+1: :1:21: error: 'd' does not match class name 'c'
+class c; rand int x; constraint k {x > y;} endclass module m; endmodule
+0: 
+module m; clocking cb @(posedge nosuch); endclocking endmodule
+0: 
+module m; default clocking nosuch; endmodule
+0: 
+module m; initial ##1; endmodule
+1: :1:19: error: unexpected ## while parsing statement item, expecting one of ;, identifier, @, #, begin, fork, system task, void, if, forever, while, repeat, do, for, wait, case, casex, casez, ->, ->>, assign, deassign, force, release, return, assert, assume, cover, restrict, unique, unique0, priority, break, continue, foreach, ++ or --
+module m; assert property (@(posedge nosuch) 1); endmodule
+0: :1:11: warning: sorry, 1 concurrent assertion in this file is not checked: no visible declaration for nosuch
+module m; logic a; assert property (a); endmodule
+0: :1:20: warning: sorry, 1 concurrent assertion in this file is not checked: the property does not have a clock
+module m; logic a; assert property (@(posedge a) nosuch); endmodule
+0: :1:20: warning: sorry, 1 concurrent assertion in this file is not checked: no visible declaration for nosuch
+module m; logic a; assert property (@(posedge a) a ##[2:1] a); endmodule
+0: :1:52: warning: (init): sorry, the assertion is not checked as the bounds of a delay or repetition are not valid
+module m; logic a; assert property (@(posedge a) $past(a, 0)); endmodule
+0: :1:20: warning: sorry, 1 concurrent assertion in this file is not checked: number of clock ticks must be at least one
+module m; logic a; assert property (@(posedge a) $rose()); endmodule
+0: :1:20: warning: sorry, 1 concurrent assertion in this file is not checked: unexpected )
+module m; logic a; property p; @(posedge a) a; endproperty assert property (p(1)); endmodule
+0: :1:60: warning: sorry, 1 concurrent assertion in this file is not checked: wrong arguments for p
+module m; logic a; property p(x); @(posedge a) x; endproperty assert property (p); endmodule
+0: :1:63: warning: sorry, 1 concurrent assertion in this file is not checked: argument x of p is missing
+module m; specify specparam p = nosuch; endspecify endmodule
+1: :1:33: error: no visible declaration for 'nosuch'
+module m(input a, output b); specify (a => c) = 1; endspecify endmodule
+1: :1:44: error: no visible declaration for 'c'
+module m(input a, output b); specify (a => b) = (1, 2, 3, 4); endspecify endmodule
+1: :1:49: error: a module path must have one, two, three, six or twelve delays but found 4
+module m(input a, output b); specify (b => a) = 1; endspecify endmodule
+0: warning: (init): missing port connections for 'a' and 'b'
+module m(input a, output b); specify $setup(a, posedge b, -1); endspecify endmodule
+0: warning: (init): missing port connections for 'a' and 'b'
+module m(input a, output b); specify $setup(a, posedge b, 1, 5); endspecify endmodule
+1: :1:62: error: unexpected unsigned number while parsing setup/hold timing check, expecting )
+module m(input a, output b); wire n; specify $setup(a, posedge b, 1, n); endspecify endmodule
+1: :1:70: error: notifier 'n' must be a variable
+module m(input a, output b); specify $width(a, 1); endspecify endmodule
+0: warning: (init): missing port connections for 'a' and 'b'
+module m; bind nosuch m2 u(); endmodule
+1: :1:16: error: target instance 'nosuch' of bind directive not found
+module m; bind m nosuch u(); endmodule
+1: :1:18: error: (init): module 'nosuch' not found in library WORK
+import nosuch::*; module m; endmodule
+1: :1:8: error: no package named 'nosuch' in working library
+package p; int x; endpackage import p::y; module m; endmodule
+1: :1:37: error: package 'p' does not contain a declaration of 'y'
+package p; int x; endpackage package q; int x; endpackage module m; import p::*; import q::*; initial x = 1; endmodule
+1: :1:103: error: 'x' is imported from more than one package
+package p; module s; endmodule endpackage module m; endmodule
+1: :1:12: error: unexpected module while parsing package or generate item declaration, expecting one of wire, uwire, supply0, supply1, tri, tri0, tri1, triand, trior, trireg, wand, wor, interconnect, reg, struct, union, typedef, enum, int, integer, real, shortreal, realtime, time, event, identifier, var, const, static, automatic, logic, bit, shortint, longint, byte, string, import, task, function, localparam, parameter, class, virtual, property or sequence
+package p; endpackage : q module m; endmodule
+1: :1:25: error: 'q' does not match package name 'p'
+import "DPI-C" function int f(nosuch x); module m; endmodule
+1: :1:31: error: no data type declaration for 'nosuch'
+import "DPI" function int f(int x); module m; endmodule
+1: :1:8: error: expected "DPI-C" but found "DPI"
+import "DPI-X" function int f(int x); module m; endmodule
+1: :1:8: error: expected "DPI-C" but found "DPI-X"
+export "DPI-C" function nosuch; module m; endmodule
+0: :1:1: warning: sorry, 'nosuch' cannot be called from C as the export of functions and tasks is not supported
+timeunit 5ns; module m; endmodule
+1: :1:1: error: invalid order of magnitude in time units declaration
+module m; timeunit 1ps; timeprecision 1ns; endmodule
+1: :1:1: error: the time precision cannot be larger than the time unit
+module m; timeunit 3ns; endmodule
+1: :1:11: error: invalid order of magnitude in time units declaration
+`timescale 1ps/1ns
+1: :1:1: error: the time precision cannot be larger than the time unit
+`timescale 1/1ns
+1: :1:13: error: unexpected / while parsing time unit, expecting identifier
+`timescale foo
+1: :1:12: error: unexpected identifier while parsing timescale compiler directive, expecting one of unsigned number or time literal
+`define
+1: :1:8: error: unexpected newline while parsing text macro name, expecting one of white space or identifier
+`define f(x
+1: :1:12: error: unexpected newline while parsing text macro name, expecting one of white space, =, , or )
+`define f(x) x
+1: fatal: cannot find unit WORK.M in library WORK
+`undef
+1: :1:7: error: unexpected newline while parsing undef compiler directive, expecting one of white space or identifier
+`include
+1: :1:9: error: unexpected newline while parsing include compiler directive, expecting one of white space or string
+`ifdef
+1: :1:7: error: unexpected newline while parsing ifdef condition, expecting one of white space, identifier or (
+`ifdef X
+1: :1:9: error: unexpected end of file while parsing conditional compilation directive, expecting one of `elsif, `else or `endif
+`else
+1: :1:1: error: unexpected `else while parsing block of text, expecting one of `define, macro usage, `ifdef, `ifndef, `include, text or white space
+`endif
+1: :1:1: error: unexpected `endif while parsing block of text, expecting one of `define, macro usage, `ifdef, `ifndef, `include, text or white space
+`elsif X
+1: :1:1: error: unexpected `elsif while parsing block of text, expecting one of `define, macro usage, `ifdef, `ifndef, `include, text or white space
+`nosuch
+1: :1:1: warning: macro 'nosuch' undefined
+`line
+1: :1:6: error: expected a line number, a file name and a level after `line
+`default_nettype nosuch
+1: :1:18: error: unexpected identifier while parsing default_nettype directive, expecting one of wire, tri, tri0, tri1, wand, triand, wor, trior, trireg, uwire or none
+`unconnected_drive foo
+1: :1:20: error: unexpected identifier while parsing unconnected_drive directive, expecting one of pull0 or pull1
+`begin_keywords "foo"
+1: :1:17: error: "foo" is not a recognised Verilog or System Verilog version
+`end_keywords
+1: :1:1: error: `end_keywords directive without matching `begin_keywords
+`resetall foo
+1: :1:11: error: unexpected identifier while parsing description, expecting one of ;, primitive, module, interface, package, program, class, typedef, import, parameter, localparam, function, task or bind
+`celldefine foo
+1: :1:13: error: unexpected identifier while parsing description, expecting one of ;, primitive, module, interface, package, program, class, typedef, import, parameter, localparam, function, task or bind
+`pragma protect begin
+1: fatal: cannot find unit WORK.M in library WORK
+module m; int x; initial x = $clog2(); endmodule
+1: :1:30: error: 0ms+0: $clog2 must have an argument
+module m; real r; initial r = 1.0 << 1; endmodule
+1: :1:31: error: invalid operands for binary expression
+module m; real r; initial r += 1.5; endmodule
+0: 
+module m; real r; int i; initial i |= r; endmodule
+1: :1:34: error: the operands of this assignment operator cannot have real type
+module m; timeprecision 1ns; timeunit 1ps; endmodule
+1: :1:1: error: the time precision cannot be larger than the time unit
+module m; timeprecision 1ns; timeunit 1us; endmodule
+0: 
+module m; timeprecision 1ns; endmodule
+0: 
+module m; timeunit 1ps / 1ns; endmodule
+1: :1:11: error: the time precision cannot be larger than the time unit
+module m; logic [31:0] w[1 << 26]; endmodule
+1: :1:24: fatal: (init): sorry, 'w' has 2147483648 bits which is more than the maximum supported 536870912

@@ -201,6 +201,7 @@ typedef struct {
 } find_checks_t;
 
 #define MAX_CAPTURE 50   // Limited by the number of arguments
+#define MAX_SIGNAL_BYTES (UINT32_C(1) << 29)
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v);
@@ -408,6 +409,16 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
             if (!vlog_is_vector_type(vlog_type(d)))
                fatal_at(vlog_loc(d), "sorry, member %pQ of an unpacked "
                         "structure cannot have this type", vlog_ident(d));
+         }
+
+         // See 1800-2023 section 7.3.1
+         for (int i = 1; i < ndecls && kind == V_UNION_DECL; i++) {
+            vlog_node_t d0 = vlog_decl(v, 0), d = vlog_decl(v, i);
+            const unsigned w0 = vlog_width(d0), w = vlog_width(d);
+            if (w != w0)
+               fatal_at(vlog_loc(d), "member %pQ of a packed union has %u "
+                        "bits but %pQ has %u", vlog_ident(d), w,
+                        vlog_ident(d0), w0);
          }
 
          ti->twostate = ndecls > 0;
@@ -7862,7 +7873,7 @@ static mir_value_t vlog_lower_pattern_expr(vlog_gen_t *g, vlog_node_t v,
          if (mir_get_const(g->mu, key, &ival) && ival >= 0 && ival < nelems)
             keys[i] = ival;
          else
-            error_at(vlog_loc(vlog_left(item)), "assignment pattern key is "
+            fatal_at(vlog_loc(vlog_left(item)), "assignment pattern key is "
                      "not a valid constant index");
       }
       else {
@@ -15991,6 +16002,19 @@ static mir_value_t vlog_wired_resolution(vlog_gen_t *g, vlog_node_t net)
    return mir_build_link_var(g->mu, pkg, ident_new(name), t_resolution);
 }
 
+static unsigned vlog_signal_size(vlog_node_t v, const type_info_t *ti)
+{
+   // The runtime keeps several values with one byte for each bit
+
+   const uint64_t total = (uint64_t)ti->size * vlog_size(v);
+   if (total * ti->elemsz > MAX_SIGNAL_BYTES)
+      fatal_at(vlog_loc(v), "sorry, %pQ has %"PRIu64" bits which is more than "
+               "the maximum supported %u", vlog_ident(v), total,
+               MAX_SIGNAL_BYTES / ti->elemsz);
+
+   return total;
+}
+
 static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
                                 mir_value_t resfn)
 {
@@ -16001,7 +16025,7 @@ static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    assert(wrap != NULL);
 
    const type_info_t *ti = vlog_decl_info(g, v);
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_signal_size(v, ti);
 
    mir_value_t value = mir_const(g->mu, t_net_value, LOGIC_Z);
    mir_value_t count = mir_const(g->mu, t_offset, total_size);
@@ -16113,7 +16137,7 @@ static void vlog_lower_var_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_signal_size(v, ti);
 
    assert(wrap != NULL);
 

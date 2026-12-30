@@ -57,7 +57,8 @@ static void vlog_check_stmts(vlog_node_t v);
 static void vlog_check_func_fork_cb(vlog_node_t v, void *context);
 static bool vlog_check_named_event(vlog_node_t v);
 static void vlog_check_no_fork(vlog_node_t v, const char *where);
-static void vlog_check_no_timing(vlog_node_t v, bool func);
+static void vlog_check_no_timing(vlog_node_t v, const char *where,
+                                 bool func);
 static void vlog_check_ranges(vlog_node_t v);
 static type_mask_t vlog_check_expr(vlog_node_t v);
 static void vlog_check_no_inc_dec(vlog_node_t v);
@@ -1409,7 +1410,7 @@ static void vlog_check_func_decl(vlog_node_t v)
    // See 1800-2023 section 13.4
    const int nstmts = vlog_stmts(v);
    for (int i = 0; i < nstmts; i++)
-      vlog_check_no_timing(vlog_stmt(v, i), true);
+      vlog_check_no_timing(vlog_stmt(v, i), "functions", true);
 }
 
 static void vlog_check_task_decl(vlog_node_t v)
@@ -2256,11 +2257,8 @@ static void vlog_check_inst_list(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
-static void vlog_check_no_timing(vlog_node_t v, bool func)
+static void vlog_check_no_timing(vlog_node_t v, const char *where, bool func)
 {
-   const char *where =
-      func ? "functions" : "always_comb and always_latch procedures";
-
    switch (vlog_kind(v)) {
    case V_FORK:
       if (func)
@@ -2282,7 +2280,7 @@ static void vlog_check_no_timing(vlog_node_t v, bool func)
       {
          const int nconds = vlog_conds(v);
          for (int i = 0; i < nconds; i++)
-            vlog_check_no_timing(vlog_cond(v, i), func);
+            vlog_check_no_timing(vlog_cond(v, i), where, func);
       }
       break;
    case V_COND:
@@ -2298,7 +2296,7 @@ static void vlog_check_no_timing(vlog_node_t v, bool func)
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
-            vlog_check_no_timing(vlog_stmt(v, i), func);
+            vlog_check_no_timing(vlog_stmt(v, i), where, func);
       }
       break;
    default:
@@ -2391,7 +2389,8 @@ static void vlog_check_always(vlog_node_t v)
    case V_ALWAYS_LATCH:
       // See 1800-2023 section 9.2.2.2
       if (vlog_stmts(v) > 0) {
-         vlog_check_no_timing(vlog_stmt(v, 0), false);
+         vlog_check_no_timing(vlog_stmt(v, 0), "always_comb and always_latch "
+                              "procedures", false);
 
          bool found = false;
          vlog_visit_only(v, implicit_event_cb, &found, V_REF);
@@ -3187,7 +3186,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_SHIFT_RL:
    case V_BINARY_SHIFT_LA:
    case V_BINARY_SHIFT_RA:
-      allow = TM_INTEGRAL | TM_CONST;
+      allow = TM_INTEGRAL;
       break;
    case V_BINARY_WILD_EQ:
    case V_BINARY_WILD_NEQ:
@@ -3574,7 +3573,20 @@ static type_mask_t vlog_check_op_assign(vlog_node_t v)
 
    vlog_check_assign_op_target(v);
 
-   vlog_check_expr(value);
+   type_mask_t vmask = vlog_check_expr(value);
+
+   switch (vlog_subkind(v)) {
+   case V_ASSIGN_PLUS:
+   case V_ASSIGN_MINUS:
+   case V_ASSIGN_TIMES:
+   case V_ASSIGN_DIVIDE:
+      break;
+   default:
+      // See table 11-1 in 1800-2023 section 11.3
+      if (tmask != TM_ERROR && vmask != TM_ERROR && ((tmask | vmask) & TM_REAL))
+         error_at(vlog_loc(v), "the operands of this assignment operator "
+                  "cannot have real type");
+   }
 
    return tmask;
 }
@@ -4366,6 +4378,8 @@ void vlog_check(vlog_node_t v)
    case V_FINAL:
       vlog_check_stmts(v);
       vlog_check_no_fork(v, "a final procedure");
+      for (int i = 0; i < vlog_stmts(v); i++)
+         vlog_check_no_timing(vlog_stmt(v, i), "final procedures", true);
       break;
    case V_INITIAL:
       vlog_check_stmts(v);

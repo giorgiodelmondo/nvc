@@ -1106,9 +1106,11 @@ static void p_timeunits_declaration(vlog_node_t parent)
 
          time_precision = value * scale;
 
-         if (valid && time_precision > time_scale)
+         if (valid && time_precision > time_scale) {
             error_at(CURRENT_LOC, "the time precision cannot be larger than "
                      "the time unit");
+            time_precision = time_scale;
+         }
       }
    }
    else
@@ -15758,6 +15760,14 @@ static vlog_node_t p_genvar_initialization(vlog_node_t *var)
 
    vlog_symtab_lookup(symtab, ref);
 
+   if (vlog_has_ref(ref) && vlog_kind(vlog_ref(ref)) != V_GENVAR_DECL) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(ref));
+      diag_printf(d, "the variable of a loop generate construct must be a "
+                  "genvar but %pQ is not", id);
+      diag_hint(d, vlog_loc(vlog_ref(ref)), "%pQ declared here", id);
+      diag_emit(d);
+   }
+
    consume(tEQ);
 
    vlog_node_t a = vlog_new(V_BASSIGN);
@@ -19542,6 +19552,12 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
 
    end_class_scope();
    process_checks(first_item);
+
+   // The two can be declared in any order
+   if (time_scale != save_scale && time_precision != save_prec
+       && time_precision > time_scale)
+      error_at(vlog_loc(mod), "the time precision cannot be larger than the "
+               "time unit");
 
    time_scale = save_scale;
    time_precision = save_prec;

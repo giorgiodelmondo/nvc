@@ -139,6 +139,18 @@ static vlog_node_t pattern_to_list(vlog_node_t v)
    return list;
 }
 
+static bool has_parameter(vlog_node_t mod, ident_t name)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_kind(d) == V_PARAM_DECL && vlog_ident(d) == name)
+         return true;
+   }
+
+   return false;
+}
+
 static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
 {
    vlog_node_t value = NULL;
@@ -556,6 +568,15 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
          error_at(vlog_loc(inst), "module %s has %d parameter%s but %d "
                   "values given", istr(vlog_ident2(mod)), pidx,
                   pidx != 1 ? "s" : "", nparams);
+
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(inst, i);
+         if (vlog_has_ident(p) && !has_parameter(mod, vlog_ident(p))) {
+            error_at(vlog_loc(p), "module %s has no parameter %pQ",
+                     istr(vlog_ident2(mod)), vlog_ident(p));
+            break;
+         }
+      }
    }
 
    const int nstmts = vlog_stmts(copy);
@@ -866,18 +887,6 @@ static void resolve_patterns_cb(vlog_node_t v, void *ctx)
    default:
       break;
    }
-}
-
-static bool has_parameter(vlog_node_t mod, ident_t name)
-{
-   const int ndecls = vlog_decls(mod);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(mod, i);
-      if (vlog_kind(d) == V_PARAM_DECL && vlog_ident(d) == name)
-         return true;
-   }
-
-   return false;
 }
 
 static vlog_node_t replace_nets_cb(vlog_node_t v, void *ctx)
