@@ -247,13 +247,17 @@ const char *next_option(int *pos, int objc, Tcl_Obj *const objv[])
    return opt;
 }
 
-static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name);
+static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
+                                          const char **suffix);
 
 static shell_object_t *get_object(tcl_shell_t *sh, const char *name)
 {
-   shell_object_t *obj = shell_find_object(sh, name);
-   if (obj == NULL)
+   const char *suffix;
+   shell_object_t *obj = shell_find_element(sh, name, &suffix);
+   if (obj == NULL || *suffix != '\0') {
       tcl_error(sh, "cannot find name '%s'", name);
+      return NULL;
+   }
 
    return obj;
 }
@@ -1431,8 +1435,6 @@ typedef struct {
 } shell_loop_search_t;
 
 static shell_object_t *shell_find_exact(tcl_shell_t *sh, const char *name);
-static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
-                                          const char **suffix);
 static shell_value_t *shell_get_value(tcl_shell_t *sh, const char *name,
                                       const char **suffix);
 static const void *shell_value_data(const shell_value_t *sv);
@@ -4942,7 +4944,7 @@ static shell_object_t *shell_find_object(tcl_shell_t *sh, const char *name)
    return inner->name == ident_new(slash + 1) ? inner : obj;
 }
 
-static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
+static shell_object_t *shell_find_longest(tcl_shell_t *sh, const char *name,
                                           const char **suffix)
 {
    // Find the object with the longest name and return the indexes and
@@ -4962,6 +4964,37 @@ static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
       *suffix = name + len;
    }
 
+   return obj;
+}
+
+static shell_object_t *shell_find_element(tcl_shell_t *sh, const char *name,
+                                          const char **suffix)
+{
+   shell_object_t *obj = shell_find_longest(sh, name, suffix);
+   if (obj != NULL || *name == '\0')
+      return obj;
+
+   // Paths begin below the top level: accept also a name without the first
+   // slash and one with the name of the top level in front
+   char *path LOCAL = xasprintf("%s%s", *name == '/' ? "" : "/", name);
+   const char *rest;
+   if (*name != '/' && (obj = shell_find_longest(sh, path, &rest)) != NULL)
+      ;
+   else {
+      ident_t top = sh->regions->obj.name;
+      const size_t len = ident_len(top);
+      if (strncasecmp(path + 1, istr(top), len) != 0)
+         return NULL;
+      else if (path[len + 1] == '\0')
+         return &(sh->regions->obj);
+      else if (path[len + 1] != '/')
+         return NULL;
+
+      if ((obj = shell_find_longest(sh, path + len + 1, &rest)) == NULL)
+         return NULL;
+   }
+
+   *suffix = name + strlen(name) - strlen(rest);
    return obj;
 }
 

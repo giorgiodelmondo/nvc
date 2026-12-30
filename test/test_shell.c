@@ -87,6 +87,9 @@ START_TEST(test_examine1)
       { "/p", "42000000 FS" },
       { "/ss", "('a', NUL)" },
       { "/n /m", "200 -3" },
+      { "x", "5" },
+      { "/examine1/x examine1/m", "5 -3" },
+      { "/EXAMINE1/v(2)", "BAR" },
    };
 
    for (int i = 0; i < ARRAY_LEN(tests); i++) {
