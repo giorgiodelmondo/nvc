@@ -5471,6 +5471,8 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
          if (type_const_bounds(type))
             return emit_const(vtype_bool(),
                               direction_of(type, dim) == RANGE_TO);
+         else if (type_is_scalar(type))
+            return emit_not(lower_range_dir(lu, range_of(type, dim)));
          else {
             vcode_reg_t name_reg = lower_attr_prefix(lu, name);
             return emit_not(lower_array_dir(lu, type, dim, name_reg));

@@ -5758,6 +5758,7 @@ static tree_t solve_all(nametab_t *tab, tree_t t)
       return t;
 
    tree_t prefix = solve_types(tab, tree_value(t), NULL);
+   tree_set_value(t, prefix);   // May be a call without arguments
 
    type_t type = get_type_or_null(prefix);
    if (type == NULL) {
