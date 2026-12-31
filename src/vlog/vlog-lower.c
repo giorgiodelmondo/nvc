@@ -16029,6 +16029,26 @@ static unsigned vlog_signal_size(vlog_node_t v, const type_info_t *ti)
    return total;
 }
 
+static void vlog_lower_net_value(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
+{
+   // The value in the declaration of a net is a continuous assignment
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
+   ident_t sym = ident_sprintf("%s.%s#assign", istr(parent),
+                               istr(vlog_ident(v)));
+   mir_defer(g->mir, sym, parent, MIR_UNIT_PROCESS,
+             vlog_lower_deferred, vlog_to_object(v));
+
+   mir_value_t self = mir_build_context_upref(g->mu, 0);
+   mir_value_t args[] = { self };
+   mir_value_t closure = mir_build_closure(g->mu, sym, t_offset, args, 1);
+   mir_value_t locus = mir_build_debug_locus(g->mu, tree_to_object(wrap));
+
+   mir_build_process_init(g->mu, closure, locus);
+}
+
 static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
                                 mir_value_t resfn)
 {
@@ -16062,20 +16082,8 @@ static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    mir_put_object(g->mu, v, var);
 
-   if (vlog_has_value(v)) {
-      ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
-      ident_t sym = ident_sprintf("%s.%s#assign", istr(parent),
-                                  istr(vlog_ident(v)));
-      mir_defer(g->mir, sym, parent, MIR_UNIT_PROCESS,
-                vlog_lower_deferred, vlog_to_object(v));
-
-      mir_value_t self = mir_build_context_upref(g->mu, 0);
-      mir_value_t args[] = { self };
-      mir_value_t closure = mir_build_closure(g->mu, sym, t_offset, args, 1);
-      mir_value_t locus = mir_build_debug_locus(g->mu, tree_to_object(wrap));
-
-      mir_build_process_init(g->mu, closure, locus);
-   }
+   if (vlog_has_value(v))
+      vlog_lower_net_value(g, v, wrap);
 }
 
 static void vlog_lower_default_init(vlog_gen_t *g, mir_value_t ptr,
@@ -17004,8 +17012,12 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       case V_NET_DECL:
          if (mir_is_null(mir_search_object(mu, d, &hops)))
             vlog_lower_net_decl(&g, d, hash_get(map, d), resfn);
-         else
+         else {
             assert(hops == 0); // Port
+
+            if (vlog_has_value(d))
+               vlog_lower_net_value(&g, d, hash_get(map, d));
+         }
          break;
       case V_VAR_DECL:
          if (mir_is_null(mir_search_object(mu, d, &hops)))

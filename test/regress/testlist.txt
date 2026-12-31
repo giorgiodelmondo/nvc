@@ -2113,3 +2113,4 @@ vlogext1        shell
 readmem3        verilog,gold
 system1         verilog
 hiername3       verilog
+netport1        verilog
