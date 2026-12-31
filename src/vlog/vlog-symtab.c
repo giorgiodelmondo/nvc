@@ -20,6 +20,7 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "object.h"
 #include "printf.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-symtab.h"
@@ -241,6 +242,14 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
          block = s->nested.items[i];
    }
 
+   if (block == NULL && s->container != NULL
+       && vlog_kind(s->container) == V_CLASS_DECL) {
+      // The body of a method is parsed after the end of the class
+      vlog_node_t owner, m = vlog_class_member(s->container, name, &owner);
+      if (m != NULL && vlog_kind(m) == V_TASK_DECL)
+         block = m;
+   }
+
    const vlog_symbol_t *sym = NULL;
    if (block == NULL && ((sym = scope_find(s, name)) == NULL
                          || sym->node == NULL))
@@ -289,6 +298,13 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
             else if (it->container != NULL
                      && vlog_kind(it->container) == V_FUNC_DECL)
                return true;   // Cannot wait for a process
+         }
+
+         if (vlog_ival(d) == 0
+             && arena_frozen(object_arena(vlog_to_object(d)))) {
+            error_at(vlog_loc(v), "sorry, task %pQ of a package cannot be "
+                     "disabled from another design unit", vlog_ident(d));
+            return true;
          }
 
          if (vlog_ival(d) == 0)

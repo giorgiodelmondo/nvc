@@ -745,6 +745,12 @@ static void vlog_check_nbassign_ref(vlog_node_t v)
          error_at(vlog_loc(v), "argument %pQ is passed by reference and "
                   "cannot be the target of a non-blocking assignment",
                   vlog_ident(v));
+      else if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_TF_PORT_DECL)
+         error_at(vlog_loc(v), "sorry, argument %pQ cannot be the target of "
+                  "a non-blocking assignment", vlog_ident(v));
+      else if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_LOCAL_DECL)
+         error_at(vlog_loc(v), "automatic variable %pQ cannot be the target "
+                  "of a non-blocking assignment", vlog_ident(v));
       else if (vlog_is_heap_object(v))
          error_at(vlog_loc(v), "a dynamic array, one of its elements or an "
                   "object of a class cannot be the target of a non-blocking "
@@ -972,8 +978,11 @@ static void vlog_check_port_decl(vlog_node_t v)
       vlog_node_t ref = vlog_ref(v);
       vlog_node_t type = vlog_type(v);
 
+      // Both are signed if one of them is, see 1800-2023 section 23.2.2.1
       if (vlog_flags(type) & VLOG_F_SIGNED)
          vlog_set_flags(vlog_type(ref), VLOG_F_SIGNED);
+      else if (is_implicit_data_type(type) && vlog_is_signed(ref))
+         vlog_set_flags(type, VLOG_F_SIGNED);
 
       if (is_implicit_data_type(type) && vlog_ranges(type) == 0)
          vlog_set_type(v, vlog_type(ref));
@@ -1199,6 +1208,13 @@ static void vlog_check_enum_decl(vlog_node_t v)
    vlog_check_decls(v);
 
    // See 1800-2023 section 6.19
+
+   if (vlog_has_unpacked_dims(vlog_type(v))
+       || vlog_has_dynamic_dims(vlog_type(v))) {
+      error_at(vlog_loc(v), "the base type of an enumeration must be an "
+               "integral type and not an array");
+      return;
+   }
 
    const bool two_state = vlog_is_two_state(vlog_type(v));
    vlog_node_t unknown = NULL;

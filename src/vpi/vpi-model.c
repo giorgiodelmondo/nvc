@@ -2354,10 +2354,12 @@ rt_scope_t *vpi_calling_scope(void)
    // A task may be called from another instance than its own
 
    vpi_context_t *c = vpi_context();
-   rt_model_t *m = vpi_get_model(c);
-
    if (c->inputs == NULL)
       return NULL;
+
+   rt_model_t *m = c->model ?: get_model_or_null();
+   if (m == NULL)
+      return NULL;   // There is no hierarchy in a constant function
 
    return vpi_context_scope(m, c->inputs[1].pointer);
 }
@@ -2507,7 +2509,7 @@ bool vpi_is_real(vpiHandle handle)
    return in != NULL && in[0].integer == VPI_ARG_REAL;
 }
 
-void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args)
+void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args, tlab_t *tlab)
 {
    // Return the value written to an argument by the last system task call
    // or the old value which was passed in if there was none
@@ -2531,8 +2533,13 @@ void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args)
       args[1].integer = arg->output[nwords];
    }
    else {
-      args[0].pointer = arg->output;
-      args[1].pointer = arg->output + nwords;
+      // The variable refers to this copy after the next call
+      const size_t nbytes = nwords * 2 * sizeof(uint64_t);
+      uint64_t *bits = tlab_alloc(tlab, nbytes);
+      memcpy(bits, arg->output, nbytes);
+
+      args[0].pointer = bits;
+      args[1].pointer = bits + nwords;
    }
 }
 

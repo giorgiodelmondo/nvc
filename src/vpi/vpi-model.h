@@ -58,7 +58,7 @@ void vpi_context_free(vpi_context_t *c);
 
 vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where);
 void vpi_call_foreign(vpiHandle handle, jit_scalar_t *args, tlab_t *tlab);
-void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args);
+void vpi_fetch_output(vlog_node_t where, jit_scalar_t *args, tlab_t *tlab);
 bool vpi_is_systf(ident_t name);
 PLI_INT32 vpi_func_type(ident_t name);
 unsigned vpi_func_size(ident_t name);

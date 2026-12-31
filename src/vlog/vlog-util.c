@@ -97,6 +97,14 @@ bool vlog_get_const(vlog_node_t v, int64_t *value)
          return vlog_get_const(vlog_param(v, 0), value);
       else
          return false;
+   case V_UNARY:
+      if (vlog_subkind(v) == V_UNARY_NEG && vlog_get_const(vlog_value(v), value)
+          && *value > INT_MIN && *value <= INT_MAX) {
+         *value = -*value;
+         return true;
+      }
+      else
+         return false;
    default:
       return false;
    }
@@ -908,7 +916,9 @@ bool vlog_is_signed(vlog_node_t v)
    case V_BIT_SELECT:
       if (vlog_is_element(v))
          return vlog_is_signed(vlog_value(v));
-      else if (!is_array_result(vlog_value(v)) && !vlog_has_ref(vlog_value(v)))
+      else if (vlog_kind(vlog_value(v)) != V_ARRAY_METHOD
+               && !is_array_result(vlog_value(v))
+               && !vlog_has_ref(vlog_value(v)))
          return false;
       else {
          vlog_node_t d = vlog_get_dim(vlog_value(v), vlog_params(v) - 1);
@@ -1150,6 +1160,23 @@ static bool has_string_elements(vlog_node_t v)
       && vlog_subkind(dt) == DT_STRING;
 }
 
+bool vlog_is_literal_concat(vlog_node_t v)
+{
+   // True for a concatenation of string literals
+
+   if (vlog_kind(v) != V_CONCAT)
+      return false;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) != V_STRING && !vlog_is_literal_concat(p))
+         return false;
+   }
+
+   return nparams > 0;
+}
+
 bool vlog_is_string(vlog_node_t v)
 {
    // True if the expression, declaration, or type has the string type which
@@ -1287,7 +1314,7 @@ bool vlog_is_element(vlog_node_t v)
    vlog_node_t value = vlog_value(v);
    if (is_array_result(value))
       return vlog_shape_unpacked(vlog_shape_of(value)) == vlog_params(v);
-   else if (!vlog_has_ref(value))
+   else if (vlog_kind(value) == V_ARRAY_METHOD || !vlog_has_ref(value))
       return false;
 
    vlog_node_t decl = vlog_ref(value);
@@ -1889,9 +1916,12 @@ vlog_node_t vlog_shape_leaf(vlog_shape_t s)
    for (;;) {
       switch (vlog_kind(type)) {
       case V_VAR_DECL:
+      case V_NET_DECL:
       case V_LOCAL_DECL:
       case V_TF_PORT_DECL:
       case V_FUNC_DECL:
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
          type = vlog_type(type);
          break;
       case V_TYPE_DECL:
@@ -3134,6 +3164,8 @@ vlog_node_t vlog_get_type(vlog_node_t v)
          if (is_array_result(value))
             return vlog_is_element(v)
                ? vlog_get_type(vlog_shape_leaf(vlog_shape_of(v))) : NULL;
+         else if (vlog_kind(value) == V_ARRAY_METHOD)
+            return NULL;   // Part of a packed element
          else if (!vlog_has_ref(value)) {
             if (vlog_kind(value) == V_MEMBER_REF)
                return vlog_get_type(value);   // May be a dependent type
@@ -3238,7 +3270,8 @@ vlog_node_t vlog_get_dim(vlog_node_t v, int n)
       return vlog_get_dim(vlog_value(v), vlog_params(v) + n);
    case V_ARRAY_METHOD:
    case V_USER_FCALL:
-      if (is_array_result(v))
+      if (is_array_result(v)
+          || (vlog_kind(v) == V_ARRAY_METHOD && vlog_has_type(v)))
          return vlog_shape_dim(vlog_shape_of(v), n);
       // Fall-through
    default:

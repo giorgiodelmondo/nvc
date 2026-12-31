@@ -52,6 +52,7 @@ bool vlog_type_query(vlog_node_t v, int64_t *result);
 bool vlog_is_signed(vlog_node_t v);
 bool vlog_is_real(vlog_node_t v);
 bool vlog_is_string(vlog_node_t v);
+bool vlog_is_literal_concat(vlog_node_t v);
 bool vlog_is_string_char(vlog_node_t v);
 bool vlog_is_string_update(vlog_node_t v);
 bool vlog_is_dynamic(vlog_node_t v);

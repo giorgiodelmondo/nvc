@@ -253,6 +253,38 @@ static number_t number_intern(const bignum_t *in)
    return (number_t){ .big = bn };
 }
 
+static int number_unsized_width(const char *p)
+{
+   // An unsized number has at least 32 bits and more if the digits need
+   // them, see 1800-2023 section 5.7.1
+
+   if (*p == 's' || *p == 'S')
+      p++;
+
+   int scale;
+   switch (*p) {
+   case 'B': case 'b': scale = 1; break;
+   case 'O': case 'o': scale = 3; break;
+   case 'H': case 'h':
+   case 'D': case 'd': scale = 4; break;
+   default: return 32;
+   }
+
+   int width = 0;
+   for (p++; *p != '\0'; p++) {
+      if (*p == '_' || isspace_iso88591(*p) || (*p == '0' && width == 0))
+         continue;
+      else if (width > 0 || scale == 1)
+         width += scale;
+      else if (*p >= '1' && *p <= '9')
+         width = 32 - __builtin_clz(*p - '0');
+      else
+         width = scale;
+   }
+
+   return MAX(width, 32);
+}
+
 number_t number_new(const char *str, const loc_t *loc)
 {
    int width = 32;
@@ -270,6 +302,7 @@ number_t number_new(const char *str, const loc_t *loc)
          case 'z': case 'Z': return number_fill(LOGIC_Z);
          }
          unsized = true;
+         width = number_unsized_width(p);
       }
       else if (tick != NULL) {
          width = 0;
@@ -313,7 +346,8 @@ number_t number_new(const char *str, const loc_t *loc)
 
    // An unsized literal is extended if the top bit is unknown but is not
    // signed, see 1800-2023 section 5.7.1
-   if (unsized && (*p == 'x' || *p == 'X' || *p == 'z' || *p == 'Z'))
+   if (unsized && (*p == 'x' || *p == 'X' || *p == 'z' || *p == 'Z'
+                   || *p == '?'))
       result->isfill = true;
 
    if (radix == RADIX_DEC) {
@@ -503,6 +537,7 @@ number_t number_new(const char *str, const loc_t *loc)
             bignum_set_abit(result, bit, 1);
             bignum_set_bbit(result, bit, 1);
             break;
+         case '?':
          case 'z':
          case 'Z':
             bignum_set_abit(result, bit, 0);

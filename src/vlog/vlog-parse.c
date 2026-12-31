@@ -6138,7 +6138,7 @@ static vlog_node_t p_event_control(void)
       else
          vlog_set_value(e, p_select(p_identifier()));
 
-      vlog_set_loc(e, CURRENT_LOC);
+      vlog_set_loc(e, vlog_loc(vlog_value(e)));
       vlog_add_param(v, e);
 
       vlog_set_loc(v, CURRENT_LOC);

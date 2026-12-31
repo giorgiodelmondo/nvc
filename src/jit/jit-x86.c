@@ -223,6 +223,7 @@ typedef enum {
 #define SETAE(dst) asm_setcc(blob, (dst), 0x3)
 #define SETB(dst) asm_setcc(blob, (dst), 0x2)
 #define SETBE(dst) asm_setcc(blob, (dst), 0x6)
+#define SETP(dst) asm_setcc(blob, (dst), X86_CMP_P)
 #define SETNP(dst) asm_setcc(blob, (dst), X86_CMP_NP)
 #define TEST(src1, src2, size) asm_test(blob, (src1), (src2), (size))
 #define CMP(src1, src2, size) asm_cmp(blob, (src1), (src2), (size))
@@ -1854,7 +1855,11 @@ static void jit_x86_fcmp(code_blob_t *blob, jit_ir_t *ir,
       SETNP(__EAX);
       AND(FLAGS_REG, __EAX, __BYTE);
       break;
-   case JIT_CC_NE: SETNZ(FLAGS_REG); break;
+   case JIT_CC_NE:
+      SETNZ(FLAGS_REG);
+      SETP(__EAX);
+      OR(FLAGS_REG, __EAX, __BYTE);
+      break;
    default:
       fatal_trace("unhandled FCMP comparison code %d", ir->cc);
    }

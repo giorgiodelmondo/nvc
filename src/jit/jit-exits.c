@@ -246,7 +246,11 @@ void x_overflow(int64_t lhs, int64_t rhs, tree_t where)
 
 void x_null_deref(object_t *where)
 {
-   if (vlog_from_object(where) != NULL)
+   vlog_node_t v = vlog_from_object(where);
+   if (v != NULL && vlog_kind(v) == V_FUNC_DECL)
+      jit_msg(&where->loc, DIAG_FATAL, "sorry, an object of a derived class "
+              "cannot be copied with a handle of its base class");
+   else if (v != NULL)
       jit_msg(&where->loc, DIAG_FATAL, "member of a null object handle used");
    else
       jit_msg(&where->loc, DIAG_FATAL, "null access dereference");

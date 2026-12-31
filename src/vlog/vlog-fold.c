@@ -1328,14 +1328,7 @@ static vlog_node_t fold_concat(vlog_node_t v, fold_ctx_t *ctx)
    // section 11.4.12.2
 
    if (vlog_has_value(v)) {
-      bool is_string = vlog_is_string(v);
-      if (!is_string) {
-         const int nparams = vlog_params(v);
-         is_string = nparams > 0;
-         for (int i = 0; is_string && i < nparams; i++)
-            is_string = vlog_kind(vlog_param(v, i)) == V_STRING;
-      }
-
+      const bool is_string = vlog_is_string(v) || vlog_is_literal_concat(v);
       if (is_string && get_fold_state(vlog_value(v), ctx) == FOLD_NON_CONST)
          return v;
    }

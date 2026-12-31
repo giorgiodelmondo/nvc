@@ -41,7 +41,8 @@ typedef struct {
 static vlog_node_t simp_net_decl(vlog_node_t decl, vlog_node_t mod)
 {
    const vlog_net_kind_t kind = vlog_subkind(decl);
-   if (kind == V_NET_SUPPLY0 || kind == V_NET_SUPPLY1) {
+   const bool supply = kind == V_NET_SUPPLY0 || kind == V_NET_SUPPLY1;
+   if (supply && vlog_ranges(decl) > 0) {
       vlog_node_t g = vlog_new(V_GATE_INST);
       vlog_set_loc(g, vlog_loc(decl));
 
@@ -68,10 +69,11 @@ static vlog_node_t simp_net_decl(vlog_node_t decl, vlog_node_t mod)
 
       vlog_add_stmt(mod, g);
    }
-   else if ((kind == V_NET_TRI0 || kind == V_NET_TRI1)
+   else if ((supply || kind == V_NET_TRI0 || kind == V_NET_TRI1)
             && vlog_ranges(decl) == 0) {
       // A tri0 or tri1 net is pulled to 0 or 1 when nothing else drives
-      // it, see 1800-2023 section 6.6.5
+      // it, see 1800-2023 section 6.6.5, and each bit of a supply net
+      // has the supply strength
       vlog_node_t a = vlog_new(V_ASSIGN);
       vlog_set_loc(a, vlog_loc(decl));
 
@@ -79,7 +81,7 @@ static vlog_node_t simp_net_decl(vlog_node_t decl, vlog_node_t mod)
       vlog_set_ident(a, ident_prefix(name, ident_new("pull"), '#'));
 
       vlog_node_t s = vlog_new(V_STRENGTH);
-      vlog_set_subkind(s, ST_PULLUP);
+      vlog_set_subkind(s, supply ? ST_SUPPLY : ST_PULLUP);
       vlog_add_param(a, s);
 
       vlog_node_t target = vlog_new(V_REF);
@@ -94,7 +96,7 @@ static vlog_node_t simp_net_decl(vlog_node_t decl, vlog_node_t mod)
       vlog_set_loc(zero, vlog_loc(decl));
       vlog_set_number(zero, number_from_int(0));
 
-      if (kind == V_NET_TRI1) {
+      if (kind == V_NET_TRI1 || kind == V_NET_SUPPLY1) {
          vlog_node_t ones = vlog_new(V_UNARY);
          vlog_set_loc(ones, vlog_loc(decl));
          vlog_set_subkind(ones, V_UNARY_BITNEG);
@@ -1231,7 +1233,8 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
 vlog_node_t vlog_simp_readmem(vlog_node_t v)
 {
    // The elements of an associative or dynamic array and of an array which
-   // is a local variable are not signals so are loaded from the file or written one at a time by a loop
+   // is a local variable are not signals so are loaded from the file or
+   // written one at a time by a loop
 
    if (vlog_kind(v) != V_SYS_TCALL || vlog_params(v) < 2)
       return v;
@@ -1715,6 +1718,104 @@ static void simp_specify(vlog_node_t mod)
    }
 }
 
+typedef struct {
+   ident_t name;
+   bool    found;
+} find_inst_t;
+
+static void find_inst_cb(vlog_node_t v, void *context)
+{
+   find_inst_t *fi = context;
+
+   switch (vlog_kind(v)) {
+   case V_MOD_INST:
+   case V_GEN_BLOCK:
+      fi->found |= vlog_ident(v) == fi->name;
+      break;
+   default:
+      break;
+   }
+}
+
+static void find_child_object_cb(vlog_node_t v, void *context)
+{
+   // Does an expression have the name of an object inside an instance?
+
+   if (vlog_kind(v) != V_HIER_REF)
+      return;
+   else if (vlog_has_ref(v)) {
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_VAR_DECL:
+      case V_NET_DECL:
+      case V_PORT_DECL:
+         break;
+      default:
+         return;
+      }
+   }
+
+   vlog_node_t base = vlog_value(v);
+   while (vlog_kind(base) != V_MOD_REF || vlog_has_value(base)) {
+      switch (vlog_kind(base)) {
+      case V_MOD_REF:
+      case V_BIT_SELECT:
+         base = vlog_value(base);
+         break;
+      default:
+         return;
+      }
+   }
+
+   vlog_node_t *mod = context;
+   if (*mod == NULL)
+      return;
+
+   find_inst_t fi = { .name = vlog_ident(base) };
+   vlog_visit(*mod, find_inst_cb, &fi);
+
+   if (fi.found)
+      *mod = NULL;
+}
+
+static vlog_node_t simp_var_decl(vlog_node_t v, simp_ctx_t *ctx)
+{
+   // The instances inside a module do not exist when its variables are
+   // created: assign an initial value which depends on one of them at the
+   // start of the simulation
+
+   if (!vlog_has_value(v) || ctx->in_class > 0
+       || vlog_kind(ctx->mod) == V_PACKAGE)
+      return v;
+
+   vlog_node_t mod = ctx->mod;
+   vlog_visit(vlog_value(v), find_child_object_cb, &mod);
+
+   if (mod != NULL)
+      return v;
+
+   const loc_t *loc = vlog_loc(v);
+
+   vlog_node_t target = vlog_new(V_REF);
+   vlog_set_loc(target, loc);
+   vlog_set_ident(target, vlog_ident(v));
+   vlog_set_ref(target, v);
+
+   vlog_node_t a = vlog_new(V_BASSIGN);
+   vlog_set_loc(a, loc);
+   vlog_set_target(a, target);
+   vlog_set_value(a, vlog_value(v));
+
+   vlog_node_t p = vlog_new(V_INITIAL);
+   vlog_set_loc(p, loc);
+   vlog_set_ident(p, ident_prefix(vlog_ident(v), ident_new("init"), '#'));
+   vlog_add_stmt(p, a);
+
+   vlog_set_value(v, NULL);
+
+   APUSH(ctx->pending, p);
+   return v;
+}
+
 static vlog_node_t simp_scope(vlog_node_t v, simp_ctx_t *ctx)
 {
    const unsigned first = APOP(ctx->scopes);
@@ -1756,6 +1857,8 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
       return simp_net_decl(v, ctx->mod);
    case V_PORT_DECL:
       return simp_port_decl(v, ctx->mod);
+   case V_VAR_DECL:
+      return simp_var_decl(v, ctx);
    case V_CLASS_DECL:
       ctx->in_class--;
       return v;

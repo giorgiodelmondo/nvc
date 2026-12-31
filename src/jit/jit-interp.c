@@ -577,7 +577,7 @@ static void interp_fcmp(jit_interp_t *state, jit_ir_t *ir)
    const double arg2 = interp_get_real(state, ir->arg2);
 
    if (isnan(arg1) || isnan(arg2))
-      state->flags = 0;
+      state->flags = (ir->cc == JIT_CC_NE);
    else {
       switch (ir->cc) {
       case JIT_CC_EQ: state->flags = (arg1 == arg2); break;
@@ -597,7 +597,7 @@ static void interp_fccmp(jit_interp_t *state, jit_ir_t *ir)
    const double arg2 = interp_get_real(state, ir->arg2);
 
    if (isnan(arg1) || isnan(arg2))
-      state->flags = 0;
+      state->flags &= (ir->cc == JIT_CC_NE);
    else {
       switch (ir->cc) {
       case JIT_CC_EQ: state->flags &= (arg1 == arg2); break;

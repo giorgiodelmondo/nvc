@@ -585,7 +585,7 @@ void jit_do_syscall(vlog_node_t where, jit_anchor_t *caller, jit_scalar_t *args,
       return;
    }
    else if (kind != V_SYS_TCALL && kind != V_SYS_FCALL) {
-      vpi_fetch_output(where, args);
+      vpi_fetch_output(where, args, tlab);
       return;
    }
 

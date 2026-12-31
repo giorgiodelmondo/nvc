@@ -1,0 +1,5 @@
+:5:4: error: the base type of an enumeration must be an integral type and not an array
+:6:4: error: the base type of an enumeration must be an integral type and not an array
+:7:4: error: the base type of an enumeration must be an integral type and not an array
+:3:7: error: sorry, argument 'a' cannot be the target of a non-blocking assignment
+:8:20: error: no visible label 'run'
