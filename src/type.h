@@ -128,6 +128,7 @@ const char *type_pp(type_t t);
 bool type_is_array(type_t t);
 bool type_is_record(type_t t);
 bool type_is_unconstrained(type_t t);
+tree_t type_index_constraint(type_t type);
 bool type_is_enum(type_t t);
 bool type_is_integer(type_t t);
 bool type_is_real(type_t t);

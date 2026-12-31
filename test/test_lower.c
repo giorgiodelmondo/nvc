@@ -6793,6 +6793,22 @@ START_TEST(test_issue1280)
    CHECK_BB(0);
 
    EXPECT_BB(1) = {  // Process entry must be block 1
+      { VCODE_OP_VAR_UPREF, .hops = 1, .name = "MY_SIG$delayed_2_NS" },
+      { VCODE_OP_LOAD_INDIRECT },
+      { VCODE_OP_VAR_UPREF, .hops = 2, .name = "MY_SIG" },
+      { VCODE_OP_LOAD_INDIRECT },
+      { VCODE_OP_FCALL, .func = "WORK.TEST-RTL.T_REAL_RECORD_ARRAY$resolved" },
+      { VCODE_OP_CONST, .value = 0 },
+      { VCODE_OP_STORE, .name = "i2" },
+      { VCODE_OP_UARRAY_LEN },
+      { VCODE_OP_UNWRAP },
+      { VCODE_OP_CMP, .cmp = VCODE_CMP_EQ },
+      { VCODE_OP_COND, .target = 8, .target_else = 7 },
+   };
+
+   CHECK_BB(1);
+
+   EXPECT_BB(6) = {
       { VCODE_OP_CONST, .value = 2000000 },
       { VCODE_OP_CONST, .value = 0 },
       { VCODE_OP_VAR_UPREF, .hops = 2, .name = "MY_SIG" },
@@ -6808,10 +6824,10 @@ START_TEST(test_issue1280)
       { VCODE_OP_STORE, .name = "i2" },
       { VCODE_OP_UNWRAP },
       { VCODE_OP_CMP, .cmp = VCODE_CMP_EQ },
-      { VCODE_OP_COND, .target = 7, .target_else = 6 },
+      { VCODE_OP_COND, .target = 10, .target_else = 9 },
    };
 
-   CHECK_BB(1);
+   CHECK_BB(6);
 
    fail_if_errors();
 }

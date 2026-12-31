@@ -69,20 +69,18 @@ static void to_string_real_format(jit_scalar_t *args, tlab_t *tlab,
       jit_msg(NULL, DIAG_FATAL, "conversion specification must "
               "start with '%%'");
 
-   for (const char *p = fmt_cstr + 1; *p; p++) {
-      switch (*p) {
-      case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
-      case 'a': case 'A':
-         continue;
-      case '0'...'9':
-         continue;
-      case '.': case '-':
-         continue;
-      default:
-         jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
-                 *p, fmt_cstr + 1);
-      }
-   }
+   const char *p = fmt_cstr + 1;
+   p += strspn(p, "-+ #0");
+   p += strspn(p, "0123456789");
+   if (*p == '.')
+      p += 1 + strspn(p + 1, "0123456789");
+
+   if (*p == '\0')
+      jit_msg(NULL, DIAG_FATAL, "missing conversion specifier in "
+              "format \"%s\"", fmt_cstr + 1);
+   else if (strchr("eEfFgGaA", *p) == NULL || *++p != '\0')
+      jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
+              *p, fmt_cstr + 1);
 
    char buf[64];
    int len = snprintf(buf, sizeof(buf), fmt_cstr, value);
@@ -191,6 +189,17 @@ void _std_to_string_real(jit_scalar_t *args, tlab_t *tlab)
    args[0].pointer = buf;
    args[1].integer = 1;
    args[2].integer = len;
+}
+
+DLLEXPORT
+void _std_string_to_real(jit_scalar_t *args, tlab_t *tlab)
+{
+   // The syntax has already been checked in NVC.TEXT_UTIL
+   const void *str_ptr = args[1].pointer;
+   size_t str_length = ffi_array_length(args[3].integer);
+
+   char *cstr LOCAL = null_terminate(str_ptr, str_length);
+   args[0].real = strtod(cstr, NULL);
 }
 
 DLLEXPORT

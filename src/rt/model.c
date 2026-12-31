@@ -289,6 +289,8 @@ static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset);
 static void defer_driving_update(rt_model_t *m, rt_nexus_t *n);
 static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value);
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value);
+static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe);
+static void update_effective(rt_model_t *m, rt_nexus_t *n);
 static bool run_trigger(rt_model_t *m, rt_trigger_t *t);
 static void wakeup_all(rt_model_t *m, void **pending);
 static void notify_event(rt_model_t *m, rt_nexus_t *n);
@@ -1611,6 +1613,27 @@ static inline bool cmp_values(rt_nexus_t *n, rt_value_t a, rt_value_t b)
       return cmp_bytes(a.ext, b.ext, valuesz);
 }
 
+static inline bool is_null_transaction(const waveform_t *w)
+{
+   return (int64_t)w->when < 0;
+}
+
+static inline uint64_t transaction_time(const waveform_t *w)
+{
+   // The time of a null transaction is complemented so it can be told
+   // apart from the others even at time zero
+   return is_null_transaction(w) ? ~w->when : w->when;
+}
+
+static bool same_transaction(rt_nexus_t *n, const waveform_t *a,
+                             const waveform_t *b)
+{
+   if (is_null_transaction(a) || is_null_transaction(b))
+      return is_null_transaction(a) && is_null_transaction(b);
+   else
+      return cmp_values(n, a->value, b->value);
+}
+
 static inline bool is_pseudo_source(source_kind_t kind)
 {
    return kind == SOURCE_FORCING || kind == SOURCE_DEPOSIT;
@@ -1946,7 +1969,10 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
          w_new->when = w_old->when;
          w_new->next = NULL;
 
-         split_value(nexus, &w_new->value, &w_old->value, offset);
+         if (is_null_transaction(w_old))
+            w_new->value.qword = 0;
+         else
+            split_value(nexus, &w_new->value, &w_old->value, offset);
 
          // Pending fast driver update
          if ((nexus->flags & NET_F_FAST_DRIVER) && old->fastqueued) {
@@ -1964,10 +1990,14 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
             w_new->when = w_old->when;
             w_new->next = NULL;
 
-            split_value(nexus, &w_new->value, &w_old->value, offset);
+            if (is_null_transaction(w_old))
+               w_new->value.qword = 0;
+            else
+               split_value(nexus, &w_new->value, &w_old->value, offset);
 
-            assert(w_old->when >= m->now);
-            deltaq_insert_driver(m, w_new->when - m->now, new);
+            const uint64_t when = transaction_time(w_old);
+            assert(when >= m->now);
+            deltaq_insert_driver(m, when - m->now, new);
          }
       }
       break;
@@ -2299,27 +2329,42 @@ static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
    }
 }
 
-static void copy_sub_signal_sources(rt_scope_t *scope, void *buf, int stride)
+static void copy_sub_signal_sources(rt_scope_t *scope, void *buf,
+                                    uint32_t base, uint32_t stride,
+                                    unsigned max)
 {
+   // Copy the part of each source between BASE and BASE + STRIDE
+
    assert(is_signal_scope(scope));
 
    for (int i = 0; i < scope->signals.count; i++) {
       rt_signal_t *s = scope->signals.items[i];
       rt_nexus_t *n = &(s->nexus);
-      for (unsigned i = 0; i < s->n_nexus; i++) {
+      for (unsigned i = 0; i < s->n_nexus; i++, n = n->chain) {
+         const uint32_t start = s->offset + n->offset;
+         const uint32_t end = start + n->size * n->width;
+         const uint32_t from = MAX(start, base);
+         const uint32_t to = MIN(end, base + stride);
+
+         if (from >= to || n->n_sources == 0)
+            continue;
+
          unsigned o = 0;
-         for (rt_source_t *src = &(n->sources); src; src = src->chain_input) {
+         for (rt_source_t *src = &(n->sources); src && o < max;
+              src = src->chain_input) {
             const void *data = source_value(n, src);
             if (data == NULL)
                continue;
 
-            memcpy(buf + s->offset + (o++ * stride), data, n->size * n->width);
+            memcpy(buf + from - base + (o++ * stride), data + from - start,
+                   to - from);
          }
       }
    }
 
    for (int i = 0; i < scope->children.count; i++)
-      copy_sub_signal_sources(scope->children.items[i], buf, stride);
+      copy_sub_signal_sources(scope->children.items[i], buf, base,
+                              stride, max);
 }
 
 static void *source_value(rt_nexus_t *nexus, rt_source_t *src)
@@ -2400,30 +2445,55 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
    else if (r->flags & R_COMPOSITE) {
       // Call resolution function of composite type
 
-      rt_scope_t *scope = n->signal->parent, *rscope = scope;
-      while (is_signal_scope(scope->parent)) {
-         scope = scope->parent;
-         if (scope->flags & SCOPE_F_RESOLVED)
-            rscope = scope;
+      rt_scope_t *scope = n->signal->parent;
+      for (rt_scope_t *p = scope->parent; is_signal_scope(p); p = p->parent) {
+         if (p->flags & SCOPE_F_RESOLVED)
+            scope = p;
       }
 
-      TRACE("resolved composite signal needs %d bytes", scope->size);
+      uint32_t size = scope->size;
+      if (scope->kind == SCOPE_ARRAY && scope->children.count == 0
+          && (scope->flags & SCOPE_F_RESOLVED))
+         size = n->signal->shared.size;   // Bounds may not be constant
+
+      TRACE("resolved composite signal needs %d bytes", size);
 
       model_thread_t *thread = model_thread(m);
       assert(thread->tlab != NULL);
 
       const uint32_t mark = tlab_mark(thread->tlab);
 
-      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * scope->size);
-      copy_sub_signal_sources(scope, inputs, scope->size);
+      const uint32_t start = n->signal->offset + n->offset;
+      const uint32_t end = start + n->width * n->size;
 
-      jit_scalar_t result;
-      if (jit_try_call(m->jit, r->closure.handle, &result,
-                       r->closure.args[0], inputs, nonnull))
-         put_driving(m, n, result.pointer + n->signal->offset
-                     + n->offset - rscope->offset);
-      else
-         m->force_stop = true;
+      uint8_t *resolved = tlab_alloc(thread->tlab, end - start);
+      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * size);
+
+      // A signal with resolved array elements calls the function for each
+      uint32_t base = start - (start - scope->offset) % size;
+      for (; base < end; base += size) {
+         memset(inputs, '\0', nonnull * size);
+         copy_sub_signal_sources(scope, inputs, base, size, nonnull);
+
+         const uint32_t from = MAX(start, base);
+         const uint32_t to = MIN(end, base + size);
+
+         const uint32_t call_mark = tlab_mark(thread->tlab);
+
+         jit_scalar_t result;
+         if (!jit_try_call(m->jit, r->closure.handle, &result,
+                           r->closure.args[0], inputs, nonnull)) {
+            m->force_stop = true;
+            break;
+         }
+
+         memcpy(resolved + from - start, result.pointer + from - base,
+                to - from);
+         tlab_trim(thread->tlab, call_mark);
+      }
+
+      if (base >= end)
+         put_driving(m, n, resolved);
 
       tlab_trim(thread->tlab, mark);
    }
@@ -2473,7 +2543,21 @@ static rt_source_t *get_pseudo_source(rt_model_t *m, rt_nexus_t *n,
       }
    }
 
+   if (n->n_sources == 0 && (n->flags & NET_F_EFFECTIVE)
+       && tree_kind(n->signal->where) != T_VERILOG) {
+      // The memory for the default value is shared with the driving value
+      // so save it in a driver without a process
+      rt_source_t *d = add_source(m, n, SOURCE_DRIVER);
+      d->u.driver.waveforms.value = alloc_value(m, n);
+      copy_value_ptr(n, &(d->u.driver.waveforms.value), nexus_driving(n));
+   }
+
    return add_source(m, n, kind);
+}
+
+static inline bool is_default_value(rt_source_t *s)
+{
+   return s->tag == SOURCE_DRIVER && s->u.driver.proc == NULL;
 }
 
 static rt_switch_t *next_switch(const rt_switch_t *s, const rt_nexus_t *n)
@@ -2762,7 +2846,7 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
       else
          call_resolution(m, n, r, nonnull, s0);
    }
-   else if (r == NULL) {
+   else if (r == NULL || is_default_value(s0)) {
       switch (s0->tag) {
       case SOURCE_DRIVER:
          // If S has one source that is a driver and S is not a resolved
@@ -3132,6 +3216,71 @@ static void async_zero_event(rt_model_t *m, void *arg)
    notify_event(m, n);
 }
 
+static void settle_initial_values(rt_model_t *m)
+{
+   // Run the conversions, guard expressions and so on which depend on the
+   // initial values and then propagate the results.  The changes made by
+   // a Verilog continuous assignment are events in the first cycle.
+
+   do {
+      bool verilog = false;
+      for (int i = 0; i < m->reschedq.count; i++) {
+         const defer_task_t *task = &(m->reschedq.tasks[i]);
+         if (task->fn != async_run_process)
+            verilog = true;
+         else {
+            rt_proc_t *proc = task->arg;
+            verilog |= tree_kind(proc->where) == T_VERILOG;
+         }
+
+         (*task->fn)(m, task->arg);
+      }
+      m->reschedq.count = 0;
+
+      if (verilog)
+         break;
+
+      while (heap_size(m->driving_heap) > 0) {
+         rt_nexus_t *n = heap_extract_min(m->driving_heap);
+         update_driving(m, n, true);
+      }
+
+      while (heap_size(m->effective_heap) > 0) {
+         rt_nexus_t *n = heap_extract_min(m->effective_heap);
+         update_effective(m, n);
+      }
+   } while (m->reschedq.count > 0);
+
+   // LRM 93 section 12.6.4: the value of S'DELAYED is set to the initial
+   // value of the prefix.  The first run of the process does this and the
+   // second in the first simulation cycle schedules the transaction.
+   for (int i = 0; i < m->procq.count; i++) {
+      if (m->procq.tasks[i].fn != async_run_process)
+         continue;
+
+      rt_proc_t *proc = m->procq.tasks[i].arg;
+      if (tree_kind(proc->where) != T_IMPLICIT_SIGNAL
+          || tree_subkind(proc->where) != IMPLICIT_DELAYED)
+         continue;
+
+      async_run_process(m, proc);
+      set_pending(&proc->wakeable);
+   }
+
+   // The initial value is assumed to have been the value of the signal
+   // for an infinite length of time prior to the start of simulation
+   for (rt_nexus_t *n = m->nexuses; n != NULL; n = n->chain) {
+      if (n->last_event == TIME_HIGH
+          || tree_kind(n->signal->where) == T_VERILOG)
+         continue;
+
+      memcpy(nexus_last_value(n), nexus_effective(n), n->size * n->width);
+      n->active_delta = DELTA_CYCLE_MAX;
+      n->event_delta  = DELTA_CYCLE_MAX;
+      n->last_event   = TIME_HIGH;
+   }
+}
+
 void model_reset(rt_model_t *m)
 {
    MODEL_ENTRY(m);
@@ -3201,9 +3350,7 @@ void model_reset(rt_model_t *m)
       calculate_effective_value(m, n);
    }
 
-   for (int i = 0; i < m->reschedq.count; i++)
-      (*m->reschedq.tasks[i].fn)(m, m->reschedq.tasks[i].arg);
-   m->reschedq.count = 0;
+   settle_initial_values(m);
 
    for (rt_nexus_t *n = m->nexuses; n != NULL; n = n->chain) {
       if (is_driven_vlog_net(n) || is_driven_vlog_var(n))
@@ -3346,13 +3493,13 @@ static bool insert_transaction(rt_model_t *m, rt_nexus_t *nexus,
 {
    waveform_t *last = &(source->u.driver.waveforms);
    waveform_t *it   = last->next;
-   while (it != NULL && it->when < when) {
+   while (it != NULL && transaction_time(it) < when) {
       // If the current transaction is within the pulse rejection interval
       // and the value is different to that of the new transaction then
       // delete the current transaction
-      assert(it->when >= m->now);
-      if (it->when >= when - reject
-          && !cmp_values(nexus, it->value, w->value)) {
+      assert(transaction_time(it) >= m->now);
+      if (transaction_time(it) >= when - reject
+          && !same_transaction(nexus, it, w)) {
          waveform_t *next = it->next;
          last->next = next;
          free_value(nexus, it->value);
@@ -3373,7 +3520,7 @@ static bool insert_transaction(rt_model_t *m, rt_nexus_t *nexus,
    bool already_scheduled = false;
    for (waveform_t *next; it != NULL; it = next) {
       next = it->next;
-      already_scheduled |= (it->when == when);
+      already_scheduled |= (transaction_time(it) == when);
       free_value(nexus, it->value);
       free_waveform(m, it);
    }
@@ -3488,7 +3635,7 @@ static void sched_disconnect(rt_model_t *m, rt_nexus_t *nexus, uint64_t after,
    nexus->flags &= ~NET_F_FAST_DRIVER;
 
    waveform_t *w = alloc_waveform(m);
-   w->when = -when;   // Use sign bit to represent null
+   w->when = ~when;   // Use sign bit to represent null
    w->next = NULL;
    w->value.qword = 0;
 
@@ -4652,10 +4799,10 @@ static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value)
 
       memcpy(nexus_driving(n), value, n->size * n->width);
 
-      assert(!(n->flags & NET_F_PENDING));
-      set_slow_flag(n, NET_F_PENDING);
       n->flags &= ~NET_F_HAS_INITIAL;
-      heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
+
+      // May have been updated already by another conversion
+      enqueue_effective(m, n);
    }
    else
       put_effective(m, n, value);
@@ -4714,8 +4861,9 @@ static void update_driver(rt_model_t *m, rt_nexus_t *n, rt_source_t *source)
       source->disconnected = 0;
       update_driving(m, n, false);
    }
-   else if (unlikely(w_next != NULL && w_next->when == -m->now)) {
+   else if (unlikely(w_next != NULL && w_next->when == ~m->now)) {
       // Disconnect source due to null transaction
+      free_value(n, w_now->value);
       *w_now = *w_next;
       free_waveform(m, w_next);
       source->disconnected = 1;
@@ -4783,6 +4931,7 @@ static void update_pseudo_source(rt_model_t *m, rt_source_t *src)
    else {
       assert(w_now->next == NULL || w_now->next->when > m->now);
       src->disconnected = !(n->flags & NET_F_FORCED);
+      w_now->when = m->now;
    }
 
    if (src->tag == SOURCE_DEPOSIT && (n->flags & NET_F_FORCED)) {
@@ -6411,8 +6560,14 @@ static bool nexus_active(rt_model_t *m, rt_nexus_t *nexus)
             if (nexus_active(m, s->u.port.input))
                return true;
          }
+         else if (is_pseudo_source(s->tag)) {
+            // The signal was forced or released in this cycle
+            if (s->u.pseudo.waveforms.when == m->now
+                && nexus->active_delta == m->iteration)
+               return true;
+         }
          else if (s->tag == SOURCE_DRIVER
-                  && s->u.driver.waveforms.when == m->now) {
+                  && transaction_time(&(s->u.driver.waveforms)) == m->now) {
             if (nexus->active_delta == m->iteration)
                return true;
             else if (nexus->active_delta == m->iteration + 1 && s->was_active)
@@ -6434,9 +6589,13 @@ static uint64_t nexus_last_active(rt_model_t *m, rt_nexus_t *nexus)
              RT_LOCK(s->u.port.input->signal->lock);
              last = MIN(last, nexus_last_active(m, s->u.port.input));
          }
-         else if (s->tag == SOURCE_DRIVER
-                  && s->u.driver.waveforms.when <= m->now)
-            last = MIN(last, m->now - s->u.driver.waveforms.when);
+         else {
+            const waveform_t *w = is_pseudo_source(s->tag)
+               ? &(s->u.pseudo.waveforms) : &(s->u.driver.waveforms);
+            const uint64_t when = transaction_time(w);
+            if (when <= m->now)
+               last = MIN(last, m->now - when);
+         }
       }
    }
 
@@ -7082,6 +7241,22 @@ void x_clear_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    }
 }
 
+static void observe_active(rt_nexus_t *n)
+{
+   // Transactions which do not change the value of a driver must
+   // propagate from the ports that are sources of this nexus
+
+   n->flags |= NET_F_EFFECTIVE;
+
+   if (n->n_sources > 0) {
+      for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+         if (s->tag == SOURCE_PORT
+             && !(s->u.port.input->flags & NET_F_EFFECTIVE))
+            observe_active(s->u.port.input);
+      }
+   }
+}
+
 void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
@@ -7101,8 +7276,8 @@ void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
       src->chain_output = n->outputs;
       src->u.wakeable   = obj;
 
-      n->flags |= NET_F_EFFECTIVE;
       n->outputs = src;
+      observe_active(n);
 
       count -= n->width;
       assert(count >= 0);
@@ -7316,7 +7491,11 @@ void x_push_scope(tree_t where, int32_t size, rt_scope_kind_t kind)
    if (kind != SCOPE_PACKAGE) {
       type_t type = tree_type(where);
       assert(type_is_composite(type));
-      if (type_kind(type) == T_SUBTYPE && type_has_resolution(type))
+
+      int depth;
+      type_t resolved = resolved_subtype_of(type, &depth);
+      if (resolved != NULL
+          && (kind == SCOPE_RECORD ? type_is_record(resolved) : depth == 0))
          s->flags |= SCOPE_F_RESOLVED;
    }
 
@@ -7409,9 +7588,13 @@ void *x_driving_value(sig_shared_t *ss, uint32_t offset, int32_t count)
          jit_msg(NULL, DIAG_FATAL, "process %s does not contain a driver "
                  "for %s", istr(proc->name), istr(tree_ident(s->where)));
 
-      const uint8_t *driving;
+      const uint8_t *driving = NULL;
       if (n->flags & NET_F_FAST_DRIVER)
          driving = nexus_effective(n);
+      else if (is_null_transaction(&(src->u.driver.waveforms)))
+         jit_msg(NULL, DIAG_FATAL, "the driver for %s in process %s is "
+                 "disconnected", istr(tree_ident(s->where)),
+                 istr(proc->name));
       else
          driving = value_ptr(n, &(src->u.driver.waveforms.value));
 

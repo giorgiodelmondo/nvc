@@ -1232,8 +1232,11 @@ static void bounds_check_array_case(tree_t t, type_t type, bool matching)
          have += covered;
 
          type_t choice_type = tree_type(name);
-         if (type_is_unconstrained(choice_type))
-            continue;
+         if (type_is_unconstrained(choice_type)) {
+            error_at(tree_loc(name), "sorry, cannot determine the bounds of "
+                     "this case choice");
+            return;
+         }
 
          int64_t choice_length;
          if (folded_length(range_of(choice_type, 0), &choice_length)) {
@@ -1420,7 +1423,7 @@ static void bounds_check_conv_array(tree_t value, type_t from, type_t to)
          if (type_is_generic(index_type))
             continue;
 
-         tree_t r_to = range_of(index_type, i);
+         tree_t r_to = range_of(index_type, 0);
          tree_t r_from = range_of(from, i);
 
          if (tree_subkind(r_from) == RANGE_EXPR)

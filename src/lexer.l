@@ -507,6 +507,7 @@ PROTECT           ?i:protect
 {ACCESS}                 { TOKEN(tACCESS); }
 {FILE}                   { TOKEN(tFILE); }
 {OPEN}                   { TOKEN(tOPEN); }
+<PSL>{OPEN}              { TOKEN(tOPEN); }
 {RECORD}                 { TOKEN(tRECORD); }
 {NEW}                    { TOKEN(tNEW); }
 {SHARED}                 { TOKEN(tSHARED); }
@@ -524,6 +525,12 @@ PROTECT           ?i:protect
 {PARAMETER}              { TOKEN_08(tPARAMETER); }
 {DEFAULT}                { TOKEN_08(tDEFAULT); }
 {COVER}                  { TOKEN_08(tCOVER); }
+{ASSUME}                 { TOKEN_08(tASSUME); }
+{RESTRICT}               { TOKEN_08(tRESTRICT); }
+{RESTRICT_G}             { // Not reserved since VHDL-2019
+                           if (standard() > STD_08)
+                              TOKEN(parse_id(yytext));
+                           TOKEN_08(tRESTRICTG); }
 {VIEW}                   { TOKEN_19(tVIEW); }
 {PRIVATE}                { TOKEN_19(tPRIVATE); }
 

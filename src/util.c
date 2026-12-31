@@ -781,6 +781,15 @@ static void signal_handler(int sig, siginfo_t *info, void *context)
    for (fault_handler_t *f = fault_handlers; f; f = f->next)
       (*f->fn)(sig, info->si_addr, &cpu, f->context);
 
+   if (sig == SIGSEGV
+       && (uintptr_t)info->si_addr + 0x10000 - (uintptr_t)cpu.sp < 0x20000) {
+      static const char msg[] =
+         "** Fatal: stack overflow: too many nested subprogram calls\n";
+      if (write(STDERR_FILENO, msg, sizeof(msg) - 1) < 0)
+         abort();
+      _exit(EXIT_FAILURE);
+   }
+
    print_fatal_signal(sig, info, &cpu);
 
    show_stacktrace();
@@ -792,6 +801,57 @@ static void signal_handler(int sig, siginfo_t *info, void *context)
 #endif  // !__SANITIZE_THREAD__
 }
 #endif  // ! __MINGW32__
+
+#define MIN_STACK_SIZE 0x4000000
+
+void init_stack(void)
+{
+   // Deeply nested expressions and recursive subprograms need more than
+   // the default stack.  On Windows the size is set by the linker.
+#ifdef __linux__
+   struct rlimit rl;
+   if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY
+       && rl.rlim_cur < MIN_STACK_SIZE) {
+      rl.rlim_cur = rl.rlim_max == RLIM_INFINITY
+         ? MIN_STACK_SIZE : MIN(rl.rlim_max, MIN_STACK_SIZE);
+      setrlimit(RLIMIT_STACK, &rl);
+   }
+#endif
+}
+
+bool stack_is_low(void)
+{
+   static __thread uintptr_t limit = 0;
+
+   if (unlikely(limit == 0)) {
+      limit = 1;   // Unknown
+
+#if defined __MINGW32__
+      ULONG_PTR low, high;
+      GetCurrentThreadStackLimits(&low, &high);
+      limit = low + (high - low) / 8;
+#elif defined __linux__ && defined HAVE_PTHREAD
+      pthread_attr_t attr;
+      if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+         void *base;
+         size_t size;
+         if (pthread_attr_getstack(&attr, &base, &size) == 0) {
+            const uintptr_t high = (uintptr_t)base + size;
+            size = MIN(size, MIN_STACK_SIZE);
+            limit = high - size + size / 8;
+         }
+         pthread_attr_destroy(&attr);
+      }
+#elif defined __APPLE__
+      const uintptr_t high =
+         (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+      const size_t size = pthread_get_stacksize_np(pthread_self());
+      limit = high - size + size / 8;
+#endif
+   }
+
+   return (uintptr_t)__builtin_frame_address(0) < limit;
+}
 
 void register_signal_handlers(void)
 {
@@ -806,6 +866,15 @@ void register_signal_handlers(void)
    sigemptyset(&sa.sa_mask);
 
 #ifndef __SANITIZE_THREAD__
+   // The handler needs its own stack to report a stack overflow
+   static char sigstack[0x10000];
+   stack_t ss = {
+      .ss_sp = sigstack,
+      .ss_size = sizeof(sigstack)
+   };
+   if (sigaltstack(&ss, NULL) == 0)
+      sa.sa_flags |= SA_ONSTACK;
+
    sigaction(SIGSEGV, &sa, NULL);
    sigaction(SIGUSR1, &sa, NULL);
    sigaction(SIGFPE, &sa, NULL);

@@ -89,6 +89,7 @@ static tree_t p_subprogram_body(tree_t spec);
 static tree_t p_subprogram_specification(void);
 static tree_t p_name(name_mask_t stop_mask);
 static tree_t p_block_configuration(tree_t of);
+static tree_t p_attribute_name(tree_t prefix);
 static tree_t p_protected_type_body(ident_t id);
 static type_t p_signature(void);
 static type_t p_type_mark(tree_t head);
@@ -3269,6 +3270,29 @@ static tree_t p_actual_part(class_t class, type_t constraint, tree_t head,
    return actual;
 }
 
+static bool looking_at_attribute_signature(void)
+{
+   // True if the next tokens are a signature followed by a tick as in
+   // the attribute name "f[return bit]'attr"
+
+   if (peek() != tLSQUARE)
+      return false;
+
+   for (int n = 2; n < TOKENQ_SIZE - 1; n++) {
+      switch (peek_nth(n)) {
+      case tRSQUARE:
+         return peek_nth(n + 1) == tTICK;
+      case tSEMI:
+      case tEOF:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static bool looking_at_named_association(void)
 {
    // True if "=>" (or a "[" signature) follows at parenthesis depth zero
@@ -3341,10 +3365,14 @@ static tree_t p_association_element(tree_t unit, int pos, tree_t formal,
 
       head = p_name(0);
 
-      if (formal_scope && !scan(tASSOC, tLSQUARE))
+      const bool attr_name = looking_at_attribute_signature();
+
+      if (formal_scope && (attr_name || !scan(tASSOC, tLSQUARE)))
          pop_scope(nametab);
 
-      if (scan(tASSOC, tLSQUARE)) {
+      if (attr_name)
+         head = p_attribute_name(head);
+      else if (scan(tASSOC, tLSQUARE)) {
          if (!formal_scope)
             push_scope_for_formals(nametab, kind, unit);
 
@@ -7818,7 +7846,12 @@ static void p_disconnection_specification(tree_t container)
 
    consume(tDISCONNECT);
 
-   LOCAL_IDENT_LIST ids = p_identifier_list();
+   LOCAL_IDENT_LIST ids = NULL;
+   const bool all = scan(tALL, tOTHERS);
+   if (all)
+      consume(peek());
+   else
+      ids = p_identifier_list();
 
    consume(tCOLON);
 
@@ -7830,6 +7863,32 @@ static void p_disconnection_specification(tree_t container)
    tree_t delay = solve_types(nametab, p_expression(), std_time);
 
    consume(tSEMI);
+
+   if (all) {
+      // LRM 93 section 5.3: applies to each signal of this type which is
+      // declared in the same declarative part and has no other explicit
+      // disconnection specification
+      const int ndecls = tree_decls(container);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t s = tree_decl(container, i);
+         if (tree_kind(s) != T_SIGNAL_DECL || !is_guarded_signal(s))
+            continue;
+
+         type_t stype = tree_type(s);
+         if (!type_eq(stype, type) || type_ident(stype) != type_ident(type))
+            continue;
+
+         bool have = false;
+         for (int j = i + 1; !have && j < ndecls; j++) {
+            tree_t d = tree_decl(container, j);
+            have = tree_kind(d) == T_DISCONNECT
+               && tree_ident(d) == tree_ident(s);
+         }
+
+         if (!have)
+            ident_list_push(&ids, tree_ident(s), *CURRENT_LOC);
+      }
+   }
 
    for (ident_list_t *it = ids; it != NULL; it = it->next) {
       tree_t d = tree_new(T_DISCONNECT);
@@ -8288,6 +8347,8 @@ static void p_entity_declarative_item(tree_t entity)
    //   | disconnection_specification | use_clause | group_template_declaration
    //   | group_declaration | 2008: subprogram_instantiation_declaration
    //   | 2008: package_instantiation_declaration | 2019: mode_view_declaration
+   //   | 2008: psl_property_declaration | 2008: psl_sequence_declaration
+   //   | 2008: psl_clock_declaration
 
    BEGIN("entity declarative item");
 
@@ -8366,6 +8427,17 @@ static void p_entity_declarative_item(tree_t entity)
 
    case tVIEW:
       tree_add_decl(entity, p_mode_view_declaration());
+      break;
+
+   case tSTARTPSL:
+      consume(tSTARTPSL);
+      p_psl_declaration(entity);
+      break;
+
+   case tDEFAULT:
+   case tSEQUENCE:
+   case tPROPERTY:
+      p_psl_declaration(entity);
       break;
 
    default:
@@ -9254,7 +9326,7 @@ static tree_t p_binding_indication(tree_t comp)
 
 static void p_configuration_specification(tree_t parent)
 {
-   // for component_specification binding_indication ;
+   // for component_specification binding_indication ; [ 2008: end for ; ]
 
    BEGIN("configuration specification");
 
@@ -9277,6 +9349,13 @@ static void p_configuration_specification(tree_t parent)
       parse_error(CURRENT_LOC, "a binding indication in an explicit "
                   "configuration specification must contain an entity aspect");
    consume(tSEMI);
+
+   if (peek() == tEND) {
+      consume(tEND);
+      consume(tFOR);
+      require_std(STD_08, "END FOR in configuration specification");
+      consume(tSEMI);
+   }
 
    if (ids != NULL) {
       for (ident_list_t *it = ids; it != NULL; it = it->next) {
@@ -9561,6 +9640,9 @@ static tree_t p_block_configuration(tree_t of)
    }
    else
       suppress_errors(nametab);
+
+   while (peek() == tUSE)
+      p_use_clause(b, tree_add_decl);
 
    while (not_at_token(tEND))
       p_configuration_item(b);
@@ -11269,6 +11351,16 @@ static void p_concurrent_statement_or_psl(tree_t parent)
       else
          tree_add_stmt(parent, p_psl_directive(NULL));
    }
+   else if (scan(tDEFAULT, tSEQUENCE, tPROPERTY, tENDPOINT)) {
+      const loc_t loc = *CURRENT_LOC;
+      p_psl_declaration(parent);
+
+      diag_t *d = pedantic_diag(&loc);
+      if (d != NULL) {
+         diag_printf(d, "PSL declarations must appear in a declarative part");
+         diag_emit(d);
+      }
+   }
    else
       tree_add_stmt(parent, p_concurrent_statement());
 }
@@ -11293,7 +11385,7 @@ static void p_block_declarative_part(tree_t arch)
       p_block_declarative_item(arch);
 }
 
-static void p_block_header(tree_t block)
+static void p_block_header(tree_t block, tree_t outer)
 {
    // [ generic_clause [ generic_map_aspect ; ] ]
    //   [ port_clause [ port_map_aspect ; ] ]
@@ -11317,7 +11409,10 @@ static void p_block_header(tree_t block)
       pop_scope(nametab);
 
       if (peek() == tPORT) {
+         // Implicit signals in the actuals belong to the enclosing region
+         scope_set_container(nametab, outer);
          p_port_map_aspect(block, block);
+         scope_set_container(nametab, block);
          consume(tSEMI);
       }
    }
@@ -11345,6 +11440,8 @@ static tree_t p_block_statement(ident_t label)
       insert_name(nametab, b, NULL);
    }
 
+   tree_t outer = find_enclosing(nametab, S_CONCURRENT_BLOCK);
+
    push_scope(nametab);
    scope_set_prefix(nametab, label ?: error_marker());
    scope_set_container(nametab, b);
@@ -11360,7 +11457,7 @@ static tree_t p_block_statement(ident_t label)
    }
 
    optional(tIS);
-   p_block_header(b);
+   p_block_header(b, outer);
    p_block_declarative_part(b);
    consume(tBEGIN);
    p_block_statement_part(b);
@@ -11942,6 +12039,16 @@ static psl_node_t p_psl_builtin_function_call(void)
       }
       break;
 
+   case PSL_BUILTIN_STABLE:
+      {
+         psl_node_t p1 = p_hdl_expression(NULL, PSL_TYPE_ANY);
+         psl_add_operand(p, p1);
+
+         if (optional(tCOMMA))
+            (void)p_psl_clock_expression();
+      }
+      break;
+
    case PSL_BUILTIN_NEXT:
       {
          psl_node_t p1 = p_hdl_expression(NULL, PSL_TYPE_ANY);
@@ -11951,7 +12058,6 @@ static psl_node_t p_psl_builtin_function_call(void)
 
    case PSL_BUILTIN_FELL:
    case PSL_BUILTIN_ROSE:
-   case PSL_BUILTIN_STABLE:
       {
          psl_node_t p1 = p_hdl_expression(NULL, PSL_TYPE_BIT);
          psl_add_operand(p, p1);
@@ -13527,6 +13633,10 @@ static tree_t p_concurrent_statement(void)
          return p_concurrent_assertion_statement(label);
 
    case tCOVER:
+   case tASSUME:
+   case tASSUMEG:
+   case tRESTRICT:
+   case tRESTRICTG:
       return p_psl_directive(label);
 
    case tBLOCK:

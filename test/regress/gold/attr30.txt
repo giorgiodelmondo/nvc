@@ -1,0 +1,12 @@
+:attr30:comp
+:attr30(test):comp
+:attr30:t1
+:attr30:t2
+:attr30::t4
+:attr30:f
+:work:attr30_pkg:t_pack
+:std:standard:natural
+:attr30:proc[]:v
+:attr30:proc[]:t3
+:attr30(test):s:name[return string]:v
+:attr30:s:path[return string]:

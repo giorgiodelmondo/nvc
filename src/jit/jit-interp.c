@@ -1177,10 +1177,17 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       return (*entry)(f, caller, args, tlab);
    }
 
+   if (unlikely(stack_is_low())) {
+      jit_thread_local_t *thread = jit_attach_thread(caller);
+      jit_msg(NULL, DIAG_FATAL, "stack overflow: too many nested calls of "
+              "%s", istr(f->name));
+      thread->anchor = NULL;
+   }
+
    jit_fill_irbuf(f);
 
    if (f->next_tier && jit_debug_hooks == 0 && --(f->hotness) <= 0)
-      jit_tier_up(f);
+      jit_tier_up(f, caller);
 
    interp_anchor_t anchor = {
       .anchor = {

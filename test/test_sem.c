@@ -152,8 +152,6 @@ START_TEST(test_ports)
         "LB with mode BUFFER" },
       { 424, "port UB with mode BUFFER cannot be associated with formal port "
         "LO with mode OUT" },
-      { 425, "port UB with mode BUFFER cannot be associated with formal port "
-        "LI with mode IN" },
       { 443, "INOUT port IO1 has output conversion but no corresponding input "
         "conversion" },
       { 444, "type of actual REAL does not match type INTEGER of formal "

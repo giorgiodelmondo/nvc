@@ -1078,14 +1078,78 @@ static void predef_mixed_bit_vec_op(mir_unit_t *mu, tree_t decl,
    mir_build_return(mu, mir_build_wrap(mu, mem_reg, dims, 1));
 }
 
-static void predef_to_string(mir_unit_t *mu, tree_t decl)
+static void predef_character_to_string(mir_unit_t *mu, mir_value_t arg)
+{
+   mir_type_t t_char = mir_char_type(mu);
+   mir_type_t t_offset = mir_offset_type(mu);
+
+   mir_value_t one = mir_const(mu, t_offset, 1);
+   mir_value_t mem = mir_build_alloc(mu, t_char, MIR_NULL_STAMP, one);
+   mir_build_store(mu, mem, mir_build_cast(mu, t_char, arg));
+
+   mir_dim_t dims[] = {
+      { .left  = one,
+        .right = one,
+        .dir   = mir_const(mu, mir_bool_type(mu), RANGE_TO),
+      }
+   };
+   mir_build_return(mu, mir_build_wrap(mu, mem, dims, 1));
+}
+
+static void predef_enum_to_string(vhdl_gen_t *g, type_t type, mir_value_t arg)
+{
+   const int nlits = type_enum_literals(type);
+   assert(nlits >= 1);
+
+   mir_block_t *blocks LOCAL = xmalloc_array(nlits, sizeof(mir_block_t));
+   mir_value_t *cases LOCAL = xmalloc_array(nlits, sizeof(mir_value_t));
+
+   const type_info_t *ti = type_info(g, type);
+
+   for (int i = 0; i < nlits; i++) {
+      cases[i]  = mir_const(g->mu, ti->type, i);
+      blocks[i] = mir_add_block(g->mu);
+   }
+
+   mir_build_case(g->mu, arg, blocks[0], cases, blocks, nlits);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   for (int i = 0; i < nlits; i++) {
+      ident_t id = tree_ident(type_enum_literal(type, i));
+      const char first = ident_char(id, 0);
+
+      tb_rewind(tb);
+
+      if (first == '\'' || first == '\\') {
+         // Without the enclosing characters
+         tb_catn(tb, istr(id) + 1, ident_len(id) - 2);
+      }
+      else
+         tb_istr(tb, ident_downcase(id));
+
+      mir_set_cursor(g->mu, blocks[i], MIR_APPEND);
+      mir_build_return(g->mu, wrap_string(g->mu, tb_get(tb)));
+   }
+}
+
+static void predef_to_string(vhdl_gen_t *g, tree_t decl)
 {
    // LRM 08 section 5.7 on string representations
 
+   mir_unit_t *mu = g->mu;
    type_t arg_type = tree_type(tree_port(decl, 0));
    mir_value_t r0 = mir_get_param(mu, 0);
 
-   mir_type_t t_char = mir_char_type(mu);
+   if (type_is_enum(arg_type)) {
+      type_t base = type_base_recur(arg_type);
+      if (is_well_known(type_ident(base)) == W_STD_CHAR)
+         predef_character_to_string(mu, r0);
+      else
+         predef_enum_to_string(g, base, r0);
+      return;
+   }
+
    mir_type_t t_string = mir_string_type(mu);
    mir_type_t t_offset = mir_offset_type(mu);
 
@@ -1119,37 +1183,6 @@ static void predef_to_string(mir_unit_t *mu, tree_t decl)
    }
 
    assert(type_is_representable(arg_type));
-
-   if (type_is_enum(arg_type)) {
-      // If the result is a character literal return just the character
-      // without the quotes
-      mir_value_t quote = mir_const(mu, t_char, '\'');
-      mir_value_t data = mir_build_unwrap(mu, str);
-      mir_value_t char0 = mir_build_load(mu, data);
-      mir_value_t is_quote = mir_build_cmp(mu, MIR_CMP_EQ, char0, quote);
-
-      mir_block_t char_bb = mir_add_block(mu);
-      mir_block_t other_bb = mir_add_block(mu);
-
-      mir_build_cond(mu, is_quote, char_bb, other_bb);
-
-      mir_set_cursor(mu, char_bb, MIR_APPEND);
-
-      mir_value_t one = mir_const(mu, t_offset, 1);
-      mir_value_t char1_ptr = mir_build_array_ref(mu, data, one);
-      mir_value_t left = mir_build_uarray_left(mu, str, 0);
-      mir_value_t dir = mir_build_uarray_dir(mu, str, 0);
-
-      mir_dim_t dims[] = {
-         { .left  = left,
-           .right = left,
-           .dir   = dir,
-         }
-      };
-      mir_build_return(mu, mir_build_wrap(mu, char1_ptr, dims, 1));
-
-      mir_set_cursor(mu, other_bb, MIR_APPEND);
-   }
 
    mir_build_return(mu, str);
 }
@@ -1252,7 +1285,7 @@ void vhdl_lower_predef(mir_unit_t *mu, object_t *obj)
       predef_mixed_bit_vec_op(mu, decl, kind);
       break;
    case S_TO_STRING:
-      predef_to_string(mu, decl);
+      predef_to_string(&g, decl);
       break;
    default:
       should_not_reach_here();
@@ -1278,6 +1311,8 @@ static void enum_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg)
 
    mir_build_case(g->mu, arg, blocks[0], cases, blocks, nlits);
 
+   LOCAL_TEXT_BUF tb = tb_new();
+
    for (int i = 0; i < nlits; i++) {
       // LRM specifies result is lowercase for enumerated types when
       // the value is a basic identifier
@@ -1288,7 +1323,10 @@ static void enum_image_helper(vhdl_gen_t *g, type_t type, mir_value_t arg)
 
       mir_set_cursor(g->mu, blocks[i], MIR_APPEND);
 
-      mir_value_t str = wrap_string(g->mu, istr(id));
+      tb_rewind(tb);
+      quote_identifier(tb, id);
+
+      mir_value_t str = wrap_string(g->mu, tb_get(tb));
       mir_build_return(g->mu, str);
    }
 }

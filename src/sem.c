@@ -972,9 +972,11 @@ static bool sem_check_const_decl(tree_t t, nametab_t *tab)
          tree_set_flag(t, TREE_F_GLOBALLY_STATIC);
 
          // A reference to a constant with a locally static subype and
-         // locally static value is locally static
+         // locally static value is locally static, and the bounds of an
+         // unconstrained constant are those of the value
          if (sem_locally_static(value)
-             && sem_static_subtype(type, sem_locally_static))
+             && ((type_is_unconstrained(type) && standard() >= STD_08)
+                 || sem_static_subtype(type, sem_locally_static)))
             tree_set_flag(t, TREE_F_LOCALLY_STATIC);
       }
    }
@@ -2703,7 +2705,9 @@ static bool sem_check_signal_target(tree_t target, nametab_t *tab, bool guarded)
 
       case T_EXTERNAL_NAME:
          {
-            if (tree_class(decl) != C_SIGNAL) {
+            if (tree_parts(decl) == 0)
+               return false;   // Was an earlier parse error
+            else if (tree_class(decl) != C_SIGNAL) {
                tree_t tail = tree_part(decl, tree_parts(decl) - 1);
                diag_t *d = diag_new(DIAG_ERROR, tree_loc(target));
                diag_printf(d, "external name %s is not a valid target of "
@@ -3162,6 +3166,16 @@ static bool sem_check_call_args(tree_t t, tree_t decl, nametab_t *tab)
       map[index] = param;
 
       tree_t value = tree_value(param);
+      if (tree_kind(value) == T_OPEN) {
+         tree_set_type(value, port_type);
+
+         if (partial)
+            sem_error(value, "OPEN actual for part of formal parameter %pI",
+                      tree_ident(port));
+         else if (tree_has_value(port))
+            continue;
+      }
+
       if (!sem_check(value, tab))
          return false;
 
@@ -4893,9 +4907,8 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
 
          switch (mode) {
          case PORT_IN:
-            ok |= omode == PORT_IN || omode == PORT_INOUT;
-            if (standard() >= STD_02)
-               ok |= omode == PORT_BUFFER;
+            ok |= omode == PORT_IN || omode == PORT_INOUT
+               || omode == PORT_BUFFER;
             if (standard() >= STD_08)
                ok |= omode == PORT_OUT;
             break;
@@ -5816,6 +5829,35 @@ static bool sem_static_name(tree_t t, static_fn_t check_fn)
    }
 }
 
+static bool sem_static_defaults(tree_t call, tree_t decl)
+{
+   // The default values of the parameters without an actual are part of
+   // the call and may be not static with relaxed rules
+
+   const int nparams = tree_params(call);
+   const int nports = tree_ports(decl);
+
+   for (int i = 0; i < nports; i++) {
+      tree_t port = tree_port(decl, i);
+      if (!tree_has_value(port))
+         continue;
+
+      bool have = false;
+      for (int j = 0; !have && j < nparams; j++) {
+         tree_t p = tree_param(call, j), ref;
+         if (tree_subkind(p) == P_POS)
+            have = tree_pos(p) == i;
+         else if ((ref = name_to_ref(tree_name(p))) != NULL && tree_has_ref(ref))
+            have = tree_ref(ref) == port;
+      }
+
+      if (!have && !sem_globally_static(tree_value(port)))
+         return false;
+   }
+
+   return true;
+}
+
 static bool sem_globally_static(tree_t t)
 {
    // Rules for globally static expressions are in LRM 93 7.4.2
@@ -5906,6 +5948,10 @@ static bool sem_globally_static(tree_t t)
          tree_t p = tree_param(t, i);
          all_static = all_static && sem_globally_static(tree_value(p));
       }
+
+      if (nparams < tree_ports(decl))
+         all_static = all_static && sem_static_defaults(t, decl);
+
       return all_static;
    }
 

@@ -2995,10 +2995,19 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
 {
    switch (tree_kind(unit)) {
    case T_ARCH:
-      insert_names_from_context(tab, tree_primary(unit));
+      {
+         tree_t entity = tree_primary(unit);
+         insert_names_from_context(tab, entity);
+         insert_generics(tab, entity);
+         insert_ports(tab, entity);
+      }
       // Fall-through
    case T_ENTITY:
       insert_names_from_context(tab, unit);
+      break;
+   case T_BLOCK:
+      insert_generics(tab, unit);
+      insert_ports(tab, unit);
       break;
    default:
       break;
@@ -3012,6 +3021,8 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
       case T_TYPE_DECL:
       case T_SUBTYPE_DECL:
       case T_CONST_DECL:
+      case T_SIGNAL_DECL:
+      case T_ALIAS:
          insert_name(tab, d, NULL);
          break;
       default:
@@ -3174,6 +3185,7 @@ static type_t get_protected_type(nametab_t *tab, tree_t t)
    case T_ATTR_REF:
    case T_FCALL:
    case T_PROT_FCALL:
+   case T_EXTERNAL_NAME:
       {
          type_t type = tree_type(t);
          for (;;) {
@@ -3887,7 +3899,7 @@ static void overload_next_argument(overload_t *o, tree_t p)
    tree_t value = tree_value(p);
    type_t type = get_type_or_null(value);
 
-   if (type == NULL && !o->error) {
+   if (type == NULL && !o->error && tree_kind(value) != T_OPEN) {
       diag_t *d = diag_new(DIAG_ERROR, tree_loc(value));
       diag_printf(d, "invalid use of %pC %pI in subprogram actual",
                   value, tree_ident(value));
@@ -3998,6 +4010,40 @@ static void overload_cancel_argument(overload_t *o, tree_t p)
    o->state = O_IDLE;
 }
 
+static tree_t find_actual_predef(nametab_t *tab, tree_t g)
+{
+   // Find the predefined operator of the type associated with a generic
+   // type even if it is not visible
+
+   hash_t *gmap = tab->top_scope->gmap;
+   if (gmap == NULL)
+      return NULL;
+
+   type_t type = tree_type(g);
+   type_t actual = hash_get(gmap, type_param(type, 0));
+   if (actual == NULL || type_is_none(actual))
+      return NULL;
+
+   type_t base = type_base_recur(actual);
+   if (type_kind(base) == T_GENERIC)
+      return NULL;
+
+   tree_t region = type_container(base);
+   if (!is_container(region))
+      return NULL;
+
+   const int ndecls = tree_decls(region);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(region, i);
+      if ((tree_flags(d) & TREE_F_PREDEFINED) && is_predef_for_type(d, base)
+          && tree_ident(d) == tree_ident(g)
+          && type_eq_map(type, tree_type(d), gmap))
+         return d;
+   }
+
+   return NULL;
+}
+
 void map_generic_box(nametab_t *tab, tree_t inst, tree_t g, unsigned pos)
 {
    // Find the actual for the <> "box" default generic subprogram
@@ -4044,6 +4090,10 @@ void map_generic_box(nametab_t *tab, tree_t inst, tree_t g, unsigned pos)
             break;
          }
       }
+
+      if (decl == NULL && (tree_flags(g) & TREE_F_PREDEFINED)
+          && relaxed_rules())
+         decl = find_actual_predef(tab, g);
    }
 
    if (decl != NULL) {
@@ -4076,6 +4126,9 @@ void map_generic_box(nametab_t *tab, tree_t inst, tree_t g, unsigned pos)
                          "with a generic type, and behaviour varies between "
                          "implementations; the interpretation here is "
                          "consistent with the 2019 LRM");
+
+            diag_hint(d, NULL, "the $bold$--relaxed$$ option uses the "
+                      "predefined operator of the type");
 
             diag_lrm(d, STD_08, "6.5.3");
          }
@@ -4150,7 +4203,12 @@ static bool solve_one_param(nametab_t *tab, tree_t p, overload_t *o, bool trial)
    }
 
    tree_t value = tree_value(p);
-   if (!trial || is_unambiguous(value)) {
+   if (tree_kind(value) == T_OPEN) {
+      // Compatible with any formal: the type is set by the checker
+      overload_next_argument(o, p);
+      return true;
+   }
+   else if (!trial || is_unambiguous(value)) {
       tree_set_value(p, _solve_types(o->nametab, value));
       overload_next_argument(o, p);
       return true;
@@ -4265,7 +4323,11 @@ static tree_t resolve_fcall_or_index(nametab_t *tab, tree_t fcall, tree_t decl)
       // types do not match
       for (int i = 0; i < nparams; i++) {
          type_t index_type = index_type_of(rtype, i);
-         type_t atype = tree_type(tree_value(tree_param(fcall, i)));
+         tree_t value = tree_value(tree_param(fcall, i));
+         if (tree_kind(value) == T_OPEN)
+            return fcall;
+
+         type_t atype = tree_type(value);
          if (index_type == NULL || !type_eq(atype, index_type))
             return fcall;
       }
@@ -4958,6 +5020,36 @@ static tree_t solve_array_slice(nametab_t *tab, tree_t t)
    return t;
 }
 
+static tree_t solve_attr_subprogram(nametab_t *tab, tree_t name)
+{
+   // The name of a subprogram in a package as the prefix of an attribute
+   // denotes the subprogram and not a call to it
+
+   tree_t prefix = solve_types(tab, tree_value(name), NULL);
+   tree_set_value(name, prefix);
+
+   tree_t pack = get_container_ref(prefix);
+   if (pack == NULL || !is_package(pack) || is_uninstantiated_package(pack))
+      return NULL;
+
+   const symbol_t *sym =
+      symbol_for(private_scope_for(tab, pack), tree_ident(name));
+   if (sym == NULL)
+      return NULL;
+
+   tree_t decl = try_resolve_name(tab, sym);
+   if (decl == NULL || !is_subprogram(decl))
+      return NULL;
+
+   tree_t ref = tree_new(T_REF);
+   tree_set_loc(ref, tree_loc(name));
+   tree_set_ident(ref, ident_prefix(tree_ident(prefix), tree_ident(name), '.'));
+   tree_set_ref(ref, decl);
+   tree_set_type(ref, tree_type(decl));
+
+   return ref;
+}
+
 static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
 {
    if (tree_has_type(t))
@@ -4991,6 +5083,11 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
                tree_set_type(name, tree_type(decl));
 
             prefix = name;
+            break;
+         }
+         else if (tree_kind(name) == T_RECORD_REF && !tree_has_type(name)
+                  && (prefix = solve_attr_subprogram(tab, name)) != NULL) {
+            tree_set_name(t, prefix);
             break;
          }
       }
@@ -5223,11 +5320,20 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
             // Hack to strip off any WORK. prefix
             id = ident_rfrom(id, '.') ?: id;
 
+            // The attributes of a design unit are specified inside it
+            // and those of other entities in the enclosing region
             scope_t *s = tab->top_scope;
-            if (is_container(decl))
+            if (is_design_unit(decl) || is_package(decl))
                s = private_scope_for(tab, decl);
 
             const symbol_t *sym = symbol_for(s, attr);
+            if (sym == NULL && s == tab->top_scope && tree_frozen(decl)) {
+               // The declaration may be only visible by selection
+               tree_t region = tree_container(decl);
+               if (is_package(region))
+                  sym = symbol_for(private_scope_for(tab, region), attr);
+            }
+
             if (sym != NULL) {
                for (int i = 0; i < sym->ndecls; i++) {
                   const decl_t *dd = get_decl(sym, i);
@@ -5498,6 +5604,56 @@ static tree_t solve_record_aggregate(nametab_t *tab, tree_t t, type_t type)
    return t;
 }
 
+static bool aggregate_has_own_bounds(tree_t t, type_t type)
+{
+   // The bounds of an aggregate with only named choices are given by the
+   // choices and the value is then converted to the subtype from the
+   // context which must have the same length: see LRM 08 section 9.3.3.3
+
+   if (is_anonymous_subtype(type))
+      return true;
+   else if (dimension_of(type) > 1)
+      return false;
+
+   tree_t r0 = range_of(type, 0);
+   if (tree_subkind(r0) == RANGE_EXPR) {
+      // The index constraint may be just the name of a type
+      tree_t value = tree_value(r0);
+      if (tree_kind(value) == T_ATTR_REF
+          && tree_subkind(value) == ATTR_RANGE) {
+         tree_t name = tree_name(value);
+         if (tree_kind(name) == T_REF && tree_has_ref(name)
+             && is_type_decl(tree_ref(name))) {
+            type_t index_type = tree_type(tree_ref(name));
+            if (type_is_scalar(index_type))
+               r0 = range_of(index_type, 0);
+         }
+      }
+   }
+
+   range_kind_t dir;
+   int64_t left, right, length;
+   if (calculate_aggregate_bounds(t, &dir, &left, &right)) {
+      int64_t tleft;
+      if (!folded_length(r0, &length) || !folded_int(tree_left(r0), &tleft))
+         return true;   // Length will be checked at run time
+
+      return tleft != left && llabs(right - left) + 1 == length;
+   }
+
+   tree_t a0 = tree_assoc(t, 0);
+   if (tree_assocs(t) > 1 || tree_subkind(a0) != A_RANGE)
+      return false;
+
+   tree_t r = tree_range(a0, 0);
+   if (tree_subkind(r) != RANGE_TO && tree_subkind(r) != RANGE_DOWNTO)
+      return false;
+   else if (tree_subkind(r0) != tree_subkind(r))
+      return false;
+
+   return !same_tree(tree_left(r), tree_left(r0));
+}
+
 static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
 {
    // All elements must be of the composite base type if this is a
@@ -5523,6 +5679,9 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
 
    const bool unconstrained = type_is_unconstrained(type);
 
+   // Only the elements may be unconstrained
+   tree_t index_cons = unconstrained ? type_index_constraint(type) : NULL;
+
    bool have_named = false, have_others = false;
    const int nassocs = tree_assocs(t);
    for (int i = 0; i < nassocs; i++) {
@@ -5534,7 +5693,10 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
          break;
       case A_OTHERS:
          have_others = true;
-         if (unconstrained && ts.down->target != NULL && relaxed_rules()) {
+         if (index_cons != NULL)
+            break;
+         else if (unconstrained && ts.down->target != NULL
+                  && relaxed_rules()) {
             // Non-standard but supported by many other implementations
             tree_t aref = tree_new(T_ATTR_REF);
             tree_set_subkind(aref, ATTR_RANGE);
@@ -5643,14 +5805,28 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
    bool bounds_from_context = true;
    if (unconstrained)
       bounds_from_context = false;
-   else if (have_named && !have_others && is_anonymous_subtype(type))
+   else if (have_named && !have_others
+            && aggregate_has_own_bounds(t, type))
       bounds_from_context = false;
 
    if (bounds_from_context)
       return t;
 
-   type_t sub = calculate_aggregate_subtype(t);
-   if (sub == NULL) {
+   type_t sub;
+   if (have_others && index_cons != NULL) {
+      // The index range comes from the context and the bounds of the
+      // elements from the values
+      sub = type_new(T_SUBTYPE);
+      type_set_base(sub, type_base_recur(type));
+      type_set_constraint(sub, index_cons);
+
+      type_t elem = type_elem(type);
+      for (int i = 0; type_is_unconstrained(elem) && i < nassocs; i++)
+         elem = tree_type(tree_value(tree_assoc(t, i)));
+
+      type_set_elem(sub, elem);
+   }
+   else if ((sub = calculate_aggregate_subtype(t)) == NULL) {
       sub = type_new(T_SUBTYPE);
       type_set_base(sub, type_base_recur(type));
       type_set_elem(sub, type_elem(type));
@@ -5758,6 +5934,7 @@ static tree_t solve_all(nametab_t *tab, tree_t t)
       return t;
 
    tree_t prefix = solve_types(tab, tree_value(t), NULL);
+   tree_set_value(t, prefix);   // May be a call without arguments
 
    type_t type = get_type_or_null(prefix);
    if (type == NULL) {
@@ -6192,6 +6369,22 @@ tree_t solve_known_subtype(nametab_t *tab, tree_t expr, tree_t target)
    return result;
 }
 
+static bool is_constrained_array_def(type_t type)
+{
+   // The index subtypes of the base type have the direction given in the
+   // definition for a type such as "array (3 downto 1) of BIT"
+
+   while (type_kind(type) == T_SUBTYPE) {
+      type_t base = type_base(type);
+      if (type_kind(base) == T_ARRAY)
+         return type_has_ident(type) && type_ident(type) == type_ident(base);
+
+      type = base;
+   }
+
+   return false;
+}
+
 tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
 {
    type_t value_type = NULL;
@@ -6203,6 +6396,28 @@ tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
       value_type = get_type_or_null(value);
 
       type_set_pop(tab, &ts);
+
+      const assoc_kind_t first = tree_assocs(target) > 0
+         ? tree_subkind(tree_assoc(target, 0)) : A_OTHERS;
+
+      if ((first == A_NAMED || first == A_RANGE) && value_type != NULL
+          && type_is_array(value_type) && !type_is_unconstrained(value_type)
+          && !is_constrained_array_def(value_type)) {
+         // The target of an assignment is not one of the contexts in LRM
+         // 08 section 9.3.3.3 so the direction of an aggregate with
+         // named choices is that of the base type and not of the value
+         type_t base = type_base_recur(value_type);
+         if (dimension_of(base) == 1) {
+            // Keep any constraints of the elements
+            type_t sub = type_new(T_SUBTYPE);
+            type_set_base(sub, base);
+            type_set_elem(sub, type_elem(value_type));
+
+            value_type = sub;
+         }
+         else
+            value_type = base;
+      }
    }
 
    return solve_types(tab, target, value_type);

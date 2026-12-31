@@ -3198,6 +3198,7 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
 
 int main(int argc, char **argv)
 {
+   init_stack();
    term_init();
    thread_init();
    set_default_options();

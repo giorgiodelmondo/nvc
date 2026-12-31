@@ -703,6 +703,19 @@ tree_t type_constraint_for_field(type_t t, tree_t f)
    return type_constraint_for_field(type_base(t), f);
 }
 
+tree_t type_index_constraint(type_t type)
+{
+   for (; type_kind(type) == T_SUBTYPE; type = type_base(type)) {
+      if (type_has_constraint(type)) {
+         tree_t c = type_constraint(type);
+         if (tree_subkind(c) == C_INDEX)
+            return c;
+      }
+   }
+
+   return NULL;
+}
+
 bool type_is_unconstrained(type_t t)
 {
    assert(t != NULL);

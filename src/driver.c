@@ -65,6 +65,23 @@ static driver_info_t *alloc_driver_info(driver_set_t *ds)
    return &(ds->pages->members[ds->pages->count++]);
 }
 
+static bool is_external_signal(tree_t prefix)
+{
+   for (;;) {
+      switch (tree_kind(prefix)) {
+      case T_RECORD_REF:
+      case T_ARRAY_REF:
+      case T_ARRAY_SLICE:
+         prefix = tree_value(prefix);
+         break;
+      case T_EXTERNAL_NAME:
+         return true;
+      default:
+         return false;
+      }
+   }
+}
+
 static void drives_signal(driver_set_t *ds, tree_t where, tree_t expr,
                           tree_t view, bool tentative)
 {
@@ -99,7 +116,12 @@ static void drives_signal(driver_set_t *ds, tree_t where, tree_t expr,
             return;
       }
    }
-   else if (tree_kind(prefix) != T_EXTERNAL_NAME)
+   else if (is_external_signal(prefix)) {
+      driver_info_t *chain = hash_get(ds->map, where);
+      for (; chain; last = chain, chain = chain->chain_proc)
+         ;
+   }
+   else
       return;
 
    driver_info_t *di = alloc_driver_info(ds);

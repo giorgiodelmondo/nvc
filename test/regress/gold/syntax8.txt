@@ -426,7 +426,7 @@ exit 1
   fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'SUCC
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'value("12x")); wait; end process; end;
 exit 1
-  :303:20: failure: 0ms+0: found invalid characters "x" after value "12x"
+  :397:20: failure: 0ms+0: found invalid characters "x" after value "12x"
 entity t is end; architecture a of t is  begin process begin report integer'image(bit'pos('1', 2)); wait; end process; end;
 exit 1
   :1:94: error: unexpected , while parsing attribute name, expecting one of ** or )
@@ -1221,7 +1221,7 @@ exit 0
   :1:146: note: 0ms+0: '1''0''0'
 entity t is end; architecture a of t is subtype v is bit_vector(3 downto 1); begin process variable a, b, c : bit; variable w : v := "100"; begin (1 => a, 2 => b, 3 => c) := w; report bit'image(a) & bit'image(b) & bit'image(c); wait; end process; end;
 exit 0
-  :1:178: note: 0ms+0: '0''0''1'
+  :1:178: note: 0ms+0: '1''0''0'
 entity t is end; architecture a of t is type v is array (1 to 2, 1 to 2) of bit; begin process variable a, b, c, d : bit; begin ((a, b), (c, d)) := v'("10", "01"); report bit'image(a) & bit'image(b) & bit'image(c) & bit'image(d); wait; end process; end;
 exit 0
   :1:165: note: 0ms+0: '1''0''0''1'

@@ -2583,6 +2583,19 @@ void build_wait(tree_t expr, build_wait_fn_t fn, void *ctx)
    case T_OPEN:
       break;
 
+   case T_ALL:
+      build_wait(tree_value(expr), fn, ctx);
+      break;
+
+   case T_NEW:
+      {
+         // The qualified expression has no value for a subtype indication
+         tree_t value = tree_value(expr);
+         if (tree_has_value(value))
+            build_wait(tree_value(value), fn, ctx);
+      }
+      break;
+
    default:
       fatal_trace("Cannot handle tree kind %s in wait expression",
                   tree_kind_str(tree_kind(expr)));
@@ -2668,6 +2681,22 @@ void capture_syntax(text_buf_t *tb)
 {
    assert(tb == NULL || syntax_buf == NULL);
    syntax_buf = tb;
+}
+
+void quote_identifier(text_buf_t *tb, ident_t id)
+{
+   // The lexer replaces each pair of backslashes inside an extended
+   // identifier with a single one
+
+   const char *str = istr(id);
+   const size_t len = ident_len(id);
+   const bool extended = len > 2 && str[0] == '\\';
+
+   for (size_t i = 0; i < len; i++) {
+      if (extended && i > 0 && i < len - 1 && str[i] == '\\')
+         tb_append(tb, '\\');
+      tb_append(tb, str[i]);
+   }
 }
 
 bool all_character_literals(type_t type)
@@ -3129,4 +3158,32 @@ type_t merge_constraints(type_t to, type_t from)
    }
 
    return sub;
+}
+
+type_t resolved_subtype_of(type_t type, int *depth)
+{
+   // Find the subtype whose values are passed to the resolution function
+   // of a signal with this type.  DEPTH is the number of array types
+   // which contain it.
+
+   *depth = 0;
+
+   for (;; type = type_elem(type), (*depth)++) {
+      for (type_t t = type; type_kind(t) == T_SUBTYPE; t = type_base(t)) {
+         if (!type_has_resolution(t))
+            continue;
+
+         tree_t rname = type_resolution(t);
+         while (tree_kind(rname) == T_ELEM_RESOLUTION) {
+            rname = tree_value(tree_assoc(rname, 0));
+            type = type_elem(type);
+            (*depth)++;
+         }
+
+         return type;
+      }
+
+      if (!type_is_array(type))
+         return NULL;
+   }
 }
