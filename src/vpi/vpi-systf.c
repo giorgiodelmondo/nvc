@@ -1696,6 +1696,30 @@ static PLI_INT32 test_plusargs_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static PLI_INT32 system_tf(PLI_BYTE8 *userdata)
+{
+   // See 1800-2017 section 20.18.1
+
+   PLI_INT32 result;
+   vpiHandle arg;
+   if (scan_args(&arg, 1)) {
+      char *str LOCAL = get_string_arg(arg);
+
+      // Keep the output of the command in order with that of the model
+      fflush(NULL);
+
+      result = system(str ?: "");
+      vpi_release_handle(arg);
+   }
+   else
+      result = system(NULL);
+
+   if (userdata == NULL)
+      put_int_result(result);
+
+   return 0;
+}
+
 static void assign_plusarg(vpiHandle var, char conv, const char *str)
 {
    if (conv != 's' && *str == '\0')
@@ -2031,8 +2055,9 @@ static bool readmem_token(mem_reader_t *r, text_buf_t *tb, int *line)
    return tb_len(tb) > 0;
 }
 
-static bool memory_range(const char *task, const vpi_memory_t *mem,
-                         vpiHandle argv, int64_t *start, int64_t *finish)
+static bool memory_range(const char *task, const vpi_memory_t *mem, bool write,
+                         vpiHandle argv, int64_t *start, int64_t *finish,
+                         bool *flat)
 {
    *start = mem->low;
    *finish = mem->high;
@@ -2049,7 +2074,30 @@ static bool memory_range(const char *task, const vpi_memory_t *mem,
 
       vpi_release_handle(arg);
 
-      if (*bounds[i] < mem->low || *bounds[i] > mem->high) {
+      if (*bounds[i] >= mem->low && *bounds[i] <= mem->high)
+         continue;
+      else if (bounds[i] == finish && !write) {
+         // The standard says that the addresses are those of the first
+         // dimension only but other simulators count every word
+         const int64_t total = (mem->high - mem->low + 1) * mem->per_addr;
+         *flat = mem->per_addr > 1 && *start >= 0
+            && *finish > mem->high && *finish < total;
+
+         if (*flat)
+            jit_msg(NULL, DIAG_WARN, "%s finish address %"PRIi64" is outside "
+                    "the range of the first dimension of the memory "
+                    "[%"PRIi64":%"PRIi64"]: the addresses are taken as the "
+                    "numbers of the single words", task, *finish, mem->low,
+                    mem->high);
+         else {
+            // Load the part of the file that fits
+            jit_msg(NULL, DIAG_WARN, "%s finish address %"PRIi64" is outside "
+                    "the range of the memory [%"PRIi64":%"PRIi64"]", task,
+                    *finish, mem->low, mem->high);
+            *finish = *finish < mem->low ? mem->low : mem->high;
+         }
+      }
+      else {
          jit_msg(NULL, DIAG_ERROR, "%s address %"PRIi64" is outside the "
                  "range of the memory [%"PRIi64":%"PRIi64"]", task, *bounds[i],
                  mem->low, mem->high);
@@ -2063,9 +2111,11 @@ static bool memory_range(const char *task, const vpi_memory_t *mem,
 }
 
 static void read_memory(mem_reader_t *r, const char *task, vpi_memory_t *mem,
-                        int64_t start, int64_t finish, bool binary)
+                        int64_t start, int64_t finish, bool flat,
+                        bool binary)
 {
    const int64_t step = start > finish ? -1 : 1;
+   const unsigned per_addr = flat ? 1 : mem->per_addr;
    const int64_t low = MIN(start, finish), high = MAX(start, finish);
    const int nwords = (mem->width + 63) / 64;
 
@@ -2117,17 +2167,22 @@ static void read_memory(mem_reader_t *r, const char *task, vpi_memory_t *mem,
          return;
       }
 
-      vpi_put_word(mem, addr, nth, bits, bits + nwords);
+      if (flat)
+         vpi_put_word(mem, mem->low + addr / mem->per_addr,
+                      addr % mem->per_addr, bits, bits + nwords);
+      else
+         vpi_put_word(mem, addr, nth, bits, bits + nwords);
+
       count++;
 
-      if (++nth == mem->per_addr) {
+      if (++nth == per_addr) {
          nth = 0;
          addr += step;
       }
    }
 
    // See 1800-2023 section 21.4
-   const int64_t expect = (high - low + 1) * mem->per_addr;
+   const int64_t expect = (high - low + 1) * per_addr;
    if (!has_addr && count < expect)
       jit_msg(NULL, DIAG_WARN, "%s: too few words in file for %s into "
               "addresses %"PRIi64" to %"PRIi64": expected %"PRIi64" but "
@@ -2190,8 +2245,9 @@ static PLI_INT32 readmem_tf(PLI_BYTE8 *userdata)
       jit_msg(NULL, DIAG_FATAL, "second argument of %s must be a memory",
               task);
 
+   bool flat = false;
    int64_t start, finish;
-   if (!memory_range(task, &mem, argv, &start, &finish)) {
+   if (!memory_range(task, &mem, write, argv, &start, &finish, &flat)) {
       vpi_close_memory(&mem, false);
       return 0;
    }
@@ -2209,7 +2265,7 @@ static PLI_INT32 readmem_tf(PLI_BYTE8 *userdata)
       write_memory(f, &mem, start, finish, binary);
    else {
       mem_reader_t r = { .file = f, .name = file_name, .line = 1 };
-      read_memory(&r, task, &mem, start, finish, binary);
+      read_memory(&r, task, &mem, start, finish, flat, binary);
    }
 
    file_close(fh);
@@ -3382,6 +3438,18 @@ static s_vpi_systf_data builtins[] = {
       .tfname      = "$test$plusargs",
       .sysfunctype = vpiIntFunc,
       .calltf      = test_plusargs_tf
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$system",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = system_tf
+   },
+   {
+      .type      = vpiSysTask,
+      .tfname    = "$system",
+      .calltf    = system_tf,
+      .user_data = "t"
    },
    {
       .type        = vpiSysFunc,
