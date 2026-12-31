@@ -11293,7 +11293,7 @@ static void p_block_declarative_part(tree_t arch)
       p_block_declarative_item(arch);
 }
 
-static void p_block_header(tree_t block)
+static void p_block_header(tree_t block, tree_t outer)
 {
    // [ generic_clause [ generic_map_aspect ; ] ]
    //   [ port_clause [ port_map_aspect ; ] ]
@@ -11317,7 +11317,10 @@ static void p_block_header(tree_t block)
       pop_scope(nametab);
 
       if (peek() == tPORT) {
+         // Implicit signals in the actuals belong to the enclosing region
+         scope_set_container(nametab, outer);
          p_port_map_aspect(block, block);
+         scope_set_container(nametab, block);
          consume(tSEMI);
       }
    }
@@ -11345,6 +11348,8 @@ static tree_t p_block_statement(ident_t label)
       insert_name(nametab, b, NULL);
    }
 
+   tree_t outer = find_enclosing(nametab, S_CONCURRENT_BLOCK);
+
    push_scope(nametab);
    scope_set_prefix(nametab, label ?: error_marker());
    scope_set_container(nametab, b);
@@ -11360,7 +11365,7 @@ static tree_t p_block_statement(ident_t label)
    }
 
    optional(tIS);
-   p_block_header(b);
+   p_block_header(b, outer);
    p_block_declarative_part(b);
    consume(tBEGIN);
    p_block_statement_part(b);
