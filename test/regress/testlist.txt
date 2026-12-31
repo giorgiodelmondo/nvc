@@ -2143,3 +2143,4 @@ assign11        normal
 assign12        normal,2008
 value8          normal
 tostring1       fail,gold,2008
+attr31          normal

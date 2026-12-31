@@ -1597,6 +1597,40 @@ static bool lower_is_declared_in(tree_t region, tree_t decl)
    return false;
 }
 
+static bool lower_is_labelled_in(tree_t region, tree_t stmt)
+{
+   const int ndecls = tree_decls(region);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(region, i);
+      if (tree_kind(d) != T_HIER)
+         continue;
+
+      tree_t unit = tree_ref(d);
+      switch (tree_kind(unit)) {
+      case T_ARCH:
+      case T_BLOCK:
+      case T_COND_STMT:
+      case T_FOR_GENERATE:
+      case T_ALTERNATIVE:
+         {
+            // The unit may have been copied during elaboration
+            const int nstmts = tree_stmts(unit);
+            for (int j = 0; j < nstmts; j++) {
+               tree_t s = tree_stmt(unit, j);
+               if (tree_ident(s) == tree_ident(stmt)
+                   && loc_eq(tree_loc(s), tree_loc(stmt)))
+                  return true;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static vcode_reg_t lower_name_attr(lower_unit_t *lu, tree_t decl,
                                    attr_kind_t which)
 {
@@ -1618,8 +1652,19 @@ static vcode_reg_t lower_name_attr(lower_unit_t *lu, tree_t decl,
       return lower_wrap_string(tb_get(tb));
 
    case T_INSTANCE:
+      // The maps of an instance are evaluated inside the instance but
+      // its label is declared in the enclosing region
+      for (lower_unit_t *it = lu; it != NULL; it = it->parent) {
+         if (it->container != NULL && tree_kind(it->container) == T_BLOCK
+             && lower_is_labelled_in(it->container, decl)) {
+            scope = it;
+            break;
+         }
+      }
+
       tb_append(tb, ':');
       tb_istr(tb, tree_ident(decl));
+      tb_append(tb, ':');
       tb_downcase(tb);
       break;
 
