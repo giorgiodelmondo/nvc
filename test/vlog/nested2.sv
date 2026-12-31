@@ -12,7 +12,7 @@ module nested2;
   module good;                              // Error
   endmodule
   module late;
-    initial y = 1;                          // Error
+    initial y = 1;                          // Warning
   endmodule
   int y, z;
   interface bus;

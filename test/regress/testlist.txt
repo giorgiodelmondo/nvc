@@ -2210,3 +2210,4 @@ vlogconst1      verilog
 syntax12        shell
 comb21          verilog
 bigproc2        verilog
+gensh1          verilog

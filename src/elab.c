@@ -145,6 +145,8 @@ typedef struct _elab_ctx {
    elab_binds_t     *binds;
    elab_packages_t  *packages;
    vlog_node_t       module;      // Library unit of a Verilog instance
+   hash_t           *blockcache;
+   bool              shared;      // Generate blocks can be shared
 } elab_ctx_t;
 
 typedef struct {
@@ -195,6 +197,21 @@ typedef struct {
    tree_t      first;
    cover_obj_t cscope;
 } elab_instance_t;
+
+typedef struct _elab_block elab_block_t;
+
+// The elaborated form of a generate construct inside a module body which is
+// shared by several instances
+typedef struct _elab_block {
+   elab_block_t *next;
+   ident_t       parent;   // Unit which contains the construct
+   vlog_node_t   body;
+   tree_t        block;
+   tree_t        wrap;
+   int           taken;    // Branch of an if-generate
+   unsigned      ncopies;  // Iterations of a for-generate
+   vlog_node_t  *copies;
+} elab_block_t;
 
 static void elab_vhdl_block(tree_t t, const elab_ctx_t *ctx);
 static void elab_vhdl_processes(tree_t t, const elab_ctx_t *ctx);
@@ -561,6 +578,31 @@ static mod_cache_t *elab_cached_module(object_t *obj, const elab_ctx_t *ctx)
 
    hash_put(ctx->modcache, obj, mc);
    return mc;
+}
+
+static elab_block_t *elab_cached_block(vlog_node_t v, const elab_ctx_t *ctx)
+{
+   if (!ctx->shared)
+      return NULL;
+
+   // The same object can be part of different copies of a module
+   elab_block_t *head = hash_get(ctx->blockcache, v);
+   for (elab_block_t *it = head; it != NULL; it = it->next) {
+      if (it->parent == ctx->cloned)
+         return it;
+   }
+
+   return NULL;
+}
+
+static elab_block_t *elab_cache_block(vlog_node_t v, const elab_ctx_t *ctx)
+{
+   elab_block_t *eb = pool_calloc(ctx->pool, sizeof(elab_block_t));
+   eb->parent = ctx->cloned;
+   eb->next   = hash_get(ctx->blockcache, v);
+
+   hash_put(ctx->blockcache, v, eb);
+   return eb;
 }
 
 static bool elab_synth_binding_cb(lib_t lib, void *__ctx)
@@ -2341,6 +2383,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->hrefs    = parent->hrefs;
    ctx->binds    = parent->binds;
    ctx->packages = parent->packages;
+   ctx->blockcache = parent->blockcache;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -4379,6 +4422,11 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       defparams.count == 0 && !upward && ncells == 0 && !has_ifaces && !nested
       && !elab_override_params(mod, NULL, list, label, ctx);
 
+   // The names in the generate blocks must have the same meaning in all
+   // the instances and coverage is collected separately for each
+   new_ctx.shared =
+      shared && !has_hrefs && !new_ctx.interfaces && cover_is_null(ctx->cscope);
+
    bool fresh = false;
    elab_instance_t *ei = NULL;
    if (shared)
@@ -4646,25 +4694,44 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    if (defparams.count > 0)
       new_ctx.defparams = &defparams;
 
-   // TODO: use elab_instance_t to cache this
+   new_ctx.shared = ctx->shared && defparams.count == 0;
 
-   ident_t id2 = ident_prefix(ctx->dotted, vlog_ident(v), '%');
-   vlog_node_t body = vlog_new_instance(v, NULL, id2);
-   vlog_fold(body, ctx->mir, ctx->jit);
+   elab_block_t *eb = new_ctx.shared ? elab_cached_block(v, ctx) : NULL;
+   const bool fresh = eb == NULL;
 
-   elab_local_names(body, &new_ctx);
+   vlog_node_t body;
+   tree_t wrap, block;
+   if (fresh) {
+      ident_t id2 = ident_prefix(ctx->dotted, vlog_ident(v), '%');
+      body = vlog_new_instance(v, NULL, id2);
+      vlog_fold(body, ctx->mir, ctx->jit);
 
-   tree_t wrap = tree_new(T_VERILOG);
-   tree_set_ident(wrap, id);
-   tree_set_loc(wrap, vlog_loc(body));
-   tree_set_vlog(wrap, body);
+      elab_local_names(body, &new_ctx);
 
-   tree_t block = tree_new(T_BLOCK);
-   tree_set_loc(block, vlog_loc(v));
-   tree_set_ident(block, ndotted);
+      wrap = tree_new(T_VERILOG);
+      tree_set_ident(wrap, id);
+      tree_set_loc(wrap, vlog_loc(body));
+      tree_set_vlog(wrap, body);
 
-   vlog_trans(body, block);
-   vlog_lower_instance(ctx->mir, body, ctx->cloned, block);
+      block = tree_new(T_BLOCK);
+      tree_set_loc(block, vlog_loc(v));
+      tree_set_ident(block, ndotted);
+
+      vlog_trans(body, block);
+      vlog_lower_instance(ctx->mir, body, ctx->cloned, block);
+
+      if (new_ctx.shared) {
+         eb = elab_cache_block(v, ctx);
+         eb->body  = body;
+         eb->wrap  = wrap;
+         eb->block = block;
+      }
+   }
+   else {
+      body  = eb->body;
+      wrap  = eb->wrap;
+      block = eb->block;
+   }
 
    new_ctx.cloned = vlog_ident(body);
 
@@ -4678,8 +4745,10 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
 
    elab_lower(b, &new_ctx);
 
-   const elab_href_t href = { body, new_ctx.scope };
-   APUSH(*ctx->hrefs, href);
+   if (fresh) {
+      const elab_href_t href = { body, new_ctx.scope };
+      APUSH(*ctx->hrefs, href);
+   }
 
    if (elab_new_errors(&new_ctx) == 0)
       elab_verilog_sub_blocks(body, &new_ctx);
@@ -4714,8 +4783,20 @@ static void *elab_verilog_for_generate_index_cb(jit_scalar_t *args, void *ctx)
 
 static void elab_verilog_if_generate(vlog_node_t v, const elab_ctx_t *ctx)
 {
-   void *context = *mptr_get(ctx->scope->privdata);
    const int nconds = vlog_conds(v);
+
+   elab_block_t *eb = elab_cached_block(v, ctx);
+   if (eb != NULL) {
+      if (eb->taken < nconds)
+         elab_verilog_sub_blocks(vlog_cond(v, eb->taken), ctx);
+      return;
+   }
+   else if (ctx->shared) {
+      eb = elab_cache_block(v, ctx);
+      eb->taken = nconds;
+   }
+
+   void *context = *mptr_get(ctx->scope->privdata);
 
    for (int i = 0; i < nconds; i++) {
       vlog_node_t c = vlog_cond(v, i);
@@ -4731,6 +4812,9 @@ static void elab_verilog_if_generate(vlog_node_t v, const elab_ctx_t *ctx)
          if (!taken)
             continue;
       }
+
+      if (eb != NULL)
+         eb->taken = i;
 
       // First true condition (or else branch): elaborate its contents
       elab_verilog_sub_blocks(c, ctx);
@@ -4766,6 +4850,13 @@ static void elab_check_genvar_expr_cb(vlog_node_t v, void *context)
 
 static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
 {
+   elab_block_t *eb = elab_cached_block(v, ctx);
+   if (eb != NULL) {
+      for (int i = 0; i < eb->ncopies; i++)
+         elab_verilog_block(eb->copies[i], ctx);
+      return;
+   }
+
    // The functions for the size of an object were already evaluated
    bool error = false;
    vlog_visit_only(vlog_left(v), elab_check_genvar_expr_cb, &error, V_REF);
@@ -4796,6 +4887,7 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
    assert(vlog_kind(s0) == V_GEN_BLOCK);
 
    ihash_t *seen = ihash_new(16);
+   SCOPED_A(vlog_node_t) copies = AINIT;
 
    while (jit_call_thunk2(ctx->jit, test, context,
                           elab_verilog_for_generate_test_cb, NULL)) {
@@ -4812,13 +4904,24 @@ static void elab_verilog_for_generate(vlog_node_t v, const elab_ctx_t *ctx)
 
       ihash_put(seen, key, genvar);
 
-      // TODO: cache this in elab_instance_t
       vlog_node_t copy = vlog_generate_instance(s0, genvar, index, ctx->dotted);
       vlog_fold(copy, ctx->mir, ctx->jit);
+
+      APUSH(copies, copy);
 
       elab_verilog_block(copy, ctx);
 
       jit_call_thunk2(ctx->jit, step, context, NULL, NULL);
+   }
+
+   if (ctx->shared) {
+      eb = elab_cache_block(v, ctx);
+      eb->ncopies = copies.count;
+      if (copies.count > 0) {
+         const size_t size = copies.count * sizeof(vlog_node_t);
+         eb->copies = pool_malloc(ctx->pool, size);
+         memcpy(eb->copies, copies.items, size);
+      }
    }
 
    ihash_free(seen);
@@ -7072,6 +7175,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .registry  = ur,
       .mir       = mc,
       .modcache  = hash_new(16),
+      .blockcache = hash_new(16),
       .mracache  = hash_new(16),
       .hrefs     = &hrefs,
       .dotted    = lib_name(work),
@@ -7125,6 +7229,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    }
 
    hash_free(ctx.modcache);
+   hash_free(ctx.blockcache);
    hash_free(ctx.mracache);
    pool_free(ctx.pool);
 

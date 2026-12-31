@@ -144,9 +144,4 @@ for t in size1 size2; do
   grep -F "the value of 'W' is not known when this declaration is elaborated" out
 done
 
-if nvc -e size3 -r size3 >out 2>&1; then
-  exit 1
-fi
-
-cat out
-grep -F "'r' cannot be used here as this instance has not yet been elaborated" out
+nvc -e size3 -r size3

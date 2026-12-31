@@ -1125,9 +1125,11 @@ START_TEST(test_fcmp_nan)
 {
    jit_t *j = get_native_jit();
 
+   // Every comparison is false except for inequality
    const struct {
       const char *text;
       const char *name;
+      int         expect;
    } cases[] = {
       {
          "    RECV     R0, #0          \n"
@@ -1145,7 +1147,7 @@ START_TEST(test_fcmp_nan)
          "    CSET     R2              \n"
          "    SEND     #0, R2          \n"
          "    RET                      \n",
-         "native_fcmp_ne_nan",
+         "native_fcmp_ne_nan", 1,
       },
       {
          "    RECV     R0, #0          \n"
@@ -1193,9 +1195,9 @@ START_TEST(test_fcmp_nan)
          jit_handle_t h = assemble(j, cases[i].text, cases[i].name, "ff");
          const int64_t result = jit_call(j, h, qnan, 1.0).integer;
 
-         ck_assert_msg(result == 0,
-                       "%s should be false for unordered operands, got %"PRIi64,
-                       cases[i].name, result);
+         ck_assert_msg(result == cases[i].expect,
+                       "%s should be %d for unordered operands, got %"PRIi64,
+                       cases[i].name, cases[i].expect, result);
       }
    }
 

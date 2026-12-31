@@ -117,7 +117,7 @@ module m(input int a[], output foo b); endmodule
 module m; (* a = *) wire w; endmodule
 module m; (* a wire w; endmodule
 module m; always_comb begin #1; end always_ff @(posedge c) @(posedge d); endmodule
-module m; always_latch x = 1; int x; always_comb x = 2; endmodule
+module m; always_latch x = 1; always_comb x = 2; endmodule
 module m; always ; endmodule
 module m; string s; initial s = s + 1; initial s[0:1] = "a"; endmodule
 module m; real r; initial r[0] = 1; initial $display(r % 2, r & 1, ~r, r << 1); endmodule

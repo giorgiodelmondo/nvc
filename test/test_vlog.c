@@ -3410,7 +3410,7 @@ START_TEST(test_nested2)
    const error_t expect[] = {
       {  9, "sorry, a nested module cannot have type parameters" },
       { 12, "duplicate declaration of nested module 'good'" },
-      { 15, "no visible declaration for 'y'" },
+      { 15, "'y' is used before its declaration" },
       { -1, NULL }
    };
    expect_errors(expect);

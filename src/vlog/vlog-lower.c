@@ -9604,9 +9604,9 @@ static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
          if (mir_is(g->mu, cond, MIR_TYPE_VEC4)) {
             // The result is an empty string if the condition is ambiguous
             // and the operands are different, see 1800-2023 section 11.4.11
-            mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
             mir_value_t not =
-               mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic, cond);
+               mir_build_unary(g->mu, MIR_VEC_LOG_NOT,
+                               mir_get_type(g->mu, cond), cond);
 
             mir_block_t false_bb = mir_add_block(g->mu);
             mir_block_t unknown_bb = mir_add_block(g->mu);
@@ -14781,13 +14781,13 @@ static mir_value_t vlog_lower_path_condition(vlog_gen_t *g, vlog_node_t path)
    // The path is also active if the condition is X or Z, see 1800-2023
    // section 30.4.4
 
-   mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
    mir_value_t value = vlog_lower_rvalue(g, vlog_value(path));
+   mir_type_t t_value =
+      mir_vec4_type(g->mu, mir_get_size(g->mu, mir_get_type(g->mu, value)),
+                    false);
    mir_value_t not =
-      mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic,
-                      vlog_lower_cast(g, mir_vec4_type(g->mu,
-                         mir_get_size(g->mu, mir_get_type(g->mu, value)),
-                         false), value));
+      mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_value,
+                      vlog_lower_cast(g, t_value, value));
    return mir_build_not(g->mu, vlog_lower_test(g, not));
 }
 
