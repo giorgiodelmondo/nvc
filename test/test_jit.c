@@ -2176,6 +2176,31 @@ START_TEST(test_lvn12)
 }
 END_TEST
 
+START_TEST(test_lvn13)
+{
+   jit_t *j = jit_new(NULL, NULL);
+
+   const char *text1 =
+      "    MOV         R0, #-1      \n"
+      "    SHR         R1, R0, #60  \n"
+      "    ASR         R2, R0, #60  \n"
+      "    SEND        #0, R1       \n"
+      "    SEND        #1, R2       \n"
+      "    RET                      \n";
+
+   jit_handle_t h1 = jit_assemble(j, ident_new("myfunc1"), text1);
+
+   jit_func_t *f = jit_get_func(j, h1);
+   jit_do_lvn(f);
+
+   // Zeros come in for a logical shift, copies of the sign for the other
+   check_unary(f, 1, J_MOV, CONST(15));
+   check_unary(f, 2, J_MOV, CONST(-1));
+
+   jit_free(j);
+}
+END_TEST
+
 typedef struct {
    unsigned     lines[16];
    int          depths[16];
@@ -2374,6 +2399,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_trim1);
    tcase_add_test(tc, test_lvn11);
    tcase_add_test(tc, test_lvn12);
+   tcase_add_test(tc, test_lvn13);
    tcase_add_test(tc, test_debug1);
    tcase_add_test(tc, test_debug2);
    tcase_add_test(tc, test_pack1);

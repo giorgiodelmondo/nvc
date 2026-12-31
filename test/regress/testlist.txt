@@ -2107,3 +2107,4 @@ cmdline27       shell
 hiername3       verilog
 netport1        verilog
 inout1          verilog
+shift4          verilog
