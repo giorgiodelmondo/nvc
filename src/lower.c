@@ -9266,6 +9266,28 @@ static void lower_build_wait_cb(tree_t expr, void *ctx)
                            lower_build_wait_field_cb, NULL);
 }
 
+static void lower_put_driver_field_cb(lower_unit_t *lu, tree_t field,
+                                      vcode_reg_t ptr, vcode_reg_t value,
+                                      vcode_reg_t locus, void *ctx)
+{
+   type_t type = tree_type(field);
+
+   if (type_is_homogeneous(type)) {
+      vcode_reg_t nets_reg = emit_load_indirect(ptr);
+      vcode_reg_t count_reg = lower_type_width(lu, type, nets_reg);
+      vcode_reg_t value_reg = value;
+      if (type_is_scalar(type))
+         value_reg = emit_load_indirect(value);
+      else
+         value_reg = lower_array_data(value_reg);
+
+      emit_put_driver(lower_array_data(nets_reg), count_reg, value_reg);
+   }
+   else
+      lower_for_each_field_2(lu, type, type, ptr, value, locus,
+                             lower_put_driver_field_cb, ctx);
+}
+
 static void lower_implicit_delayed(lower_unit_t *lu, object_t *obj)
 {
    tree_t decl = tree_from_object(obj);
@@ -9277,8 +9299,8 @@ static void lower_implicit_delayed(lower_unit_t *lu, object_t *obj)
    type_t type = tree_type(decl);
    tree_t expr = tree_value(wave);
 
-   vcode_block_t main_bb = emit_block();
-   assert(main_bb == 1);
+   vcode_block_t init_bb = emit_block();
+   assert(init_bb == 1);
 
    vcode_reg_t nets_reg = lower_signal_ref(lu, decl);
 
@@ -9294,6 +9316,31 @@ static void lower_implicit_delayed(lower_unit_t *lu, object_t *obj)
    build_wait(expr, lower_build_wait_cb, lu);
 
    emit_return(VCODE_INVALID_REG);
+
+   vcode_block_t main_bb = emit_block();
+
+   vcode_select_block(init_bb);
+
+   {
+      // LRM 93 section 12.6.4: during initialisation the value is set to
+      // the initial value of the prefix, see init_delayed_signals
+      vcode_reg_t nets_reg = lower_signal_ref(lu, decl);
+      vcode_reg_t value_reg = lower_rvalue(lu, expr);
+
+      if (type_is_homogeneous(type)) {
+         vcode_reg_t count_reg = lower_type_width(lu, type, nets_reg);
+         if (type_is_array(type))
+            value_reg = lower_array_data(value_reg);
+
+         emit_put_driver(lower_array_data(nets_reg), count_reg, value_reg);
+      }
+      else
+         lower_for_each_field_2(lu, type, type, nets_reg, value_reg,
+                                VCODE_INVALID_REG, lower_put_driver_field_cb,
+                                NULL);
+
+      emit_wait(main_bb);
+   }
 
    vcode_select_block(main_bb);
 
@@ -9323,7 +9370,7 @@ static void lower_implicit_delayed(lower_unit_t *lu, object_t *obj)
    lower_signal_assign_target(lu, &ptr, decl, value_reg, type,
                               reject_reg, delay_reg, NULL);
 
-   emit_return(VCODE_INVALID_REG);
+   emit_wait(main_bb);
 }
 
 static void lower_implicit_transaction(lower_unit_t *lu, object_t *obj)

@@ -288,6 +288,8 @@ static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset);
 static void defer_driving_update(rt_model_t *m, rt_nexus_t *n);
 static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value);
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value);
+static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe);
+static void update_effective(rt_model_t *m, rt_nexus_t *n);
 static bool run_trigger(rt_model_t *m, rt_trigger_t *t);
 static void wakeup_all(rt_model_t *m, void **pending);
 static void notify_event(rt_model_t *m, rt_nexus_t *n);
@@ -3136,6 +3138,71 @@ static void async_zero_event(rt_model_t *m, void *arg)
    notify_event(m, n);
 }
 
+static void settle_initial_values(rt_model_t *m)
+{
+   // Run the conversions, guard expressions and so on which depend on the
+   // initial values and then propagate the results.  The changes made by
+   // a Verilog continuous assignment are events in the first cycle.
+
+   do {
+      bool verilog = false;
+      for (int i = 0; i < m->reschedq.count; i++) {
+         const defer_task_t *task = &(m->reschedq.tasks[i]);
+         if (task->fn != async_run_process)
+            verilog = true;
+         else {
+            rt_proc_t *proc = task->arg;
+            verilog |= tree_kind(proc->where) == T_VERILOG;
+         }
+
+         (*task->fn)(m, task->arg);
+      }
+      m->reschedq.count = 0;
+
+      if (verilog)
+         break;
+
+      while (heap_size(m->driving_heap) > 0) {
+         rt_nexus_t *n = heap_extract_min(m->driving_heap);
+         update_driving(m, n, true);
+      }
+
+      while (heap_size(m->effective_heap) > 0) {
+         rt_nexus_t *n = heap_extract_min(m->effective_heap);
+         update_effective(m, n);
+      }
+   } while (m->reschedq.count > 0);
+
+   // LRM 93 section 12.6.4: the value of S'DELAYED is set to the initial
+   // value of the prefix.  The first run of the process does this and the
+   // second in the first simulation cycle schedules the transaction.
+   for (int i = 0; i < m->procq.count; i++) {
+      if (m->procq.tasks[i].fn != async_run_process)
+         continue;
+
+      rt_proc_t *proc = m->procq.tasks[i].arg;
+      if (tree_kind(proc->where) != T_IMPLICIT_SIGNAL
+          || tree_subkind(proc->where) != IMPLICIT_DELAYED)
+         continue;
+
+      async_run_process(m, proc);
+      set_pending(&proc->wakeable);
+   }
+
+   // The initial value is assumed to have been the value of the signal
+   // for an infinite length of time prior to the start of simulation
+   for (rt_nexus_t *n = m->nexuses; n != NULL; n = n->chain) {
+      if (n->last_event == TIME_HIGH
+          || tree_kind(n->signal->where) == T_VERILOG)
+         continue;
+
+      memcpy(nexus_last_value(n), nexus_effective(n), n->size * n->width);
+      n->active_delta = DELTA_CYCLE_MAX;
+      n->event_delta  = DELTA_CYCLE_MAX;
+      n->last_event   = TIME_HIGH;
+   }
+}
+
 void model_reset(rt_model_t *m)
 {
    MODEL_ENTRY(m);
@@ -3205,9 +3272,7 @@ void model_reset(rt_model_t *m)
       calculate_effective_value(m, n);
    }
 
-   for (int i = 0; i < m->reschedq.count; i++)
-      (*m->reschedq.tasks[i].fn)(m, m->reschedq.tasks[i].arg);
-   m->reschedq.count = 0;
+   settle_initial_values(m);
 
    for (rt_nexus_t *n = m->nexuses; n != NULL; n = n->chain) {
       if (is_driven_vlog_net(n) || is_driven_vlog_var(n))
@@ -4649,10 +4714,10 @@ static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value)
 
       memcpy(nexus_driving(n), value, n->size * n->width);
 
-      assert(!(n->flags & NET_F_PENDING));
-      set_slow_flag(n, NET_F_PENDING);
       n->flags &= ~NET_F_HAS_INITIAL;
-      heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
+
+      // May have been updated already by another conversion
+      enqueue_effective(m, n);
    }
    else
       put_effective(m, n, value);
