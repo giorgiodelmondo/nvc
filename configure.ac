@@ -154,6 +154,8 @@ case $host_os in
     LIBS="$LIBS -ldbghelp -lwsock32 -lshlwapi" # For StackTrace64 and sockets
     DIR_SEP=\\\\
     PATH_SEP=\;
+    # Deeply nested expressions need more than the default of 2 MB
+    EXTRA_LDFLAGS="$EXTRA_LDFLAGS -Wl,--stack,67108864"
     pathprog="cygpath -m"
     AC_CHECK_PROG([CANDLE], [candle], [yes])   # For WiX installer
     AX_CHECK_COMPILE_FLAG([-fms-extensions],

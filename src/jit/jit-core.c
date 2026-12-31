@@ -48,6 +48,7 @@
 #define FUNC_HASH_SZ    1024
 #define FUNC_LIST_SZ    512
 #define COMPILE_TIMEOUT 10000
+#define MAX_TRACE_FRAMES 16
 
 typedef struct _linked_tlab linked_tlab_t;
 
@@ -724,6 +725,10 @@ static void jit_diag_cb(diag_t *d, void *arg)
    jit_stack_trace_t *stack LOCAL = jit_stack_trace();
 
    for (int i = 0; i < stack->count; i++) {
+      // Do not print thousands of frames of a recursive subprogram
+      if (i == MAX_TRACE_FRAMES && stack->count > 2 * MAX_TRACE_FRAMES)
+         i = stack->count - MAX_TRACE_FRAMES;
+
       jit_frame_t *frame = &(stack->frames[i]);
 
       if (frame->object != NULL)
@@ -1077,10 +1082,21 @@ static void jit_async_cgen(void *context, void *arg)
       (*tier->plugin.cgen)(f->jit, f->handle, tier->context);
 }
 
-void jit_tier_up(jit_func_t *f)
+void jit_tier_up(jit_func_t *f, jit_anchor_t *caller)
 {
    assert(f->hotness <= 0);
    assert(f->next_tier != NULL);
+
+   if (f->jit->silent) {
+      // Only the interpreter can recover from infinite recursion while
+      // an expression is folded
+      for (jit_anchor_t *a = caller; a; a = a->caller) {
+         if (a->func == f) {
+            f->hotness = f->next_tier->threshold;
+            return;
+         }
+      }
+   }
 
    if (opt_get_int(OPT_JIT_ASYNC))
       async_do(jit_async_cgen, f, f->next_tier);

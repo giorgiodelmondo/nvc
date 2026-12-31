@@ -261,6 +261,8 @@ void call_at_exit(exit_fn_t fn);
 void prevent_quick_exit(void);
 void try_quick_exit(int status);
 void show_stacktrace(void);
+void init_stack(void);
+bool stack_is_low(void);
 void register_signal_handlers(void);
 void set_ctrl_c_handler(void (*fn)(void *), void *arg);
 
