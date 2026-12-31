@@ -2108,3 +2108,4 @@ hiername3       verilog
 netport1        verilog
 inout1          verilog
 shift4          verilog
+tcllib1         shell,tcl

@@ -7976,6 +7976,51 @@ static int compare_shell_cmd(const void *a, const void *b)
    return strcmp(((shell_cmd_t *)a)->name, ((shell_cmd_t *)b)->name);
 }
 
+static void shell_find_tcl_library(tcl_shell_t *sh)
+{
+   // Prefer a script library installed next to the executable to the
+   // directory compiled into the Tcl library, which may not exist here
+
+   if (getenv("TCL_LIBRARY") != NULL)
+      return;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (!get_exe_path(tb))
+      return;
+
+   // Remove the name of the program and its directory
+   int len = tb_len(tb);
+   const char *exe = tb_get(tb);
+   for (int i = 0; i < 2; i++) {
+      do {
+         if (--len <= 0)
+            return;
+      } while (exe[len] != '/' && exe[len] != DIR_SEP[0]);
+   }
+
+   tb_trim(tb, len);
+   tb_cat(tb, "/lib/tcl" TCL_VERSION);
+
+   char *dir LOCAL = xstrdup(tb_get(tb));
+   for (char *p = dir; *p; p++) {
+      if (*p == '\\')
+         *p = '/';   // The form of file names in Tcl
+   }
+
+   char *init LOCAL = xasprintf("%s/init.tcl", dir);
+   if (access(init, R_OK) != 0)
+      return;
+
+   char *encoding LOCAL = xasprintf("%s/encoding", dir);
+   Tcl_Obj *path = Tcl_NewListObj(0, NULL);
+   Tcl_IncrRefCount(path);
+   Tcl_ListObjAppendElement(NULL, path, Tcl_NewStringObj(encoding, -1));
+   Tcl_SetEncodingSearchPath(path);
+   Tcl_DecrRefCount(path);
+
+   Tcl_SetVar2(sh->interp, "tcl_library", NULL, dir, TCL_GLOBAL_ONLY);
+}
+
 tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
 {
    tcl_shell_t *sh = xcalloc(sizeof(tcl_shell_t));
@@ -8003,6 +8048,8 @@ tcl_shell_t *shell_new(tree_t top, jit_t *jit, rt_model_t *m)
       fatal("built against TCL %s but runtime loaded %s", TCL_VERSION, vers);
 
    shell_open_channels(sh);
+
+   shell_find_tcl_library(sh);
 
    if (Tcl_Init(sh->interp) != 0)
       fatal("%s", Tcl_GetStringResult(sh->interp));
