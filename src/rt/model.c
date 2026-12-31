@@ -2478,7 +2478,21 @@ static rt_source_t *get_pseudo_source(rt_model_t *m, rt_nexus_t *n,
       }
    }
 
+   if (n->n_sources == 0 && (n->flags & NET_F_EFFECTIVE)
+       && tree_kind(n->signal->where) != T_VERILOG) {
+      // The memory for the default value is shared with the driving value
+      // so save it in a driver without a process
+      rt_source_t *d = add_source(m, n, SOURCE_DRIVER);
+      d->u.driver.waveforms.value = alloc_value(m, n);
+      copy_value_ptr(n, &(d->u.driver.waveforms.value), nexus_driving(n));
+   }
+
    return add_source(m, n, kind);
+}
+
+static inline bool is_default_value(rt_source_t *s)
+{
+   return s->tag == SOURCE_DRIVER && s->u.driver.proc == NULL;
 }
 
 static rt_switch_t *next_switch(const rt_switch_t *s, const rt_nexus_t *n)
@@ -2752,7 +2766,7 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
       else
          call_resolution(m, n, r, nonnull, s0);
    }
-   else if (r == NULL) {
+   else if (r == NULL || is_default_value(s0)) {
       switch (s0->tag) {
       case SOURCE_DRIVER:
          // If S has one source that is a driver and S is not a resolved
@@ -4767,6 +4781,7 @@ static void update_pseudo_source(rt_model_t *m, rt_source_t *src)
    else {
       assert(w_now->next == NULL || w_now->next->when > m->now);
       src->disconnected = !(n->flags & NET_F_FORCED);
+      w_now->when = m->now;
    }
 
    if (src->tag == SOURCE_DEPOSIT && (n->flags & NET_F_FORCED)) {
@@ -6395,8 +6410,14 @@ static bool nexus_active(rt_model_t *m, rt_nexus_t *nexus)
             if (nexus_active(m, s->u.port.input))
                return true;
          }
+         else if (is_pseudo_source(s->tag)) {
+            // The signal was forced or released in this cycle
+            if (s->u.pseudo.waveforms.when == m->now
+                && nexus->active_delta == m->iteration)
+               return true;
+         }
          else if (s->tag == SOURCE_DRIVER
-                  && s->u.driver.waveforms.when == m->now) {
+                  && transaction_time(&(s->u.driver.waveforms)) == m->now) {
             if (nexus->active_delta == m->iteration)
                return true;
             else if (nexus->active_delta == m->iteration + 1 && s->was_active)
@@ -6418,9 +6439,13 @@ static uint64_t nexus_last_active(rt_model_t *m, rt_nexus_t *nexus)
              RT_LOCK(s->u.port.input->signal->lock);
              last = MIN(last, nexus_last_active(m, s->u.port.input));
          }
-         else if (s->tag == SOURCE_DRIVER
-                  && s->u.driver.waveforms.when <= m->now)
-            last = MIN(last, m->now - s->u.driver.waveforms.when);
+         else {
+            const waveform_t *w = is_pseudo_source(s->tag)
+               ? &(s->u.pseudo.waveforms) : &(s->u.driver.waveforms);
+            const uint64_t when = transaction_time(w);
+            if (when <= m->now)
+               last = MIN(last, m->now - when);
+         }
       }
    }
 
@@ -7066,6 +7091,22 @@ void x_clear_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    }
 }
 
+static void observe_active(rt_nexus_t *n)
+{
+   // Transactions which do not change the value of a driver must
+   // propagate from the ports that are sources of this nexus
+
+   n->flags |= NET_F_EFFECTIVE;
+
+   if (n->n_sources > 0) {
+      for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+         if (s->tag == SOURCE_PORT
+             && !(s->u.port.input->flags & NET_F_EFFECTIVE))
+            observe_active(s->u.port.input);
+      }
+   }
+}
+
 void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
@@ -7085,8 +7126,8 @@ void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
       src->chain_output = n->outputs;
       src->u.wakeable   = obj;
 
-      n->flags |= NET_F_EFFECTIVE;
       n->outputs = src;
+      observe_active(n);
 
       count -= n->width;
       assert(count >= 0);
