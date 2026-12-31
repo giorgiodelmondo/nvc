@@ -318,6 +318,65 @@ int jit_get_edge(jit_edge_list_t *list, int nth)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Registers used in one straight line sequence of instructions
+//
+// Passes which keep a table with an entry for each register must only reset
+// the entries that may have changed or the time taken is the product of the
+// number of blocks and the number of registers
+
+typedef struct {
+   jit_reg_t *regs;
+   unsigned  *seen;
+   unsigned   count;
+   unsigned   stamp;
+} reg_set_t;
+
+static void reg_set_init(reg_set_t *set, jit_func_t *f)
+{
+   set->regs  = xmalloc_array(f->nregs + 1, sizeof(jit_reg_t));
+   set->seen  = xcalloc_array(f->nregs + 1, sizeof(unsigned));
+   set->count = 0;
+   set->stamp = 0;
+}
+
+static void reg_set_free(reg_set_t *set)
+{
+   free(set->regs);
+   free(set->seen);
+}
+
+static inline void reg_set_add(reg_set_t *set, jit_reg_t reg)
+{
+   if (set->seen[reg] != set->stamp) {
+      set->seen[reg] = set->stamp;
+      set->regs[set->count++] = reg;
+   }
+}
+
+static void reg_set_scan(reg_set_t *set, jit_func_t *f, jit_ir_t *first)
+{
+   // Collect the registers used from here to the next label or terminator
+
+   set->count = 0;
+   set->stamp++;
+
+   for (jit_ir_t *ir = first; ir < f->irbuf + f->nirs; ir++) {
+      if (ir != first && ir->target)
+         break;
+
+      if (ir->result != JIT_REG_INVALID)
+         reg_set_add(set, ir->result);
+      if (ir->arg1.kind == JIT_VALUE_REG || ir->arg1.kind == JIT_ADDR_REG)
+         reg_set_add(set, ir->arg1.reg);
+      if (ir->arg2.kind == JIT_VALUE_REG || ir->arg2.kind == JIT_ADDR_REG)
+         reg_set_add(set, ir->arg2.reg);
+
+      if (cfg_is_terminator(f, ir))
+         break;
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Local value numbering and simple peepholes
 
 #define FOR_ALL_JIT_SIZES(size, macro) do {             \
@@ -1046,13 +1105,24 @@ void jit_do_lvn(jit_func_t *f)
    state.regvn = xmalloc_array(f->nregs + 1 + TRACK_ARGS, sizeof(valnum_t));
    state.hashtab = xcalloc_array(state.tabsz, sizeof(lvn_tab_t));
 
+   for (int i = 0; i < f->nregs + 1 + TRACK_ARGS; i++)
+      state.regvn[i] = VN_INVALID;
+
+   reg_set_t used;
+   reg_set_init(&used, f);
+
    bool reset = true;
    for (jit_ir_t *ir = f->irbuf; ir < f->irbuf + f->nirs;
         reset = cfg_is_terminator(f, ir), ir++) {
 
       if (reset || ir->target) {
-         for (int j = 0; j < f->nregs + 1 + TRACK_ARGS; j++)
-            state.regvn[j] = VN_INVALID;
+         for (int j = 0; j < used.count; j++)
+            state.regvn[used.regs[j]] = VN_INVALID;
+
+         lvn_kill_flags(&state);
+         lvn_kill_args(&state);
+
+         reg_set_scan(&used, f, ir);
       }
 
       if (ir->op == MACRO_PACK)
@@ -1101,6 +1171,7 @@ void jit_do_lvn(jit_func_t *f)
       }
    }
 
+   reg_set_free(&used);
    free(state.regvn);
    free(state.hashtab);
 }
@@ -1112,13 +1183,21 @@ void jit_do_cprop(jit_func_t *f)
 {
    jit_value_t *map LOCAL = xmalloc_array(f->nregs, sizeof(jit_value_t));
 
+   for (int i = 0; i < f->nregs; i++)
+      map[i].kind = JIT_VALUE_INVALID;
+
+   reg_set_t used;
+   reg_set_init(&used, f);
+
    bool reset = true;
    for (jit_ir_t *ir = f->irbuf; ir < f->irbuf + f->nirs;
         reset = cfg_is_terminator(f, ir), ir++) {
 
       if (reset || ir->target) {
-         for (int j = 0; j < f->nregs; j++)
-            map[j].kind = JIT_VALUE_INVALID;
+         for (int j = 0; j < used.count; j++)
+            map[used.regs[j]].kind = JIT_VALUE_INVALID;
+
+         reg_set_scan(&used, f, ir);
       }
 
       if (ir->arg1.kind == JIT_VALUE_REG) {
@@ -1140,9 +1219,10 @@ void jit_do_cprop(jit_func_t *f)
          continue;   // Does not write to result
       else if (map[ir->result].kind != JIT_VALUE_INVALID) {
          // Invalidate any existing copies of this register
-         for (int j = 0; j < f->nregs; j++) {
-            if (map[j].kind == JIT_VALUE_REG && map[j].reg == ir->result)
-               map[j].kind = JIT_VALUE_INVALID;
+         for (int j = 0; j < used.count; j++) {
+            jit_value_t *copy = &(map[used.regs[j]]);
+            if (copy->kind == JIT_VALUE_REG && copy->reg == ir->result)
+               copy->kind = JIT_VALUE_INVALID;
          }
       }
 
@@ -1154,6 +1234,8 @@ void jit_do_cprop(jit_func_t *f)
       else
          map[ir->result].kind = JIT_VALUE_INVALID;
    }
+
+   reg_set_free(&used);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
