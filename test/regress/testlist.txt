@@ -2145,3 +2145,4 @@ value8          normal
 tostring1       fail,gold,2008
 attr31          normal
 image4          normal,2008
+conv26          normal

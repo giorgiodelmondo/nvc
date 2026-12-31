@@ -11997,6 +11997,29 @@ static void lower_put_signal_field_cb(lower_unit_t *lu, tree_t field,
                              lower_put_signal_field_cb, ctx);
 }
 
+static vcode_reg_t lower_unary_conversion(tree_t fdecl, vcode_reg_t arg_reg,
+                                          vcode_reg_t locus)
+{
+   // Predefined operators which can be conversion functions but do not
+   // have a body
+
+   switch (tree_subkind(fdecl)) {
+   case S_SCALAR_NOT:
+      return emit_not(arg_reg);
+   case S_NEGATE:
+      if (vcode_reg_kind(arg_reg) == VCODE_TYPE_INT)
+         return emit_trap_neg(arg_reg, locus);
+      else
+         return emit_neg(arg_reg);
+   case S_ABS:
+      return emit_abs(arg_reg);
+   case S_IDENTITY:
+      return arg_reg;
+   default:
+      return VCODE_INVALID_REG;
+   }
+}
+
 static void lower_converter_body(lower_unit_t *lu, tree_t conv, bool has_driver,
                                  put_signal_fn_t put_fn, event_fn_t event_fn,
                                  lower_value_fn_t value_fn)
@@ -12064,6 +12087,11 @@ static void lower_converter_body(lower_unit_t *lu, tree_t conv, bool has_driver,
    case T_CONV_FUNC:
       {
          tree_t fdecl = tree_ref(conv);
+
+         result_reg = lower_unary_conversion(fdecl, in_reg,
+                                             lower_debug_locus(conv));
+         if (result_reg != VCODE_INVALID_REG)
+            break;
 
          type_t p0_type = tree_type(tree_port(fdecl, 0));
          vcode_reg_t arg_reg = in_reg;
