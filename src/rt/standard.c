@@ -69,20 +69,18 @@ static void to_string_real_format(jit_scalar_t *args, tlab_t *tlab,
       jit_msg(NULL, DIAG_FATAL, "conversion specification must "
               "start with '%%'");
 
-   for (const char *p = fmt_cstr + 1; *p; p++) {
-      switch (*p) {
-      case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
-      case 'a': case 'A':
-         continue;
-      case '0'...'9':
-         continue;
-      case '.': case '-':
-         continue;
-      default:
-         jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
-                 *p, fmt_cstr + 1);
-      }
-   }
+   const char *p = fmt_cstr + 1;
+   p += strspn(p, "-+ #0");
+   p += strspn(p, "0123456789");
+   if (*p == '.')
+      p += 1 + strspn(p + 1, "0123456789");
+
+   if (*p == '\0')
+      jit_msg(NULL, DIAG_FATAL, "missing conversion specifier in "
+              "format \"%s\"", fmt_cstr + 1);
+   else if (strchr("eEfFgGaA", *p) == NULL || *++p != '\0')
+      jit_msg(NULL, DIAG_FATAL, "illegal character '%c' in format \"%s\"",
+              *p, fmt_cstr + 1);
 
    char buf[64];
    int len = snprintf(buf, sizeof(buf), fmt_cstr, value);
