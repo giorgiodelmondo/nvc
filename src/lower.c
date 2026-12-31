@@ -3831,6 +3831,51 @@ static inline void lower_copy_vals(vcode_reg_t *restrict dst, int ndst,
       memcpy(dst + off, src, n * sizeof(vcode_reg_t));
 }
 
+static void lower_check_const_assoc(lower_unit_t *lu, tree_t a, tree_t r,
+                                    int stride, int nsub)
+{
+   // The bounds of an aggregate may only be known after elaboration when
+   // it is too late to report an error during analysis
+
+   const assoc_kind_t kind = tree_subkind(a);
+
+   if (nsub != stride && kind != A_CONCAT && kind != A_SLICE) {
+      vcode_type_t voffset = vtype_offset();
+      emit_length_check(emit_const(voffset, stride), emit_const(voffset, nsub),
+                        lower_debug_locus(tree_value(a)), VCODE_INVALID_REG);
+   }
+
+   tree_t where;
+   int64_t low, high, alow, ahigh;
+   switch (kind) {
+   case A_NAMED:
+      where = tree_name(a);
+      alow = ahigh = assume_int(where);
+      break;
+   case A_RANGE:
+   case A_SLICE:
+      where = tree_range(a, 0);
+      range_bounds(where, &alow, &ahigh);
+      if (alow > ahigh)
+         return;
+      break;
+   default:
+      return;
+   }
+
+   range_bounds(r, &low, &high);
+
+   if (alow >= low && ahigh <= high)
+      return;
+
+   vcode_type_t vindex = lower_type(tree_type(r));
+   vcode_reg_t index_reg = emit_const(vindex, alow < low ? alow : ahigh);
+   vcode_reg_t locus = lower_debug_locus(where);
+   emit_index_check(index_reg, lower_range_left(lu, r),
+                    lower_range_right(lu, r), lower_range_dir(lu, r),
+                    locus, locus);
+}
+
 static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
                                                 type_t type, int dim,
                                                 int *n_elems)
@@ -3847,6 +3892,13 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
    const int64_t left = assume_int(tree_left(r));
    const bool is_downto = (tree_subkind(r) == RANGE_DOWNTO);
 
+   int64_t length;
+   if (!folded_length(r, &length))
+      should_not_reach_here();
+
+   const int stride = *n_elems / length;
+
+   vcode_reg_t last_reg = VCODE_INVALID_REG;
    int pos = 0;
    const int nassocs = tree_assocs(t);
    for (int i = 0; i < nassocs; i++) {
@@ -3873,6 +3925,9 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
          sub = lower_string_literal_chars(value, &nsub);
       else
          *sub = lower_rvalue(lu, value);
+
+      if (lu->mode != LOWER_THUNK)
+         lower_check_const_assoc(lu, a, r, stride, nsub);
 
       switch (tree_subkind(a)) {
       case A_POS:
@@ -3923,24 +3978,37 @@ static vcode_reg_t *lower_const_array_aggregate(lower_unit_t *lu, tree_t t,
          break;
       }
 
+      if (nsub > 0)
+         last_reg = sub[0];
+
       if (sub != &tmp)
          free(sub);
    }
 
+   int have = 0;
    for (int i = 0; i < *n_elems; i++) {
       if (vals[i] != VCODE_INVALID_REG)
-         continue;
+         have++;
       else if (lu->mode == LOWER_THUNK) {
          // Will be an error when the bounds are checked
          type_t elem = type_elem_recur(type);
          vals[i] = emit_undefined(lower_type(elem), lower_bounds(elem));
       }
-#ifdef DEBUG
-      else {
-         vcode_dump();
-         fatal_trace("missing constant array element %d", i);
+   }
+
+   if (lu->mode != LOWER_THUNK && MAX(have, pos) != *n_elems) {
+      // The bounds were not known when the aggregate was analysed
+      vcode_type_t voffset = vtype_offset();
+      vcode_reg_t expect_reg = emit_const(voffset, length);
+      vcode_reg_t have_reg = emit_const(voffset, MAX(have, pos) / stride);
+      emit_length_check(expect_reg, have_reg, lower_debug_locus(t),
+                        VCODE_INVALID_REG);
+
+      // Not used but must be valid
+      for (int i = 0; i < *n_elems; i++) {
+         if (vals[i] == VCODE_INVALID_REG)
+            vals[i] = last_reg;
       }
-#endif
    }
 
    return vals;
@@ -4280,6 +4348,57 @@ static vcode_reg_t lower_aggregate_bounds(lower_unit_t *lu, tree_t expr,
    }
 }
 
+static void lower_check_aggregate_length(lower_unit_t *lu, tree_t expr,
+                                         type_t type, vcode_reg_t bounds_reg,
+                                         const vcode_reg_t *value_regs)
+{
+   // All the elements must have a value if there is no others choice
+
+   vcode_type_t voffset = vtype_offset();
+   vcode_reg_t total_reg = VCODE_INVALID_REG;
+   int nsingle = 0;
+
+   const int nassocs = tree_assocs(expr);
+   for (int i = 0; i < nassocs; i++) {
+      tree_t a = tree_assoc(expr, i);
+
+      vcode_reg_t count_reg = VCODE_INVALID_REG;
+      switch (tree_subkind(a)) {
+      case A_RANGE:
+         {
+            tree_t r = tree_range(a, 0);
+            count_reg = emit_range_length(lower_range_left(lu, r),
+                                          lower_range_right(lu, r),
+                                          lower_range_dir(lu, r));
+         }
+         break;
+      case A_SLICE:
+      case A_CONCAT:
+         count_reg = lower_array_len(lu, tree_type(tree_value(a)), 0,
+                                     value_regs[i]);
+         break;
+      default:
+         nsingle++;
+         continue;
+      }
+
+      if (total_reg == VCODE_INVALID_REG)
+         total_reg = count_reg;
+      else
+         total_reg = emit_add(total_reg, count_reg);
+   }
+
+   vcode_reg_t single_reg = emit_const(voffset, nsingle);
+   if (total_reg == VCODE_INVALID_REG)
+      total_reg = single_reg;
+   else
+      total_reg = emit_add(total_reg, single_reg);
+
+   vcode_reg_t length_reg = lower_array_len(lu, type, 0, bounds_reg);
+   emit_length_check(length_reg, total_reg, lower_debug_locus(expr),
+                     VCODE_INVALID_REG);
+}
+
 static vcode_reg_t lower_array_aggregate(lower_unit_t *lu, tree_t expr,
                                          vcode_reg_t hint)
 {
@@ -4410,6 +4529,10 @@ static vcode_reg_t lower_array_aggregate(lower_unit_t *lu, tree_t expr,
          vcode_type_t vtype = vtype_carray(0, velem);
          vcode_reg_t mem_reg =
             emit_address_of(emit_const_array(vtype, NULL, 0));
+
+         if (def_value == NULL && !is_unconstrained)
+            lower_check_aggregate_length(lu, expr, type, bounds_reg,
+                                         value_regs);
 
          if (bounds_reg != VCODE_INVALID_REG)
             return lower_rewrap(mem_reg, bounds_reg);
@@ -4799,6 +4922,9 @@ static vcode_reg_t lower_array_aggregate(lower_unit_t *lu, tree_t expr,
       vcode_select_block(skip_bb);
    }
 
+   if (def_value == NULL && !is_unconstrained)
+      lower_check_aggregate_length(lu, expr, type, bounds_reg, value_regs);
+
    return wrap_reg;
 }
 
@@ -4920,11 +5046,17 @@ static vcode_reg_t lower_new(lower_unit_t *lu, tree_t expr)
          value = tree_value(qual);
          value_type = tree_type(value);
 
+         const bool constrained = !type_is_unconstrained(type);
          const bool in_place_aggregate =
-            tree_kind(value) == T_AGGREGATE && type_const_bounds(value_type);
+            tree_kind(value) == T_AGGREGATE && type_const_bounds(value_type)
+            && (!constrained || value_type == type);
 
-         if (!in_place_aggregate)
+         if (!in_place_aggregate) {
             init_reg = bounds_reg = lower_rvalue(lu, qual);
+
+            if (constrained)
+               value_type = type;   // Has the bounds of the type mark
+         }
       }
       else if (wrap_value)
          bounds_reg = lower_get_type_bounds(lu, type);
@@ -5696,10 +5828,23 @@ static vcode_reg_t lower_qualified(lower_unit_t *lu, tree_t expr)
 
    vcode_reg_t value_reg = lower_rvalue(lu, value);
 
-   if (type_is_array(to_type))
-      return lower_coerce_arrays(lu, from_type, to_type, value_reg);
-   else
+   // LRM 08 section 9.3.5: it is an error if the value does not belong
+   // to the subtype denoted by the type mark
+   if (type_is_array(to_type)) {
+      if (from_type != to_type && !type_is_unconstrained(to_type)) {
+         vcode_reg_t locus = lower_debug_locus(expr);
+         lower_check_array_sizes(lu, to_type, from_type, VCODE_INVALID_REG,
+                                 value_reg, locus);
+      }
+
+      return lower_convert_to_subtype(lu, from_type, to_type, value_reg);
+   }
+   else {
+      if (type_is_scalar(to_type))
+         lower_check_scalar_bounds(lu, value_reg, to_type, expr, NULL);
+
       return value_reg;
+   }
 }
 
 static vcode_reg_t lower_cond_value(lower_unit_t *lu, tree_t expr)

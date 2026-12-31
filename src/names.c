@@ -5507,6 +5507,56 @@ static tree_t solve_record_aggregate(nametab_t *tab, tree_t t, type_t type)
    return t;
 }
 
+static bool aggregate_has_own_bounds(tree_t t, type_t type)
+{
+   // The bounds of an aggregate with only named choices are given by the
+   // choices and the value is then converted to the subtype from the
+   // context which must have the same length: see LRM 08 section 9.3.3.3
+
+   if (is_anonymous_subtype(type))
+      return true;
+   else if (dimension_of(type) > 1)
+      return false;
+
+   tree_t r0 = range_of(type, 0);
+   if (tree_subkind(r0) == RANGE_EXPR) {
+      // The index constraint may be just the name of a type
+      tree_t value = tree_value(r0);
+      if (tree_kind(value) == T_ATTR_REF
+          && tree_subkind(value) == ATTR_RANGE) {
+         tree_t name = tree_name(value);
+         if (tree_kind(name) == T_REF && tree_has_ref(name)
+             && is_type_decl(tree_ref(name))) {
+            type_t index_type = tree_type(tree_ref(name));
+            if (type_is_scalar(index_type))
+               r0 = range_of(index_type, 0);
+         }
+      }
+   }
+
+   range_kind_t dir;
+   int64_t left, right, length;
+   if (calculate_aggregate_bounds(t, &dir, &left, &right)) {
+      int64_t tleft;
+      if (!folded_length(r0, &length) || !folded_int(tree_left(r0), &tleft))
+         return true;   // Length will be checked at run time
+
+      return tleft != left && llabs(right - left) + 1 == length;
+   }
+
+   tree_t a0 = tree_assoc(t, 0);
+   if (tree_assocs(t) > 1 || tree_subkind(a0) != A_RANGE)
+      return false;
+
+   tree_t r = tree_range(a0, 0);
+   if (tree_subkind(r) != RANGE_TO && tree_subkind(r) != RANGE_DOWNTO)
+      return false;
+   else if (tree_subkind(r0) != tree_subkind(r))
+      return false;
+
+   return !same_tree(tree_left(r), tree_left(r0));
+}
+
 static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
 {
    // All elements must be of the composite base type if this is a
@@ -5652,7 +5702,8 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
    bool bounds_from_context = true;
    if (unconstrained)
       bounds_from_context = false;
-   else if (have_named && !have_others && is_anonymous_subtype(type))
+   else if (have_named && !have_others
+            && aggregate_has_own_bounds(t, type))
       bounds_from_context = false;
 
    if (bounds_from_context)
