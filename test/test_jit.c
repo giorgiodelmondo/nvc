@@ -1329,7 +1329,6 @@ START_TEST(test_cfg_live)
    ck_assert_int_eq(cfg->blocks[2].liveout.bits, 0);
 
    jit_free_cfg(cfg);
-   jit_free(j);
 }
 END_TEST
 
