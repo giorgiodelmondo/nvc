@@ -15,6 +15,7 @@ module badfile1;
     $display("100%");
     $fclose(77);
     $fdisplay(0, "none");
+    $fdisplay(12345, "a%0db", 5);
     b = $fgetc(55);
     $display("fgetc %0d", b);
     b = $feof(32'h8000_0100);

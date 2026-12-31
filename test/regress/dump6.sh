@@ -135,7 +135,8 @@ configuration cf of t is
   end for;
 end configuration;
 EOF
-sed -i -e '/library nosuch/d' -e '/for all : comp end for/d' -e 's/when "1--1"/when "1001"/' t.vhd
+sed -e '/library nosuch/d' -e '/for all : comp end for/d' -e 's/when "1--1"/when "1001"/' t.vhd > t2.vhd
+mv t2.vhd t.vhd
 
 cat >v.sv <<'EOF'
 interface bus #(parameter int W = 4) (input logic clk);

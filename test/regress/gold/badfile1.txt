@@ -4,6 +4,7 @@
 5 a=4
 100%
 $fclose called with invalid file descriptor 77
+invalid file descriptor 12345
 invalid file descriptor 55
 fgetc -1
 feof 1

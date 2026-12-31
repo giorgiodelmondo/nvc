@@ -91,24 +91,25 @@ exit 0
 0212812
           4
 module m; int f, r; initial begin f = $fopen("nosuch/file", "r"); r = $ferror(f, s); $display(f, r != 0); f = $fopen("x.txt", "w"); $fwrite(f, "ab"); $fflush(f); r = $ferror(f, s); $display(r); $fclose(f); $fclose(f); end string s; endmodule
-exit 1
+exit 0
   :1:82: warning: 's' is used before its declaration
   :1:178: warning: 's' is used before its declaration
           01
           0
-  fatal: 0ms+0: $fclose called with invalid file descriptor -2147483645
+  :1:207: warning: 0ms+0: $fclose called with invalid file descriptor -2147483645
 module m; int f; initial f = $fopen("x", "zz"); endmodule
 exit 1
   fatal: 0ms+0: invalid file mode "zz"
 module m; int f; initial begin $fdisplay(12345, "x"); end endmodule
-exit 1
-  fatal: 0ms+0: invalid file descriptor 12345
+exit 0
+  :1:32: warning: 0ms+0: invalid file descriptor 12345
+
 module m; int f; initial begin $fclose(77); end endmodule
-exit 1
-  fatal: 0ms+0: $fclose called with invalid file descriptor 77
+exit 0
+  :1:32: warning: 0ms+0: $fclose called with invalid file descriptor 77
 module m; int c; initial c = $fgetc(1234); endmodule
-exit 1
-  fatal: 0ms+0: invalid file descriptor 1234
+exit 0
+  :1:30: warning: 0ms+0: invalid file descriptor 1234
 module m; int f; reg [7:0] a[4]; reg [15:0] w; int n; initial begin f = $fopen("b.bin", "wb"); $fwrite(f, "abcdef"); $fclose(f); f = $fopen("b.bin", "rb"); n = $fread(w, f); $display("%0d %h", n, w); n = $fread(a, f, 1, 2); $display("%0d %h %h", n, a[1], a[2]); n = $fread(a, f, 9); $display(n); $display($ftell(f), $feof(f)); n = $fseek(f, 0, 0); n = $rewind(f); $display($fgetc(f), $ungetc("z", f), $fgetc(f)); end endmodule
 exit 0
 2 6162
@@ -121,8 +122,8 @@ module m; initial $fread(5); endmodule
 exit 1
   fatal: 0ms+0: missing argument for $fread
 module m; int i; initial i = $fread(i, 3.5); endmodule
-exit 1
-  fatal: 0ms+0: invalid file descriptor 4
+exit 0
+  :1:30: warning: 0ms+0: invalid file descriptor 4
 module m; reg [7:0] a[4]; initial $readmemh("nofile.hex", a); endmodule
 exit 1
   fatal: 0ms+0: failed to open nofile.hex: No such file or directory
@@ -597,10 +598,10 @@ exit 0
           0
           1
 module m; string s; int f, r; initial begin f = $fopen("nosuch/file", "r"); r = $ferror(f, s); $display(f, r != 0); f = $fopen("x.txt", "w"); $fwrite(f, "ab"); $fflush(f); r = $ferror(f, s); $display(r); $fclose(f); $fclose(f); end endmodule
-exit 1
+exit 0
           01
           0
-  fatal: 0ms+0: $fclose called with invalid file descriptor -2147483645
+  :1:217: warning: 0ms+0: $fclose called with invalid file descriptor -2147483645
 module m; wire a, b, c, d, e; tran t(a, b); assign a = 1; rtran r(c, b); tranif1 t1(d, b, 1'b1); tranif0 t0(e, b, 1'b1); initial #1 $display("%b%b%b%b", b, c, d, e); endmodule
 exit 0
 111z
@@ -1556,11 +1557,11 @@ exit 0
  638217924
 module s #(parameter A = "x")(); initial begin $display(A); $display($bits(A)); end endmodule module m; localparam string U = "abc"; s #(U) u(); s #({U, "d"}) v(); s #("qq") w(); endmodule
 exit 0
- 6382179
+abc
          24
-1633837924
+abcd
          32
-29041
+qq
          16
 interface i; logic a; modport r(inout a, import f, import function int g(int x)); function int f(); return 5; endfunction function int g(int x); return x; endfunction endinterface module s(i.r x); initial #1 $display(x.f(), x.g(4)); endmodule module m; i u(); s v(u); endmodule
 exit 0

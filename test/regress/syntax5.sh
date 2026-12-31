@@ -51,7 +51,7 @@ while IFS= read -r line; do
     rc=0
     nvc --std=2008 --messages=compact -a bad.vhd 2> err.txt || rc=$?
     printf '%s\n  %s ' "$line" $rc
-    sed -n -e 's/^bad.vhd:[0-9:]* //' -e '/^\(error\|warning\):/{p;q;}' \
+    sed -n -E -e 's/^bad.vhd:[0-9:]* //' -e '/^(error|warning):/{p;q;}' \
         err.txt | tr -d '\r' | cut -c1-110 | grep . || echo
 done > out.txt <<'EOF'
 D constant c : bit_vector := 8y"00";

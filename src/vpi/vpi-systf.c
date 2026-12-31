@@ -932,8 +932,11 @@ static void write_stderr(const char *buf, size_t len)
    fflush(stderr);
 }
 
-static void write_file(uint32_t fd, const char *buf, size_t len)
+static uint32_t write_file(uint32_t fd, const char *buf, size_t len)
 {
+   // Returns the descriptor for the rest of the same text, without what is
+   // not open so that there is one warning only
+
    if (fd & FD_FLAG) {
       if (fd == FD_STDOUT)
          ostream_write(nvc_stdout(), buf, len);
@@ -943,7 +946,7 @@ static void write_file(uint32_t fd, const char *buf, size_t len)
          open_file_t *of = find_file(fd);
          if (of == NULL) {
             invalid_file(fd);
-            return;
+            return 0;
          }
 
          if (!of->writing) {
@@ -954,7 +957,7 @@ static void write_file(uint32_t fd, const char *buf, size_t len)
          fwrite(buf, 1, len, of->file);
       }
 
-      return;
+      return fd;
    }
 
    if (fd & MCD_STDOUT)
@@ -963,19 +966,26 @@ static void write_file(uint32_t fd, const char *buf, size_t len)
    if (fd & MCD_STDERR)
       write_stderr(buf, len);
 
+   uint32_t closed = 0;
    for (int i = MCD_FIRST; i < MCD_BITS; i++) {
       if (!(fd & (UINT32_C(1) << i)))
          continue;
       else if (mcd_files[i] == NULL)
-         invalid_file(fd);
+         closed |= UINT32_C(1) << i;
       else
          fwrite(buf, 1, len, mcd_files[i]);
    }
+
+   if (closed != 0)
+      invalid_file(fd);
+
+   return fd & ~closed;
 }
 
 static void file_ostream_write(const char *buf, size_t len, void *ctx)
 {
-   write_file(*(uint32_t *)ctx, buf, len);
+   uint32_t *fd = ctx;
+   *fd = write_file(*fd, buf, len);
 }
 
 static uint32_t open_file(const char *name, const char *mode)
