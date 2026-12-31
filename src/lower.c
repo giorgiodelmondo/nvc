@@ -13400,6 +13400,27 @@ static void lower_dependencies(lower_unit_t *lu, tree_t unit)
    }
 }
 
+static void lower_binding_dependencies(lower_unit_t *lu, tree_t block)
+{
+   // The maps of a binding indication in a configuration may refer to
+   // packages which are not visible in the design hierarchy
+
+   tree_t last = NULL;
+
+   const int ngenmaps = tree_genmaps(block);
+   const int nparams = tree_params(block);
+   for (int i = 0; i < ngenmaps + nparams; i++) {
+      tree_t map = i < ngenmaps ? tree_genmap(block, i)
+         : tree_param(block, i - ngenmaps);
+      tree_t container = tree_container(tree_value(map));
+
+      if (container != last && tree_kind(container) == T_CONFIGURATION)
+         lower_dependencies(lu, container);
+
+      last = container;
+   }
+}
+
 static bool lower_push_package_scope(tree_t pack)
 {
    const int ndecls = tree_decls(pack);
@@ -13758,6 +13779,7 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
    if (is_design_unit(unit))
       lower_dependencies(lu, unit);
 
+   lower_binding_dependencies(lu, block);
    lower_generics(lu, block, primary);
    lower_ports(lu, block, primary, &gs);
    lower_decls(lu, block, &gs);

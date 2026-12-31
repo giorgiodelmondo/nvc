@@ -2133,3 +2133,4 @@ open3           normal
 conv25          normal,2008
 new1            normal
 agg18           shell
+config7         normal
