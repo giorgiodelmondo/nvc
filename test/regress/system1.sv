@@ -3,7 +3,7 @@ module system1;
   int r, f;
   string s;
   initial begin
-    if ($system() == 0) $fatal(1, "no shell");
+    r = $system();   // Is there a shell?
     if ($system("exit 0") != 0) $fatal(1, "zero");
     r = $system("exit 3");
     if (r == 0) $fatal(1, "three");

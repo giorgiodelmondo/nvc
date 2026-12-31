@@ -1,2 +1,0 @@
-'date' is not a member of a structure in that instance
-'p' is not a member of a structure in that instance

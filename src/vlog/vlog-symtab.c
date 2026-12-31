@@ -490,7 +490,7 @@ static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
       }
    }
 
-   if (st->missing != NULL && kind != V_CLASS_DECL) {
+   if (st != NULL && st->missing != NULL && kind != V_CLASS_DECL) {
       // Only an error if this generate block is elaborated
       if (st->missing->text == NULL) {
          st->missing->loc  = *vlog_loc(v);

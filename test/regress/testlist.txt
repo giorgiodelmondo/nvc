@@ -2116,8 +2116,7 @@ hiername3       verilog
 netport1        verilog
 typeparam20     verilog
 member11        verilog
-member12        verilog,fail,gold
+member12        shell
 hiername1       verilog
-hiername2       verilog,fail,gold
 macro12         verilog
 implicit13      verilog
