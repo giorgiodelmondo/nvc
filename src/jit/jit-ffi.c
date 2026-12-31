@@ -151,6 +151,28 @@ static char *ffi_get_absolute_path(const char *path)
    return abs;
 }
 
+static char *ffi_find_plugin(text_buf_t *tb, const char *name)
+{
+   // Append the file name of a plugin to a directory in the buffer
+   tb_cat(tb, DIR_SEP);
+   tb_cat(tb, name);
+
+   tb_cat(tb, "." DLL_EXT);
+
+   char *abs = ffi_get_absolute_path(tb_get(tb));
+
+#ifdef __APPLE__
+   // Often given the same name as on other systems
+   if (abs == NULL) {
+      tb_trim(tb, tb_len(tb) - strlen("." DLL_EXT));
+      tb_cat(tb, ".so");
+      abs = ffi_get_absolute_path(tb_get(tb));
+   }
+#endif
+
+   return abs;
+}
+
 jit_dll_t *ffi_load_dll(const char *path)
 {
    if (path == NULL)
@@ -169,11 +191,8 @@ jit_dll_t *ffi_load_dll(const char *path)
          do {
             tb_rewind(tb);
             tb_cat(tb, elem);
-            tb_cat(tb, DIR_SEP);
-            tb_cat(tb, path);
-            tb_cat(tb, "." DLL_EXT);
 
-            abs = ffi_get_absolute_path(tb_get(tb));
+            abs = ffi_find_plugin(tb, path);
          } while (abs == NULL && (elem = strtok_r(NULL, PATH_SEP, &saveptr)));
       }
 
@@ -182,11 +201,8 @@ jit_dll_t *ffi_load_dll(const char *path)
          get_lib_dir(tb);
          tb_cat(tb, DIR_SEP);
          tb_cat(tb, "plugins");
-         tb_cat(tb, DIR_SEP);
-         tb_cat(tb, path);
-         tb_cat(tb, "." DLL_EXT);
 
-         abs = ffi_get_absolute_path(tb_get(tb));
+         abs = ffi_find_plugin(tb, path);
       }
 
       if (abs == NULL) {

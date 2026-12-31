@@ -1446,7 +1446,9 @@ static void psl_dump_label(FILE *f, psl_guard_t g)
 void psl_fsm_dump(psl_fsm_t *fsm, const char *tag)
 {
 #ifdef HAVE_POPEN
-   char *cmd LOCAL = xasprintf("dot -Tsvg -o %s.%s.svg", istr(fsm->label), tag);
+   // The pipe has to be read also when Graphviz is not installed
+   char *cmd LOCAL = xasprintf("dot -Tsvg -o %s.%s.svg || cat >/dev/null",
+                               istr(fsm->label), tag);
    FILE *f = popen(cmd, "w");
    if (f == NULL)
       fatal_errno("failed to start dot process");
@@ -1492,7 +1494,7 @@ void psl_fsm_dump(psl_fsm_t *fsm, const char *tag)
    fprintf(f, "}\n");
 
    if (pclose(f) != 0)
-      fatal_errno("dot process failed");
+      warnf("dot process failed");
 
    debugf("wrote PSL state machine graph to %s.%s.svg", istr(fsm->label), tag);
 #else
