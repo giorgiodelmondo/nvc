@@ -85,6 +85,7 @@ type_t get_type_or_null(tree_t t);
 type_t subtype_for_string(tree_t str, type_t base);
 tree_t change_ref(tree_t name, tree_t new);
 bool all_character_literals(type_t type);
+void quote_identifier(text_buf_t *tb, ident_t id);
 bool is_operator_symbol(ident_t ident);
 bool same_tree(tree_t a, tree_t b);
 bool calculate_aggregate_bounds(tree_t expr, range_kind_t *kind,

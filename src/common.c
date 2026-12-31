@@ -2670,6 +2670,22 @@ void capture_syntax(text_buf_t *tb)
    syntax_buf = tb;
 }
 
+void quote_identifier(text_buf_t *tb, ident_t id)
+{
+   // The lexer replaces each pair of backslashes inside an extended
+   // identifier with a single one
+
+   const char *str = istr(id);
+   const size_t len = ident_len(id);
+   const bool extended = len > 2 && str[0] == '\\';
+
+   for (size_t i = 0; i < len; i++) {
+      if (extended && i > 0 && i < len - 1 && str[i] == '\\')
+         tb_append(tb, '\\');
+      tb_append(tb, str[i]);
+   }
+}
+
 bool all_character_literals(type_t type)
 {
    assert(type_is_enum(type));

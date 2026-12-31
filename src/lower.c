@@ -9600,10 +9600,15 @@ static void lower_enum_value_helper(lower_unit_t *lu, type_t type,
                                       canon_args, ARRAY_LEN(canon_args));
    vcode_reg_t canon_len_reg  = emit_uarray_len(canon_reg, 0);
 
+   LOCAL_TEXT_BUF tb = tb_new();
+
    size_t stride = 0;
    vcode_reg_t *len_regs LOCAL = xmalloc_array(nlits, sizeof(vcode_reg_t));
    for (int i = 0; i < nlits; i++) {
-      size_t len = ident_len(tree_ident(type_enum_literal(type, i)));
+      tb_rewind(tb);
+      quote_identifier(tb, tree_ident(type_enum_literal(type, i)));
+
+      size_t len = tb_len(tb);
       len_regs[i] = emit_const(voffset, len);
       stride = MAX(stride, len);
    }
@@ -9616,9 +9621,11 @@ static void lower_enum_value_helper(lower_unit_t *lu, type_t type,
    const size_t nchars = nlits * stride;
    vcode_reg_t *char_regs LOCAL = xmalloc_array(nchars, sizeof(vcode_reg_t));
    for (int i = 0; i < nlits; i++) {
-      const char *str = istr(tree_ident(type_enum_literal(type, i)));
+      tb_rewind(tb);
+      quote_identifier(tb, tree_ident(type_enum_literal(type, i)));
+
       size_t pos = 0;
-      for (const char *p = str; *p; p++, pos++)
+      for (const char *p = tb_get(tb); *p; p++, pos++)
          char_regs[(i * stride) + pos] = emit_const(vchar, *p);
       for (; pos < stride; pos++)
          char_regs[(i * stride) + pos] = emit_const(vchar, 0);
