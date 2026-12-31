@@ -2124,3 +2124,4 @@ inout1          verilog
 shift4          verilog
 tcllib1         shell,tcl
 bigproc1        verilog
+resolve1        normal,2008

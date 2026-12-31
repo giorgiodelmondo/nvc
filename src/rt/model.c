@@ -2236,27 +2236,42 @@ static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
    }
 }
 
-static void copy_sub_signal_sources(rt_scope_t *scope, void *buf, int stride)
+static void copy_sub_signal_sources(rt_scope_t *scope, void *buf,
+                                    uint32_t base, uint32_t stride,
+                                    unsigned max)
 {
+   // Copy the part of each source between BASE and BASE + STRIDE
+
    assert(is_signal_scope(scope));
 
    for (int i = 0; i < scope->signals.count; i++) {
       rt_signal_t *s = scope->signals.items[i];
       rt_nexus_t *n = &(s->nexus);
-      for (unsigned i = 0; i < s->n_nexus; i++) {
+      for (unsigned i = 0; i < s->n_nexus; i++, n = n->chain) {
+         const uint32_t start = s->offset + n->offset;
+         const uint32_t end = start + n->size * n->width;
+         const uint32_t from = MAX(start, base);
+         const uint32_t to = MIN(end, base + stride);
+
+         if (from >= to || n->n_sources == 0)
+            continue;
+
          unsigned o = 0;
-         for (rt_source_t *src = &(n->sources); src; src = src->chain_input) {
+         for (rt_source_t *src = &(n->sources); src && o < max;
+              src = src->chain_input) {
             const void *data = source_value(n, src);
             if (data == NULL)
                continue;
 
-            memcpy(buf + s->offset + (o++ * stride), data, n->size * n->width);
+            memcpy(buf + from - base + (o++ * stride), data + from - start,
+                   to - from);
          }
       }
    }
 
    for (int i = 0; i < scope->children.count; i++)
-      copy_sub_signal_sources(scope->children.items[i], buf, stride);
+      copy_sub_signal_sources(scope->children.items[i], buf, base,
+                              stride, max);
 }
 
 static void *source_value(rt_nexus_t *nexus, rt_source_t *src)
@@ -2337,30 +2352,55 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
    else if (r->flags & R_COMPOSITE) {
       // Call resolution function of composite type
 
-      rt_scope_t *scope = n->signal->parent, *rscope = scope;
-      while (is_signal_scope(scope->parent)) {
-         scope = scope->parent;
-         if (scope->flags & SCOPE_F_RESOLVED)
-            rscope = scope;
+      rt_scope_t *scope = n->signal->parent;
+      for (rt_scope_t *p = scope->parent; is_signal_scope(p); p = p->parent) {
+         if (p->flags & SCOPE_F_RESOLVED)
+            scope = p;
       }
 
-      TRACE("resolved composite signal needs %d bytes", scope->size);
+      uint32_t size = scope->size;
+      if (scope->kind == SCOPE_ARRAY && scope->children.count == 0
+          && (scope->flags & SCOPE_F_RESOLVED))
+         size = n->signal->shared.size;   // Bounds may not be constant
+
+      TRACE("resolved composite signal needs %d bytes", size);
 
       model_thread_t *thread = model_thread(m);
       assert(thread->tlab != NULL);
 
       const uint32_t mark = tlab_mark(thread->tlab);
 
-      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * scope->size);
-      copy_sub_signal_sources(scope, inputs, scope->size);
+      const uint32_t start = n->signal->offset + n->offset;
+      const uint32_t end = start + n->width * n->size;
 
-      jit_scalar_t result;
-      if (jit_try_call(m->jit, r->closure.handle, &result,
-                       r->closure.args[0], inputs, nonnull))
-         put_driving(m, n, result.pointer + n->signal->offset
-                     + n->offset - rscope->offset);
-      else
-         m->force_stop = true;
+      uint8_t *resolved = tlab_alloc(thread->tlab, end - start);
+      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * size);
+
+      // A signal with resolved array elements calls the function for each
+      uint32_t base = start - (start - scope->offset) % size;
+      for (; base < end; base += size) {
+         memset(inputs, '\0', nonnull * size);
+         copy_sub_signal_sources(scope, inputs, base, size, nonnull);
+
+         const uint32_t from = MAX(start, base);
+         const uint32_t to = MIN(end, base + size);
+
+         const uint32_t call_mark = tlab_mark(thread->tlab);
+
+         jit_scalar_t result;
+         if (!jit_try_call(m->jit, r->closure.handle, &result,
+                           r->closure.args[0], inputs, nonnull)) {
+            m->force_stop = true;
+            break;
+         }
+
+         memcpy(resolved + from - start, result.pointer + from - base,
+                to - from);
+         tlab_trim(thread->tlab, call_mark);
+      }
+
+      if (base >= end)
+         put_driving(m, n, resolved);
 
       tlab_trim(thread->tlab, mark);
    }
@@ -7231,7 +7271,11 @@ void x_push_scope(tree_t where, int32_t size, rt_scope_kind_t kind)
    if (kind != SCOPE_PACKAGE) {
       type_t type = tree_type(where);
       assert(type_is_composite(type));
-      if (type_kind(type) == T_SUBTYPE && type_has_resolution(type))
+
+      int depth;
+      type_t resolved = resolved_subtype_of(type, &depth);
+      if (resolved != NULL
+          && (kind == SCOPE_RECORD ? type_is_record(resolved) : depth == 0))
          s->flags |= SCOPE_F_RESOLVED;
    }
 

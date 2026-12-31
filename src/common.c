@@ -3130,3 +3130,31 @@ type_t merge_constraints(type_t to, type_t from)
 
    return sub;
 }
+
+type_t resolved_subtype_of(type_t type, int *depth)
+{
+   // Find the subtype whose values are passed to the resolution function
+   // of a signal with this type.  DEPTH is the number of array types
+   // which contain it.
+
+   *depth = 0;
+
+   for (;; type = type_elem(type), (*depth)++) {
+      for (type_t t = type; type_kind(t) == T_SUBTYPE; t = type_base(t)) {
+         if (!type_has_resolution(t))
+            continue;
+
+         tree_t rname = type_resolution(t);
+         while (tree_kind(rname) == T_ELEM_RESOLUTION) {
+            rname = tree_value(tree_assoc(rname, 0));
+            type = type_elem(type);
+            (*depth)++;
+         }
+
+         return type;
+      }
+
+      if (!type_is_array(type))
+         return NULL;
+   }
+}

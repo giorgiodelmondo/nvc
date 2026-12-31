@@ -8323,6 +8323,16 @@ static void lower_var_decl(lower_unit_t *lu, tree_t decl)
       emit_store(value_reg, var);
 }
 
+static vcode_type_t lower_resolution_type(type_t type)
+{
+   // The resolved value of an array is always a pointer to its elements
+   // even when the bounds of the resolved subtype are not known
+   if (type_is_array(type))
+      return vtype_pointer(lower_type(type_elem_recur(type)));
+   else
+      return lower_func_result_type(type);
+}
+
 static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
 {
    type_t type = type_from_object(obj);
@@ -8347,7 +8357,7 @@ static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
 
    vcode_type_t velem = lower_type(type_elem_recur(elem));
    vcode_stamp_t vbounds = lower_bounds(elem);
-   vcode_type_t rtype = lower_func_result_type(type);
+   vcode_type_t rtype = lower_resolution_type(elem);
    vcode_type_t atype = vtype_pointer(velem);
    vcode_type_t vuint32 = vtype_int(0, UINT32_MAX);
    vcode_type_t voffset = vtype_offset();
@@ -8366,14 +8376,31 @@ static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
    vcode_reg_t cast_reg = emit_cast(voffset, VCODE_INVALID_STAMP, count_reg);
    vcode_reg_t right_reg = emit_sub(emit_add(left_reg, cast_reg), one_reg);
 
-   vcode_dim_t dims[] = {
-      {
-         .left = left_reg,
-         .right = right_reg,
-         .dir = emit_const(vtype_bool(), RANGE_TO)
+   const int ndims = nested_dimension_of(uarray_param);
+   vcode_dim_t dims[ndims];
+   dims[0].left = left_reg;
+   dims[0].right = right_reg;
+   dims[0].dir = emit_const(vtype_bool(), RANGE_TO);
+
+   type_t from = elem, to = type_elem(uarray_param);
+   for (int dptr = 1; dptr < ndims;
+        from = type_elem(from), to = type_elem(to)) {
+      type_t src = type_is_unconstrained(to) ? from : to;
+      if (type_is_unconstrained(src))
+         fatal_at(tree_loc(rname), "sorry, resolution function %s with "
+                  "elements of unknown length is not supported for type %s",
+                  istr(tree_ident(rdecl)), type_pp(type));
+
+      const int src_dims = dimension_of(src);
+      for (int i = 0; i < src_dims; i++, dptr++) {
+         tree_t er = range_of(src, i);
+         dims[dptr].left  = lower_range_left(lu, er);
+         dims[dptr].right = lower_range_right(lu, er);
+         dims[dptr].dir   = lower_range_dir(lu, er);
       }
-   };
-   vcode_reg_t wrap_reg = emit_wrap(data_reg, dims, 1);
+   }
+
+   vcode_reg_t wrap_reg = emit_wrap(data_reg, dims, ndims);
 
    vcode_reg_t args[2];
    int nargs = 0;
@@ -8384,8 +8411,10 @@ static void lower_resolution_wrapper(lower_unit_t *lu, object_t *obj)
 
    args[nargs++] = wrap_reg;
 
-   vcode_reg_t call_reg = emit_fcall(rfunc, rtype, vbounds, args, nargs);
-   emit_return(call_reg);
+   type_t result = type_result(tree_type(rdecl));
+   vcode_type_t ftype = lower_func_result_type(result);
+   vcode_reg_t call_reg = emit_fcall(rfunc, ftype, vbounds, args, nargs);
+   emit_return(type_is_array(result) ? lower_array_data(call_reg) : call_reg);
 }
 
 static void lower_resolution_var(lower_unit_t *lu, tree_t decl, type_t type)
@@ -8426,7 +8455,7 @@ static void lower_resolution_var(lower_unit_t *lu, tree_t decl, type_t type)
    unit_registry_defer(lu->registry, name, lu, emit_function,
                        lower_resolution_wrapper, NULL, type_to_object(type));
 
-   vcode_type_t rtype = lower_func_result_type(type);
+   vcode_type_t rtype = lower_resolution_type(elem);
 
    vcode_reg_t context_reg = emit_context_upref(0);
    vcode_reg_t args[1] = { context_reg };
@@ -8474,7 +8503,7 @@ static vcode_reg_t lower_resolution_func(lower_unit_t *lu, type_t type,
    int hops;
    vcode_var_t var = lower_search_vcode_obj(rtype, lu, &hops);
    if (var == VCODE_INVALID_VAR) {
-      vcode_type_t vtype = lower_func_result_type(elem);
+      vcode_type_t vtype = lower_resolution_type(elem);
       ident_t var_name =
          ident_prefix(type_ident(rtype), well_known(W_RESOLUTION), '$');
       vcode_reg_t context_reg = lower_context_for_mangled(lu, var_name);
@@ -8546,8 +8575,16 @@ static void lower_sub_signals(lower_unit_t *lu, type_t type, type_t var_type,
          init_reg = lower_array_data(init_reg);
       }
 
-      if (has_scope)
-         emit_array_scope(locus, lower_type(type));
+      if (has_scope) {
+         // The size of the scope is the size of one resolved value
+         int depth;
+         type_t unit = resolved_subtype_of(type, &depth);
+         if (depth > 0 && !type_const_bounds(unit))
+            fatal_at(tree_loc(where), "sorry, a signal with resolved elements "
+                     "of non-constant length is not supported");
+
+         emit_array_scope(locus, lower_type(unit));
+      }
 
       well_known_t wk = is_well_known(type_ident(type_base_recur(type)));
       if (wk == W_IEEE_ULOGIC_VECTOR || wk == W_IEEE_LOGIC_VECTOR)
@@ -8576,6 +8613,11 @@ static void lower_sub_signals(lower_unit_t *lu, type_t type, type_t var_type,
    else if (type_is_array(type)) {
       // Array of non-homogeneous type (e.g. records). Need a loop to
       // initialise each sub-signal.
+
+      int depth;
+      if (has_scope && resolved_subtype_of(type, &depth) && depth > 0)
+         fatal_at(tree_loc(where), "sorry, an array of resolved arrays of "
+                  "records is not supported");
 
       type_t elem = type_elem_recur(type);
 
