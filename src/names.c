@@ -3998,6 +3998,40 @@ static void overload_cancel_argument(overload_t *o, tree_t p)
    o->state = O_IDLE;
 }
 
+static tree_t find_actual_predef(nametab_t *tab, tree_t g)
+{
+   // Find the predefined operator of the type associated with a generic
+   // type even if it is not visible
+
+   hash_t *gmap = tab->top_scope->gmap;
+   if (gmap == NULL)
+      return NULL;
+
+   type_t type = tree_type(g);
+   type_t actual = hash_get(gmap, type_param(type, 0));
+   if (actual == NULL || type_is_none(actual))
+      return NULL;
+
+   type_t base = type_base_recur(actual);
+   if (type_kind(base) == T_GENERIC)
+      return NULL;
+
+   tree_t region = type_container(base);
+   if (!is_container(region))
+      return NULL;
+
+   const int ndecls = tree_decls(region);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(region, i);
+      if ((tree_flags(d) & TREE_F_PREDEFINED) && is_predef_for_type(d, base)
+          && tree_ident(d) == tree_ident(g)
+          && type_eq_map(type, tree_type(d), gmap))
+         return d;
+   }
+
+   return NULL;
+}
+
 void map_generic_box(nametab_t *tab, tree_t inst, tree_t g, unsigned pos)
 {
    // Find the actual for the <> "box" default generic subprogram
@@ -4044,6 +4078,10 @@ void map_generic_box(nametab_t *tab, tree_t inst, tree_t g, unsigned pos)
             break;
          }
       }
+
+      if (decl == NULL && (tree_flags(g) & TREE_F_PREDEFINED)
+          && relaxed_rules())
+         decl = find_actual_predef(tab, g);
    }
 
    if (decl != NULL) {
@@ -4076,6 +4114,9 @@ void map_generic_box(nametab_t *tab, tree_t inst, tree_t g, unsigned pos)
                          "with a generic type, and behaviour varies between "
                          "implementations; the interpretation here is "
                          "consistent with the 2019 LRM");
+
+            diag_hint(d, NULL, "the $bold$--relaxed$$ option uses the "
+                      "predefined operator of the type");
 
             diag_lrm(d, STD_08, "6.5.3");
          }
