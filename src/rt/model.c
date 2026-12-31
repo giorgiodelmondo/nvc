@@ -267,6 +267,7 @@ typedef struct _change {
 #define PENDING_MIN     4
 #define MAX_RANK        UINT8_MAX
 #define IDLE_RETRY      64
+#define PREFETCH_AHEAD  4
 #define MAX_COVER_LINES 50
 
 #define TRACE(...) do {                                 \
@@ -546,6 +547,22 @@ static void deferq_swap(deferq_t *a, deferq_t *b)
    *b = tmp;
 }
 
+static inline void prefetch_task(const defer_task_t *next,
+                                 const defer_task_t *later)
+{
+   // Most processes in a large design only check that they are idle, which
+   // needs a chain of three objects: see run_armed_process
+
+   if (later->fn == async_run_process)
+      prefetch_read(&(((rt_proc_t *)later->arg)->idle));
+
+   if (next->fn == async_run_process) {
+      rt_proc_t *proc = next->arg;
+      if (proc->idle != NULL)
+         prefetch_read(proc->idle);
+   }
+}
+
 static void deferq_run(rt_model_t *m, deferq_t *dq)
 {
    assert(m->reschedq.count == 0);
@@ -559,6 +576,8 @@ static void deferq_run(rt_model_t *m, deferq_t *dq)
          // Prefetch ahead the next task argument to avoid cache misses
          // when we execute it
          prefetch_read(tasks[i + 1].arg);
+         if (i + PREFETCH_AHEAD < count)
+            prefetch_task(&(tasks[i + 1]), &(tasks[i + PREFETCH_AHEAD]));
          (*tasks[i].fn)(m, tasks[i].arg);
       }
       for (; i < count; i++)
@@ -4347,6 +4366,13 @@ static bool repeat_updates(rt_model_t *m, rt_idle_t *idle)
    // result or return false if one of the assignments has an effect now.
 
    for (int i = 0; i < idle->count; i++) {
+      if (i + PREFETCH_AHEAD < idle->count) {
+         void *ahead = idle->updates[i + PREFETCH_AHEAD];
+         rt_nexus_t *next = untag_pointer(ahead, rt_nexus_t);
+         prefetch_write(&(next->event_delta));
+         prefetch_read(&(next->sources));
+      }
+
       rt_nexus_t *n = untag_pointer(idle->updates[i], rt_nexus_t);
       if (pointer_tag(idle->updates[i]) == UPDATE_NONBLOCK) {
          if (!is_settled(n))
