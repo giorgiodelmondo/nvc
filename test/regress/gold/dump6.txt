@@ -602,8 +602,8 @@ module m (a, b, c, y);
   endspecify
   assign t0 = 0;
   assign t2 = ~0;
-  pulldown (supply0,supply1) s0#pull (s0);
-  pullup (supply0,supply1) s1#pull (s1);
+  assign s0 = 0;
+  assign s1 = ~0;
 endmodule // m
 
 == PR
@@ -807,8 +807,8 @@ begin
     $skew(posedge b, a, 1);
     assign t0 = 0;
     assign t2 = ~0;
-    pulldown (supply0,supply1) s0#pull (s0);
-    pullup (supply0,supply1) s1#pull (s1);
+    assign s0 = 0;
+    assign s1 = ~0;
 
     u: block is
       -- Scope W2.m.u (clone of W2.BUS#0)

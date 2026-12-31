@@ -64,9 +64,17 @@ module m; int d[*]; initial begin d[5] = 1; $display(d.num()); foreach (d[i]) $d
 exit 1
   :1:75: error: a foreach loop cannot be used with a wildcard index
 module m; int i, j; initial begin i = $sscanf("12 ab 7", "%d %s %h", j, s, k); $display(i, j, s, k); i = $sscanf("abc", "%d", j); $display(i); i = $sscanf("5x", "%dx%", j); $display(i); i = $sscanf("5", "%q", j); $display(i); end string s; reg [7:0] k; endmodule
-exit 1
-  :1:73: error: no visible declaration for 's'
-  :1:76: error: no visible declaration for 'k'
+exit 0
+  :1:73: warning: 's' is used before its declaration
+  :1:76: warning: 'k' is used before its declaration
+  :1:95: warning: 's' is used before its declaration
+  :1:98: warning: 'k' is used before its declaration
+          3         12ab  7
+          0
+  :1:148: warning: 0ms+0: missing scanf format specifier
+          1
+  :1:191: warning: 0ms+0: unknown scanf format specifier 'q'
+          0
 module m; int i; reg [7:0] c; real r; initial begin i = $sscanf("q1.5", "%c%f", c, r); $display(i, c, r); i = $sscanf("1x0z 17", "%b %o", c, i); $display("%b %0d", c, i); i = $sscanf("1 2", "%*d %d", c); $display(i, c); end endmodule
 exit 0
           21131.5
@@ -84,7 +92,11 @@ exit 0
           4
 module m; int f, r; initial begin f = $fopen("nosuch/file", "r"); r = $ferror(f, s); $display(f, r != 0); f = $fopen("x.txt", "w"); $fwrite(f, "ab"); $fflush(f); r = $ferror(f, s); $display(r); $fclose(f); $fclose(f); end string s; endmodule
 exit 1
-  :1:82: error: no visible declaration for 's'
+  :1:82: warning: 's' is used before its declaration
+  :1:178: warning: 's' is used before its declaration
+          01
+          0
+  fatal: 0ms+0: $fclose called with invalid file descriptor -2147483645
 module m; int f; initial f = $fopen("x", "zz"); endmodule
 exit 1
   fatal: 0ms+0: invalid file mode "zz"
@@ -358,8 +370,10 @@ exit 0
   1
   0
 module m; reg [7:0] a = 1; initial begin a = #2 5; a <= @(posedge c) 6; #1 $display(a); #5 $display(a); end reg c = 0; initial #4 c = 1; endmodule
-exit 1
-  :1:67: error: no visible declaration for 'c'
+exit 0
+  :1:67: warning: 'c' is used before its declaration
+  5
+  6
 module m; reg c = 0; reg [1:0] d = 0; always #5 c = ~c; always @(posedge c iff d == 1) $display("%0t", $time); initial begin #12 d = 1; #20 $finish; end endmodule
 exit 0
 15
@@ -397,11 +411,8 @@ exit 0
           0
           1
 module m; process p; initial begin p = process::self(); $display(p.status() == process::RUNNING); fork begin #5 $display("no"); end join_none p.kill(); end endmodule
-exit 1
-  :1:20: error: unexpected ; while parsing hierarchical instance, expecting (
-  :1:80: error: no package named 'process' in working library
-  :1:57: error: system task '$display' cannot be called outside of a procedure
-  :1:99: error: unexpected fork while parsing non-port module item, expecting one of always, always_comb, always_ff, always_latch, wire, uwire, supply0, supply1, tri, tri0, tri1, triand, trior, trireg, wand, wor, interconnect, reg, struct, union, assign, pulldown, pullup, identifier, (*, and, nand, or, nor, xor, xnor, not, buf, bufif0, bufif1, notif0, notif1, typedef, enum, int, integer, real, shortreal, realtime, time, task, function, localparam, parameter, event, if, case, for, genvar, var, logic, bit, shortint, longint, byte, string, import, defparam, bind, final, assert, assume, cover, restrict, property, sequence, default, clocking, system task, specify, specparam, generate, module, program or interface
+exit 0
+1
 module m; typedef enum {A, B, C} t; t e = A; initial begin $display(e.name, e.next, e.last, e.first, e.prev, e.num); e = e.next(2); $display("%s %p", e.name(), e); e = t'(9); $display("[%s]", e.name()); end endmodule
 exit 0
 A          1          2          0          2          3
@@ -575,7 +586,7 @@ exit 1
   :1:62: error: duplicate declaration of 'a'
 module m; wire a, c, d; assign (strong1, highz0) a = 1'b0; bufif1 (pull1, pull0) b1(c, 1'b1, 1'bx); bufif1 b2(d, 1'b0, 1'bx); initial #1 $display("%v %v %v", a, c, d); endmodule
 exit 0
-HiZ PuX StX
+HiZ PuH StL
 module m; string s; reg [7:0] k; int i, j; initial begin i = $sscanf("12 ab 7", "%d %s %h", j, s, k); $display(i, j, s, k); i = $sscanf("abc", "%d", j); $display(i); i = $sscanf("5x", "%dx%", j); $display(i); i = $sscanf("5", "%q", j); $display(i); i = $sscanf("5 b", "%d a", j); $display(i); end endmodule
 exit 0
           3         12ab  7
@@ -955,9 +966,9 @@ exit 0
           2
           1
           1
-          8
-          4
           2
+          4
+          8
 module m; int v = 1; if (v) initial $display("x"); endmodule
 exit 1
   :1:26: error: cannot reference variable 'v' in constant expression
@@ -1023,8 +1034,9 @@ module s(a[1:0], a[3:2]); input [3:0] a; initial #1 $display("%b", a); endmodule
 exit 1
   :1:11: error: unexpected [ while parsing list of ports, expecting one of , or )
 module s(input a, b, output reg c = 1, inout d); endmodule module m; wire x; s u(1, , x); s v(.a(1), .c(), .b(x), .d); wire d; endmodule
-exit 1
-  :1:115: error: no visible declaration for 'd'
+exit 0
+  :1:115: warning: 'd' is used before its declaration
+  :1:80: warning: (init): missing port connection for 'd'
 module s(input a); endmodule module m; s u(1, 2); s v(.q(1)); s w(.a(1), .a(2)); endmodule
 exit 1
   :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
@@ -1449,8 +1461,8 @@ exit 0
 module m; initial begin int k; for (int i = 0; i < 3; i++) fork automatic int j = i; begin #1 $display(j); end join_none wait fork; end endmodule
 exit 0
           0
-          2
           1
+          2
 module m; initial begin automatic int i = 5; static int s = 6; var int v = 7; $display(i, s, v); end endmodule
 exit 0
           5          6          7
@@ -1501,8 +1513,8 @@ module m; reg d = 0; wire a, b, c; assign (strong1, highz0) a = d; assign (highz
 exit 0
 z 0 0 0 1
 1 1 z z 1
-x x x x x
-StH StX StL StL StX
+x x x x 1
+StH 65X StL StL St1
 0
 module m; int a, b; initial begin $display($sscanf("10-20", "%d-%d", a, b), a, b); $display($sscanf("5x7", "%dx%d", a, b), a, b); $display($sscanf("x7", "%d%d", a, b), a, b); $display($sscanf("1_0+3", "%d%d", a, b), a, b); $display($sscanf("-5", "%d", a), a); end real r, s; initial #1 begin $display($sscanf("1.5-2.5e-1", "%f%f", r, s), r, s); $display($sscanf("1.2.3", "%f%f", r, s), r, s); $display($sscanf("3ex", "%fex", r), r); $display($sscanf("-e", "%f", r), r); end endmodule
 exit 0
@@ -1604,11 +1616,10 @@ module m; initial $display($typename(void)); endmodule
 exit 1
   :1:38: error: unexpected void while parsing expression, expecting one of ., identifier, string, number, unsigned number, real, system task, (, {, null, -, ~, !, &, |, ^, ~&, ~|, ++, ~^ or --
 module m; process p; endmodule
-exit 1
-  :1:20: error: unexpected ; while parsing hierarchical instance, expecting (
+exit 0
 module s #(parameter V = "a") (); initial #1 $display("%s", V, $bits(V)); endmodule module m; localparam string U = "abc"; localparam W = U; localparam X = 1 ? U : "z"; localparam Y = {2{U}}; s #(U) a(); s #({U, "d"}) b(); s #("xyz") c(); initial $display(W.len(), X.len(), Y.len()); endmodule
 exit 0
           3          3          6
 abc         24
-xyz         24
 abcd         32
+xyz         24

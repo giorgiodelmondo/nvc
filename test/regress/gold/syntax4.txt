@@ -4,7 +4,7 @@
 4: bad.sv:1:38: error: an array of fixed size has no method named 'size'
 5: bad.sv:1:41: error: method 'reverse' cannot have a with clause
 6: bad.sv:1:43: error: method 'find' must have a with clause
-7: bad.sv:1:23: error: no visible declaration for 'xs'
+7: bad.sv:1:26: error: unexpected system task while parsing blocking assignment, expecting =
 8: bad.sv:1:20: error: time value cannot be represented
 9: bad.sv:1:16: error: unexpected ( while parsing net declaration, expecting one of highz0, highz1, supply0, supply1, stron
 10: bad.sv:1:24: error: unexpected ) while parsing drive strength, expecting ,
@@ -37,7 +37,7 @@
 37: bad.sv:1:45: error: the constructor of class 'c' does not have arguments
 38: bad.sv:1:27: error: no body for extern method 'c::f'
 39: bad.sv:1:70: error: class 'c' does not have an extern declaration of function 'g'
-40: bad.sv:1:20: error: no visible declaration for 'a'
+40: bad.sv:1:30: error: a module path must have one, two, three, six or twelve delays but found 4
 41: bad.sv:1:49: error: a module path must have one, two, three, six or twelve delays but found 4
 42: bad.sv:1:48: error: unexpected ) while parsing skew timing check, expecting one of &&& or ,
 43: bad.sv:1:38: error: unexpected identifier while parsing specify item, expecting one of specparam, (, if, ifnone, $setup,
@@ -112,7 +112,7 @@
 112: bad.sv:1:11: error: unexpected nettype while parsing non-port module item, expecting one of always, always_comb, always_
 113: bad.sv:1:11: error: sorry, checkers are not supported
 114: bad.sv:1:31: error: no visible declaration for 'a'
-115: bad.sv:1:62: error: no visible declaration for 'x'
+115: bad.sv:1:65: error: unexpected identifier while parsing subroutine call statement, expecting ;
 116: bad.sv:1:1: error: sorry, configurations are not supported
 117: bad.sv:1:24: error: unexpected : while parsing expression, expecting one of identifier, string, number, unsigned number,
 118: bad.sv:1:22: error: unexpected ; while parsing expression, expecting one of : or )

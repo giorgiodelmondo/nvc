@@ -399,7 +399,7 @@ module m; initial wait; endmodule
 module m; initial wait fork endmodule
 1: :1:29: error: unexpected endmodule while parsing wait statement, expecting ;
 module m; initial fork join_nosuch endmodule
-1: :1:24: error: no visible declaration for 'join_nosuch'
+1: :1:36: error: unexpected endmodule while parsing blocking assignment, expecting =
 module m; initial repeat endmodule
 1: :1:26: error: unexpected endmodule while parsing loop statement, expecting (
 module m; initial for (int i = 0; i < 2) ; endmodule

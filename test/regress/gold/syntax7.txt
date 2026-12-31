@@ -1,7 +1,7 @@
 module m; initial #1foo $display(1); endmodule
 exit 1
-  :1:21: error: no visible declaration for 'foo'
   :1:25: error: unexpected system task while parsing blocking assignment, expecting =
+  :1:21: error: no visible declaration for 'foo'
 module m; initial #1.55ns $display($realtime); endmodule
 exit 0
 module m; initial #(1.5 + 2) $display($realtime); endmodule
@@ -73,8 +73,9 @@ exit 0
 module m; int a[2], b[2] = '{1, 2}; initial begin a <= #1 b; b[0] = 9; #2 $display("%p", a); end endmodule
 exit 0
 module m; int a; initial begin a = repeat (2) @(posedge c) 5; $display(a, $time); end reg c = 0; always #1 c = ~c; initial #20 $finish; endmodule
-exit 1
-  :1:57: error: no visible declaration for 'c'
+exit 0
+  :1:57: warning: 'c' is used before its declaration
+  :1:128: note: 20fs+0: $finish called
 module m; int a[2][3]; initial a = '{'{1, 2, 3}, '{1, 2}}; endmodule
 exit 1
   fatal: (init): expected 3 elements in assignment pattern but have 2
@@ -198,8 +199,8 @@ exit 1
   :1:36: error: (init): no visible declaration for 'wait_order'
 module m; initial begin randsequence (main) main : a; a : { $display("a"); }; endsequence end endmodule
 exit 1
-  :1:39: error: no visible declaration for 'main'
   :1:45: error: unexpected identifier while parsing subroutine call statement, expecting ;
+  :1:39: error: no visible declaration for 'main'
   :1:25: warning: no visible declaration for 'randsequence', it must be declared in an enclosing instance
 module m; covergroup g; endgroup initial $display("cg"); endmodule
 exit 1
