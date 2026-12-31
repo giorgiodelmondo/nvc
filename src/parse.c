@@ -9326,7 +9326,7 @@ static tree_t p_binding_indication(tree_t comp)
 
 static void p_configuration_specification(tree_t parent)
 {
-   // for component_specification binding_indication ;
+   // for component_specification binding_indication ; [ 2008: end for ; ]
 
    BEGIN("configuration specification");
 
@@ -9349,6 +9349,13 @@ static void p_configuration_specification(tree_t parent)
       parse_error(CURRENT_LOC, "a binding indication in an explicit "
                   "configuration specification must contain an entity aspect");
    consume(tSEMI);
+
+   if (peek() == tEND) {
+      consume(tEND);
+      consume(tFOR);
+      require_std(STD_08, "END FOR in configuration specification");
+      consume(tSEMI);
+   }
 
    if (ids != NULL) {
       for (ident_list_t *it = ids; it != NULL; it = it->next) {
