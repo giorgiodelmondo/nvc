@@ -6727,6 +6727,72 @@ static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
    }
 }
 
+static void lower_find_variable_refs(tree_t ref, void *context)
+{
+   // Clear the pointer if the expression may read a variable which is
+   // assigned through one of the names in the target aggregate
+
+   tree_t *target = context;
+   if (*target == NULL || !tree_has_ref(ref))
+      return;
+
+   tree_t decl = tree_ref(ref);
+   switch (tree_kind(decl)) {
+   case T_ALIAS:
+      *target = NULL;
+      return;
+   case T_VAR_DECL:
+   case T_PARAM_DECL:
+      break;
+   default:
+      return;
+   }
+
+   const int nassocs = tree_assocs(*target);
+   for (int i = 0; i < nassocs; i++) {
+      tree_t value = tree_value(tree_assoc(*target, i));
+      if (tree_kind(value) == T_AGGREGATE) {
+         lower_find_variable_refs(ref, &value);
+         if (value == NULL) {
+            *target = NULL;
+            return;
+         }
+      }
+      else {
+         tree_t base = name_to_ref(value);
+         if (base == NULL || tree_ref(base) == decl
+             || tree_kind(tree_ref(base)) == T_ALIAS) {
+            *target = NULL;
+            return;
+         }
+      }
+   }
+}
+
+static bool lower_target_overlaps(tree_t target, tree_t value)
+{
+   // The value of an assignment to an aggregate may be a pointer into
+   // one of the variables which are assigned
+
+   while (tree_kind(value) == T_QUALIFIED || tree_kind(value) == T_TYPE_CONV)
+      value = tree_value(value);
+
+   switch (tree_kind(value)) {
+   case T_AGGREGATE:
+   case T_STRING:
+      return false;
+   case T_FCALL:
+      if (is_open_coded_builtin(tree_subkind(tree_ref(value))))
+         return false;
+      break;
+   default:
+      break;
+   }
+
+   tree_visit_only(value, lower_find_variable_refs, &target, T_REF);
+   return target == NULL;
+}
+
 static gen_stack_t lower_push_loop(gen_stack_t *gs, loop_info_t *loop)
 {
    gen_stack_t this = {
@@ -6805,6 +6871,9 @@ static void lower_var_assign(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
          emit_length_check(parts[nparts - 1].off, rhs_len, locus,
                            VCODE_INVALID_REG);
       }
+
+      if (lower_target_overlaps(target, value))
+         rhs = lower_private_copy(lu, tree_type(value), rhs);
 
       ptr = parts;
       lower_var_assign_target(lu, &ptr, value, rhs, tree_type(value), NULL);
