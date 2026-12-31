@@ -14,12 +14,11 @@
 23 ev
 25 any 01 10 01 00
 26 parent a=11
-26 any 11 10 01 00
+26 any 11 10 01 11
 26 child a=11
-26 sum=5
-27 any 11 10 10 00
-28 any 11 10 10 11
-28 sum=7
+26 sum=6
+27 any 11 10 10 11
+27 sum=7
 30 parent clk
 30 child clk
 31 parent clk + 1
@@ -36,4 +35,4 @@
 65 parent clk
 65 child clk
 66 parent clk + 1
-3 4 2 4 21:ab 22:ab 26:ab 27:c 45:d
+3 4 2 4 20:ab 21:ab 22:ab 25:c 45:d

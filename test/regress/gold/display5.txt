@@ -18,10 +18,10 @@ ab 171 10101011 253 s
 <                     X|17X1106425474232571573Z0|3X123456789abcdefZ>
 We1 Pu1 St0 StX HiZ St1
 display5
-display5.U2.Named
-display5.U2.Named.inner
 display5.u1.Named
 display5.u1.Named.inner
+display5.U2.Named
+display5.U2.Named.inner
 display5.Gen[0].l.Named
 display5.Gen[0].l.Named.inner
 display5.u1.tsk.blk

@@ -203,6 +203,7 @@ typedef struct _rt_model {
    deferq_t           reschedq;
    deferq_t           zeroq;
    deferq_t           combq;
+   deferq_t           activeq;
    heap_t            *driving_heap;
    heap_t            *effective_heap;
    rt_callback_t     *phase_cbs[END_OF_SIMULATION + 1];
@@ -911,6 +912,7 @@ void model_free(rt_model_t *m)
    free(m->reschedq.tasks);
    free(m->zeroq.tasks);
    free(m->combq.tasks);
+   free(m->activeq.tasks);
    free(m->changes);
    free(m->old_values);
    free(m->driverq.tasks);
@@ -1167,6 +1169,64 @@ static bool is_comb_proc(rt_proc_t *proc)
    return kind == V_ALWAYS_COMB || kind == V_ALWAYS_LATCH;
 }
 
+static bool is_active_proc(rt_proc_t *proc)
+{
+   // False for a procedure of combinational logic which starts to wait
+   // for a change of any of its inputs
+
+   if (tree_kind(proc->where) != T_VERILOG)
+      return false;
+
+   vlog_node_t v = tree_vlog(proc->where);
+   switch (vlog_kind(v)) {
+   case V_INITIAL:
+      return true;
+   case V_ALWAYS:
+      {
+         if (vlog_stmts(v) == 0)
+            return true;
+
+         vlog_node_t timing = vlog_stmt(v, 0);
+         if (vlog_kind(timing) != V_TIMING)
+            return true;
+
+         vlog_node_t ctrl = vlog_value(timing);
+         if (vlog_kind(ctrl) != V_EVENT_CONTROL)
+            return true;
+
+         const int nparams = vlog_params(ctrl);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t e = vlog_param(ctrl, i);
+            if (vlog_kind(e) == V_EVENT && vlog_subkind(e) != V_EVENT_LEVEL)
+               return true;
+         }
+
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool is_follow_proc(rt_proc_t *proc)
+{
+   // True for the process added by vlog_simp which updates the target of
+   // a force or a procedural continuous assignment
+   if (tree_kind(proc->where) != T_VERILOG)
+      return false;
+
+   vlog_node_t v = tree_vlog(proc->where);
+   if (vlog_kind(v) != V_ALWAYS || vlog_stmts(v) != 1)
+      return false;
+
+   vlog_node_t timing = vlog_stmt(v, 0);
+   if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) != 1)
+      return false;
+
+   vlog_node_t force = vlog_stmt(timing, 0);
+   return vlog_kind(force) == V_FORCE && vlog_ival(force) < 0;
+}
+
 static void reset_process(rt_model_t *m, rt_proc_t *proc)
 {
    TRACE("reset process %s", istr(proc->name));
@@ -1200,10 +1260,12 @@ static void reset_process(rt_model_t *m, rt_proc_t *proc)
    deferq_t *dq = &m->procq;
    if (proc->wakeable.comb)
       dq = &m->combq;   // After the other procedures have started
-   else if (proc->wakeable.reschedule)
+   else if (proc->wakeable.reschedule || is_follow_proc(proc))
       dq = &m->reschedq;
    else if (proc->wakeable.reactive)
       dq = &m->reactiveq;
+   else if (is_active_proc(proc))
+      dq = &m->activeq;   // Combinational logic waits for the changes
 
    deferq_do(dq, async_run_process, proc);
    set_pending(&proc->wakeable);
@@ -2466,6 +2528,18 @@ static void put_switch_value(rt_model_t *m, rt_nexus_t *n, uint8_t value)
       put_effective(m, n, &value);
 }
 
+static uint8_t switch_range(uint8_t value)
+{
+   // Keep only the strengths of the values that the net can have
+
+   switch (value & 3) {
+   case 0:  return value & 0x1c;
+   case 1:  return value & 0xe0;
+   case 2:  return 0;
+   default: return value & 0xfc;
+   }
+}
+
 static void calculate_switch_value(rt_model_t *m, rt_nexus_t *first)
 {
    // The nets connected by bidirectional switches which are closed are
@@ -2599,9 +2673,12 @@ static void calculate_switch_value(rt_model_t *m, rt_nexus_t *first)
       uint8_t value = g->value[0];
       if (unknown && g->value[1] != value) {
          // The value depends on the unknown state of a switch
-         const uint8_t a = value, b = g->value[1];
-         value = MAX(a & 0x1c, b & 0x1c) | MAX(a & 0xe0, b & 0xe0);
-         value |= (a & 3) == (b & 3) ? a & 3 : 3;
+         const uint8_t a = switch_range(value);
+         const uint8_t b = switch_range(g->value[1]);
+         if ((value & 3) != (g->value[1] & 3))
+            value = MAX(a & 0x1c, b & 0x1c) | MAX(a & 0xe0, b & 0xe0) | 3;
+         else if ((a >> 2) < (b >> 2))
+            value = g->value[1];
       }
 
       n->active_delta = m->iteration;
@@ -3133,6 +3210,13 @@ void model_reset(rt_model_t *m)
    }
 
    tlab_reset(thread->tlab);   // No allocations can be live past here
+
+   // The order is not defined by the standard but most models expect the
+   // changes made by the initial procedures at time zero to be seen by
+   // the combinational logic
+   for (int i = 0; i < m->activeq.count; i++)
+      deferq_do(&m->procq, m->activeq.tasks[i].fn, m->activeq.tasks[i].arg);
+   m->activeq.count = 0;
 
    run_callbacks(m, END_OF_INITIALISATION);
 }

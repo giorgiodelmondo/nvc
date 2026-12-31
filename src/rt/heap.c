@@ -29,12 +29,17 @@
 
 struct heap_node {
    void     *user;
-   uint64_t key;
+   uint64_t  key;
+   uint64_t  seq;    // Equal keys are extracted in the order of insertion
 };
 
 #define NODE(h, i) (h->nodes[i - 1])
 #define KEY(h, i)  (NODE(h, i).key)
 #define USER(h, i) (NODE(h, i).user)
+#define SEQ(h, i)  (NODE(h, i).seq)
+#define LESS(h, i, j) \
+   (KEY(h, i) < KEY(h, j) \
+    || (KEY(h, i) == KEY(h, j) && SEQ(h, i) < SEQ(h, j)))
 
 static inline void exchange(heap_t *h, size_t i, size_t j)
 {
@@ -50,12 +55,12 @@ static void min_heapify(heap_t *h, size_t i)
       const size_t r = RIGHT(i);
 
       size_t smallest;
-      if (l <= h->size && KEY(h, l) < KEY(h, i))
+      if (l <= h->size && LESS(h, l, i))
          smallest = l;
       else
          smallest = i;
 
-      if (r <= h->size && KEY(h, r) < KEY(h, smallest))
+      if (r <= h->size && LESS(h, r, smallest))
          smallest = r;
 
       if (smallest == i)
@@ -71,7 +76,7 @@ static inline void heap_decrease_key(heap_t *h, size_t i, uint64_t key)
    assert(key <= KEY(h, i));
 
    KEY(h, i) = key;
-   while (i > 1 && KEY(h, PARENT(i)) > KEY(h, i)) {
+   while (i > 1 && LESS(h, i, PARENT(i))) {
       exchange(h, i, PARENT(i));
       i = PARENT(i);
    }
@@ -132,6 +137,7 @@ void heap_insert(heap_t *h, uint64_t key, void *user)
 
    KEY(h, h->size) = UINT64_MAX;
    USER(h, h->size) = user;
+   SEQ(h, h->size) = h->next_seq++;
 
    heap_decrease_key(h, h->size, key);
 }

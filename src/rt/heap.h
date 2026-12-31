@@ -30,6 +30,7 @@ typedef struct {
    heap_node_t *nodes;
    size_t       size;
    size_t       max_size;
+   uint64_t     next_seq;
    nvc_lock_t   lock;
 } heap_t;
 
