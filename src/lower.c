@@ -13001,6 +13001,12 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
       vcode_reg_t bounds_reg = VCODE_INVALID_REG;
       if (map_regs[i] != VCODE_INVALID_REG)
          bounds_reg = map_regs[i];
+      else if (tree_kind(value) == T_INERTIAL
+               && type_is_unconstrained(tree_type(value))) {
+         // The bounds are only known by evaluating the expression
+         value = tree_value(value);
+         bounds_reg = lower_rvalue(lu, value);
+      }
       else if (tree_kind(value) == T_TYPE_CONV) {
          // The subtype is constrained if the formal is not
          type_t type = tree_type(value);
@@ -13107,7 +13113,12 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
          }
 
       case T_TYPE_CONV:
-         return lower_conversion_bounds(lu, tree_type(name));
+         if (type_is_unconstrained(tree_type(name))
+             && type_is_array(port_type)
+             && bounds_reg != VCODE_INVALID_REG)
+            return lower_coerce_arrays(lu, value_type, port_type, bounds_reg);
+         else
+            return lower_conversion_bounds(lu, tree_type(name));
 
       default:
          // TODO: this should be an assert and a proper error generated
