@@ -137,16 +137,60 @@ void record_input(text_buf_t *tb)
    record_buf = tb;
 }
 
+static bool has_extension(const char *file, const char *ext)
+{
+   const size_t len = strlen(file), elen = strlen(ext);
+   return len > elen && strcmp(file + len - elen, ext) == 0;
+}
+
+static bool looks_like_verilog(const char *buf, size_t len)
+{
+   // The extension of the file says nothing about the language: look at
+   // the first token that is not a delimited comment
+
+   static const char *const words[] = {
+      "module", "macromodule", "primitive", "interface", "program"
+   };
+
+   const char *p = buf, *const end = buf + len;
+   for (;;) {
+      while (p < end && isspace_iso88591(*p))
+         p++;
+
+      if (end - p < 2 || p[0] != '/' || p[1] != '*')
+         break;
+
+      for (p += 2; end - p >= 2 && (p[0] != '*' || p[1] != '/'); p++);
+
+      p = end - p >= 2 ? p + 2 : end;
+   }
+
+   if (p == end)
+      return false;
+   else if (*p == '`' || (end - p >= 2 && p[0] == '/' && p[1] == '/'))
+      return true;
+
+   for (int i = 0; i < ARRAY_LEN(words); i++) {
+      const size_t wlen = strlen(words[i]);
+      if (end - p > wlen && memcmp(p, words[i], wlen) == 0
+          && isspace_iso88591(p[wlen]))
+         return true;
+   }
+
+   return false;
+}
+
 void input_from_file(const char *file)
 {
    // TODO: need a more sophisticated mechanism to determine HDL type
    hdl_kind_t kind = SOURCE_VHDL;
    size_t len = strlen(file);
-   if (len > 2 && file[len - 2] == '.' && file[len - 1] == 'v') {
+   bool known = true;
+   if (has_extension(file, ".v") || has_extension(file, ".vh")) {
       kind = SOURCE_VERILOG;
       set_default_keywords(VLOG_1364_2001);
    }
-   else if (len > 3 && strcmp(file + len - 3, ".sv") == 0) {
+   else if (has_extension(file, ".sv") || has_extension(file, ".svh")) {
       kind = SOURCE_VERILOG;
       set_default_keywords(VLOG_1800_2023);
    }
@@ -154,6 +198,8 @@ void input_from_file(const char *file)
                         || !strcmp(&(file[len - 4]), ".sdo"))) {
       kind = SOURCE_SDF;
    }
+   else
+      known = has_extension(file, ".vhd") || has_extension(file, ".vhdl");
 
    int fd;
    if (strcmp(file, "-") == 0)
@@ -191,6 +237,11 @@ void input_from_file(const char *file)
       void *map = NULL;
       if (info.size > 0)
          map = map_file(fd, info.size);
+
+      if (!known && looks_like_verilog(map, info.size)) {
+         kind = SOURCE_VERILOG;
+         set_default_keywords(VLOG_1800_2023);
+      }
 
       file_ref_t file_ref = loc_file_ref(file, map);
 
