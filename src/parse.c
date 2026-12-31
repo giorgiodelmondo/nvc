@@ -7846,7 +7846,12 @@ static void p_disconnection_specification(tree_t container)
 
    consume(tDISCONNECT);
 
-   LOCAL_IDENT_LIST ids = p_identifier_list();
+   LOCAL_IDENT_LIST ids = NULL;
+   const bool all = scan(tALL, tOTHERS);
+   if (all)
+      consume(peek());
+   else
+      ids = p_identifier_list();
 
    consume(tCOLON);
 
@@ -7858,6 +7863,32 @@ static void p_disconnection_specification(tree_t container)
    tree_t delay = solve_types(nametab, p_expression(), std_time);
 
    consume(tSEMI);
+
+   if (all) {
+      // LRM 93 section 5.3: applies to each signal of this type which is
+      // declared in the same declarative part and has no other explicit
+      // disconnection specification
+      const int ndecls = tree_decls(container);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t s = tree_decl(container, i);
+         if (tree_kind(s) != T_SIGNAL_DECL || !is_guarded_signal(s))
+            continue;
+
+         type_t stype = tree_type(s);
+         if (!type_eq(stype, type) || type_ident(stype) != type_ident(type))
+            continue;
+
+         bool have = false;
+         for (int j = i + 1; !have && j < ndecls; j++) {
+            tree_t d = tree_decl(container, j);
+            have = tree_kind(d) == T_DISCONNECT
+               && tree_ident(d) == tree_ident(s);
+         }
+
+         if (!have)
+            ident_list_push(&ids, tree_ident(s), *CURRENT_LOC);
+      }
+   }
 
    for (ident_list_t *it = ids; it != NULL; it = it->next) {
       tree_t d = tree_new(T_DISCONNECT);
