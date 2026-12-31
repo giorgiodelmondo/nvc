@@ -4297,7 +4297,15 @@ static vcode_reg_t lower_aggregate_bounds(lower_unit_t *lu, tree_t expr,
 
    range_kind_t dir;
    int64_t ileft, iright;
-   if (calculate_aggregate_bounds(expr, &dir, &ileft, &iright)) {
+   tree_t cons = type_index_constraint(type);
+   if (cons != NULL) {
+      // Only the elements are unconstrained
+      tree_t r = tree_range(cons, 0);
+      left_reg = lower_range_left(lu, r);
+      right_reg = lower_range_right(lu, r);
+      dir_reg = lower_range_dir(lu, r);
+   }
+   else if (calculate_aggregate_bounds(expr, &dir, &ileft, &iright)) {
       vcode_type_t vindex = lower_type(index_type);
       left_reg = emit_const(vindex, ileft);
       right_reg = emit_const(vindex, iright);

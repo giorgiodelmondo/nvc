@@ -5624,6 +5624,9 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
 
    const bool unconstrained = type_is_unconstrained(type);
 
+   // Only the elements may be unconstrained
+   tree_t index_cons = unconstrained ? type_index_constraint(type) : NULL;
+
    bool have_named = false, have_others = false;
    const int nassocs = tree_assocs(t);
    for (int i = 0; i < nassocs; i++) {
@@ -5635,7 +5638,10 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
          break;
       case A_OTHERS:
          have_others = true;
-         if (unconstrained && ts.down->target != NULL && relaxed_rules()) {
+         if (index_cons != NULL)
+            break;
+         else if (unconstrained && ts.down->target != NULL
+                  && relaxed_rules()) {
             // Non-standard but supported by many other implementations
             tree_t aref = tree_new(T_ATTR_REF);
             tree_set_subkind(aref, ATTR_RANGE);
@@ -5751,8 +5757,21 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
    if (bounds_from_context)
       return t;
 
-   type_t sub = calculate_aggregate_subtype(t);
-   if (sub == NULL) {
+   type_t sub;
+   if (have_others && index_cons != NULL) {
+      // The index range comes from the context and the bounds of the
+      // elements from the values
+      sub = type_new(T_SUBTYPE);
+      type_set_base(sub, type_base_recur(type));
+      type_set_constraint(sub, index_cons);
+
+      type_t elem = type_elem(type);
+      for (int i = 0; type_is_unconstrained(elem) && i < nassocs; i++)
+         elem = tree_type(tree_value(tree_assoc(t, i)));
+
+      type_set_elem(sub, elem);
+   }
+   else if ((sub = calculate_aggregate_subtype(t)) == NULL) {
       sub = type_new(T_SUBTYPE);
       type_set_base(sub, type_base_recur(type));
       type_set_elem(sub, type_elem(type));

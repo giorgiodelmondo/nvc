@@ -2161,3 +2161,4 @@ wait31          normal,2008
 conv28          normal,2008
 gensub9         normal,2008,relaxed
 ename21         normal,2008
+agg19           normal,2008
