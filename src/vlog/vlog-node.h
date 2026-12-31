@@ -556,6 +556,8 @@ typedef enum {
    VLOG_F_LOCAL = (1 << 18),
    VLOG_F_PROTECTED = (1 << 19),
    VLOG_F_EVENT = (1 << 20),     // Named event which is part of an object
+   VLOG_F_PULL0 = (1 << 21),     // Value of unconnected input ports
+   VLOG_F_PULL1 = (1 << 22),
 } vlog_flags_t;
 
 typedef enum {

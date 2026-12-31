@@ -571,6 +571,7 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
             format_pattern(out, it, &spec);
             break;
          case '\0':
+            ostream_putc(out, '%');
             jit_msg(NULL, DIAG_WARN, "missing format specifier after '%%'");
             return;
          default:
@@ -892,17 +893,27 @@ static open_file_t *find_file(uint32_t fd)
    return &(fd_files[index]);
 }
 
+static void invalid_file(uint32_t fd)
+{
+   // The simulation continues as in a test which does not check the result
+   // of $fopen
+
+   jit_msg(NULL, DIAG_WARN, "invalid file descriptor %d", (int)fd);
+}
+
 static FILE *get_file_stream(vpiHandle arg)
 {
-   // Get a file that can be read or positioned
+   // Get a file that can be read or positioned, or NULL with a warning
 
    const uint32_t fd = get_int_arg(arg);
    if (fd == FD_STDIN)
       return stdin;
 
    open_file_t *of = find_file(fd);
-   if (of == NULL)
-      jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", (int)fd);
+   if (of == NULL) {
+      invalid_file(fd);
+      return NULL;
+   }
 
    if (of->writing) {
       // Required by C between a write and a read
@@ -930,8 +941,10 @@ static void write_file(uint32_t fd, const char *buf, size_t len)
          write_stderr(buf, len);
       else {
          open_file_t *of = find_file(fd);
-         if (of == NULL)
-            jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", (int)fd);
+         if (of == NULL) {
+            invalid_file(fd);
+            return;
+         }
 
          if (!of->writing) {
             fseek(of->file, 0, SEEK_CUR);
@@ -954,7 +967,7 @@ static void write_file(uint32_t fd, const char *buf, size_t len)
       if (!(fd & (UINT32_C(1) << i)))
          continue;
       else if (mcd_files[i] == NULL)
-         jit_msg(NULL, DIAG_FATAL, "invalid file descriptor %d", (int)fd);
+         invalid_file(fd);
       else
          fwrite(buf, 1, len, mcd_files[i]);
    }
@@ -1065,7 +1078,7 @@ static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
       const PLI_INT32 fd = get_int_arg(fd_arg);
       vpi_close_monitors(fd);
       if (!close_file(fd))
-         jit_msg(NULL, DIAG_FATAL, "$fclose called with invalid file "
+         jit_msg(NULL, DIAG_WARN, "$fclose called with invalid file "
                  "descriptor %d", fd);
       vpi_release_handle(fd_arg);
    }
@@ -1086,7 +1099,8 @@ static PLI_INT32 feof_tf(PLI_BYTE8 *userdata)
    PLI_INT32 result = 1;
    vpiHandle fd_arg;
    if (scan_args(&fd_arg, 1)) {
-      result = !!feof(get_file_stream(fd_arg));
+      FILE *f = get_file_stream(fd_arg);
+      result = f == NULL || feof(f);
       vpi_release_handle(fd_arg);
    }
 
@@ -1122,7 +1136,7 @@ static PLI_INT32 fseek_tf(PLI_BYTE8 *userdata)
       static const int whence[] = { SEEK_SET, SEEK_CUR, SEEK_END };
       FILE *f = get_file_stream(args[0]);
       const PLI_INT32 op = get_int_arg(args[2]);
-      if (op >= 0 && op < ARRAY_LEN(whence)
+      if (f != NULL && op >= 0 && op < ARRAY_LEN(whence)
           && fseek(f, get_int_arg(args[1]), whence[op]) == 0)
          result = 0;
    }
@@ -1137,7 +1151,8 @@ static PLI_INT32 rewind_tf(PLI_BYTE8 *userdata)
    PLI_INT32 result = -1;
    vpiHandle fd_arg;
    if (scan_args(&fd_arg, 1)) {
-      result = fseek(get_file_stream(fd_arg), 0, SEEK_SET) == 0 ? 0 : -1;
+      FILE *f = get_file_stream(fd_arg);
+      result = f != NULL && fseek(f, 0, SEEK_SET) == 0 ? 0 : -1;
       vpi_release_handle(fd_arg);
    }
 
@@ -1150,7 +1165,8 @@ static PLI_INT32 ftell_tf(PLI_BYTE8 *userdata)
    PLI_INT32 result = -1;
    vpiHandle fd_arg;
    if (scan_args(&fd_arg, 1)) {
-      result = ftell(get_file_stream(fd_arg));
+      FILE *f = get_file_stream(fd_arg);
+      result = f != NULL ? ftell(f) : -1;
       vpi_release_handle(fd_arg);
    }
 
@@ -1163,7 +1179,8 @@ static PLI_INT32 fgetc_tf(PLI_BYTE8 *userdata)
    PLI_INT32 result = EOF;
    vpiHandle fd_arg;
    if (scan_args(&fd_arg, 1)) {
-      result = fgetc(get_file_stream(fd_arg));
+      FILE *f = get_file_stream(fd_arg);
+      result = f != NULL ? fgetc(f) : EOF;
       vpi_release_handle(fd_arg);
    }
 
@@ -1177,7 +1194,8 @@ static PLI_INT32 ungetc_tf(PLI_BYTE8 *userdata)
    vpiHandle args[2];
    if (scan_args(args, 2)) {
       const PLI_INT32 ch = get_int_arg(args[0]);
-      if (ungetc(ch, get_file_stream(args[1])) != EOF)
+      FILE *f = get_file_stream(args[1]);
+      if (f != NULL && ungetc(ch, f) != EOF)
          result = 0;
    }
 
@@ -1284,6 +1302,13 @@ static PLI_INT32 fread_tf(PLI_BYTE8 *userdata)
 
    FILE *f = get_file_stream(fd_arg);
    vpi_release_handle(fd_arg);
+
+   if (f == NULL) {
+      vpi_release_handle(dest);
+      vpi_release_handle(argv);
+      put_int_result(0);
+      return 0;
+   }
 
    PLI_INT32 result = 0;
    vpi_memory_t mem;
@@ -1668,7 +1693,8 @@ static PLI_INT32 fgets_tf(PLI_BYTE8 *userdata)
 
       LOCAL_TEXT_BUF tb = tb_new();
       int ch = 0;
-      while (result < limit && ch != '\n' && (ch = fgetc(f)) != EOF) {
+      while (f != NULL && result < limit && ch != '\n'
+             && (ch = fgetc(f)) != EOF) {
          tb_append(tb, ch);
          result++;
       }
@@ -1735,7 +1761,9 @@ static void assign_plusarg(vpiHandle var, char conv, const char *str)
       }
    }
 
-   if (scan_assign(var, conv, str))
+   if (str[strspn(str, "_")] == '\0' && conv != 's')
+      ;   // There are no digits
+   else if (scan_assign(var, conv, str))
       return;
 
    // See 1800-2023 section 21.6

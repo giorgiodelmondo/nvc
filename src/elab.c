@@ -3151,6 +3151,24 @@ static void elab_missing_ports(vlog_node_t *ports, int count, vlog_node_t mod,
    diag_emit(d);
 }
 
+static vlog_node_t elab_unconnected_port(vlog_node_t mod, vlog_node_t port)
+{
+   // Value given by the unconnected_drive directive, see 1800-2023 section
+   // 22.9
+
+   if (vlog_kind(mod) != V_MODULE || vlog_subkind(port) != V_PORT_INPUT)
+      return NULL;
+
+   const vlog_flags_t flags = vlog_flags(mod);
+   if (!(flags & (VLOG_F_PULL0 | VLOG_F_PULL1)))
+      return NULL;
+
+   vlog_node_t v = vlog_new(V_NUMBER);
+   vlog_set_loc(v, vlog_loc(port));
+   vlog_set_number(v, number_new(flags & VLOG_F_PULL1 ? "'1" : "'0", NULL));
+   return v;
+}
+
 static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
                                vlog_node_t inst, int nth, elab_instance_t *ei,
                                const elab_ctx_t *ctx)
@@ -3225,10 +3243,16 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
 
       vlog_node_t value = NULL;
       if (conn != NULL) {
-         if (!vlog_has_value(conn))
-            continue;
-
-         value = vlog_value(conn);
+         if (vlog_has_value(conn))
+            value = vlog_value(conn);
+         else if (vlog_has_ident(conn) || vlog_subkind(port) != V_PORT_INPUT
+                  || !vlog_has_value(port)) {
+            // Only a blank position selects the default value
+            if ((value = elab_unconnected_port(mod, port)) == NULL)
+               continue;
+         }
+         else
+            conn = NULL;
       }
       else if (star != NULL)
          value = elab_implicit_port(port_name, vlog_loc(star), ctx);
@@ -3237,11 +3261,14 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
           && vlog_has_value(port))
          value = vlog_value(port);   // Default value
 
-      if (value == NULL) {
-         if (star == NULL) {
-            APUSH(missing, port);
+      if (value == NULL && star == NULL) {
+         APUSH(missing, port);
+
+         if ((value = elab_unconnected_port(mod, port)) == NULL)
             continue;
-         }
+      }
+
+      if (value == NULL) {
 
          diag_t *d = diag_new(DIAG_ERROR, vlog_loc(inst));
          diag_printf(d, "missing port connection for %pQ", port_name);

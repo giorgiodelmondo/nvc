@@ -69,6 +69,32 @@ mir_block_t mir_get_cursor(mir_unit_t *mu, unsigned *pos)
    return mu->cursor.block;
 }
 
+mir_block_t mir_split_block(mir_unit_t *mu, mir_block_t block)
+{
+   // Move the nodes after the first terminator to a new block.  Used after
+   // code with its own blocks was inserted at the start of BLOCK.
+
+   mir_block_t tail = mir_add_block(mu);
+
+   block_data_t *from = mir_block_data(mu, block);
+   block_data_t *to = mir_block_data(mu, tail);
+
+   unsigned pos = 0;
+   while (pos < from->num_nodes
+          && !mir_is_terminator(mu->nodes[from->nodes[pos]].op))
+      pos++;
+
+   assert(pos < from->num_nodes);
+   assert(from->gap_pos == -1);
+
+   to->num_nodes = to->max_nodes = from->num_nodes - pos - 1;
+   to->nodes = xmalloc_array(MAX(1, to->max_nodes), sizeof(node_id_t));
+   memcpy(to->nodes, from->nodes + pos + 1, to->num_nodes * sizeof(node_id_t));
+
+   from->num_nodes = pos + 1;
+   return tail;
+}
+
 void mir_set_loc(mir_unit_t *mu, const loc_t *loc)
 {
    mu->cursor.loc = *loc;

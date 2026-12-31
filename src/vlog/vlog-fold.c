@@ -1194,6 +1194,8 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
          vlog_set_subkind(dt, DT_LOGIC);
          if (issigned)
             vlog_set_flags(dt, VLOG_F_SIGNED);
+         else if (kind == V_STRING)
+            vlog_set_flags(dt, VLOG_F_FOLDED);   // See vpi_is_string
       }
    }
 

@@ -416,6 +416,7 @@ mir_stamp_t mir_real_stamp(mir_unit_t *mu, double low, double high);
 mir_stamp_t mir_pointer_stamp(mir_unit_t *mu, mir_mem_t mem, mir_stamp_t elem);
 
 mir_block_t mir_add_block(mir_unit_t *mu);
+mir_block_t mir_split_block(mir_unit_t *mu, mir_block_t block);
 void mir_set_cursor(mir_unit_t *mu, mir_block_t block, unsigned pos);
 mir_block_t mir_get_cursor(mir_unit_t *mu, unsigned *pos);
 void mir_set_loc(mir_unit_t *mu, const loc_t *loc);

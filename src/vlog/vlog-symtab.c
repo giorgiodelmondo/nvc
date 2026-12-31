@@ -437,6 +437,16 @@ void vlog_symtab_initial_value(vlog_symtab_t *st, vlog_node_t value)
    }
 }
 
+static bool has_import(const vlog_scope_t *s, ident_t name)
+{
+   for (int i = 0; i < s->imports.count; i++) {
+      if (scope_find(s->imports.items[i], name) != NULL)
+         return true;
+   }
+
+   return false;
+}
+
 void vlog_symtab_resolve(vlog_symtab_t *st)
 {
    // Bind names which were used before their declaration
@@ -454,6 +464,19 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
          }
 
          st->top->deferred.items[wptr++] = v;
+         continue;
+      }
+
+      if (vlog_has_ref(v)) {
+         // Found in a package: a subroutine declared in the scope is used
+         // instead even if it follows the call, see 1800-2023 section 26.3
+         const vlog_symbol_t *sym = scope_find(st->top, vlog_ident(v));
+         if (sym != NULL && sym->node != NULL && sym->node != POISON_NODE)
+            vlog_set_ref(v, sym->node);
+         else if (st->top->container != NULL
+                  && vlog_kind(st->top->container) != V_MODULE
+                  && !has_import(st->top, vlog_ident(v)))
+            st->top->deferred.items[wptr++] = v;
          continue;
       }
 
@@ -495,6 +518,8 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
       vlog_node_t v = st->top->deferred.items[i];
       if (defer)
          APUSH(st->top->parent->deferred, v);
+      else if (vlog_kind(v) != V_DISABLE && vlog_has_ref(v))
+         continue;
       else if (is_module_call(st->top, v)) {
          // Search upwards for the name in the enclosing instances
          ident_t name = vlog_ident(v);
@@ -813,6 +838,18 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
    }
 }
 
+static bool is_wildcard_import(vlog_symtab_t *st, ident_t name)
+{
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (scope_find(s, name) != NULL)
+         return false;
+      else if (has_import(s, name))
+         return true;
+   }
+
+   return false;
+}
+
 void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
 {
    if (vlog_kind(v) != V_DISABLE && vlog_has_ref(v))
@@ -900,8 +937,20 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
          undeclared_error(st, v);
       }
    }
-   else if (sym->node != POISON_NODE)
+   else if (sym->node != POISON_NODE) {
       vlog_set_ref(v, sym->node);
+
+      switch (vlog_kind(v)) {
+      case V_USER_FCALL:
+      case V_USER_TCALL:
+         // The scope may declare a subroutine with this name later
+         if (inside_module(st) && is_wildcard_import(st, name))
+            APUSH(st->top->deferred, v);
+         break;
+      default:
+         break;
+      }
+   }
 }
 
 static bool is_subroutine(vlog_node_t v)

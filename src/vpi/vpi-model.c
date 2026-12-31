@@ -1956,6 +1956,8 @@ static void run_deferred(vpi_context_t *c, deferred_call_t *d)
    c->deferred = NULL;
 }
 
+static void schedule_end_of_step(vpi_context_t *c);
+
 static void end_of_step_cb(rt_model_t *m, void *user)
 {
    vpi_context_t *c = user;
@@ -1983,8 +1985,14 @@ static void end_of_step_cb(rt_model_t *m, void *user)
 
    c->monitor_now = false;
 
-   if (c->monitors != NULL && !c->monitor_event) {
-      model_set_phase_cb(m, END_TIME_STEP, end_of_step_cb, c);
+   if (c->monitors != NULL)
+      schedule_end_of_step(c);
+}
+
+static void schedule_end_of_step(vpi_context_t *c)
+{
+   if (!c->monitor_event) {
+      model_set_phase_cb(vpi_get_model(c), END_TIME_STEP, end_of_step_cb, c);
       c->monitor_event = true;
    }
 }
@@ -2038,10 +2046,7 @@ static void defer_call(vpi_context_t *c, c_sysTfCall *call, vpi_defer_t kind)
    for (; *p; p = &((*p)->next));
    *p = d;
 
-   if (!c->monitor_event) {
-      model_set_phase_cb(vpi_get_model(c), END_TIME_STEP, end_of_step_cb, c);
-      c->monitor_event = true;
-   }
+   schedule_end_of_step(c);
 }
 
 static bool resume_deferred(vpi_context_t *c, c_sysTfCall *call)
@@ -2080,6 +2085,9 @@ void vpi_enable_monitor(bool enable)
    vpi_context_t *c = vpi_context();
    c->monitor_off = !enable;
    c->monitor_now = enable;
+
+   if (enable && c->monitors != NULL)
+      schedule_end_of_step(c);
 }
 
 void vpi_close_monitors(PLI_INT32 fd)
@@ -2454,7 +2462,25 @@ bool vpi_is_string(vpiHandle handle)
       return con->subtype == vpiStringConst;
 
    c_operation *op = is_operation(obj);
-   if (op == NULL || op->subtype != vpiConcatOp)
+   if (op == NULL)
+      return false;
+   else if (vlog_kind(op->expr.where) == V_REF) {
+      // A parameter without a type has the type of its value
+      vlog_node_t d = vlog_ref(op->expr.where);
+      switch (vlog_kind(d)) {
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         {
+            vlog_node_t type = vlog_type(d);
+            return vlog_kind(type) == V_DATA_TYPE
+               && (vlog_flags(type) & VLOG_F_FOLDED)
+               && vlog_has_value(d) && vlog_kind(vlog_value(d)) == V_STRING;
+         }
+      default:
+         return false;
+      }
+   }
+   else if (op->subtype != vpiConcatOp)
       return false;
 
    const int nparams = vlog_params(op->expr.where);

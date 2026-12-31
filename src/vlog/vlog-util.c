@@ -746,7 +746,9 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
       return query_dims(vlog_type(v), q);
    case V_STRUCT_DECL:
    case V_UNION_DECL:
-      if (vlog_kind(v) == V_STRUCT_DECL || (vlog_flags(v) & VLOG_F_PACKED))
+      if (vlog_flags(v) & VLOG_F_PACKED)
+         query_width(vlog_size(v), q);
+      else if (vlog_kind(v) == V_STRUCT_DECL)
          q->leaf = vlog_size(v);
       return true;
    case V_CLASS_DECL:
@@ -840,11 +842,6 @@ bool vlog_type_query(vlog_node_t v, int64_t *result)
    if (!query_dims(arg, &q))
       return false;
 
-   // A scalar or packed structure which is not an element of an array is
-   // equivalent to a vector
-   if (q.total == 0 && q.leaf > 0)
-      query_width(q.leaf, &q);
-
    switch (subk) {
    case V_SYSTF_DIMENSIONS:
       *result = q.total;
@@ -855,6 +852,11 @@ bool vlog_type_query(vlog_node_t v, int64_t *result)
    default:
       break;
    }
+
+   // The bounds of a scalar or structure which is not an element of an
+   // array are those of a vector
+   if (q.total == 0 && q.leaf > 0)
+      query_width(q.leaf, &q);
 
    if (!q.found)
       return false;
@@ -3856,6 +3858,48 @@ static vlog_node_t declared_type(vlog_node_t v)
    }
 }
 
+static void uses_param_cb(vlog_node_t v, void *context)
+{
+   bool *result = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         const vlog_kind_t kind = vlog_kind(vlog_ref(v));
+         *result |= kind == V_PARAM_DECL || kind == V_LOCALPARAM;
+      }
+      break;
+   case V_TYPE_DECL:
+      *result |= !!(vlog_flags(v) & VLOG_F_TYPE_PARAM);
+      break;
+   default:
+      break;
+   }
+}
+
+static bool is_instance_type(vlog_node_t v, vlog_node_t type)
+{
+   // True for an object in an interface with a type that depends on the
+   // parameters of the instance
+
+   for (;; v = vlog_value(v)) {
+      switch (vlog_kind(v)) {
+      case V_HIER_REF:
+         {
+            bool result = false;
+            vlog_visit(type, uses_param_cb, &result);
+            return result;
+         }
+      case V_MEMBER_REF:
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         break;
+      default:
+         return false;
+      }
+   }
+}
+
 vlog_node_t vlog_type_of(vlog_node_t v)
 {
    // The self-determined type of an expression, see 1800-2023 section 6.23
@@ -3866,8 +3910,8 @@ vlog_node_t vlog_type_of(vlog_node_t v)
       return vlog_value_type(v);
 
    vlog_node_t type = declared_type(v);
-   if (type != NULL) {
-      const int ndims = vlog_unpacked_dims(type);
+   const int ndims = type != NULL ? vlog_unpacked_dims(type) : 0;
+   if (type != NULL && (ndims > 0 || !is_instance_type(v, type))) {
       if (ndims > 0) {
          vlog_node_t d = vlog_new(V_TYPE_DECL);
          vlog_set_loc(d, vlog_loc(v));

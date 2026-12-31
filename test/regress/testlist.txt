@@ -2211,3 +2211,10 @@ syntax12        shell
 comb21          verilog
 bigproc2        verilog
 gensh1          verilog
+vresult1        verilog
+ifacetype1      verilog
+waitlocal1      verilog
+latesubr1       verilog
+unconn1         verilog
+badfile1        verilog,gold
+localinit1      verilog

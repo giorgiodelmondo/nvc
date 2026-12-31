@@ -759,7 +759,7 @@ static vlog_node_t simp_bit_select(vlog_node_t v)
 
    vlog_node_t call = vlog_new(V_METHOD_CALL);
    vlog_set_loc(call, vlog_loc(v));
-   vlog_set_ident(call, ident_new("getc"));
+   vlog_set_ident(call, ident_new("getc[]"));   // Not a call in the source
    vlog_set_subkind(call, V_METHOD_STRING_GETC);
    vlog_set_value(call, prefix);
    vlog_add_param(call, vlog_param(v, nparams - 1));
@@ -779,7 +779,7 @@ static vlog_node_t simp_assign(vlog_node_t v)
 
       vlog_node_t call = vlog_new(V_METHOD_CALL);
       vlog_set_loc(call, vlog_loc(v));
-      vlog_set_ident(call, ident_new("putc"));
+      vlog_set_ident(call, ident_new("putc[]"));
       vlog_set_subkind(call, V_METHOD_STRING_PUTC);
       vlog_set_value(call, vlog_value(target));
       vlog_add_param(call, vlog_param(target, 0));
@@ -895,6 +895,16 @@ static vlog_node_t simp_call_args(vlog_node_t v)
    return v;
 }
 
+static void uses_locals_cb(vlog_node_t v, void *context)
+{
+   bool *result = context;
+
+   if (vlog_has_ref(v)) {
+      const vlog_kind_t kind = vlog_kind(vlog_ref(v));
+      *result |= kind == V_LOCAL_DECL || kind == V_TF_PORT_DECL;
+   }
+}
+
 static vlog_node_t simp_wait(vlog_node_t v)
 {
    if (!vlog_has_value(v))
@@ -944,8 +954,12 @@ static vlog_node_t simp_wait(vlog_node_t v)
 
    const int nstmts = vlog_stmts(v);
 
-   if (vlog_waits_for_objects(expr)) {
-      // The first statement has the signals that resume the process
+   bool locals = false;
+   vlog_visit_only(expr, uses_locals_cb, &locals, V_REF);
+
+   if (locals || vlog_waits_for_objects(expr)) {
+      // The first statement has the signals that resume the process.  A
+      // local variable may be changed by another process of a fork.
       vlog_node_t w = vlog_new(V_WAIT);
       vlog_set_loc(w, vlog_loc(v));
       vlog_set_value(w, expr);

@@ -51,6 +51,7 @@ static vlog_node_t      index_prefix;     // Array for $ in an index
 static with_clause_t   *with_clause;      // Innermost iterator
 static bool             in_program;
 static vlog_net_kind_t  implicit_kind;
+static vlog_flags_t     unconnected_drive;
 static A(vlog_node_t)   delayed_nets;     // Assigned by timing checks
 static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
@@ -6514,6 +6515,31 @@ static vlog_node_t save_index(vlog_node_t block, vlog_node_t index)
    return save_value(block, type, index);
 }
 
+static vlog_node_t save_count(vlog_node_t block, vlog_node_t count)
+{
+   // The number of events may need more bits than an integer
+
+   if (is_constant_value(count))
+      return count;
+
+   vlog_node_t left = vlog_new(V_NUMBER);
+   vlog_set_number(left, number_from_int(63));
+
+   vlog_node_t right = vlog_new(V_NUMBER);
+   vlog_set_number(right, number_from_int(0));
+
+   vlog_node_t dim = vlog_new(V_DIMENSION);
+   vlog_set_subkind(dim, V_DIM_PACKED);
+   vlog_set_left(dim, left);
+   vlog_set_right(dim, right);
+
+   vlog_node_t type = logic_type();
+   vlog_set_flags(type, VLOG_F_SIGNED);
+   vlog_add_range(type, dim);
+
+   return save_value(block, type, count);
+}
+
 static void save_indexes(vlog_node_t block, vlog_node_t v)
 {
    // The indexes in the target of a non-blocking assignment are evaluated
@@ -6647,7 +6673,7 @@ static void fork_after_event(vlog_node_t block, vlog_node_t ctrl,
    // event control
 
    if (vlog_kind(ctrl) == V_REPEAT)
-      vlog_set_value(ctrl, save_index(block, vlog_value(ctrl)));
+      vlog_set_value(ctrl, save_count(block, vlog_value(ctrl)));
 
    vlog_node_t body = vlog_new(V_SEQ_BLOCK);
    vlog_add_stmt(body, wait_statement(ctrl));
@@ -18045,7 +18071,7 @@ static vlog_node_t p_pulse_control_specparam(void)
    return v;
 }
 
-static vlog_node_t p_specparam_assignment(void)
+static vlog_node_t p_specparam_assignment(vlog_node_t type)
 {
    // specparam_identifier = constant_mintypmax_expression
    //   | pulse_control_specparam
@@ -18060,7 +18086,19 @@ static vlog_node_t p_specparam_assignment(void)
 
       consume(tEQ);
 
-      vlog_set_value(v, p_constant_mintypmax_expression());
+      vlog_node_t value = p_constant_mintypmax_expression();
+      if (type != NULL) {
+         // The value has the range of the declaration, see 1800-2023
+         // section 6.20.5
+         vlog_node_t cast = vlog_new(V_CAST);
+         vlog_set_subkind(cast, V_CAST_TYPE);
+         vlog_set_type(cast, type);
+         vlog_set_value(cast, value);
+         vlog_set_loc(cast, vlog_loc(value));
+         value = cast;
+      }
+
+      vlog_set_value(v, value);
 
       vlog_set_loc(v, CURRENT_LOC);
       vlog_symtab_put(symtab, v);
@@ -18068,14 +18106,15 @@ static vlog_node_t p_specparam_assignment(void)
    }
 }
 
-static void p_list_of_specparam_assignments(vlog_node_t parent)
+static void p_list_of_specparam_assignments(vlog_node_t parent,
+                                            vlog_node_t type)
 {
    // specparam_assignment { , specparam_assignment }
 
    BEGIN("list of specparam assignments");
 
    do {
-      vlog_add_decl(parent, p_specparam_assignment());
+      vlog_add_decl(parent, p_specparam_assignment(type));
    } while (optional(tCOMMA));
 }
 
@@ -18087,10 +18126,14 @@ static void p_specparam_declaration(vlog_node_t parent)
 
    consume(tSPECPARAM);
 
-   if (peek() == tLSQUARE)
-      (void)p_packed_dimension();
+   vlog_node_t type = NULL;
+   if (peek() == tLSQUARE) {
+      type = logic_type();
+      vlog_add_range(type, p_packed_dimension());
+      vlog_set_loc(type, CURRENT_LOC);
+   }
 
-   p_list_of_specparam_assignments(parent);
+   p_list_of_specparam_assignments(parent, type);
 
    consume(tSEMI);
 }
@@ -19910,6 +19953,8 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
       vlog_set_flags(mod, VLOG_F_INTERFACE);
    else if (start == tPROGRAM)
       vlog_set_flags(mod, VLOG_F_PROGRAM);
+   else if (unconnected_drive != 0)
+      vlog_set_flags(mod, unconnected_drive);
 
    in_program = start == tPROGRAM;
 
@@ -20954,8 +20999,10 @@ static void p_unconnected_drive_directive(void)
 
    consume(tUNCTDRIVE);
 
-   // TODO set default drive for unconnected nets
-   one_of(tPULL0, tPULL1);
+   if (one_of(tPULL0, tPULL1) == tPULL1)
+      unconnected_drive = VLOG_F_PULL1;
+   else
+      unconnected_drive = VLOG_F_PULL0;
 }
 
 static void p_nounconnected_drive_directive(void)
@@ -20966,7 +21013,7 @@ static void p_nounconnected_drive_directive(void)
 
    consume(tNOUNCTDRIVE);
 
-   // TODO reset default drive for unconnected nets
+   unconnected_drive = 0;
 }
 
 static void p_keywords_directive(void)
@@ -21011,6 +21058,7 @@ static void p_resetall_directive(void)
    consume(tRESETALL);
 
    implicit_kind = V_NET_WIRE;
+   unconnected_drive = 0;
 }
 
 static void p_directive_list(void)
@@ -21203,6 +21251,7 @@ void reset_verilog_parser(void)
    reset_checks();
 
    implicit_kind = V_NET_WIRE;
+   unconnected_drive = 0;
    ACLEAR(namespaces);
    time_scale = 1;
    time_precision = 0;
