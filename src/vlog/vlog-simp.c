@@ -1129,10 +1129,17 @@ static void add_loop_assign(vlog_node_t block, vlog_node_t target,
    vlog_add_stmt(block, s);
 }
 
-static vlog_node_t loop_bound(vlog_node_t v, int nth, vlog_node_t def)
+static vlog_node_t loop_bound(vlog_node_t v, int nth)
 {
-   if (vlog_params(v) <= nth)
-      return def;
+   if (vlog_params(v) <= nth) {
+      // Lowest or highest address of the memory
+      vlog_node_t f = vlog_new(V_SYS_FCALL);
+      vlog_set_loc(f, vlog_loc(v));
+      vlog_set_ident(f, ident_new(nth == 2 ? "$low" : "$high"));
+      vlog_set_subkind(f, nth == 2 ? V_SYSTF_LOW : V_SYSTF_HIGH);
+      vlog_add_param(f, vlog_param(v, 1));
+      return f;
+   }
 
    // The arguments are self-determined
    vlog_node_t c = vlog_new(V_CONCAT);
@@ -1179,18 +1186,11 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
    vlog_add_param(open, vlog_param(v, 0));
    vlog_add_param(open, mode);
 
-   vlog_node_t size = vlog_new(V_SYS_FCALL);
-   vlog_set_loc(size, loc);
-   vlog_set_ident(size, ident_new("$size"));
-   vlog_set_subkind(size, V_SYSTF_SIZE);
-   vlog_add_param(size, mem);
-
    vlog_node_t one = loop_number(1, loc);
-   vlog_node_t end = loop_binary(V_BINARY_MINUS, size, one);
 
    add_loop_assign(b, file, open);
-   add_loop_assign(b, addr, loop_bound(v, 2, loop_number(0, loc)));
-   add_loop_assign(b, last, loop_bound(v, 3, end));
+   add_loop_assign(b, addr, loop_bound(v, 2));
+   add_loop_assign(b, last, loop_bound(v, 3));
 
    // The addresses go down if the first is the highest
    vlog_node_t dir = one;
@@ -1230,8 +1230,8 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
 
 vlog_node_t vlog_simp_readmem(vlog_node_t v)
 {
-   // The elements of an associative or dynamic array are not signals so
-   // are loaded from the file or written one at a time by a loop
+   // The elements of an associative or dynamic array and of an array which
+   // is a local variable are not signals so are loaded from the file or written one at a time by a loop
 
    if (vlog_kind(v) != V_SYS_TCALL || vlog_params(v) < 2)
       return v;
@@ -1245,7 +1245,14 @@ vlog_node_t vlog_simp_readmem(vlog_node_t v)
    vlog_node_t mem = vlog_param(v, 1);
    if (vlog_kind(mem) == V_HIER_REF && !vlog_has_ref(mem))
       return v;   // Done when this is known
-   else if (!vlog_is_dynamic(mem) || vlog_dimensions(vlog_ref(mem)) == 0)
+
+   const bool dynamic = vlog_is_dynamic(mem);
+
+   if (!dynamic && (vlog_kind(mem) != V_REF
+                    || vlog_kind(vlog_ref(mem)) != V_LOCAL_DECL
+                    || vlog_unpacked_dims(mem) != 1))
+      return v;
+   else if (vlog_dimensions(vlog_ref(mem)) == 0)
       return v;
 
    if (write)
@@ -1276,9 +1283,9 @@ vlog_node_t vlog_simp_readmem(vlog_node_t v)
    vlog_set_ident(open, ident_new(hex ? "$nvc_openmemh" : "$nvc_openmemb"));
    vlog_add_param(open, vlog_param(v, 0));
 
-   const int nparams = vlog_params(v);
+   const int nparams = dynamic ? vlog_params(v) : 4;
    for (int i = 2; i < nparams; i++)
-      vlog_add_param(open, vlog_param(v, i));
+      vlog_add_param(open, loop_bound(v, i));
 
    vlog_node_t init = vlog_new(V_BASSIGN);
    vlog_set_loc(init, loc);

@@ -163,6 +163,8 @@ struct _vlog_gen {
    saved_list_t   saved;        // Values of expressions evaluated earlier
    unsigned       nforks;
    vlog_node_t    armed;        // Event control enabled once on reset
+   vlog_node_t    skipped;      // Event control which does not wait at start
+   mir_block_t    first;        // Start of the statement after it
    hash_t        *statics;      // Variables of a subroutine in a package
    const type_info_t *real_bits[2];   // See vlog_real_bits_info
    type_info_t   *handle;       // Address of a dynamic array
@@ -10949,6 +10951,11 @@ static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       CANNOT_HANDLE(ctrl);
    }
 
+   if (ctrl == g->skipped) {
+      mir_build_jump(g->mu, g->first);
+      mir_set_cursor(g->mu, g->first, MIR_APPEND);
+   }
+
    vlog_lower_stmts(g, v, gs);
 }
 
@@ -14123,6 +14130,37 @@ static void vlog_lower_inputs(vlog_gen_t *g, vlog_node_t timing)
    ACLEAR(fi.funcs);
 }
 
+static bool vlog_runs_at_start(vlog_node_t v)
+{
+   // With variables which start at zero the inputs of combinational logic
+   // may never change so its procedures must run once
+
+   if (!opt_get_int(OPT_INIT_ZERO) || vlog_subkind(v) != V_ALWAYS_PLAIN)
+      return false;
+
+   vlog_node_t s0 = vlog_stmt(v, 0);
+   if (vlog_kind(s0) != V_TIMING)
+      return false;
+
+   vlog_node_t ctrl = vlog_value(s0);
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL)
+      return false;
+
+   const int nparams = vlog_params(ctrl);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t e = vlog_param(ctrl, i);
+      if (vlog_kind(e) != V_EVENT || vlog_subkind(e) != V_EVENT_LEVEL)
+         return false;
+
+      vlog_node_t type = vlog_get_type(vlog_value(e));
+      if (type != NULL && vlog_kind(type) == V_DATA_TYPE
+          && vlog_subkind(type) == DT_EVENT)
+         return false;
+   }
+
+   return nparams > 0;
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_find_shared(g, v);
@@ -14166,12 +14204,22 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
+   mir_block_t loop_bb = start_bb;
+   if (vlog_runs_at_start(v)) {
+      g->skipped = vlog_value(vlog_stmt(v, 0));
+      g->first = mir_add_block(g->mu);
+      mir_build_jump(g->mu, g->first);
+
+      loop_bb = mir_add_block(g->mu);
+      mir_set_cursor(g->mu, loop_bb, MIR_APPEND);
+   }
+
    gen_stack_t gs = {};
 
    vlog_lower_stmts(g, v, &gs);
 
    if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
-      mir_build_jump(g->mu, start_bb);
+      mir_build_jump(g->mu, loop_bb);
 }
 
 static void vlog_find_self_cb(vlog_node_t v, void *ctx)
