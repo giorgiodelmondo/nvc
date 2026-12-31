@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "array.h"
 #include "diag.h"
 #include "ident.h"
 #include "jit/jit.h"
@@ -2189,6 +2190,156 @@ static void read_memory(mem_reader_t *r, const char *task, vpi_memory_t *mem,
               "found %"PRIi64, r->name, task, start, finish, expect, count);
 }
 
+typedef struct {
+   mem_reader_t r;
+   file_handle_t handle;
+   char         *name;
+   int64_t       addr;
+   int64_t       start;
+   int64_t       finish;
+   int           step;
+   bool          bounded;
+   bool          binary;
+} mem_loop_t;
+
+static A(mem_loop_t) mem_loops;
+
+static PLI_INT32 openmem_tf(PLI_BYTE8 *userdata)
+{
+   // First part of $readmemh and $readmemb for a memory which is an
+   // associative or dynamic array, see vlog_simp_readmem
+
+   vpiHandle args[3];
+   scan_args(args, 3);
+
+   mem_loop_t l = { .step = 1, .binary = userdata[0] == 'b' };
+
+   char *file_name LOCAL = args[0] != NULL ? get_string_arg(args[0]) : NULL;
+   if (file_name == NULL)
+      jit_msg(NULL, DIAG_FATAL, "invalid file name for $readmem%c",
+              userdata[0]);
+
+   int64_t *bounds[] = { &l.addr, &l.finish };
+   for (int i = 0; i < 2; i++) {
+      if (args[i + 1] != NULL) {
+         s_vpi_value value = { .format = vpiVectorVal };
+         vpi_get_value(args[i + 1], &value);
+
+         uint64_t bits = value.value.vector[0].aval;
+         if (vpi_get(vpiSize, args[i + 1]) > 32)
+            bits |= (uint64_t)value.value.vector[1].aval << 32;
+
+         *bounds[i] = bits;
+      }
+   }
+
+   l.start = l.addr;
+   l.bounded = args[2] != NULL;
+   if (l.bounded && l.finish < l.addr)
+      l.step = -1;
+
+   release_args(args, 3);
+
+   l.handle = file_open(file_name, FILE_READ);
+   FILE *f = file_stream(l.handle);
+   if (f == NULL)
+      jit_msg(NULL, DIAG_FATAL, "failed to open %s: %s", file_name,
+              strerror(errno));
+
+   l.name = xstrdup(file_name);
+   l.r = (mem_reader_t){ .file = f, .name = l.name, .line = 1 };
+
+   int nth = 0;
+   for (; nth < mem_loops.count && mem_loops.items[nth].name != NULL; nth++);
+
+   if (nth == mem_loops.count)
+      APUSH(mem_loops, l);
+   else
+      mem_loops.items[nth] = l;
+
+   put_int_result(nth);
+   return 0;
+}
+
+static bool next_word(mem_loop_t *l, text_buf_t *tb)
+{
+   int line;
+   while (readmem_token(&(l->r), tb, &line)) {
+      if (tb_get(tb)[0] == '@') {
+         char *end;
+         errno = 0;
+         const uint64_t to = strtoull(tb_get(tb) + 1, &end, 16);
+         if (*end != '\0' || end == tb_get(tb) + 1 || errno != 0) {
+            jit_msg(NULL, DIAG_ERROR, "%s:%d: invalid address %s", l->name,
+                    line, tb_get(tb));
+            return false;
+         }
+         else if (l->bounded && ((int64_t)to < MIN(l->start, l->finish)
+                                 || (int64_t)to > MAX(l->start, l->finish))) {
+            jit_msg(NULL, DIAG_ERROR, "%s:%d: address %s is outside the "
+                    "range %"PRIi64" to %"PRIi64, l->name, line, tb_get(tb),
+                    l->start, l->finish);
+            return false;
+         }
+
+         l->addr = to;
+      }
+      else if (l->bounded && (l->finish - l->addr) * l->step < 0) {
+         jit_msg(NULL, DIAG_WARN, "%s:%d: too many words in file for "
+                 "$readmem%c up to address %"PRIi64, l->name, line,
+                 l->binary ? 'b' : 'h', l->finish);
+         return false;
+      }
+      else
+         return true;
+   }
+
+   return false;
+}
+
+static PLI_INT32 nextmem_tf(PLI_BYTE8 *userdata)
+{
+   // Read the next word and its address, returns zero at the end
+
+   vpiHandle args[3];
+   const bool ok = scan_args(args, 3);
+   assert(ok); (void)ok;
+
+   const int nth = get_int_arg(args[0]);
+   assert(nth >= 0 && nth < mem_loops.count);
+
+   mem_loop_t *l = &(mem_loops.items[nth]);
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   const bool more = next_word(l, tb);
+   if (more) {
+      s_vpi_vecval addr[2] = {
+         { .aval = l->addr & UINT32_MAX },
+         { .aval = (uint64_t)l->addr >> 32 }
+      };
+
+      s_vpi_value a = { .format = vpiVectorVal, .value.vector = addr };
+      vpi_put_value(args[1], &a, NULL, 0);
+
+      s_vpi_value d = {
+         .format = l->binary ? vpiBinStrVal : vpiHexStrVal,
+         .value.str = (PLI_BYTE8 *)tb_get(tb),
+      };
+      vpi_put_value(args[2], &d, NULL, 0);
+
+      l->addr += l->step;
+   }
+   else {
+      file_close(l->handle);
+      free(l->name);
+      l->name = NULL;
+   }
+
+   release_args(args, 3);
+   put_int_result(more);
+   return 0;
+}
+
 static void write_memory(FILE *f, vpi_memory_t *mem, int64_t start,
                          int64_t finish, bool binary)
 {
@@ -3467,6 +3618,26 @@ static s_vpi_systf_data builtins[] = {
    },
    {
       .type        = vpiSysFunc,
+      .tfname      = "$nvc_openmemh",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = openmem_tf,
+      .user_data   = "h"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$nvc_openmemb",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = openmem_tf,
+      .user_data   = "b"
+   },
+   {
+      .type        = vpiSysFunc,
+      .tfname      = "$nvc_nextmem",
+      .sysfunctype = vpiIntFunc,
+      .calltf      = nextmem_tf
+   },
+   {
+      .type        = vpiSysFunc,
       .tfname      = "$fgetc",
       .sysfunctype = vpiIntFunc,
       .calltf      = fgetc_tf
@@ -3816,6 +3987,7 @@ bool vpi_is_output_arg(ident_t name, int nth)
       { "$fscanf", 2, INT_MAX },
       { "$sscanf", 2, INT_MAX },
       { "$fread",  0, 0 },
+      { "$nvc_nextmem", 1, 2 },
       { "$ferror", 1, 1 },
       { "$value$plusargs", 1, 1 },
       { "$random", 0, 0 },

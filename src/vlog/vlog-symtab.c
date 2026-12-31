@@ -336,6 +336,66 @@ static bool is_module_call(const vlog_scope_t *s, vlog_node_t v)
    return (kind == V_USER_FCALL || kind == V_USER_TCALL) && !vlog_has_value(v);
 }
 
+static bool can_declare_later(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool inside_module(vlog_symtab_t *st)
+{
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL && vlog_kind(s->container) == V_MODULE)
+         return true;
+   }
+
+   return false;
+}
+
+static void undeclared_error(vlog_symtab_t *st, vlog_node_t v)
+{
+   error_at(vlog_loc(v), "no visible declaration for %pQ", vlog_ident(v));
+   vlog_symtab_poison(st, vlog_ident(v));
+}
+
+static void need_declaration(vlog_symtab_t *st, vlog_node_t v)
+{
+   // The type of the name must be known here
+
+   if (st == NULL)
+      return;
+
+   vlog_node_t ref = v;
+   while (vlog_kind(ref) != V_REF) {
+      switch (vlog_kind(ref)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+      case V_MEMBER_REF:
+         ref = vlog_value(ref);
+         break;
+      default:
+         return;
+      }
+   }
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      for (int i = 0; i < s->deferred.count; i++) {
+         if (s->deferred.items[i] == ref) {
+            for (; i + 1 < s->deferred.count; i++)
+               s->deferred.items[i] = s->deferred.items[i + 1];
+            ATRIM(s->deferred, s->deferred.count - 1);
+            undeclared_error(st, ref);
+            return;
+         }
+      }
+   }
+}
+
 void vlog_symtab_resolve(vlog_symtab_t *st)
 {
    // Bind names which were used before their declaration
@@ -357,6 +417,21 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
       }
 
       vlog_node_t d = vlog_symtab_query(st, vlog_ident(v));
+      if (d != NULL && vlog_kind(v) == V_REF) {
+         if (can_declare_later(d)) {
+            diag_t *w = diag_new(DIAG_WARN, vlog_loc(v));
+            diag_printf(w, "%pQ is used before its declaration", vlog_ident(v));
+            diag_hint(w, vlog_loc(v), "used here");
+            diag_hint(w, vlog_loc(d), "declared here");
+            diag_emit(w);
+         }
+         else {
+            error_at(vlog_loc(v), "no visible declaration for %pQ",
+                     vlog_ident(v));
+            continue;
+         }
+      }
+
       if (d != NULL)
          vlog_set_ref(v, d);
       else
@@ -452,6 +527,9 @@ void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind)
 static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
+   if (type == NULL)
+      need_declaration(st, prefix);
+
    if (type == NULL && vlog_is_unresolved_name(prefix))
       return;
    else if (type == NULL && vlog_kind(prefix) == V_BIT_SELECT) {
@@ -622,6 +700,8 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
    const bool is_string = vlog_is_string(prefix);
    if (type == NULL && !is_string) {
+      need_declaration(st, prefix);
+
       if (error_count() == 0)
          error_at(vlog_loc(v), "method %pQ is called for an expression which "
                   "does not have a value", vlog_ident(v));
@@ -749,9 +829,15 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
          // May be declared later
          APUSH(st->top->deferred, v);
          break;
+      case V_REF:
+         // Accepted with a warning like other tools
+         if (inside_module(st)) {
+            APUSH(st->top->deferred, v);
+            break;
+         }
+         // Fall-through
       default:
-         error_at(vlog_loc(v), "no visible declaration for %pQ", name);
-         vlog_symtab_poison(st, name);
+         undeclared_error(st, v);
       }
    }
    else if (sym->node != POISON_NODE)

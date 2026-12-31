@@ -1039,6 +1039,19 @@ static void p_list_of_actual_arguments(macro_t *m)
 
 static void p_named_macro_usage(ident_t name);
 
+static bool at_joined_identifier(scan_buf_t buf)
+{
+   // Must not consume any input, see p_named_macro_usage
+
+   char ch;
+   for (int i = 0; i < 2; i++) {
+      if (!scan_next(&buf, &ch) || ch != '`')
+         return false;
+   }
+
+   return scan_peek(buf, &ch) && (isalnum_iso88591(ch) || ch == '_');
+}
+
 static void p_text_macro_usage(void)
 {
    // `text_macro_identifier [ ( list_of_actual_arguments ) ]
@@ -1078,6 +1091,15 @@ static void p_text_macro_usage(void)
 
       if (len > 0)
          name = ident_new_n(text, len);
+   }
+
+   // The name may also be made of several parts such as `begin_``ARG
+   while (macro_locs.count > 0 && hash_get(macros, name) == NULL
+          && at_joined_identifier(get_input_buffer())) {
+      consume(tMACROJOIN);
+
+      ident_t part = p_macro_identifier();
+      name = ident_sprintf("%s%s", istr(name), istr(part));
    }
 
    p_named_macro_usage(name);

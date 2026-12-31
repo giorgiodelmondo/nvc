@@ -6479,6 +6479,8 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       if (rw->subrs != NULL && vlog_has_value(v))
          hash_delete(rw->subrs, vlog_value(v));
       return v;
+   case V_SYS_TCALL:
+      return vlog_simp_readmem(v);
    case V_BASSIGN:
    case V_OP_ASSIGN:
    case V_NBASSIGN:

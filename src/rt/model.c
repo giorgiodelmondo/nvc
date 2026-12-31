@@ -575,7 +575,8 @@ static void deferq_run(rt_model_t *m, deferq_t *dq)
 
 static void *static_alloc(rt_model_t *m, size_t size)
 {
-   const int total_bytes = ALIGN_UP(size + MEMBLOCK_REDZONE, MEMBLOCK_ALIGN);
+   const size_t total_bytes =
+      ALIGN_UP(size + MEMBLOCK_REDZONE, MEMBLOCK_ALIGN);
 
    RT_LOCK(m->memlock);
 
@@ -6757,7 +6758,7 @@ sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
               " sub-elements which is greater than the maximum supported %d",
               istr(tree_ident(where)), count, INT32_MAX);
 
-   const size_t datasz = MAX(3 * count * size, 8);
+   const size_t datasz = MAX(3 * (size_t)count * size, 8);
    rt_signal_t *s = static_alloc(m, sizeof(rt_signal_t) + datasz);
    setup_signal(m, s, where, count, size, flags, offset);
 

@@ -201,7 +201,7 @@ typedef struct {
 } find_checks_t;
 
 #define MAX_CAPTURE 50   // Limited by the number of arguments
-#define MAX_SIGNAL_BYTES (UINT32_C(1) << 29)
+#define MAX_SIGNAL_BYTES (UINT32_C(3) << 28)
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v);

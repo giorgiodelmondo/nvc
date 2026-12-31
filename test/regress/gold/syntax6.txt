@@ -375,7 +375,7 @@ module m; function int f; int y; f = y / 0; endfunction localparam p = f(); wire
 module m; function int f; forever ; endfunction endmodule
 0: 
 module m; wire [1000000000:0] w; endmodule
-1: :1:31: fatal: (init): sorry, 'w' has 1000000001 bits which is more than the maximum supported 536870912
+1: :1:31: fatal: (init): sorry, 'w' has 1000000001 bits which is more than the maximum supported 805306368
 module m; wire [-1:0][3:0] w; initial $display(w[5]); endmodule
 0: 
 module m; int x; wire [x:0] w; endmodule
@@ -635,4 +635,4 @@ module m; timeprecision 1ns; endmodule
 module m; timeunit 1ps / 1ns; endmodule
 1: :1:11: error: the time precision cannot be larger than the time unit
 module m; logic [31:0] w[1 << 26]; endmodule
-1: :1:24: fatal: (init): sorry, 'w' has 2147483648 bits which is more than the maximum supported 536870912
+1: :1:24: fatal: (init): sorry, 'w' has 2147483648 bits which is more than the maximum supported 805306368

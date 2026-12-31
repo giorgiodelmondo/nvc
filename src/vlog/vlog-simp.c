@@ -1036,6 +1036,125 @@ static vlog_node_t capture_call(vlog_node_t fork, vlog_node_t v)
    return copy;
 }
 
+static vlog_node_t loop_type(data_type_t kind, int width, const loc_t *loc)
+{
+   vlog_node_t left = vlog_new(V_NUMBER);
+   vlog_set_loc(left, loc);
+   vlog_set_number(left, number_from_int(width - 1));
+
+   vlog_node_t right = vlog_new(V_NUMBER);
+   vlog_set_loc(right, loc);
+   vlog_set_number(right, number_from_int(0));
+
+   vlog_node_t dim = vlog_new(V_DIMENSION);
+   vlog_set_loc(dim, loc);
+   vlog_set_subkind(dim, V_DIM_PACKED);
+   vlog_set_left(dim, left);
+   vlog_set_right(dim, right);
+
+   vlog_node_t type = vlog_new(V_DATA_TYPE);
+   vlog_set_loc(type, loc);
+   vlog_set_subkind(type, kind);
+   vlog_set_flags(type, VLOG_F_SIGNED);
+   vlog_add_range(type, dim);
+   return type;
+}
+
+static vlog_node_t add_loop_local(vlog_node_t block, const char *name,
+                                  vlog_node_t type)
+{
+   const loc_t *loc = vlog_loc(block);
+
+   vlog_node_t d = vlog_new(V_LOCAL_DECL);
+   vlog_set_loc(d, loc);
+   vlog_set_ident(d, ident_uniq(name));
+   vlog_set_type(d, type);
+   vlog_set_flags(d, VLOG_F_AUTOMATIC);
+
+   vlog_add_decl(block, d);
+
+   vlog_node_t ref = vlog_new(V_REF);
+   vlog_set_loc(ref, loc);
+   vlog_set_ident(ref, vlog_ident(d));
+   vlog_set_ref(ref, d);
+   return ref;
+}
+
+vlog_node_t vlog_simp_readmem(vlog_node_t v)
+{
+   // The elements of an associative or dynamic array are not signals so
+   // are loaded from the file one at a time by a loop
+
+   if (vlog_kind(v) != V_SYS_TCALL || vlog_params(v) < 2)
+      return v;
+
+   ident_t name = vlog_ident(v);
+   const bool hex = icmp(name, "$readmemh");
+   if (!hex && !icmp(name, "$readmemb"))
+      return v;
+
+   vlog_node_t mem = vlog_param(v, 1);
+   if (vlog_kind(mem) == V_HIER_REF && !vlog_has_ref(mem))
+      return v;   // Done when this is known
+   else if (!vlog_is_dynamic(mem) || vlog_dimensions(vlog_ref(mem)) == 0)
+      return v;
+
+   const loc_t *loc = vlog_loc(v);
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(b, loc);
+
+   vlog_node_t addr =
+      add_loop_local(b, "addr", loop_type(DT_LONGINT, 64, loc));
+
+   vlog_node_t elem = vlog_new(V_BIT_SELECT);
+   vlog_set_loc(elem, vlog_loc(mem));
+   vlog_set_value(elem, mem);
+   vlog_add_param(elem, addr);
+
+   vlog_node_t type = vlog_get_type(elem);
+   if (type == NULL)
+      return v;   // More than one dimension
+
+   vlog_node_t data = add_loop_local(b, "data", type);
+   vlog_node_t handle = add_loop_local(b, "handle", loop_type(DT_INT, 32, loc));
+
+   vlog_node_t open = vlog_new(V_SYS_FCALL);
+   vlog_set_loc(open, loc);
+   vlog_set_ident(open, ident_new(hex ? "$nvc_openmemh" : "$nvc_openmemb"));
+   vlog_add_param(open, vlog_param(v, 0));
+
+   const int nparams = vlog_params(v);
+   for (int i = 2; i < nparams; i++)
+      vlog_add_param(open, vlog_param(v, i));
+
+   vlog_node_t init = vlog_new(V_BASSIGN);
+   vlog_set_loc(init, loc);
+   vlog_set_target(init, handle);
+   vlog_set_value(init, open);
+   vlog_add_stmt(b, init);
+
+   vlog_node_t next = vlog_new(V_SYS_FCALL);
+   vlog_set_loc(next, loc);
+   vlog_set_ident(next, ident_new("$nvc_nextmem"));
+   vlog_add_param(next, handle);
+   vlog_add_param(next, addr);
+   vlog_add_param(next, data);
+
+   vlog_node_t loop = vlog_new(V_WHILE);
+   vlog_set_loc(loop, loc);
+   vlog_set_value(loop, next);
+
+   vlog_node_t store = vlog_new(V_BASSIGN);
+   vlog_set_loc(store, loc);
+   vlog_set_target(store, elem);
+   vlog_set_value(store, data);
+   vlog_add_stmt(loop, store);
+
+   vlog_add_stmt(b, loop);
+   return b;
+}
+
 static vlog_node_t simp_cast_call(vlog_node_t v)
 {
    // The task has an error where the function returns zero, see 1800-2023
@@ -1505,7 +1624,7 @@ static vlog_node_t vlog_simp_cb(vlog_node_t v, void *context)
    case V_ASSERT:
       return simp_assert(v);
    case V_SYS_TCALL:
-      return simp_cast_call(v);
+      return vlog_simp_readmem(simp_cast_call(v));
    case V_BIT_SELECT:
       return simp_bit_select(v);
    case V_BASSIGN:

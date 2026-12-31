@@ -41,6 +41,7 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id);
 vlog_node_t vlog_generate_instance(vlog_node_t v, vlog_node_t genvar,
                                    int32_t value, ident_t prefix);
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j);
+vlog_node_t vlog_simp_readmem(vlog_node_t v);
 bool vlog_fold_value(vlog_node_t v, mir_context_t *mc, jit_t *j,
                      int64_t *value);
 bool vlog_fold_message(vlog_node_t call, mir_context_t *mc, jit_t *j,
