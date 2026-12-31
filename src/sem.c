@@ -5828,6 +5828,35 @@ static bool sem_static_name(tree_t t, static_fn_t check_fn)
    }
 }
 
+static bool sem_static_defaults(tree_t call, tree_t decl)
+{
+   // The default values of the parameters without an actual are part of
+   // the call and may be not static with relaxed rules
+
+   const int nparams = tree_params(call);
+   const int nports = tree_ports(decl);
+
+   for (int i = 0; i < nports; i++) {
+      tree_t port = tree_port(decl, i);
+      if (!tree_has_value(port))
+         continue;
+
+      bool have = false;
+      for (int j = 0; !have && j < nparams; j++) {
+         tree_t p = tree_param(call, j), ref;
+         if (tree_subkind(p) == P_POS)
+            have = tree_pos(p) == i;
+         else if ((ref = name_to_ref(tree_name(p))) != NULL && tree_has_ref(ref))
+            have = tree_ref(ref) == port;
+      }
+
+      if (!have && !sem_globally_static(tree_value(port)))
+         return false;
+   }
+
+   return true;
+}
+
 static bool sem_globally_static(tree_t t)
 {
    // Rules for globally static expressions are in LRM 93 7.4.2
@@ -5918,6 +5947,10 @@ static bool sem_globally_static(tree_t t)
          tree_t p = tree_param(t, i);
          all_static = all_static && sem_globally_static(tree_value(p));
       }
+
+      if (nparams < tree_ports(decl))
+         all_static = all_static && sem_static_defaults(t, decl);
+
       return all_static;
    }
 

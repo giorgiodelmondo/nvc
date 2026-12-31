@@ -2151,3 +2151,4 @@ record43        normal,2008
 signal41        normal
 signal39        normal
 signal40        normal,2008
+func32          normal,relaxed
