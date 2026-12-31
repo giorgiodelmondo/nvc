@@ -5116,7 +5116,7 @@ static vcode_reg_t lower_conversion(lower_unit_t *lu, vcode_reg_t value_reg,
          // need conversion and/or bounds checks
 
          vcode_type_t velem = lower_type(to_e);
-         vcode_type_t vbounds = lower_bounds(from_e);
+         vcode_type_t vbounds = lower_bounds(to_e);
          vcode_type_t voffset = vtype_offset();
 
          vcode_reg_t count_reg = lower_array_total_len(lu, from, value_reg);
@@ -5157,14 +5157,23 @@ static vcode_reg_t lower_conversion(lower_unit_t *lu, vcode_reg_t value_reg,
          result_reg = mem_reg;
       }
 
-      if (!type_const_bounds(to))   // Need to wrap in metadata
-         result_reg = lower_wrap(lu, from, result_reg);
+      if (type_is_unconstrained(to)) {
+         // Need to wrap in metadata
+         if (vcode_reg_kind(value_reg) != VCODE_TYPE_UARRAY)
+            result_reg = lower_wrap(lu, from, result_reg);
+         else if (result_reg != value_reg)
+            result_reg = lower_rewrap(result_reg, value_reg);
 
-      if (type_is_unconstrained(to))
          lower_check_indexes(lu, from, to, result_reg, where);
+      }
       else {
          vcode_reg_t locus = lower_debug_locus(where);
-         lower_check_array_sizes(lu, to, from, value_reg, result_reg, locus);
+         lower_check_array_sizes(lu, to, from, VCODE_INVALID_REG,
+                                 value_reg, locus);
+
+         // The result has the bounds of the type mark
+         if (!type_const_bounds(to))
+            result_reg = lower_wrap(lu, to, lower_array_data(result_reg));
       }
 
       return result_reg;
