@@ -1,0 +1,12 @@
+:attr29:comp
+:attr29(test):comp
+:attr29:t1
+:attr29:t2
+:attr29::t4
+:attr29:f
+:work:attr29_pkg:t_pack
+:std:standard:natural
+:attr29:proc[]:v
+:attr29:proc[]:t3
+:work:attr29_pkg:pt:name[return string]:v
+:work:attr29_pkg:pt:path[return string]:

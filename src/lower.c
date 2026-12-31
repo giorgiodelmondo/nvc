@@ -1576,6 +1576,27 @@ static void get_hierarchical_name(text_buf_t *tb, lower_unit_t *lu,
    }
 }
 
+static bool lower_is_declared_in(tree_t region, tree_t decl)
+{
+   const int ndecls = tree_decls(region);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(region, i);
+      if (d == decl)
+         return true;
+      else if (tree_kind(d) == T_HIER) {
+         // Components are not copied into the elaborated design
+         tree_t unit = tree_ref(d);
+         if (is_container(unit) && lower_is_declared_in(unit, decl))
+            return true;
+         else if (tree_kind(unit) == T_ARCH
+                  && lower_is_declared_in(tree_primary(unit), decl))
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static vcode_reg_t lower_name_attr(lower_unit_t *lu, tree_t decl,
                                    attr_kind_t which)
 {
@@ -1682,6 +1703,27 @@ static vcode_reg_t lower_name_attr(lower_unit_t *lu, tree_t decl,
       }
       break;
 
+   case T_COMPONENT:
+   case T_TYPE_DECL:
+   case T_SUBTYPE_DECL:
+   case T_FILE_DECL:
+      {
+         for (; scope != NULL; scope = scope->parent) {
+            if (scope->container == NULL || !is_container(scope->container))
+               continue;
+
+            if (lower_is_declared_in(scope->container, decl))
+               break;
+         }
+
+         if (scope != NULL) {
+            get_hierarchical_name(tb, scope, which);
+            tb_istr(tb, tree_ident(decl));
+            tb_downcase(tb);
+         }
+      }
+      break;
+
    default:
       fatal_trace("cannot handle decl kind %s in lower_name_attr",
                   tree_kind_str(tree_kind(decl)));
@@ -1714,8 +1756,10 @@ static vcode_reg_t lower_name_attr(lower_unit_t *lu, tree_t decl,
       }
 
       const tree_kind_t kind = tree_kind(base->container);
-      if (kind == T_BLOCK || kind == T_PROT_BODY || kind == T_PACKAGE
-          || kind == T_PACK_BODY || kind == T_PACK_INST)
+      if (kind == T_BLOCK || kind == T_PACKAGE || kind == T_PACK_BODY
+          || kind == T_PACK_INST)
+         break;
+      else if (kind == T_PROT_BODY && standard() >= STD_19)
          break;
       base = base->parent;
    }
@@ -10673,13 +10717,13 @@ static void lower_protected_body(lower_unit_t *lu, object_t *obj)
 
       const tree_global_flags_t gflags = tree_global_flags(body);
 
-      if (gflags & TREE_GF_INSTANCE_NAME) {
+      if (gflags & TREE_GF_PATH_NAME) {
          vcode_var_t path_var = emit_var(vstring, vstamp, path_i, VAR_CONST);
          lower_put_vcode_obj(path_i, path_var, lu);
          emit_store(path_reg, path_var);
       }
 
-      if (gflags & TREE_GF_PATH_NAME) {
+      if (gflags & TREE_GF_INSTANCE_NAME) {
          vcode_var_t inst_var = emit_var(vstring, vstamp, inst_i, VAR_CONST);
          lower_put_vcode_obj(inst_i, inst_var, lu);
          emit_store(inst_reg, inst_var);

@@ -2126,3 +2126,5 @@ tcllib1         shell,tcl
 bigproc1        verilog
 resolve1        normal,2008
 recur1          normal
+attr29          gold,2008
+attr30          gold,2019
