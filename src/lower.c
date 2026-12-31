@@ -7517,6 +7517,7 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
 
    const int nparams = tree_params(pcall);
    SCOPED_A(vcode_reg_t) args = AINIT;
+   vcode_var_t *out_vars LOCAL = NULL;
 
    ident_t func = tree_ident2(decl);
 
@@ -7532,8 +7533,27 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
    const int arg0 = args.count;
    for (int i = 0; i < nparams; i++) {
       vcode_reg_t arg_reg = lower_subprogram_arg(lu, pcall, i, context_reg);
-      if (!use_fcall)
+      if (!use_fcall) {
+         tree_t p = tree_port(decl, i);
+         tree_t value = tree_value(tree_param(pcall, i));
+         if (tree_class(p) == C_VARIABLE && tree_subkind(p) != PORT_IN
+             && tree_kind(value) == T_AGGREGATE) {
+            // The result is copied to the parts after the procedure
+            // returns but temporaries are not preserved when it waits
+            arg_reg = lower_private_copy(lu, tree_type(value), arg_reg);
+
+            vcode_var_t var = emit_var(vcode_reg_type(arg_reg),
+                                       VCODE_INVALID_STAMP,
+                                       ident_uniq("outarg"), 0);
+            emit_store(arg_reg, var);
+
+            if (out_vars == NULL)
+               out_vars = xcalloc_array(nparams, sizeof(vcode_var_t));
+            out_vars[i] = var;
+         }
+
          vcode_heap_allocate(arg_reg);
+      }
 
       APUSH(args, arg_reg);
    }
@@ -7568,6 +7588,8 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
       assert(ptr == parts + nparts);
 
       vcode_reg_t arg_reg = args.items[arg0 + i];
+      if (!use_fcall)
+         arg_reg = emit_load(out_vars[i]);
 
       ptr = parts;
       lower_var_assign_target(lu, &ptr, value, arg_reg, tree_type(value), NULL);
