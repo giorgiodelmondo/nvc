@@ -111,6 +111,7 @@
 #define F_EXIT    (1 << 29)
 #define F_NOTCHK  (1 << 30)
 #define F_NOSPEC  (1u << 31)
+#define F_ZERO    (UINT64_C(1) << 32)
 
 typedef struct _test test_t;
 typedef struct _param param_t;
@@ -132,7 +133,7 @@ typedef struct _param {
 typedef struct _test {
    char      *name;
    test_t    *next;
-   unsigned   flags;
+   uint64_t   flags;
    char      *stop;
    char      *top;
    param_t   *params;
@@ -470,6 +471,8 @@ static bool parse_test_list(void)
             test->flags |= F_NOCOLL;
          else if (strcmp(opt, "no-timing-checks") == 0)
             test->flags |= F_NOTCHK;
+         else if (strcmp(opt, "init-zero") == 0)
+            test->flags |= F_ZERO;
          else if (strcmp(opt, "no-specify") == 0)
             test->flags |= F_NOSPEC;
          else if (strcmp(opt, "dump-arrays") == 0)
@@ -1042,6 +1045,9 @@ static bool run_test(test_t *test)
 
       if (test->flags & F_NOSPEC)
          push_arg(&args, "--no-specify");
+
+      if (test->flags & F_ZERO)
+         push_arg(&args, "--init-zero");
 
       if (test->flags & F_COVER) {
          if (test->cover)

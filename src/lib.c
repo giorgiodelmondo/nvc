@@ -878,6 +878,7 @@ static void lib_read_meta(fbuf_t *f, unit_meta_t *meta)
    meta->no_specify = !!(timing & 2);
    meta->no_assertions = !!(timing & 4);
    meta->no_unique = !!(timing & 8);
+   meta->init_zero = !!(timing & 16);
 }
 
 static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
@@ -1147,7 +1148,7 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
 
    if (unit->meta.cover_file != NULL || unit->meta.no_collapse || unit->meta.no_tchecks
        || unit->meta.no_specify || unit->meta.no_assertions
-       || unit->meta.no_unique) {
+       || unit->meta.no_unique || unit->meta.init_zero) {
       write_u8('M', f);
 
       if (unit->meta.cover_file != NULL) {
@@ -1161,7 +1162,8 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
       fbuf_put_uint(f, unit->meta.no_collapse);
       fbuf_put_uint(f, unit->meta.no_tchecks | unit->meta.no_specify << 1
                     | unit->meta.no_assertions << 2
-                    | unit->meta.no_unique << 3);
+                    | unit->meta.no_unique << 3
+                    | unit->meta.init_zero << 4);
    }
 
    write_u8('\0', f);

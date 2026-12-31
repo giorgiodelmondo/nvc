@@ -3545,7 +3545,13 @@ static type_mask_t vlog_check_dynamic_new(vlog_node_t v)
 {
    vlog_check_expr(vlog_left(v));
 
-   if (vlog_has_value(v)) {
+   vlog_node_t def = vlog_dynamic_default(v);
+   if (def != NULL) {
+      type_mask_t mask = vlog_check_expr_or_array(def);
+      if (mask != TM_ERROR && vlog_has_type(v) && vlog_is_dynamic(v))
+         vlog_check_argument(vlog_element_type(vlog_type(v), 0), def, mask);
+   }
+   else if (vlog_has_value(v)) {
       vlog_node_t value = vlog_value(v);
       type_mask_t mask = vlog_check_expr_or_array(value);
       if (mask != TM_ERROR)

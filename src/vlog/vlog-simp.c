@@ -1100,17 +1100,146 @@ static vlog_node_t add_loop_local(vlog_node_t block, const char *name,
    return ref;
 }
 
+static vlog_node_t loop_number(int value, const loc_t *loc)
+{
+   vlog_node_t n = vlog_new(V_NUMBER);
+   vlog_set_loc(n, loc);
+   vlog_set_number(n, number_from_int(value));
+   return n;
+}
+
+static vlog_node_t loop_binary(vlog_binary_t op, vlog_node_t left,
+                               vlog_node_t right)
+{
+   vlog_node_t v = vlog_new(V_BINARY);
+   vlog_set_loc(v, vlog_loc(left));
+   vlog_set_subkind(v, op);
+   vlog_set_left(v, left);
+   vlog_set_right(v, right);
+   return v;
+}
+
+static void add_loop_assign(vlog_node_t block, vlog_node_t target,
+                            vlog_node_t value)
+{
+   vlog_node_t s = vlog_new(V_BASSIGN);
+   vlog_set_loc(s, vlog_loc(block));
+   vlog_set_target(s, target);
+   vlog_set_value(s, value);
+   vlog_add_stmt(block, s);
+}
+
+static vlog_node_t loop_bound(vlog_node_t v, int nth, vlog_node_t def)
+{
+   if (vlog_params(v) <= nth)
+      return def;
+
+   // The arguments are self-determined
+   vlog_node_t c = vlog_new(V_CONCAT);
+   vlog_set_loc(c, vlog_loc(v));
+   vlog_add_param(c, vlog_param(v, nth));
+   return c;
+}
+
+static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
+{
+   // Write the elements with $fdisplay
+
+   const loc_t *loc = vlog_loc(v);
+   vlog_node_t mem = vlog_param(v, 1);
+   const int nparams = vlog_params(v);
+
+   if (nparams < 4 && vlog_assoc_dim(mem) != NULL)
+      return v;   // The addresses are not known
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(b, loc);
+
+   vlog_node_t type = loop_type(DT_LONGINT, 64, loc);
+   vlog_node_t addr = add_loop_local(b, "addr", type);
+   vlog_node_t last = add_loop_local(b, "last", type);
+   vlog_node_t step = add_loop_local(b, "step", type);
+   vlog_node_t file = add_loop_local(b, "file", loop_type(DT_INT, 32, loc));
+
+   vlog_node_t elem = vlog_new(V_BIT_SELECT);
+   vlog_set_loc(elem, vlog_loc(mem));
+   vlog_set_value(elem, mem);
+   vlog_add_param(elem, addr);
+
+   if (vlog_get_type(elem) == NULL)
+      return v;   // More than one dimension
+
+   vlog_node_t mode = vlog_new(V_STRING);
+   vlog_set_loc(mode, loc);
+   vlog_set_number(mode, number_from_string("w", 1));
+
+   vlog_node_t open = vlog_new(V_SYS_FCALL);
+   vlog_set_loc(open, loc);
+   vlog_set_ident(open, ident_new("$fopen"));
+   vlog_add_param(open, vlog_param(v, 0));
+   vlog_add_param(open, mode);
+
+   vlog_node_t size = vlog_new(V_SYS_FCALL);
+   vlog_set_loc(size, loc);
+   vlog_set_ident(size, ident_new("$size"));
+   vlog_set_subkind(size, V_SYSTF_SIZE);
+   vlog_add_param(size, mem);
+
+   vlog_node_t one = loop_number(1, loc);
+   vlog_node_t end = loop_binary(V_BINARY_MINUS, size, one);
+
+   add_loop_assign(b, file, open);
+   add_loop_assign(b, addr, loop_bound(v, 2, loop_number(0, loc)));
+   add_loop_assign(b, last, loop_bound(v, 3, end));
+
+   // The addresses go down if the first is the highest
+   vlog_node_t dir = one;
+   if (nparams >= 4) {
+      dir = vlog_new(V_COND_EXPR);
+      vlog_set_loc(dir, loc);
+      vlog_set_value(dir, loop_binary(V_BINARY_LT, last, addr));
+      vlog_set_left(dir, loop_number(-1, loc));
+      vlog_set_right(dir, one);
+   }
+   add_loop_assign(b, step, dir);
+
+   vlog_node_t loop = vlog_new(V_WHILE);
+   vlog_set_loc(loop, loc);
+   vlog_set_value(loop, loop_binary(V_BINARY_LOG_NEQ, addr,
+                                    loop_binary(V_BINARY_PLUS, last, step)));
+
+   vlog_node_t print = vlog_new(V_SYS_TCALL);
+   vlog_set_loc(print, loc);
+   vlog_set_ident(print, ident_new(hex ? "$fdisplayh" : "$fdisplayb"));
+   vlog_set_ival(print, vlog_ival(v));
+   vlog_add_param(print, file);
+   vlog_add_param(print, elem);
+   vlog_add_stmt(loop, print);
+
+   add_loop_assign(loop, addr, loop_binary(V_BINARY_PLUS, addr, step));
+   vlog_add_stmt(b, loop);
+
+   vlog_node_t close = vlog_new(V_SYS_TCALL);
+   vlog_set_loc(close, loc);
+   vlog_set_ident(close, ident_new("$fclose"));
+   vlog_set_ival(close, vlog_ival(v));
+   vlog_add_param(close, file);
+   vlog_add_stmt(b, close);
+   return b;
+}
+
 vlog_node_t vlog_simp_readmem(vlog_node_t v)
 {
    // The elements of an associative or dynamic array are not signals so
-   // are loaded from the file one at a time by a loop
+   // are loaded from the file or written one at a time by a loop
 
    if (vlog_kind(v) != V_SYS_TCALL || vlog_params(v) < 2)
       return v;
 
    ident_t name = vlog_ident(v);
-   const bool hex = icmp(name, "$readmemh");
-   if (!hex && !icmp(name, "$readmemb"))
+   const bool write = icmp(name, "$writememh") || icmp(name, "$writememb");
+   const bool hex = icmp(name, "$readmemh") || icmp(name, "$writememh");
+   if (!hex && !write && !icmp(name, "$readmemb"))
       return v;
 
    vlog_node_t mem = vlog_param(v, 1);
@@ -1118,6 +1247,9 @@ vlog_node_t vlog_simp_readmem(vlog_node_t v)
       return v;   // Done when this is known
    else if (!vlog_is_dynamic(mem) || vlog_dimensions(vlog_ref(mem)) == 0)
       return v;
+
+   if (write)
+      return simp_writemem(v, hex);
 
    const loc_t *loc = vlog_loc(v);
 

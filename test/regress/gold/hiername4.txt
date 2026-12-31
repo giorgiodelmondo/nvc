@@ -1,0 +1,5 @@
+01 1
+02 0
+03 1
+04 0
+** Note: 40fs+0: $finish called

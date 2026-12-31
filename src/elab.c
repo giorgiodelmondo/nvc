@@ -6868,6 +6868,45 @@ static void elab_subr_name_cb(vlog_node_t v, void *arg)
                vlog_ident(d));
 }
 
+static void elab_unbound_name_cb(vlog_node_t v, void *arg)
+{
+   bool *found = arg;
+   *found |= !vlog_has_ref(v);
+}
+
+static void elab_fold_connections(elab_rewrite_t *rw)
+{
+   // The port maps in the instances were made from the expressions before
+   // the names in them were known and selections of structure members are
+   // new objects
+
+   tree_t where = rw->scope->where;
+   const int nstmts = tree_stmts(where);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t b = tree_stmt(where, i);
+      if (tree_kind(b) != T_BLOCK)
+         continue;
+
+      const int ndecls = tree_decls(b);
+      for (int j = 0; j < ndecls; j++) {
+         tree_t d = tree_decl(b, j);
+         if (tree_kind(d) != T_VERILOG)
+            continue;
+
+         vlog_node_t map = tree_vlog(d);
+         if (vlog_kind(map) != V_PORT_MAP)
+            continue;
+
+         bool found = false;
+         vlog_visit_only(vlog_value(map), elab_unbound_name_cb, &found,
+                         V_HIER_REF);
+
+         if (found)
+            vlog_rewrite(map, NULL, elab_rewrite_hier_ref_cb, rw);
+      }
+   }
+}
+
 static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
 {
    elab_rewrite_t rw = {
@@ -6906,6 +6945,9 @@ static void elab_fold_hrefs(const elab_href_t *href, const elab_ctx_t *ctx)
       vlog_rewrite(d, NULL, elab_rewrite_hier_ref_cb, &rw);
       vlog_visit_only(d, elab_subr_name_cb, rw.subrs, V_HIER_REF);
    }
+
+   if (error_count() == 0)
+      elab_fold_connections(&rw);
 
    hset_free(rw.bound);
    hash_free(rw.subrs);

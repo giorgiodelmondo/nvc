@@ -498,6 +498,12 @@ entries set the timing generics of VITAL models named as in IEEE
 and
 .Ql $recrem
 are annotated; delays of module paths are not yet annotated.
+.\" --init-zero
+.It Fl \-init\-zero
+Verilog variables which have no initial value start at zero in place of X.
+Some models are written for simulators with only two states and do not work
+otherwise.
+Nets are not changed.
 .\" --no-specify
 .It Fl \-no\-specify
 Ignore the delays of module paths in Verilog

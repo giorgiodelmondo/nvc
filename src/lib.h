@@ -32,6 +32,7 @@ typedef struct {
    bool  no_specify;
    bool  no_assertions;
    bool  no_unique;
+   bool  init_zero;
 } unit_meta_t;
 
 lib_t lib_find(ident_t name);

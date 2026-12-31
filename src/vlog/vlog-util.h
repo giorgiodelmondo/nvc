@@ -72,6 +72,7 @@ int vlog_shape_unpacked(vlog_shape_t s);
 bool vlog_shape_dynamic(vlog_shape_t s);
 bool vlog_is_assoc_dim(vlog_node_t dim);
 bool vlog_is_key_type(vlog_node_t type);
+vlog_node_t vlog_dynamic_default(vlog_node_t v);
 vlog_node_t vlog_assoc_dim(vlog_node_t v);
 bool vlog_same_keys(vlog_node_t a, vlog_node_t b);
 bool vlog_has_assoc_select(vlog_node_t v);

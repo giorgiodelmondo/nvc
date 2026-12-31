@@ -2189,3 +2189,7 @@ comb20          verilog
 process1        verilog,gold
 ifslice1        verilog,gold
 strparam1       verilog,gold
+writemem1       verilog
+hiername4       verilog,gold
+dynnew1         verilog,gold
+initzero1       verilog,init-zero

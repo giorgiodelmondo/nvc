@@ -1794,6 +1794,46 @@ static inline bool index_valid(rt_index_t *index, unsigned offset)
       return offset % -(index->how) == 0;
 }
 
+static void put_index(rt_index_t *index, int key, rt_nexus_t *n)
+{
+   index->nexus[key] = n;
+
+   for (int i = 0; i < INDEX_LEVELS; i++, key >>= 6)
+      index->used[i][key >> 6] |= UINT64_C(1) << (key & 63);
+}
+
+static int last_index(rt_index_t *index, int key)
+{
+   // Last entry in use which is not after this one or minus one
+
+   for (int i = 0; i < INDEX_LEVELS; i++) {
+      const uint64_t before = ~UINT64_C(0) >> (63 - (key & 63));
+      uint64_t word = index->used[i][key >> 6] & before;
+
+      if (i == INDEX_LEVELS - 1) {
+         while (word == 0 && key >= 64) {
+            key = (key & ~63) - 1;
+            word = index->used[i][key >> 6];
+         }
+      }
+
+      if (word != 0) {
+         key = (key & ~63) | (63 - __builtin_clzll(word));
+         while (i-- > 0)
+            key = key << 6 | (63 - __builtin_clzll(index->used[i][key]));
+
+         return key;
+      }
+
+      if ((key >>= 6) == 0)
+         return -1;
+
+      key--;
+   }
+
+   return -1;
+}
+
 static void build_index(rt_signal_t *signal)
 {
    const unsigned signal_w = signal->shared.size / signal->nexus.size;
@@ -1822,14 +1862,26 @@ static void build_index(rt_signal_t *signal)
    TRACE("create index for signal %pi how=%d count=%d",
          tree_ident(signal->where), how, count);
 
-   rt_index_t *index = xcalloc_flex(sizeof(rt_index_t), count,
-                                    sizeof(rt_nexus_t *));
+   size_t nwords[INDEX_LEVELS], total = 0;
+   for (int i = 0, n = count; i < INDEX_LEVELS; i++) {
+      n = (n + 63) / 64;
+      total += (nwords[i] = n);
+   }
+
+   // The masks follow the array of nexuses
+   STATIC_ASSERT(sizeof(uint64_t) == sizeof(rt_nexus_t *));
+   rt_index_t *index = xcalloc_flex(sizeof(rt_index_t), count + total,
+                                    sizeof(uint64_t));
    index->how = how;
+
+   uint64_t *masks = (uint64_t *)(index->nexus + count);
+   for (int i = 0; i < INDEX_LEVELS; masks += nwords[i++])
+      index->used[i] = masks;
 
    n = &(signal->nexus);
    for (int i = 0, offset = 0; i < signal->n_nexus;
         i++, offset += n->width, n = n->chain) {
-      index->nexus[map_index(index, offset)] = n;
+      put_index(index, map_index(index, offset), n);
    }
 
    free(signal->index);
@@ -1849,7 +1901,7 @@ static void update_index(rt_signal_t *s, rt_nexus_t *n)
    else {
       const int elt = map_index(s->index, offset);
       assert(s->index->nexus[elt] == NULL);
-      s->index->nexus[elt] = n;
+      put_index(s->index, elt, n);
    }
 }
 
@@ -1874,14 +1926,12 @@ static rt_nexus_t *lookup_index(rt_signal_t *s, int *offset)
    }
    else {
       const int key = map_index(s->index, *offset);
-      for (int k = key; k >= 0; k--) {
-         rt_nexus_t *n = s->index->nexus[k];
-         if (n != NULL) {
-            *offset = unmap_index(s->index, key - k);
-            return n;
-         }
-      }
-      return &(s->nexus);
+      const int k = s->index->nexus[key] ? key : last_index(s->index, key);
+      if (k < 0)
+         return &(s->nexus);
+
+      *offset = unmap_index(s->index, key - k);
+      return s->index->nexus[k];
    }
 }
 

@@ -661,6 +661,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-specify",       no_argument,       0, 'Y' },
       { "no-assertions",    no_argument,       0, 'A' },
       { "no-unique-checks", no_argument,       0, 'U' },
+      { "init-zero",        no_argument,       0, 'z' },
       { "generic-default",  required_argument, 0, 'D' },
       { 0, 0, 0, 0 }
    };
@@ -740,6 +741,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       case 'A':
          opt_set_int(OPT_NO_ASSERTIONS, 1);
          meta.no_assertions = true;
+         break;
+      case 'z':
+         opt_set_int(OPT_INIT_ZERO, 1);
+         meta.init_zero = true;
          break;
       case 'U':
          opt_set_int(OPT_NO_UNIQUE, 1);
@@ -1353,6 +1358,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    opt_set_int(OPT_NO_TCHECKS, meta->no_tchecks);
    opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
    opt_set_int(OPT_NO_UNIQUE, meta->no_unique);
+   opt_set_int(OPT_INIT_ZERO, meta->init_zero);
 
    warn_skipped_assertions(top, meta);
 
@@ -2915,6 +2921,8 @@ static void usage(void)
            { "-g NAME=VALUE", "Set top level generic NAME to VALUE" },
            { "--generic-default=NAME=VALUE",
              "Set generic NAME to VALUE where no generic map gives one" },
+           { "--init-zero",
+             "Verilog variables start at zero in place of X" },
            { "-j, --jit", "Enable just-in-time compilation during simulation" },
            { "-O0, -O1, -O2, -O3", "Set optimisation level (default is -O2)" },
            { "--no-assertions",

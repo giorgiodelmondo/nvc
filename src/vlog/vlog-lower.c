@@ -3676,11 +3676,31 @@ static mir_value_t vlog_lower_dynamic_new(vlog_gen_t *g, vlog_node_t v)
    mir_value_t size = vlog_lower_rvalue(g, vlog_left(v));
    mir_value_t count = vlog_array_index(g, size);
 
+   vlog_node_t def = vlog_dynamic_default(v);
+
    mir_value_t init = MIR_NULL_VALUE;
-   if (vlog_has_value(v))
+   if (vlog_has_value(v) && def == NULL)
       init = vlog_lower_to_array(g, &type, vlog_value(v), true);
 
    mir_value_t handle = vlog_new_array(g, &info, count);
+
+   if (def != NULL) {
+      mir_value_t value = vlog_lower_element(g, &info, def);
+
+      open_array_t array;
+      vlog_open_array(g, &info, handle, &array);
+
+      vlog_each_t each;
+      mir_value_t nth = vlog_each_start(g, &each, count);
+      mir_value_t ptr = vlog_array_element(g, &info, &array, nth);
+
+      if (info.layout & (ARRAY_HANDLES | ARRAY_EMBEDDED))
+         value = vlog_share_value(g, type.elem, value);
+
+      vlog_store_object(g, ptr, info.nelems, value);
+      vlog_each_end(g, &each);
+      return handle;
+   }
 
    if (!vlog_is_zero_default(g, &info))
       vlog_string_op(g, ARRAY_FILL, t_handle, 3, handle,
@@ -11008,7 +11028,7 @@ static mir_value_t vlog_lower_default_value(vlog_gen_t *g,
    switch (mir_get_class(g->mu, ti->type)) {
    case MIR_TYPE_VEC2:
    case MIR_TYPE_VEC4:
-      if (ti->twostate)
+      if (ti->twostate || opt_get_int(OPT_INIT_ZERO))
          return vlog_lower_zero(g, ti->type);
       else
          return vlog_lower_x(g, ti->type);
@@ -16485,7 +16505,9 @@ static void vlog_lower_var_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
       value = mir_build_unpack(g->mu, all, 0, vlog_add_bits(g, total_size));
    }
    else
-      value = mir_const(g->mu, ti->unpacked, ti->twostate ? LOGIC_0 : LOGIC_X);
+      value = mir_const(g->mu, ti->unpacked,
+                        ti->twostate || opt_get_int(OPT_INIT_ZERO)
+                        ? LOGIC_0 : LOGIC_X);
 
    mir_value_t count = mir_const(g->mu, t_offset, total_size);
    mir_value_t size = mir_const(g->mu, t_offset, ti->elemsz);

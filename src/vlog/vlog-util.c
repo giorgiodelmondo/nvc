@@ -1503,6 +1503,21 @@ bool vlog_is_key_type(vlog_node_t type)
    }
 }
 
+vlog_node_t vlog_dynamic_default(vlog_node_t v)
+{
+   // The value of all the elements in new[n]('{ default : value })
+
+   if (!vlog_has_value(v))
+      return NULL;
+
+   vlog_node_t p = vlog_value(v);
+   if (vlog_kind(p) != V_PATTERN_EXPR || vlog_params(p) != 1
+       || vlog_has_value(p) || vlog_has_left(vlog_param(p, 0)))
+      return NULL;
+
+   return vlog_right(vlog_param(p, 0));
+}
+
 vlog_node_t vlog_assoc_dim(vlog_node_t v)
 {
    // Dimension of an expression or object which is an associative array or

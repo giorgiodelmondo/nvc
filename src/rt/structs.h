@@ -288,8 +288,11 @@ typedef struct _sig_shared {
    uint8_t     data[];
 } sig_shared_t;
 
+#define INDEX_LEVELS 3
+
 typedef struct {
    int         how;
+   uint64_t   *used[INDEX_LEVELS];   // Entries of the level below in use
    rt_nexus_t *nexus[];
 } rt_index_t;
 
