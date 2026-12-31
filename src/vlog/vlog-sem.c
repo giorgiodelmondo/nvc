@@ -4114,6 +4114,15 @@ static type_mask_t vlog_check_method_call(vlog_node_t v)
    if (mask == TM_ERROR)
       return TM_ERROR;
 
+   vlog_node_t type = vlog_get_type(vlog_value(v));
+   if (type != NULL && vlog_kind(type) != V_ENUM_DECL
+       && !is_dependent_type(type)) {
+      // Was a type parameter when the name of the method was resolved
+      error_at(vlog_loc(v), "a value which is not an enumeration has no "
+               "method named %pQ", vlog_ident(v));
+      return TM_ERROR;
+   }
+
    const bool has_step =
       method == V_METHOD_ENUM_NEXT || method == V_METHOD_ENUM_PREV;
 

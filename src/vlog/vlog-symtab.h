@@ -40,6 +40,14 @@ void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v);
 
 void vlog_symtab_suppress(vlog_symtab_t *st);
 
+typedef struct {
+   loc_t  loc;
+   char  *text;
+} vlog_missing_t;
+
+vlog_missing_t *vlog_symtab_defer_missing(vlog_symtab_t *st,
+                                          vlog_missing_t *m);
+
 vlog_node_t vlog_symtab_query(vlog_symtab_t *st, ident_t name);
 vlog_node_t vlog_symtab_query_unit(vlog_symtab_t *st, ident_t name);
 vlog_node_t vlog_symtab_query_package(vlog_symtab_t *st, vlog_node_t pack,

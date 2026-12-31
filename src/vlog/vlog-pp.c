@@ -883,8 +883,22 @@ static void p_actual_argument(macro_t *m, int pos)
    char *buf;
    if (tb_len(tb) == 0 && m->args.items[pos].def != NULL)
       buf = xstrdup(m->args.items[pos].def);
-   else
+   else {
       buf = tb_claim(tb);
+
+      // White space around the argument is not part of it, but it ends an
+      // escaped identifier
+      size_t len = strlen(buf);
+      while (len > 0 && isspace_iso88591(buf[len - 1]))
+         len--;
+
+      size_t start = len;
+      while (start > 0 && !isspace_iso88591(buf[start - 1]))
+         start--;
+
+      if (buf[len] != '\0' && memchr(buf + start, '\\', len - start) == NULL)
+         buf[len] = '\0';
+   }
 
    hash_put(macro_args, m->args.items[pos].name, buf);
 }

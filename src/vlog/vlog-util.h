@@ -100,6 +100,7 @@ int vlog_max_selects(vlog_node_t v);
 bool is_top_level(vlog_node_t v);
 bool is_data_type(vlog_node_t v);
 bool is_dependent_type(vlog_node_t v);
+bool vlog_is_unresolved_name(vlog_node_t v);
 bool is_twostate_type(vlog_node_t dt);
 bool vlog_has_type_params(vlog_node_t v);
 bool vlog_has_unpacked_dims(vlog_node_t dt);

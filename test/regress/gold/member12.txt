@@ -1,0 +1,4 @@
+struct has no field named 'zz'
+while elaborating member12.u1.full
+struct has no field named 'd'
+while elaborating member12.u2.other

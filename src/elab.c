@@ -3063,10 +3063,20 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
    const int nports = vlog_kind(mod) == V_PROGRAM ? 0 : vlog_ports(mod);
    const int nparams = vlog_params(inst);
 
-   if (nparams > nports) {
+   ident_t star_name = ident_new("*");
+
+   // The name ".*" may be given even if it does not connect any port
+   int nconns = nparams;
+   for (int i = 0; i < nparams && nconns > nports; i++) {
+      vlog_node_t conn = vlog_param(inst, i);
+      if (vlog_has_ident(conn) && vlog_ident(conn) == star_name)
+         nconns--;
+   }
+
+   if (nconns > nports) {
       error_at(vlog_loc(inst), "expected at most %d port connections for "
                "module %pQ but found %d", nports, vlog_ident2(ei->body),
-               nparams);
+               nconns);
       return;
    }
 
@@ -3075,7 +3085,6 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
 
    SCOPED_A(vlog_node_t) missing = AINIT;
 
-   ident_t star_name = ident_new("*");
    vlog_node_t star = NULL;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t conn = vlog_param(inst, i);
@@ -6488,6 +6497,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          if (vlog_kind(base) == V_HIER_REF && vlog_has_ref(base)
              && (d = elab_find_member(v)) != NULL)
             vlog_set_ref(v, d);
+         else if (!early && !vlog_has_ref(v)
+                  && vlog_kind(base) == V_HIER_REF && vlog_has_ref(base))
+            error_at(vlog_loc(v), "%pQ is not a member of a structure in "
+                     "that instance", vlog_ident(v));
       }
       return v;
    case V_BIT_SELECT:
@@ -6551,6 +6564,16 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
             vlog_node_t size = elab_array_size(m);
             if (size != NULL)
                return size;
+
+            if (!early && error_count() == base_errors
+                && (vlog_kind(h) == V_MEMBER_REF
+                    || (vlog_kind(h) == V_HIER_REF
+                        && vlog_kind(vlog_ref(h)) == V_VAR_DECL
+                        && !vlog_has_objects(vlog_ref(h))))) {
+               error_at(vlog_loc(v), "%pQ is not a member of a structure in "
+                        "that instance", vlog_ident(v));
+               return v;
+            }
          }
       }
 

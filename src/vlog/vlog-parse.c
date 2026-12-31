@@ -184,6 +184,8 @@ static A(pending_check_t)  ready_checks;
 static A(open_check_t)     open_checks;    // No disable condition
 static A(ident_t)          check_names;
 static hash_t             *unique_names;   // Count of names from a location
+static vlog_missing_t     *missing_member; // In this generate block
+static bool                syntax_error;
 
 static const struct {
    const char *name;
@@ -520,6 +522,7 @@ static vlog_node_t peek_reference(void)
 
 static void vlog_parse_error_cb(void)
 {
+   syntax_error = true;
    vlog_symtab_suppress(symtab);
 }
 
@@ -1177,13 +1180,40 @@ static vlog_node_t p_unsigned_number(void)
    return v;
 }
 
+static bool is_split_number(void)
+{
+   // True if the next tokens are the size and the value of one number: the
+   // lexer cannot join them if one is from the expansion of a macro
+
+   if (peek() != tUNSNUM || peek_nth(2) != tNUMBER)
+      return false;
+
+   const char *str =
+      state.tokenq[(state.tokenq_tail + 1) & (TOKENQ_SIZE - 1)].lval.str;
+   return str[0] == '\'' && strchr("sSbBoOdDhH", str[1]) != NULL;
+}
+
 static vlog_node_t p_integral_number(void)
 {
    // decimal_number | octal_number | binary_number | hex_number
 
    BEGIN("integral number");
 
-   if (peek() == tUNSNUM)
+   if (is_split_number()) {
+      consume(tUNSNUM);
+      char *size LOCAL = state.last_lval.str;
+
+      consume(tNUMBER);
+      char *value LOCAL = state.last_lval.str;
+
+      char *str LOCAL = xasprintf("%s%s", size, value);
+
+      vlog_node_t v = vlog_new(V_NUMBER);
+      vlog_set_number(v, number_new(str, CURRENT_LOC));
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+   else if (peek() == tUNSNUM)
       return p_unsigned_number();
    else {
       number_t n;
@@ -4755,7 +4785,15 @@ static vlog_node_t p_pattern_or_expression(vlog_node_t dt)
    // The type of an assignment pattern is given by its context which is
    // the same for the operands of the conditional operator
 
-   if (peek() == tTICK)
+   if (peek() == tTICK && dt != NULL && vlog_is_unresolved_name(dt)) {
+      // The type is that of an object in another instance
+      const bool save = untyped_pattern;
+      untyped_pattern = true;
+      vlog_node_t v = p_assignment_pattern_expression(NULL);
+      untyped_pattern = save;
+      return v;
+   }
+   else if (peek() == tTICK)
       return p_assignment_pattern_expression(dt ? vlog_pattern_type(dt) : NULL);
    else if (peek() == tNEW && peek_nth(2) == tLSQUARE && dt != NULL)
       return p_dynamic_array_new(vlog_value_type(dt));
@@ -7329,6 +7367,20 @@ static void p_list_of_variable_assignments(vlog_node_t parent)
    } while (optional(tCOMMA));
 }
 
+static bool declare_before_value(vlog_node_t v)
+{
+   // The initial value can use the variable itself, for example to call a
+   // method which depends only on its type.  The name keeps the meaning it
+   // already has if it is declared in an outer scope.
+
+   if (vlog_symtab_query(symtab, vlog_ident(v)) != NULL)
+      return false;
+
+   vlog_set_loc(v, &state.last_loc);
+   vlog_symtab_put(symtab, v);
+   return true;
+}
+
 static void p_for_variable_declaration(vlog_node_t parent)
 {
    // [ var ] data_type variable_identifier = expression
@@ -7346,6 +7398,8 @@ static void p_for_variable_declaration(vlog_node_t parent)
       vlog_set_type(v, dt);
       vlog_set_flags(v, VLOG_F_AUTOMATIC);
 
+      const bool declared = declare_before_value(v);
+
       consume(tEQ);
 
       vlog_set_value(v, p_expression());
@@ -7353,7 +7407,8 @@ static void p_for_variable_declaration(vlog_node_t parent)
       vlog_set_loc(v, CURRENT_LOC);
       vlog_add_decl(parent, v);
 
-      vlog_symtab_put(symtab, v);
+      if (!declared)
+         vlog_symtab_put(symtab, v);
    } while (peek_nth(2) == tID && peek_nth(3) == tEQ && optional(tCOMMA));
 }
 
@@ -12375,7 +12430,10 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
    else
       add_type_dimensions(v, datatype);
 
+   bool declared = false;
    if (optional(tEQ)) {
+      declared = declare_before_value(v);
+
       if (peek() == tNEW && peek_nth(2) == tLSQUARE)
          vlog_set_value(v, p_dynamic_array_new(vlog_value_type(v)));
       else if (peek() == tNEW)
@@ -12385,7 +12443,10 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
    }
 
    vlog_set_loc(v, CURRENT_LOC);
-   vlog_symtab_put(symtab, v);
+
+   if (!declared)
+      vlog_symtab_put(symtab, v);
+
    return v;
 }
 
@@ -15512,6 +15573,75 @@ static void put_generate_blocks(vlog_node_t v, vlog_node_t group)
    }
 }
 
+static void missing_diag_cb(diag_t *d, void *context)
+{
+   // Every error after the first member that was not found may be a
+   // consequence of it
+
+   if (missing_member != NULL && missing_member->text != NULL)
+      diag_suppress(d, true);
+}
+
+static vlog_node_t replace_generate_block(vlog_node_t b, vlog_missing_t *m)
+{
+   // The block refers to a member of a structure that does not exist: this
+   // is allowed if the block is not selected so only report an error when
+   // it is elaborated, see 1800-2023 section 27.5
+
+   vlog_node_t text = vlog_new(V_STRING);
+   vlog_set_loc(text, &(m->loc));
+   vlog_set_number(text, number_from_string(m->text, strlen(m->text)));
+
+   vlog_node_t call = vlog_new(V_SYS_TCALL);
+   vlog_set_loc(call, &(m->loc));
+   vlog_set_ident(call, ident_new("$error"));
+   vlog_add_param(call, text);
+
+   vlog_node_t new = vlog_new(V_GEN_BLOCK);
+   vlog_set_loc(new, vlog_loc(b));
+   vlog_set_ident(new, vlog_ident(b));
+   vlog_add_stmt(new, call);
+
+   return new;
+}
+
+static vlog_node_t p_conditional_block(void)
+{
+   // generate_block
+
+   if (peek() == tIF || peek() == tCASE)
+      return p_generate_block(true);
+
+   vlog_missing_t missing = { .loc = LOC_INVALID };
+   vlog_missing_t *save = vlog_symtab_defer_missing(symtab, &missing);
+   missing_member = &missing;
+
+   const bool save_syntax_error = syntax_error;
+   syntax_error = false;
+
+   if (save == NULL)
+      diag_add_hint_fn(missing_diag_cb, NULL);
+
+   vlog_node_t b = p_generate_block(true);
+
+   if (save == NULL)
+      diag_remove_hint_fn(missing_diag_cb, NULL);
+
+   vlog_symtab_defer_missing(symtab, save);
+   missing_member = save;
+
+   if (missing.text != NULL) {
+      if (syntax_error)
+         error_at(&missing.loc, "%s", missing.text);
+
+      b = replace_generate_block(b, &missing);
+      free(missing.text);
+   }
+
+   syntax_error |= save_syntax_error;
+   return b;
+}
+
 static vlog_node_t p_generate_block(bool conditional)
 {
    // generate_item
@@ -15620,7 +15750,7 @@ static vlog_node_t p_if_generate_construct(void)
    consume(tRPAREN);
 
    vlog_set_loc(c0, CURRENT_LOC);
-   vlog_add_stmt(c0, p_generate_block(true));
+   vlog_add_stmt(c0, p_conditional_block());
 
    vlog_add_cond(v, c0);
 
@@ -15636,7 +15766,7 @@ static vlog_node_t p_if_generate_construct(void)
          consume(tRPAREN);
 
          vlog_set_loc(cn, CURRENT_LOC);
-         vlog_add_stmt(cn, p_generate_block(true));
+         vlog_add_stmt(cn, p_conditional_block());
 
          vlog_add_cond(v, cn);
       }
@@ -15644,7 +15774,7 @@ static vlog_node_t p_if_generate_construct(void)
          // else generate_block (no condition = default branch)
          vlog_node_t ce = vlog_new(V_COND);
          vlog_set_loc(ce, &state.last_loc);
-         vlog_add_stmt(ce, p_generate_block(true));
+         vlog_add_stmt(ce, p_conditional_block());
 
          vlog_add_cond(v, ce);
          break;
@@ -15721,7 +15851,7 @@ static vlog_node_t p_case_generate_construct(void)
       }
 
       vlog_set_loc(cn, CURRENT_LOC);
-      vlog_add_stmt(cn, p_generate_block(true));
+      vlog_add_stmt(cn, p_conditional_block());
       vlog_add_cond(v, cn);
    }
 

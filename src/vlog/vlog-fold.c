@@ -358,6 +358,11 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       }
       else {
          vlog_node_t value = vlog_value(v), type = vlog_get_type(value);
+         if (type != NULL && is_dependent_type(type)) {
+            ctx->later++;
+            return FOLD_LATER;
+         }
+
          assert(type != NULL && vlog_kind(type) == V_ENUM_DECL);
 
          const int ndecls = vlog_decls(type);

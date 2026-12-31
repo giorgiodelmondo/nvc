@@ -1964,6 +1964,22 @@ bool is_data_type(vlog_node_t v)
    }
 }
 
+bool vlog_is_unresolved_name(vlog_node_t v)
+{
+   // Part of an object in another instance which is found during
+   // elaboration
+
+   switch (vlog_kind(v)) {
+   case V_HIER_REF:
+      return !vlog_has_ref(v);
+   case V_BIT_SELECT:
+   case V_MEMBER_REF:
+      return vlog_is_unresolved_name(vlog_value(v));
+   default:
+      return false;
+   }
+}
+
 bool is_dependent_type(vlog_node_t v)
 {
    // True if the type is a type parameter without a value yet or a packed

@@ -306,11 +306,9 @@ number_t number_new(const char *str, const loc_t *loc)
    default: result->issigned = true; break;
    }
 
-   if (*p == '_')
-      error_at(loc, "number cannot start with an underscore");
-
-   // Skip optional spaces after the radix
-   while (isspace_iso88591(*p))
+   // Skip optional spaces after the radix and, like other tools, also
+   // underscores before the first digit
+   while (isspace_iso88591(*p) || *p == '_')
       p++;
 
    // An unsized literal is extended if the top bit is unknown but is not

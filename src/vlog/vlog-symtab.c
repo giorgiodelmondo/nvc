@@ -57,6 +57,7 @@ typedef struct _vlog_symtab {
    vlog_node_t      ambiguous;
    unsigned         ndisable;
    vlog_symbol_t    member;     // Last member of a class that was found
+   vlog_missing_t  *missing;    // Members missing in a generate block
 } vlog_symtab_t;
 
 typedef struct _vlog_scope {
@@ -451,7 +452,9 @@ void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind)
 static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
 {
    vlog_node_t prefix = vlog_value(v), type = vlog_get_type(prefix);
-   if (type == NULL && vlog_kind(prefix) == V_BIT_SELECT) {
+   if (type == NULL && vlog_is_unresolved_name(prefix))
+      return;
+   else if (type == NULL && vlog_kind(prefix) == V_BIT_SELECT) {
       error_at(vlog_loc(prefix), "selected element is not a struct, union, "
                "or class");
       return;
@@ -485,6 +488,17 @@ static void lookup_member(vlog_symtab_t *st, vlog_node_t v)
          vlog_set_ref(v, d);
          return;
       }
+   }
+
+   if (st->missing != NULL && kind != V_CLASS_DECL) {
+      // Only an error if this generate block is elaborated
+      if (st->missing->text == NULL) {
+         st->missing->loc  = *vlog_loc(v);
+         st->missing->text =
+            xasprintf("%s has no field named '%s'",
+                      kind == V_STRUCT_DECL ? "struct" : "union", istr(id));
+      }
+      return;
    }
 
    diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
@@ -624,6 +638,14 @@ static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
       return;
    }
    else if (!is_string && is_dependent_type(type)) {
+      // The type is an enumeration if the method is one of these: this is
+      // checked when the module is analysed again with the actual type
+      vlog_method_t m = get_builtin_method(st, V_ENUM_DECL, vlog_ident(v));
+      if (m != V_METHOD_USER) {
+         vlog_set_subkind(v, m);
+         return;
+      }
+
       error_at(vlog_loc(v), "sorry, methods of type parameters are not "
                "supported");
       return;
@@ -926,6 +948,17 @@ bool vlog_symtab_imported(vlog_symtab_t *st, vlog_node_t pack)
    }
 
    return false;
+}
+
+vlog_missing_t *vlog_symtab_defer_missing(vlog_symtab_t *st,
+                                          vlog_missing_t *m)
+{
+   // Save the first reference to a member that does not exist in M instead
+   // of reporting an error, and return the previous value
+
+   vlog_missing_t *old = st->missing;
+   st->missing = m;
+   return old;
 }
 
 void vlog_symtab_suppress(vlog_symtab_t *st)

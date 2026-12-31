@@ -130,7 +130,7 @@ INTEGER         [0-9][0-9_]*
 EXPONENT        [Ee][+-]?{INTEGER}
 DECIMAL         {INTEGER}(\.{INTEGER})?{EXPONENT}?
 HEX             [0-9a-fA-FzZxX][0-9a-fA-FzZxX_]*
-VLOG_DIGITS     [0-9a-fA-FzZxX?][0-9a-fA-FzZxX?_]*
+VLOG_DIGITS     _*[0-9a-fA-FzZxX?][0-9a-fA-FzZxX?_]*
 BASED_HASH      {INTEGER}[#]{HEX}(\.{HEX})?[#]{EXPONENT}?
 BASED_COLON     {INTEGER}[:]{HEX}(\.{HEX})?[:]{EXPONENT}?
 BASED           {BASED_HASH}|{BASED_COLON}
