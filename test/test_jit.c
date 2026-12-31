@@ -1277,7 +1277,7 @@ START_TEST(test_cfg1)
 }
 END_TEST
 
-START_TEST(test_cfg2)
+START_TEST(test_cfg_live)
 {
    jit_t *j = get_jit();
 
@@ -2436,7 +2436,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_assemble1);
    tcase_add_test(tc, test_assemble2);
    tcase_add_test(tc, test_cfg1);
-   tcase_add_test(tc, test_cfg2);
+   tcase_add_test(tc, test_cfg_live);
    tcase_add_test(tc, test_lvn1);
    tcase_add_test(tc, test_lvn2);
    tcase_add_test(tc, test_lvn3);
