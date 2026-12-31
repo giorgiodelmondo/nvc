@@ -1175,6 +1175,13 @@ static tree_t simp_choice(tree_t t, simp_ctx_t *ctx)
 
    if (tree_has_name(t)) {
       tree_t n = tree_name(t);
+
+      // The bounds of an unconstrained constant are those of its value
+      while (tree_kind(n) == T_REF && tree_kind(tree_ref(n)) == T_CONST_DECL
+             && tree_has_value(tree_ref(n))
+             && type_is_unconstrained(tree_type(n)))
+         n = tree_value(tree_ref(n));
+
       tree_set_name(t, simp_static_expr(n, ctx));
    }
    else if (tree_ranges(t) > 0) {

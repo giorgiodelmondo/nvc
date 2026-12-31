@@ -972,9 +972,11 @@ static bool sem_check_const_decl(tree_t t, nametab_t *tab)
          tree_set_flag(t, TREE_F_GLOBALLY_STATIC);
 
          // A reference to a constant with a locally static subype and
-         // locally static value is locally static
+         // locally static value is locally static, and the bounds of an
+         // unconstrained constant are those of the value
          if (sem_locally_static(value)
-             && sem_static_subtype(type, sem_locally_static))
+             && ((type_is_unconstrained(type) && standard() >= STD_08)
+                 || sem_static_subtype(type, sem_locally_static)))
             tree_set_flag(t, TREE_F_LOCALLY_STATIC);
       }
    }
