@@ -51,6 +51,7 @@ static vlog_node_t      index_prefix;     // Array for $ in an index
 static with_clause_t   *with_clause;      // Innermost iterator
 static bool             in_program;
 static vlog_net_kind_t  implicit_kind;
+static A(vlog_node_t)   delayed_nets;     // Assigned by timing checks
 static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
@@ -17294,6 +17295,18 @@ static vlog_node_t p_controlled_timing_check_event(void)
    return v;
 }
 
+static vlog_node_t limit_to_longint(vlog_node_t v)
+{
+   vlog_node_t type = make_integer_atom_type(DT_LONGINT);
+   vlog_set_flags(type, VLOG_F_SIGNED);
+
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_type(cast, type);
+   vlog_set_value(cast, v);
+   vlog_set_loc(cast, vlog_loc(v));
+   return cast;
+}
+
 static vlog_node_t p_timing_check_limit(void)
 {
    // expression
@@ -17302,7 +17315,15 @@ static vlog_node_t p_timing_check_limit(void)
 
    // A min:typ:max triple is not in the grammar but is common in
    // vendor simulation models and accepted by other simulators
-   return scale_delay(p_mintypmax_expression(NULL));
+   vlog_node_t v = p_mintypmax_expression(NULL);
+   if (vlog_kind(v) == V_NUMBER)
+      return scale_delay(v);
+
+   // The limit may be negative so must be extended with the sign
+   if (!may_be_real(v))
+      v = limit_to_longint(v);
+
+   return limit_to_longint(scale_delay(v));
 }
 
 static vlog_node_t p_notifier(void)
@@ -17479,16 +17500,71 @@ static vlog_node_t p_width_timing_check(void)
    return v;
 }
 
-static vlog_node_t p_delayed_data_or_reference(void)
+static vlog_node_t negate_limit(vlog_node_t limit)
+{
+   vlog_node_t minus = vlog_new(V_UNARY);
+   vlog_set_subkind(minus, V_UNARY_NEG);
+   vlog_set_value(minus, limit);
+   vlog_set_loc(minus, vlog_loc(limit));
+   return minus;
+}
+
+static void p_delayed_data_or_reference(vlog_node_t event, vlog_node_t limit)
 {
    // terminal_identifier
    //   | terminal_identifier [ constant_mintypmax_expression ]
 
    BEGIN("delayed data/reference");
 
-   p_identifier();
+   vlog_symtab_set_implicit(symtab, implicit_kind);
+   vlog_node_t target = p_net_lvalue();
+   vlog_symtab_set_implicit(symtab, V_NET_NONE);
 
-   return NULL;
+   for (int i = 0; i < delayed_nets.count; i++) {
+      if (vlog_equal_node(vlog_target(delayed_nets.items[i]), target))
+         return;   // Used in several timing checks
+   }
+
+   vlog_node_t source = vlog_param(event, 0);
+   if (vlog_kind(source) == V_EVENT)
+      source = vlog_value(source);
+
+   // The net has the value of the event with a delay that makes a
+   // negative limit positive, see 1800-2023 section 31.9
+   vlog_node_t v = vlog_new(V_ASSIGN);
+   vlog_set_target(v, target);
+   vlog_set_ident(v, default_label("assign"));
+   vlog_set_value(v, source);
+
+   if (vlog_kind(limit) != V_NUMBER) {
+      vlog_node_t zero = vlog_new(V_NUMBER);
+      vlog_set_number(zero, number_from_int(0));
+      vlog_set_loc(zero, vlog_loc(limit));
+
+      vlog_node_t negative = vlog_new(V_BINARY);
+      vlog_set_subkind(negative, V_BINARY_LT);
+      vlog_set_left(negative, limit);
+      vlog_set_right(negative, zero);
+      vlog_set_loc(negative, vlog_loc(limit));
+
+      vlog_node_t minus = negate_limit(limit);
+
+      vlog_node_t value = vlog_new(V_COND_EXPR);
+      vlog_set_value(value, negative);
+      vlog_set_left(value, minus);
+      vlog_set_right(value, zero);
+      vlog_set_loc(value, vlog_loc(limit));
+
+      vlog_node_t delay = vlog_new(V_DELAY_CONTROL);
+      vlog_set_value(delay, value);
+      vlog_set_loc(delay, vlog_loc(limit));
+
+      vlog_set_delay(v, delay);
+   }
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   APUSH(delayed_nets, v);
 }
 
 static vlog_node_t p_period_timing_check(void)
@@ -17522,6 +17598,17 @@ static vlog_node_t p_period_timing_check(void)
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
+}
+
+static void add_tcheck_threshold(vlog_node_t v, vlog_node_t threshold)
+{
+   if (vlog_params(v) == 3) {
+      vlog_node_t empty = vlog_new(V_EMPTY);
+      vlog_set_loc(empty, vlog_loc(threshold));
+      vlog_add_param(v, empty);   // No notifier
+   }
+
+   vlog_add_param(v, threshold);
 }
 
 static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
@@ -17565,11 +17652,11 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 
             if (optional(tCOMMA)) {
                if (not_at_token(tCOMMA, tRPAREN))
-                  p_delayed_data_or_reference();  // delayed_reference
+                  p_delayed_data_or_reference(ref, limit1);
 
                if (optional(tCOMMA)) {
                   if (not_at_token(tCOMMA, tRPAREN))
-                     p_delayed_data_or_reference();  // delayed_data
+                     p_delayed_data_or_reference(data, limit2);
                }
             }
          }
@@ -17610,6 +17697,13 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
       vlog_add_param(first, notifier);
       vlog_add_param(second, notifier);
    }
+
+   // If one of the limits is negative then the other check does not fail
+   // when the events are closer than this limit
+   if (vlog_kind(limit2) != V_NUMBER)
+      add_tcheck_threshold(first, negate_limit(limit2));
+   if (vlog_kind(limit1) != V_NUMBER)
+      add_tcheck_threshold(second, negate_limit(limit1));
 
    vlog_set_loc(first, CURRENT_LOC);
    vlog_set_loc(second, CURRENT_LOC);
@@ -19041,6 +19135,11 @@ static void p_non_port_module_item(vlog_node_t mod)
       break;
    case tSPECIFY:
       vlog_add_stmt(mod, p_specify_block());
+
+      for (int i = 0; i < delayed_nets.count; i++)
+         vlog_add_stmt(mod, delayed_nets.items[i]);
+
+      ACLEAR(delayed_nets);
       break;
    case tSPECPARAM:
       p_specparam_declaration(mod);

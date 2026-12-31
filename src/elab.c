@@ -4319,8 +4319,10 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    // The body is specific to the interface instances it is connected to
    const bool has_ifaces = elab_has_interface_ports(mod);
+   // or to the instance above which declares a subroutine it calls
+   const bool upward = !!(vlog_global_flags(orig) & VLOG_GF_UPWARD_CALL);
    const bool shared =
-      defparams.count == 0 && ncells == 0 && !has_ifaces && !nested
+      defparams.count == 0 && !upward && ncells == 0 && !has_ifaces && !nested
       && !elab_override_params(mod, NULL, list, label, ctx);
 
    bool fresh = false;

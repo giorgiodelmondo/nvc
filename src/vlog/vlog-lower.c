@@ -205,6 +205,8 @@ typedef struct {
 
 static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v);
+static mir_value_t vlog_lower_min_time(vlog_gen_t *g, mir_value_t a,
+                                       mir_value_t b);
 
 typedef enum {
    NOEDGE = 0x0,
@@ -5753,6 +5755,12 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    mir_type_t type = context;
    if (is_logical)
       type = MIR_NULL_TYPE;   // Both operands are self-determined
+   else if (!rhs_self_determined
+            && (vlog_is_real(lhs_expr) || vlog_is_real(rhs_expr))) {
+      // An operand that is not real is self-determined and then converted
+      // to real, see 1800-2023 section 11.8.1
+      type = MIR_NULL_TYPE;
+   }
    else if (!rhs_self_determined) {
       int size = vlog_width(lhs_expr);
       bool issigned = vlog_is_signed(lhs_expr);
@@ -6254,7 +6262,12 @@ static mir_value_t vlog_lower_operator_assignment(vlog_gen_t *g, vlog_node_t v)
          const bool is_signed = vlog_is_signed(target) && vlog_is_signed(expr);
          mir_type_t context = mir_vec4_type(g->mu, size, is_signed);
 
-         value = vlog_lower_with_context(g, expr, context);
+         // An operand that is not real is self-determined if the other is
+         if (vlog_is_real(target) || vlog_is_real(expr))
+            value = vlog_lower_rvalue(g, expr);
+         else
+            value = vlog_lower_with_context(g, expr, context);
+
          cur = vlog_lower_old_value(g, target);
 
          int64_t known;
@@ -9465,7 +9478,8 @@ static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
       }
    case V_COND_EXPR:
       {
-         mir_value_t test = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(v)));
+         mir_value_t cond = vlog_lower_rvalue(g, vlog_value(v));
+         mir_value_t test = vlog_lower_test(g, cond);
 
          mir_block_t left_bb = mir_add_block(g->mu);
          mir_block_t right_bb = mir_add_block(g->mu);
@@ -9481,6 +9495,36 @@ static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
          mir_build_jump(g->mu, merge_bb);
 
          mir_set_cursor(g->mu, right_bb, MIR_APPEND);
+
+         if (mir_is(g->mu, cond, MIR_TYPE_VEC4)) {
+            // The result is an empty string if the condition is ambiguous
+            // and the operands are different, see 1800-2023 section 11.4.11
+            mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
+            mir_value_t not =
+               mir_build_unary(g->mu, MIR_VEC_LOG_NOT, t_logic, cond);
+
+            mir_block_t false_bb = mir_add_block(g->mu);
+            mir_block_t unknown_bb = mir_add_block(g->mu);
+
+            mir_build_cond(g->mu, vlog_lower_test(g, not), false_bb,
+                           unknown_bb);
+
+            mir_set_cursor(g->mu, unknown_bb, MIR_APPEND);
+
+            mir_value_t left = vlog_lower_string(g, vlog_left(v));
+            mir_value_t right = vlog_lower_string(g, vlog_right(v));
+            mir_value_t equal =
+               vlog_compare_strings(g, V_BINARY_LOG_EQ, left, right);
+            mir_value_t empty = mir_const_vec(g->mu, t_string, 0, 0);
+            mir_value_t merged =
+               mir_build_select(g->mu, t_string, vlog_lower_test(g, equal),
+                                left, empty);
+            mir_build_store(g->mu, var, merged);
+            mir_build_jump(g->mu, merge_bb);
+
+            mir_set_cursor(g->mu, false_bb, MIR_APPEND);
+         }
+
          mir_build_store(g->mu, var, vlog_lower_string(g, vlog_right(v)));
          mir_build_jump(g->mu, merge_bb);
 
@@ -9956,7 +10000,45 @@ static bool is_select(vlog_node_t v)
    }
 }
 
-static bool vlog_is_computed_event(vlog_node_t v)
+typedef struct {
+   vlog_gen_t *g;
+   bool        result;
+} uses_shared_t;
+
+static void vlog_uses_shared_cb(vlog_node_t v, void *context)
+{
+   uses_shared_t *us = context;
+
+   if (us->result || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) != V_LOCAL_DECL && vlog_kind(d) != V_TF_PORT_DECL)
+      return;
+
+   int hops;
+   mir_value_t var = mir_search_object(us->g->mu, d, &hops);
+   if (mir_is_null(var) || mir_is_signal(us->g->mu, var))
+      return;
+
+   us->result = hops > 0 || us->g->fork != NULL || vlog_is_shared(us->g, d);
+}
+
+static bool vlog_waits_by_test(vlog_gen_t *g, vlog_node_t v)
+{
+   // True if the value of the expression depends on objects which cannot
+   // resume a process when they change.  This includes the variables of a
+   // subroutine that are changed by another process of a fork statement.
+
+   if (vlog_waits_for_objects(v))
+      return true;
+
+   uses_shared_t us = { .g = g };
+   vlog_visit_only(v, vlog_uses_shared_cb, &us, V_REF);
+   return us.result;
+}
+
+static bool vlog_is_computed_event(vlog_gen_t *g, vlog_node_t v)
 {
    // True if the value of the expression in an event control may be the
    // same after one of the objects used in it has changed
@@ -9965,7 +10047,7 @@ static bool vlog_is_computed_event(vlog_node_t v)
 
    vlog_node_t value = vlog_value(v);
    if (!vlog_is_dynamic(value) && !vlog_is_array(value)
-       && vlog_waits_for_objects(value))
+       && vlog_waits_by_test(g, value))
       return true;
 
    switch (vlog_kind(value)) {
@@ -10143,7 +10225,7 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
    case V_EVENT:
       {
          const v_event_kind_t kind = vlog_subkind(v);
-         if (kind == V_EVENT_LEVEL || vlog_is_computed_event(v)
+         if (kind == V_EVENT_LEVEL || vlog_is_computed_event(g, v)
              || (kind == V_EVENT_EDGE && vlog_is_array(vlog_value(v))))
             return vlog_lower_trigger(g, vlog_value(v));
          else {
@@ -10592,8 +10674,8 @@ static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
    int ntests = 0;
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
-      objects |= vlog_waits_for_objects(vlog_value(p));
-      if (vlog_is_computed_event(p) || vlog_params(p) > 0)
+      objects |= vlog_waits_by_test(g, vlog_value(p));
+      if (vlog_is_computed_event(g, p) || vlog_params(p) > 0)
          ntests++;
    }
 
@@ -10629,7 +10711,7 @@ static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
       vlog_node_t p = vlog_param(v, i);
       vars[i] = triggers[i] = changes[i] = MIR_NULL_VALUE;
 
-      if (vlog_is_computed_event(p)) {
+      if (vlog_is_computed_event(g, p)) {
          mir_value_t value = vlog_lower_event_value(g, p);
          vars[i] = mir_add_var(g->mu, mir_get_type(g->mu, value),
                                MIR_NULL_STAMP, ident_uniq("event"), 0);
@@ -10692,7 +10774,7 @@ static bool vlog_lower_wait_computed_event(vlog_gen_t *g, vlog_node_t v)
          continue;
 
       mir_value_t change;
-      if (mir_is_null(triggers[i]) && vlog_waits_for_objects(vlog_value(p))) {
+      if (mir_is_null(triggers[i]) && vlog_waits_by_test(g, vlog_value(p))) {
          // There is no event while the object is null
          mir_type_t t_bool = mir_bool_type(g->mu);
          mir_value_t change_var =
@@ -11395,6 +11477,14 @@ static void vlog_lower_repeat(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_value_t rvalue = vlog_lower_rvalue(g, vlog_value(v));
    mir_value_t limit = vlog_lower_cast(g, t_offset, rvalue);
+
+   if (mir_is(g->mu, rvalue, MIR_TYPE_VEC4)) {
+      // An unknown or high-impedance count is treated as zero, see
+      // 1800-2023 section 12.7.2
+      mir_value_t known = mir_build_defined(g->mu, rvalue);
+      limit = mir_build_select(g->mu, t_offset, known, limit, zero);
+   }
+
    mir_build_store(g->mu, limit_var, limit);
 
    mir_value_t enter = mir_build_cmp(g->mu, MIR_CMP_LT, zero, limit);
@@ -13773,7 +13863,8 @@ static void vlog_lower_driver(vlog_gen_t *g, vlog_node_t v)
    }
 }
 
-static bool vlog_has_static_sensitivity(vlog_node_t v, vlog_node_t timing)
+static bool vlog_has_static_sensitivity(vlog_gen_t *g, vlog_node_t v,
+                                        vlog_node_t timing)
 {
    // True if the process waits only for this event control and the events
    // do not have to be checked by the process itself
@@ -13783,7 +13874,7 @@ static bool vlog_has_static_sensitivity(vlog_node_t v, vlog_node_t timing)
    const int nparams = vlog_params(ctrl);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(ctrl, i);
-      if (vlog_is_computed_event(p) || vlog_params(p) > 0)
+      if (vlog_is_computed_event(g, p) || vlog_params(p) > 0)
          return false;
    }
 
@@ -14020,7 +14111,7 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
          mir_value_t trigger_var = vlog_lower_trigger_var(g, ctrl);
 
          if (!mir_is_null(trigger_var)
-             && vlog_has_static_sensitivity(v, s0)) {
+             && vlog_has_static_sensitivity(g, v, s0)) {
             mir_value_t trigger = mir_build_load(g->mu, trigger_var);
             mir_build_sched_event(g->mu, trigger, MIR_NULL_VALUE);
             g->armed = ctrl;
@@ -14275,7 +14366,19 @@ static mir_value_t vlog_lower_transition_delay(vlog_gen_t *g,
       mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, value, highz);
    mir_value_t is_highz = vlog_lower_test(g, highz_vec);
 
-   mir_value_t other = mir_build_select(g->mu, t_time, is_highz, turnoff, rise);
+   mir_value_t up = rise;
+   if (size == 1 && mir_is(g->mu, value, MIR_TYPE_VEC4)) {
+      // The smallest delay is used for a transition of a scalar to X, see
+      // table 28-9 in 1800-2023 section 28.16
+      mir_value_t least = vlog_lower_min_time(g, rise, fall);
+      if (vlog_params(delay) > 1)
+         least = vlog_lower_min_time(g, least, turnoff);
+
+      mir_value_t known = mir_build_defined(g->mu, value);
+      up = mir_build_select(g->mu, t_time, known, rise, least);
+   }
+
+   mir_value_t other = mir_build_select(g->mu, t_time, is_highz, turnoff, up);
    return mir_build_select(g->mu, t_time, is_zero, fall, other);
 }
 
@@ -14991,11 +15094,80 @@ static uint8_t vlog_switch_output(vlog_gate_kind_t kind, vlog_logic_t control,
    else if (control == (active_high ? LOGIC_1 : LOGIC_0))
       return data | MAKE_STRENGTH(s0, s1);
    else {
-      // The output is either the input or not driven
-      const vlog_strength_t st =
-         data == LOGIC_0 ? s0 : (data == LOGIC_1 ? s1 : MAX(s0, s1));
-      return LOGIC_X | MAKE_STRENGTH(st, st);
+      // The output is either the input or not driven, which is shown as L
+      // or H in the truth table
+      return LOGIC_X | MAKE_STRENGTH(data == LOGIC_1 ? 0 : s0,
+                                     data == LOGIC_0 ? 0 : s1);
    }
+}
+
+static uint8_t vlog_tristate_output(vlog_gate_kind_t kind, uint8_t strength,
+                                    vlog_logic_t control, vlog_logic_t data)
+{
+   // Truth table of the three-state gates in 1800-2023 section 28.6
+
+   const bool active_high = kind == V_GATE_BUFIF1 || kind == V_GATE_NOTIF1;
+   const bool negate = kind == V_GATE_NOTIF0 || kind == V_GATE_NOTIF1;
+
+   if (data == LOGIC_Z)
+      data = LOGIC_X;
+   else if (negate && data != LOGIC_X)
+      data = (data == LOGIC_0) ? LOGIC_1 : LOGIC_0;
+
+   if (control == (active_high ? LOGIC_0 : LOGIC_1))
+      return LOGIC_Z;
+   else if (control == (active_high ? LOGIC_1 : LOGIC_0))
+      return data | strength;
+   else {
+      // Either the value or not driven which is shown as L or H
+      return LOGIC_X
+         | MAKE_STRENGTH(data == LOGIC_1 ? 0 : STRENGTH0(strength),
+                         data == LOGIC_0 ? 0 : STRENGTH1(strength));
+   }
+}
+
+static mir_value_t vlog_lower_tristate_strength(vlog_gen_t *g, vlog_node_t v,
+                                                mir_value_t data,
+                                                mir_value_t control,
+                                                uint8_t strength, int ninst,
+                                                mir_value_t unpacked)
+{
+   // Replace the output of the gates with values which have the strength
+   // of an unknown control input
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_uint8 = mir_int_type(g->mu, 0, UINT8_MAX);
+   mir_type_t t_table = mir_carray_type(g->mu, 16, t_uint8);
+
+   mir_value_t entries[16];
+   for (int i = 0; i < 16; i++)
+      entries[i] = mir_const(g->mu, t_uint8,
+                             vlog_tristate_output(vlog_subkind(v), strength,
+                                                  i >> 2, i & 3));
+
+   mir_value_t table =
+      mir_build_address_of(g->mu, mir_const_array(g->mu, t_table, entries,
+                                                  16));
+   mir_value_t stride = mir_const(g->mu, t_offset, 4);
+
+   for (int bit = 0; bit < ninst; bit++) {
+      mir_value_t en = vlog_lower_gate_input(g, v, control, ninst, bit);
+      mir_value_t in = vlog_lower_gate_input(g, v, data, ninst, bit);
+      mir_value_t args[] = {
+         mir_build_unpack(g->mu, en, 0, MIR_NULL_VALUE),
+         mir_build_unpack(g->mu, in, 0, MIR_NULL_VALUE),
+      };
+      mir_value_t ptr = mir_build_table_ref(g->mu, table, stride, args, 2);
+      mir_value_t byte = mir_build_load(g->mu, ptr);
+
+      if (ninst == 1)
+         return byte;
+
+      mir_value_t pos = mir_const(g->mu, t_offset, bit);
+      mir_build_store(g->mu, vlog_element_ref(g, unpacked, pos), byte);
+   }
+
+   return unpacked;
 }
 
 static void vlog_lower_mos_switch(vlog_gen_t *g, vlog_node_t v)
@@ -15408,6 +15580,19 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t unpacked = mir_build_unpack(g->mu, result, strength, tmp);
 
+   switch (vlog_subkind(v)) {
+   case V_GATE_BUFIF0:
+   case V_GATE_BUFIF1:
+   case V_GATE_NOTIF0:
+   case V_GATE_NOTIF1:
+      unpacked = vlog_lower_tristate_strength(g, v, inputs[first_term],
+                                              inputs[first_term + 1],
+                                              strength, ninst, unpacked);
+      break;
+   default:
+      break;
+   }
+
    mir_value_t nets =
       mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
 
@@ -15450,10 +15635,86 @@ static bool vlog_is_pulled_net(vlog_node_t v)
    return kind == V_NET_TRI0 || kind == V_NET_TRI1;
 }
 
+static void vlog_lower_inout_map(vlog_gen_t *g, vlog_node_t v)
+{
+   // An inout port connected to a concatenation or to a net with another
+   // width is joined to each of the nets with a non-resistive transistor,
+   // see 1800-2023 section 23.3.3
+
+   vlog_node_t port = vlog_ref(v), target = vlog_value(v);
+
+   const type_info_t *ti = vlog_decl_info(g, vlog_ref(port));
+   const int width = ti->size * vlog_total_elements(port);
+
+   mir_value_t signal = mir_add_param(g->mu, ti->signal, MIR_NULL_STAMP,
+                                      vlog_ident(port));
+
+   mir_block_t start_bb = mir_add_block(g->mu);
+   assert(start_bb.id == 1);
+
+   mir_build_return(g->mu, MIR_NULL_VALUE);
+
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   const unsigned nlvalues =
+      vlog_kind(target) == V_CONCAT ? vlog_count_lvalues(target) : 1;
+   vlog_select_t *lvalues LOCAL =
+      xmalloc_array(nlvalues, sizeof(vlog_select_t));
+
+   if (vlog_kind(target) == V_CONCAT) {
+      unsigned index = 0;
+      vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+      assert(index == nlvalues);
+   }
+   else
+      lvalues[0] = vlog_lower_select(g, target);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_value_t one = mir_const(g->mu, t_offset, 1);
+   mir_value_t closed = mir_const(g->mu, t_time, SWITCH_CLOSED);
+   mir_value_t kind = mir_const(g->mu, t_time, TRANSFER_SWITCH);
+
+   // Start from the least significant bit
+   int pos = width;
+   for (int i = nlvalues - 1; i >= 0; i--) {
+      const vlog_select_t *lv = &(lvalues[i]);
+
+      int64_t count, first;
+      if (!mir_get_const(g->mu, lv->count, &count)
+          || !mir_get_const(g->mu, lv->src_offset, &first))
+         fatal_at(vlog_loc(target), "the net connected to inout port %pQ "
+                  "must be selected with a constant index", vlog_ident(port));
+
+      for (int bit = lv->size - 1; bit >= 0 && pos > 0; bit--) {
+         pos--;
+
+         if (bit < first || bit >= first + count)
+            continue;   // Outside the range of the net
+
+         mir_value_t offset =
+            mir_build_add(g->mu, t_offset, lv->dst_offset,
+                          mir_const(g->mu, t_offset, bit - first));
+         mir_value_t outer = mir_build_array_ref(g->mu, lv->obj, offset);
+         mir_value_t inner =
+            mir_build_array_ref(g->mu, signal, mir_const(g->mu, t_offset, pos));
+
+         mir_build_transfer_signal(g->mu, inner, outer, one, closed, kind);
+      }
+   }
+
+   mir_build_wait(g->mu, start_bb);
+}
+
 static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_node_t port = vlog_ref(v);
    assert(vlog_kind(port) == V_PORT_DECL);
+
+   if (vlog_subkind(port) == V_PORT_INOUT) {
+      vlog_lower_inout_map(g, v);
+      return;
+   }
 
    const type_info_t *ti = vlog_decl_info(g, vlog_ref(port));
    const unsigned nelems = vlog_total_elements(port);
@@ -15849,9 +16110,11 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          mir_value_t limit_time = vlog_tcheck_limit(g, limit_val);
          mir_value_t ok = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff_time, limit_time);
 
-         if (tkind == V_TCHECK_WIDTH && vlog_params(tcheck) > 4) {
-            // Shorter pulses are not reported
-            mir_value_t threshold =
+         mir_value_t threshold = MIR_NULL_VALUE;
+         if (vlog_params(tcheck) > 4) {
+            // Shorter pulses are not reported and nor are events which are
+            // closer than the negative limit of $setuphold or $recrem
+            threshold =
                vlog_tcheck_limit(g, vlog_lower_rvalue(g, vlog_param(tcheck, 4)));
             mir_value_t ignore =
                mir_build_cmp(g->mu, MIR_CMP_LEQ, diff_time, threshold);
@@ -15875,7 +16138,12 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
             // zero
             mir_value_t stamp_cond_n = mir_build_not(g->mu, stamp_cond);
             mir_value_t zero_limit =
-               mir_build_cmp(g->mu, MIR_CMP_EQ, limit_time, t_zero);
+               mir_build_cmp(g->mu, MIR_CMP_LEQ, limit_time, t_zero);
+            if (!mir_is_null(threshold))
+               zero_limit =
+                  mir_build_or(g->mu, zero_limit,
+                               mir_build_cmp(g->mu, MIR_CMP_GT, threshold,
+                                             t_zero));
             mir_value_t simul_ok = mir_build_or(g->mu, stamp_cond_n,
                                                 zero_limit);
             ok = mir_build_and(g->mu, ok, simul_ok);

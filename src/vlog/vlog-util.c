@@ -143,7 +143,7 @@ bool vlog_is_up(vlog_node_t v)
    int64_t left, right;
    vlog_bounds(v, &left, &right);
 
-   return left <= right;
+   return left < right;   // A range such as [3:3] is descending
 }
 
 static bool get_bound(vlog_node_t v, int64_t *value)

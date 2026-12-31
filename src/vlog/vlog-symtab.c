@@ -395,7 +395,7 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
          vlog_set_loc(href, vlog_loc(v));
 
          vlog_set_value(v, href);
-         vlog_set_global_flags(href, VLOG_GF_HIER_REF);
+         vlog_set_global_flags(href, VLOG_GF_HIER_REF | VLOG_GF_UPWARD_CALL);
       }
       else if (vlog_kind(v) != V_MOD_REF) {
          ident_t name = vlog_ident(v);
@@ -730,9 +730,16 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
 
       vlog_set_ref(v, decl);
 
+      // The delayed signals of timing checks belong to the module
+      vlog_scope_t *top = st->top;
+      if (vlog_kind(top->container) == V_SPECIFY)
+         st->top = top->parent;
+
       vlog_add_decl(st->top->container, decl);
 
       fresh_symbol_for(st, name)->node = decl;
+
+      st->top = top;
    }
    else if (sym == NULL) {
       switch (vlog_kind(v)) {

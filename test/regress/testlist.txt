@@ -2124,3 +2124,12 @@ inout1          verilog
 shift4          verilog
 tcllib1         shell,tcl
 bigproc1        verilog
+realctx1        verilog,gold
+partsel5        verilog,gold
+strcond1        verilog,gold
+autoevent1      verilog,gold
+strength4       verilog,gold
+setuphold1      verilog,gold
+delay20         verilog,gold
+inout2          verilog,gold
+upcall1         verilog,gold

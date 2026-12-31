@@ -1,0 +1,9 @@
+x PuL PuL
+x PuH PuH
+0 St0 0
+x 65X 65X
+x 65X x
+xx StH StL StH StL
+St0 St0 St0 St0/We0
+St0 63X St0 x
+St0 StL St0 StL

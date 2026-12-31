@@ -36,71 +36,105 @@ package body verilog is
         strength1 := t_strength'val((net / 32) rem 8);
     end procedure;
 
-    function resolve_wire (inputs : t_net_array) return t_net_value is
-        variable result    : t_net_value;
-        variable data      : t_logic := 'Z';
-        variable strength  : t_strength := HiZ;
-        variable strength0 : t_strength := HiZ;
-        variable strength1 : t_strength := HiZ;
-        variable elem      : t_logic;
-        variable elem_st0  : t_strength;
-        variable elem_st1  : t_strength;
-        variable elem_st   : t_strength;
-        constant count     : natural := inputs'length;
-        alias a_inputs     : t_net_array(1 to count) is inputs;
+    -- The value driven on a net is a range of strengths where those less
+    -- than zero drive a zero and those greater than zero drive a one
+    procedure decode_range (net       : in t_net_value;
+                            low, high : out integer) is
+        variable value                : t_logic;
+        variable strength0, strength1 : t_strength;
     begin
-        if inputs'length > 0 then
-            decode_net(a_inputs(1), data, strength0, strength1);
-            case data is
-                when '0' => strength := strength0;
-                when '1' => strength := strength1;
-                when 'X' =>
-                    if strength0 > strength1 then
-                        strength := strength0;
-                    else
-                        strength := strength1;
-                    end if;
-                when others => strength := HiZ;
-            end case;
+        decode_net(net, value, strength0, strength1);
+        case value is
+            when '0' =>
+                low := - t_strength'pos(strength0);
+                high := - t_strength'pos(strength0);
+            when '1' =>
+                low := t_strength'pos(strength1);
+                high := t_strength'pos(strength1);
+            when 'X' =>
+                low := - t_strength'pos(strength0);
+                high := t_strength'pos(strength1);
+            when 'Z' =>
+                low := 0;
+                high := 0;
+        end case;
+    end procedure;
 
-            for i in 2 to count loop
-                decode_net(a_inputs(i), elem, elem_st0, elem_st1);
-                case elem is
-                    when '0' => elem_st := elem_st0;
-                    when '1' => elem_st := elem_st1;
-                    when 'X' =>
-                        if elem_st0 > elem_st1 then
-                            elem_st := elem_st0;
-                        else
-                            elem_st := elem_st1;
-                        end if;
-                    when others => elem_st := HiZ;
-                end case;
-
-                if elem_st > strength then
-                    data := elem;
-                    strength := elem_st;
-                elsif elem_st = strength and elem /= data and elem /= 'Z' then
-                    data := 'X';
-                end if;
-
-                case data is
-                    when '0' =>
-                        strength0 := strength;
-                        strength1 := HiZ;
-                    when '1' =>
-                        strength0 := HiZ;
-                        strength1 := strength;
-                    when 'X' =>
-                        strength0 := strength;
-                        strength1 := strength;
-                    when 'Z' =>
-                        strength0 := HiZ;
-                        strength1 := HiZ;
-                end case;
-            end loop;
+    -- Remove the part of the first range which is always weaker than the
+    -- signal with the second range
+    procedure limit_range (low, high   : inout integer;
+                           other_low   : in integer;
+                           other_high  : in integer;
+                           empty       : out boolean) is
+        variable least : integer := 0;
+    begin
+        if other_low > 0 then
+            least := other_low;
+        elsif other_high < 0 then
+            least := - other_high;
         end if;
-        encode_net(result, data, strength0, strength1);
+
+        empty := low > - least and high < least;
+        if low > - least and low < least then
+            low := least;
+        end if;
+        if high < least and high > - least then
+            high := - least;
+        end if;
+    end procedure;
+
+    -- Combine the ranges of strengths as in IEEE 1800-2023 section 28.12
+    function resolve_wire (inputs : t_net_array) return t_net_value is
+        constant count          : natural := inputs'length;
+        alias a_inputs          : t_net_array(1 to count) is inputs;
+        variable result         : t_net_value;
+        variable a_low, a_high  : integer := 0;
+        variable b_low, b_high  : integer;
+        variable c_low, c_high  : integer;
+        variable a_empty        : boolean;
+        variable b_empty        : boolean;
+    begin
+        if count = 1 then
+            return a_inputs(1);
+        end if;
+
+        for i in 1 to count loop
+            decode_range(a_inputs(i), b_low, b_high);
+
+            if a_low = 0 and a_high = 0 then
+                a_low := b_low;
+                a_high := b_high;
+            elsif (b_low /= 0 or b_high /= 0)
+                and (a_low /= b_low or a_high /= b_high) then
+                c_low := a_low;
+                c_high := a_high;
+                limit_range(a_low, a_high, b_low, b_high, a_empty);
+                limit_range(b_low, b_high, c_low, c_high, b_empty);
+                if a_empty then
+                    a_low := b_low;
+                    a_high := b_high;
+                elsif not b_empty then
+                    if b_low < a_low then
+                        a_low := b_low;
+                    end if;
+                    if b_high > a_high then
+                        a_high := b_high;
+                    end if;
+                end if;
+            end if;
+        end loop;
+
+        if a_low = 0 and a_high = 0 then
+            encode_net(result, 'Z', HiZ, HiZ);
+        elsif a_high < 0 then
+            encode_net(result, '0', t_strength'val(- a_low), HiZ);
+        elsif a_low > 0 then
+            encode_net(result, '1', HiZ, t_strength'val(a_high));
+        else
+            encode_net(result, 'X', t_strength'val(- a_low),
+                       t_strength'val(a_high));
+        end if;
+
         return result;
     end function;
 
