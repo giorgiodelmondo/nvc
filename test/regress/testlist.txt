@@ -2148,3 +2148,4 @@ image4          normal,2008
 conv26          normal
 record42        normal,2008
 record43        normal,2008
+signal41        normal

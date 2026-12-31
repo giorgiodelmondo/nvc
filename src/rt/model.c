@@ -1548,6 +1548,27 @@ static inline bool cmp_values(rt_nexus_t *n, rt_value_t a, rt_value_t b)
       return cmp_bytes(a.ext, b.ext, valuesz);
 }
 
+static inline bool is_null_transaction(const waveform_t *w)
+{
+   return (int64_t)w->when < 0;
+}
+
+static inline uint64_t transaction_time(const waveform_t *w)
+{
+   // The time of a null transaction is complemented so it can be told
+   // apart from the others even at time zero
+   return is_null_transaction(w) ? ~w->when : w->when;
+}
+
+static bool same_transaction(rt_nexus_t *n, const waveform_t *a,
+                             const waveform_t *b)
+{
+   if (is_null_transaction(a) || is_null_transaction(b))
+      return is_null_transaction(a) && is_null_transaction(b);
+   else
+      return cmp_values(n, a->value, b->value);
+}
+
 static inline bool is_pseudo_source(source_kind_t kind)
 {
    return kind == SOURCE_FORCING || kind == SOURCE_DEPOSIT;
@@ -1883,7 +1904,10 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
          w_new->when = w_old->when;
          w_new->next = NULL;
 
-         split_value(nexus, &w_new->value, &w_old->value, offset);
+         if (is_null_transaction(w_old))
+            w_new->value.qword = 0;
+         else
+            split_value(nexus, &w_new->value, &w_old->value, offset);
 
          // Pending fast driver update
          if ((nexus->flags & NET_F_FAST_DRIVER) && old->fastqueued) {
@@ -1901,10 +1925,14 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
             w_new->when = w_old->when;
             w_new->next = NULL;
 
-            split_value(nexus, &w_new->value, &w_old->value, offset);
+            if (is_null_transaction(w_old))
+               w_new->value.qword = 0;
+            else
+               split_value(nexus, &w_new->value, &w_old->value, offset);
 
-            assert(w_old->when >= m->now);
-            deltaq_insert_driver(m, w_new->when - m->now, new);
+            const uint64_t when = transaction_time(w_old);
+            assert(when >= m->now);
+            deltaq_insert_driver(m, when - m->now, new);
          }
       }
       break;
@@ -3301,13 +3329,13 @@ static bool insert_transaction(rt_model_t *m, rt_nexus_t *nexus,
 {
    waveform_t *last = &(source->u.driver.waveforms);
    waveform_t *it   = last->next;
-   while (it != NULL && it->when < when) {
+   while (it != NULL && transaction_time(it) < when) {
       // If the current transaction is within the pulse rejection interval
       // and the value is different to that of the new transaction then
       // delete the current transaction
-      assert(it->when >= m->now);
-      if (it->when >= when - reject
-          && !cmp_values(nexus, it->value, w->value)) {
+      assert(transaction_time(it) >= m->now);
+      if (transaction_time(it) >= when - reject
+          && !same_transaction(nexus, it, w)) {
          waveform_t *next = it->next;
          last->next = next;
          free_value(nexus, it->value);
@@ -3328,7 +3356,7 @@ static bool insert_transaction(rt_model_t *m, rt_nexus_t *nexus,
    bool already_scheduled = false;
    for (waveform_t *next; it != NULL; it = next) {
       next = it->next;
-      already_scheduled |= (it->when == when);
+      already_scheduled |= (transaction_time(it) == when);
       free_value(nexus, it->value);
       free_waveform(m, it);
    }
@@ -3443,7 +3471,7 @@ static void sched_disconnect(rt_model_t *m, rt_nexus_t *nexus, uint64_t after,
    nexus->flags &= ~NET_F_FAST_DRIVER;
 
    waveform_t *w = alloc_waveform(m);
-   w->when = -when;   // Use sign bit to represent null
+   w->when = ~when;   // Use sign bit to represent null
    w->next = NULL;
    w->value.qword = 0;
 
@@ -4669,8 +4697,9 @@ static void update_driver(rt_model_t *m, rt_nexus_t *n, rt_source_t *source)
       source->disconnected = 0;
       update_driving(m, n, false);
    }
-   else if (unlikely(w_next != NULL && w_next->when == -m->now)) {
+   else if (unlikely(w_next != NULL && w_next->when == ~m->now)) {
       // Disconnect source due to null transaction
+      free_value(n, w_now->value);
       *w_now = *w_next;
       free_waveform(m, w_next);
       source->disconnected = 1;
@@ -7368,9 +7397,13 @@ void *x_driving_value(sig_shared_t *ss, uint32_t offset, int32_t count)
          jit_msg(NULL, DIAG_FATAL, "process %s does not contain a driver "
                  "for %s", istr(proc->name), istr(tree_ident(s->where)));
 
-      const uint8_t *driving;
+      const uint8_t *driving = NULL;
       if (n->flags & NET_F_FAST_DRIVER)
          driving = nexus_effective(n);
+      else if (is_null_transaction(&(src->u.driver.waveforms)))
+         jit_msg(NULL, DIAG_FATAL, "the driver for %s in process %s is "
+                 "disconnected", istr(tree_ident(s->where)),
+                 istr(proc->name));
       else
          driving = value_ptr(n, &(src->u.driver.waveforms.value));
 
