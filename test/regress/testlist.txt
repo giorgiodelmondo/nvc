@@ -2120,3 +2120,4 @@ member12        shell
 hiername1       verilog
 macro12         verilog
 implicit13      verilog
+inout1          verilog
