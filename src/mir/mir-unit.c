@@ -183,6 +183,19 @@ int mir_find_parent(mir_unit_t *mu, ident_t name)
    return -1;
 }
 
+int mir_find_instance(mir_unit_t *mu)
+{
+   // Number of hops to the innermost instance which contains this unit
+
+   int hops = 1;
+   for (mir_shape_t *s = mu->parent; s != NULL; s = s->parent, hops++) {
+      if (s->kind == MIR_UNIT_INSTANCE)
+         return hops;
+   }
+
+   return -1;
+}
+
 mir_context_t *mir_get_context(mir_unit_t *mu)
 {
    return mu->context;

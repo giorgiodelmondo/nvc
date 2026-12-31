@@ -2112,3 +2112,4 @@ wide12          verilog
 vlogext1        shell
 readmem3        verilog,gold
 system1         verilog
+hiername3       verilog
