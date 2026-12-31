@@ -659,7 +659,7 @@ E entity e is end; architecture a of e is begin end; configuration c of e is for
 E entity e is end; architecture a of e is begin end; configuration c of e is for a end for; end configuration d;
   1 error: expected trailing configuration declaration label to match C
 E entity e is end; architecture a of e is signal s : bit; begin end; configuration c of e is for a for u : s end for; end for; end;
-  1 error: no visible declaration for S
+  1 error: S does not name a component
 E context c is library ieee; use ieee.nosuch.all; end context;
   1 error: design unit NOSUCH not found in library IEEE
 E context c is end context d;

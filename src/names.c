@@ -2995,10 +2995,19 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
 {
    switch (tree_kind(unit)) {
    case T_ARCH:
-      insert_names_from_context(tab, tree_primary(unit));
+      {
+         tree_t entity = tree_primary(unit);
+         insert_names_from_context(tab, entity);
+         insert_generics(tab, entity);
+         insert_ports(tab, entity);
+      }
       // Fall-through
    case T_ENTITY:
       insert_names_from_context(tab, unit);
+      break;
+   case T_BLOCK:
+      insert_generics(tab, unit);
+      insert_ports(tab, unit);
       break;
    default:
       break;
@@ -3012,6 +3021,8 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
       case T_TYPE_DECL:
       case T_SUBTYPE_DECL:
       case T_CONST_DECL:
+      case T_SIGNAL_DECL:
+      case T_ALIAS:
          insert_name(tab, d, NULL);
          break;
       default:

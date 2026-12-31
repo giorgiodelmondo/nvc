@@ -2164,3 +2164,4 @@ ename21         normal,2008
 agg19           normal,2008
 case19          normal,2008
 attr32          normal
+config8         normal
