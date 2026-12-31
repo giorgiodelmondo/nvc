@@ -6145,10 +6145,17 @@ static vlog_node_t p_event_control(void)
       return v;
    }
 
-   switch (one_of(tID, tLPAREN, tTIMES, tPARENSTAR)) {
+   switch (one_of(tID, tLPAREN, tTIMES, tPARENSTAR, tATTRBEGIN)) {
+   case tATTRBEGIN:
+      consume(tRPAREN);   // Lexing ambiguity
+      break;
    case tLPAREN:
       if (peek() == tATTREND)
          consume(tATTREND);   // Lexing ambiguity
+      else if (peek() == tTIMES) {
+         consume(tTIMES);   // Comment or line break inside the parentheses
+         consume(tRPAREN);
+      }
       else {
          p_event_expression(v);
          consume(tRPAREN);

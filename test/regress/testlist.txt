@@ -2208,3 +2208,4 @@ patrow1         verilog
 recport1        verilog
 vlogconst1      verilog
 syntax12        shell
+comb21          verilog
