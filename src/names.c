@@ -3887,7 +3887,7 @@ static void overload_next_argument(overload_t *o, tree_t p)
    tree_t value = tree_value(p);
    type_t type = get_type_or_null(value);
 
-   if (type == NULL && !o->error) {
+   if (type == NULL && !o->error && tree_kind(value) != T_OPEN) {
       diag_t *d = diag_new(DIAG_ERROR, tree_loc(value));
       diag_printf(d, "invalid use of %pC %pI in subprogram actual",
                   value, tree_ident(value));
@@ -4150,7 +4150,12 @@ static bool solve_one_param(nametab_t *tab, tree_t p, overload_t *o, bool trial)
    }
 
    tree_t value = tree_value(p);
-   if (!trial || is_unambiguous(value)) {
+   if (tree_kind(value) == T_OPEN) {
+      // Compatible with any formal: the type is set by the checker
+      overload_next_argument(o, p);
+      return true;
+   }
+   else if (!trial || is_unambiguous(value)) {
       tree_set_value(p, _solve_types(o->nametab, value));
       overload_next_argument(o, p);
       return true;
@@ -4265,7 +4270,11 @@ static tree_t resolve_fcall_or_index(nametab_t *tab, tree_t fcall, tree_t decl)
       // types do not match
       for (int i = 0; i < nparams; i++) {
          type_t index_type = index_type_of(rtype, i);
-         type_t atype = tree_type(tree_value(tree_param(fcall, i)));
+         tree_t value = tree_value(tree_param(fcall, i));
+         if (tree_kind(value) == T_OPEN)
+            return fcall;
+
+         type_t atype = tree_type(value);
          if (index_type == NULL || !type_eq(atype, index_type))
             return fcall;
       }

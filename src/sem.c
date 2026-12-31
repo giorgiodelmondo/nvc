@@ -3164,6 +3164,16 @@ static bool sem_check_call_args(tree_t t, tree_t decl, nametab_t *tab)
       map[index] = param;
 
       tree_t value = tree_value(param);
+      if (tree_kind(value) == T_OPEN) {
+         tree_set_type(value, port_type);
+
+         if (partial)
+            sem_error(value, "OPEN actual for part of formal parameter %pI",
+                      tree_ident(port));
+         else if (tree_has_value(port))
+            continue;
+      }
+
       if (!sem_check(value, tab))
          return false;
 

@@ -507,6 +507,7 @@ PROTECT           ?i:protect
 {ACCESS}                 { TOKEN(tACCESS); }
 {FILE}                   { TOKEN(tFILE); }
 {OPEN}                   { TOKEN(tOPEN); }
+<PSL>{OPEN}              { TOKEN(tOPEN); }
 {RECORD}                 { TOKEN(tRECORD); }
 {NEW}                    { TOKEN(tNEW); }
 {SHARED}                 { TOKEN(tSHARED); }
