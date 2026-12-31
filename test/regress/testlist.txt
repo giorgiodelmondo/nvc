@@ -2160,3 +2160,4 @@ psl38           fail,gold,2008,relaxed
 wait31          normal,2008
 conv28          normal,2008
 gensub9         normal,2008,relaxed
+ename21         normal,2008
