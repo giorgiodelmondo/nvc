@@ -194,6 +194,17 @@ void _std_to_string_real(jit_scalar_t *args, tlab_t *tlab)
 }
 
 DLLEXPORT
+void _std_string_to_real(jit_scalar_t *args, tlab_t *tlab)
+{
+   // The syntax has already been checked in NVC.TEXT_UTIL
+   const void *str_ptr = args[1].pointer;
+   size_t str_length = ffi_array_length(args[3].integer);
+
+   char *cstr LOCAL = null_terminate(str_ptr, str_length);
+   args[0].real = strtod(cstr, NULL);
+}
+
+DLLEXPORT
 void _polyfill_to_string_real_format(jit_scalar_t *args, tlab_t *tlab)
 {
    to_string_real_format(args, tlab, 1);

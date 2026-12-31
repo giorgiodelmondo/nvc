@@ -9687,22 +9687,16 @@ static void lower_physical_value_helper(lower_unit_t *lu, type_t type,
    vcode_var_t used_var = lower_temp_var(lu, "used", vstdint);
    vcode_reg_t used_ptr = emit_index(used_var, VCODE_INVALID_REG);
 
-   vcode_var_t int_var = lower_temp_var(lu, "int", vint64);
-   vcode_reg_t int_ptr = emit_index(int_var, VCODE_INVALID_REG);
-
-   ident_t conv_fn =
-      ident_new("NVC.TEXT_UTIL.STRING_TO_INT(S21NVC.TEXT_UTIL.T_INT64N)");
+   ident_t scan_fn = ident_new("NVC.TEXT_UTIL.SCAN_NUMBER(SN)");
    vcode_reg_t text_util_reg = emit_link_package(well_known(W_TEXT_UTIL));
-   vcode_reg_t conv_args[] = {
+   vcode_reg_t scan_args[] = {
       text_util_reg,
       preg,
-      int_ptr,
       used_ptr,
    };
-   emit_fcall(conv_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP,
-              conv_args, ARRAY_LEN(conv_args));
+   emit_fcall(scan_fn, VCODE_INVALID_TYPE, VCODE_INVALID_STAMP,
+              scan_args, ARRAY_LEN(scan_args));
 
-   vcode_reg_t int_reg = emit_load(int_var);
    vcode_reg_t used_reg =
       emit_cast(voffset, VCODE_INVALID_STAMP, emit_load(used_var));
 
@@ -9854,7 +9848,25 @@ static void lower_physical_value_helper(lower_unit_t *lu, type_t type,
 
    vcode_reg_t mul_ptr = emit_array_ref(mul_array_ptr, i_reg);
    vcode_reg_t mul_reg = emit_load_indirect(mul_ptr);
-   vcode_reg_t result_reg = emit_mul(int_reg, mul_reg);
+
+   vcode_dim_t num_dims[1] = {
+      { .left  = one_reg,
+        .right = used_reg,
+        .dir   = to_reg
+      },
+   };
+   vcode_reg_t num_reg = emit_wrap(arg_data_reg, num_dims, 1);
+
+   ident_t conv_fn = ident_new("NVC.TEXT_UTIL.PHYSICAL_VALUE("
+                               "S21NVC.TEXT_UTIL.T_INT64)"
+                               "21NVC.TEXT_UTIL.T_INT64");
+   vcode_reg_t conv_args[] = {
+      text_util_reg,
+      num_reg,
+      mul_reg,
+   };
+   vcode_reg_t result_reg = emit_fcall(conv_fn, vint64, VCODE_INVALID_STAMP,
+                                       conv_args, ARRAY_LEN(conv_args));
 
    lower_check_scalar_bounds(lu, result_reg, type, decl, NULL);
    emit_return(emit_cast(vtype, vbounds, result_reg));

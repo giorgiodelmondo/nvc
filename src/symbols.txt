@@ -4,6 +4,7 @@
 {
   # Exported from src/rt/standard.c
   _std_standard_now;
+  _std_string_to_real;
   _std_to_hstring_bit_vec;
   _std_to_ostring_bit_vec;
   _std_to_string_real;

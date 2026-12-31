@@ -93,13 +93,23 @@ package body textio is
             or x = character'val(160);  -- NBSP
     end function;
 
-    procedure skip_whitespace (l : inout line) is
-        variable skip : natural := 0;
+    procedure count_whitespace (l : inout line; count : out natural) is
+        variable result : natural := 0;
     begin
         if l /= null then
-            while skip < l'length and is_whitespace(get_char(l.all, skip + 1)) loop
-                skip := skip + 1;
+            while result < l'length
+                and is_whitespace(get_char(l.all, result + 1)) loop
+                result := result + 1;
             end loop;
+        end if;
+        count := result;
+    end procedure;
+
+    procedure skip_whitespace (l : inout line) is
+        variable skip : natural;
+    begin
+        if l /= null then
+            count_whitespace(l, skip);
             consume(l, skip);
         end if;
     end procedure;
@@ -115,12 +125,14 @@ package body textio is
     end function;
 
     function strcasecmp (x, y : string) return boolean is
+        alias xx : string(1 to x'length) is x;
+        alias yy : string(1 to y'length) is y;
     begin
         if x'length /= y'length then
             return false;
         else
             for i in 1 to x'length loop
-                if tolower(x(i)) /= tolower(y(i)) then
+                if tolower(xx(i)) /= tolower(yy(i)) then
                     return false;
                 end if;
             end loop;
@@ -131,19 +143,21 @@ package body textio is
     procedure read (l     : inout line;
                     value : out bit;
                     good  : out boolean ) is
+        variable pos : natural;
     begin
         good := false;
-        skip_whitespace(l);
-        if l /= null and l.all'length > 0 then
-            case get_char(l.all, 1) is
+        count_whitespace(l, pos);
+        pos := pos + 1;
+        if l /= null and l.all'length >= pos then
+            case get_char(l.all, pos) is
                 when '0' =>
                     value := '0';
                     good := true;
-                    consume(l, 1);
+                    consume(l, pos);
                 when '1' =>
                     value := '1';
                     good := true;
-                    consume(l, 1);
+                    consume(l, pos);
                 when others =>
                     null;
             end case;
@@ -165,13 +179,12 @@ package body textio is
         variable consumed : natural := 0;
         variable char     : character;
     begin
-        good := true;
+        good := false;
 
-        outer: for i in value'range loop
+        for i in value'range loop
             loop
                 if l.all'length <= consumed then
-                    good := false;
-                    exit outer;
+                    return;
                 end if;
                 char := get_char(l.all, consumed + 1);
                 exit when not is_whitespace(char);
@@ -183,13 +196,13 @@ package body textio is
             elsif char = '1' then
                 value(i) := '1';
             else
-                good := false;
-                exit;
+                return;
             end if;
             consumed := consumed + 1;
         end loop;
 
         consume(l, consumed);
+        good := true;
     end procedure;
 
     procedure read (l     : inout line;
@@ -204,15 +217,20 @@ package body textio is
     procedure read (l     : inout line;
                     value : out boolean;
                     good  : out boolean ) is
+        variable skip : natural;
     begin
         good := false;
-        skip_whitespace(l);
-        if l.all'length >= 4 and strcasecmp(get_slice(l.all, 1, 4), "true") then
-            consume(l, 4);
+        count_whitespace(l, skip);
+        if l.all'length >= skip + 4
+            and strcasecmp(get_slice(l.all, skip + 1, skip + 4), "true")
+        then
+            consume(l, skip + 4);
             good := true;
             value := true;
-        elsif l.all'length >= 5 and strcasecmp(get_slice(l.all, 1, 5), "false") then
-            consume(l, 5);
+        elsif l.all'length >= skip + 5
+            and strcasecmp(get_slice(l.all, skip + 1, skip + 5), "false")
+        then
+            consume(l, skip + 5);
             good := true;
             value := false;
         end if;
@@ -252,23 +270,27 @@ package body textio is
     procedure read (l     : inout line;
                     value : out integer;
                     good  : out boolean ) is
-        variable pos         : integer := 1;
+        variable pos         : natural;
         variable digit       : integer;
         variable result      : integer := 0;
         variable is_negative : boolean := false;
+        variable num_digits  : natural := 0;
         variable peek        : character;
     begin
-        skip_whitespace(l);
+        good := false;
+        if l = null then
+            return;
+        end if;
+
+        count_whitespace(l, pos);
+        pos := pos + 1;
 
         if pos <= l.all'length then
-            case get_char(l.all, pos) is
-                when '-' =>
-                    pos := pos + 1;
-                    is_negative := true;
-                when '+' =>
-                    pos := pos + 1;
-                when others =>
-            end case;
+            peek := get_char(l.all, pos);
+            if peek = '-' or peek = '+' then
+                pos := pos + 1;
+                is_negative := peek = '-';
+            end if;
         end if;
 
         while pos <= l.all'length loop
@@ -280,16 +302,14 @@ package body textio is
             end if;
             result := (result * 10) + digit;
             pos := pos + 1;
+            num_digits := num_digits + 1;
         end loop;
 
-        if is_negative and pos = 2 then
-          -- Single dash without trailing digit is not good
-          pos := 1;
+        if num_digits > 0 then
+            good := true;
+            value := result;
+            consume(l, pos - 1);
         end if;
-
-        good := pos > 1;
-        value := result;
-        consume(l, pos - 1);
     end procedure;
 
     procedure read (l     : inout line;
@@ -301,60 +321,86 @@ package body textio is
         assert good report "integer read failed" severity read_severity;
     end procedure;
 
-    procedure read (l     : inout line;
-                    value : out real;
-                    good  : out boolean ) is
-        variable whole    : integer;
-        variable exponent : integer;
-        variable result   : real;
-        variable digit    : integer;
-        variable shift    : integer := 1;
-        variable pos      : integer := 2;
-        variable sign     : character;
-        variable rgood    : boolean;
-        variable peek     : character;
-    begin
-        skip_whitespace(l);
-        peek := get_char(l.all, 1);
-        if l.all'length > 0 and (peek = '-' or peek = '+') then
-            sign := get_char(l.all, 1);
-            consume(l, 1);
-        end if;
-        read(l, whole, rgood);
-        if not rgood then
-            good := false;
-            return;
-        end if;
-        result := real(whole);
-        good := true;
-        if l.all'length > 0 and get_char(l.all, 1) = '.' then
+    -- Find the bounds of an abstract literal with an optional sign: the
+    -- last position is zero if there is none
+    procedure scan_literal (l     : inout line;
+                            first : out natural;
+                            last  : out natural ) is
+        variable pos        : natural;
+        variable num_digits : natural := 0;
+        variable peek       : character;
+
+        procedure scan_digits is
+        begin
+            num_digits := 0;
             while pos <= l.all'length loop
                 peek := get_char(l.all, pos);
                 exit when peek < '0' or peek > '9';
-                digit := character'pos(peek) - character'pos('0');
-                result := result + (real(digit) * (10.0 ** (-shift)));
-                shift := shift + 1;
+                num_digits := num_digits + 1;
                 pos := pos + 1;
             end loop;
-            good := pos > 2;
-            consume(l, pos - 1);
-        end if;
-        if l.all'length > 0 then
-            peek := get_char(l.all, 1);
-            if (peek = 'e' or peek = 'E') then
-                consume(l, 1);
-                read(l, exponent, rgood);
-                if not rgood then
-                    good := false;
-                    return;
+        end procedure;
+
+        procedure scan_sign is
+        begin
+            if pos <= l.all'length then
+                peek := get_char(l.all, pos);
+                if peek = '-' or peek = '+' then
+                    pos := pos + 1;
                 end if;
-                result := result * (10.0 ** exponent);
+            end if;
+        end procedure;
+    begin
+        last := 0;
+        if l = null then
+            return;
+        end if;
+
+        count_whitespace(l, pos);
+        pos := pos + 1;
+        first := pos;
+
+        scan_sign;
+        scan_digits;
+        if num_digits = 0 then
+            return;
+        end if;
+
+        if pos <= l.all'length and get_char(l.all, pos) = '.' then
+            pos := pos + 1;
+            scan_digits;
+            if num_digits = 0 then
+                return;
             end if;
         end if;
-        if sign = '-' then
-            value := -result;
+
+        if pos <= l.all'length then
+            peek := get_char(l.all, pos);
+            if peek = 'e' or peek = 'E' then
+                pos := pos + 1;
+                scan_sign;
+                scan_digits;
+                if num_digits = 0 then
+                    return;
+                end if;
+            end if;
+        end if;
+
+        last := pos - 1;
+    end procedure;
+
+    procedure read (l     : inout line;
+                    value : out real;
+                    good  : out boolean ) is
+        variable first, last : natural;
+    begin
+        scan_literal(l, first, last);
+        if last = 0 then
+            good := false;
         else
-            value := result;
+            value := real'value(get_slice(l.all, first, last));
+            good := true;
+            consume(l, last);
         end if;
     end procedure;
 
@@ -395,39 +441,43 @@ package body textio is
         type unit_spec_t is record
             name   : string(1 to 3);
             length : positive;
-            unit   : time;
         end record;
 
         type unit_map_t is array (natural range <>) of unit_spec_t;
 
         constant unit_map : unit_map_t := (
-            ( "fs ", 2, fs ),
-            ( "ps ", 2, ps ),
-            ( "ns ", 2, ns ),
-            ( "us ", 2, us ),
-            ( "ms ", 2, ms ),
-            ( "sec", 3, sec ),
-            ( "min", 3, min ),
-            ( "hr ", 2, hr ) );
+            ( "fs ", 2 ),
+            ( "ps ", 2 ),
+            ( "ns ", 2 ),
+            ( "us ", 2 ),
+            ( "ms ", 2 ),
+            ( "sec", 3 ),
+            ( "min", 3 ),
+            ( "hr ", 2 ) );
 
-        variable scale, len : integer;
-        variable scale_good : boolean;
+        variable first, last : natural;
+        variable pos, len    : natural;
     begin
         good := false;
-        skip_whitespace(l);
-        read(l, scale, scale_good);
-        if not scale_good then
+        scan_literal(l, first, last);
+        if last = 0 then
             return;
         end if;
-        skip_whitespace(l);
+        pos := last + 1;
+        while pos <= l'length and is_whitespace(get_char(l.all, pos)) loop
+            pos := pos + 1;
+        end loop;
         for i in unit_map'range loop
             len := unit_map(i).length;
-            if l'length >= len
-                and strcasecmp(get_slice(l.all, 1, len), unit_map(i).name(1 to len))
+            if l'length >= pos + len - 1
+                and strcasecmp(get_slice(l.all, pos, pos + len - 1),
+                               unit_map(i).name(1 to len))
             then
-                value := scale * unit_map(i).unit;
-                consume(l, len);
+                value := time'value(get_slice(l.all, first, last) & ' '
+                                    & unit_map(i).name(1 to len));
+                consume(l, pos + len - 1);
                 good := true;
+                return;
             end if;
         end loop;
     end procedure;

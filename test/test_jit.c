@@ -1108,18 +1108,24 @@ START_TEST(test_issue496)
 }
 END_TEST
 
+// Make sure this is linked in from the static library
+extern void _std_string_to_real(jit_scalar_t *args, tlab_t *tlab);
+
 START_TEST(test_value1)
 {
    input_from_file(TESTDIR "/jit/value1.vhd");
 
    const error_t expect[] = {
-      { 303, "found invalid characters \"x\" after value \"42x\"" },
-      { 452, "found invalid characters \".4\" after value \"4..4\"" },
+      { 397, "found invalid characters \"x\" after value \"42x\"" },
+      { 482, "found invalid characters \".4\" after value \"4..4\"" },
       { 80, "\" FOO\" is not a valid unit name" },
       { 23, "\"FOO\" is not a valid enumeration value" },
       { -1, NULL },
    };
    expect_errors(expect);
+
+   void (*volatile conv_fn)(jit_scalar_t *, tlab_t *) = _std_string_to_real;
+   fail_if(conv_fn == NULL);
 
    parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
 

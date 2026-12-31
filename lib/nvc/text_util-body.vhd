@@ -242,6 +242,71 @@ package body text_util is
         return result(1 to trimmed - 1);
     end function;
 
+    -- Value of a digit or an extended digit or -1 for other characters
+    function digit_value (c : character) return integer is
+    begin
+        case c is
+            when '0' to '9' =>
+                return character'pos(c) - character'pos('0');
+            when 'a' to 'f' =>
+                return character'pos(c) - character'pos('a') + 10;
+            when 'A' to 'F' =>
+                return character'pos(c) - character'pos('A') + 10;
+            when others =>
+                return -1;
+        end case;
+    end function;
+
+    function strip_underscores (s : string) return string is
+        variable result : string(1 to s'length);
+        variable pos    : positive := 1;
+    begin
+        for i in s'range loop
+            if s(i) /= '_' then
+                result(pos) := s(i);
+                pos := pos + 1;
+            end if;
+        end loop;
+        return result(1 to pos - 1);
+    end function;
+
+    -- Read an exponent if there is one at this position
+    procedure scan_exponent (s     : in string;
+                             pos   : inout positive;
+                             value : out integer)
+    is
+        variable next_pos    : positive := pos + 1;
+        variable is_negative : boolean := false;
+        variable result      : natural := 0;
+        variable num_digits  : natural := 0;
+    begin
+        value := 0;
+        if pos >= s'length or (s(pos) /= 'e' and s(pos) /= 'E') then
+            return;
+        end if;
+        if s(next_pos) = '-' or s(next_pos) = '+' then
+            is_negative := s(next_pos) = '-';
+            next_pos := next_pos + 1;
+        end if;
+        while next_pos <= s'length
+            and (isdigit(s(next_pos)) or s(next_pos) = '_') loop
+            if s(next_pos) /= '_' and result < 100000 then
+                result := result * 10 + digit_value(s(next_pos));
+            end if;
+            num_digits := num_digits + 1;
+            next_pos := next_pos + 1;
+        end loop;
+        if num_digits = 0 then
+            return;
+        end if;
+        pos := next_pos;
+        if is_negative then
+            value := -result;
+        else
+            value := result;
+        end if;
+    end procedure;
+
     procedure string_to_int (s     : in string;
                              value : out t_int64;
                              used  : out natural)
@@ -252,32 +317,27 @@ package body text_util is
         variable is_negative : boolean;
         variable result      : t_int64 := 0;
         variable num_digits  : natural;
-        constant ascii_zero  : natural := character'pos('0');
-        variable ascii_value : natural;
-        variable digit       : natural;
+        variable digit       : integer;
+        variable base        : t_int64 := 10;
+        variable exponent    : integer;
     begin
         while pos <= length and isspace(ss(pos)) loop
             pos := pos + 1;
         end loop;
 
-        is_negative := pos <= length and ss(pos) = '-';
-        if is_negative then
+        if pos <= length and (ss(pos) = '-' or ss(pos) = '+') then
+            is_negative := ss(pos) = '-';
             pos := pos + 1;
         end if;
 
         while pos <= length and (isdigit(ss(pos)) or ss(pos) = '_') loop
             if ss(pos) /= '_' then
-                ascii_value := character'pos(ss(pos));
-                digit := ascii_value - ascii_zero;
-                if result >= 0 then
-                    result := (result * 10) + t_int64(digit);
-                else
+                digit := digit_value(ss(pos));
+                -- Subtract to avoid problems around INTEGER'LOW
+                if is_negative then
                     result := (result * 10) - t_int64(digit);
-                end if;
-                if is_negative and result > 0 then
-                    -- Negate now to avoid problems around INTEGER'LOW
-                    result := -result;
-                    is_negative := false;
+                else
+                    result := (result * 10) + t_int64(digit);
                 end if;
                 num_digits := num_digits + 1;
             end if;
@@ -286,6 +346,40 @@ package body text_util is
 
         assert num_digits > 0
             report "invalid integer value """ & s & """" severity failure;
+
+        if pos < length and ss(pos) = '#' then
+            base := abs result;
+            assert base >= 2 and base <= 16
+                report "invalid base in """ & s & """" severity failure;
+            result := 0;
+            pos := pos + 1;
+            while pos <= length and ss(pos) /= '#' loop
+                if ss(pos) /= '_' then
+                    digit := digit_value(ss(pos));
+                    assert digit >= 0 and t_int64(digit) < base
+                        report "invalid digit in """ & s & """"
+                        severity failure;
+                    if is_negative then
+                        result := (result * base) - t_int64(digit);
+                    else
+                        result := (result * base) + t_int64(digit);
+                    end if;
+                end if;
+                pos := pos + 1;
+            end loop;
+            assert pos <= length
+                report "invalid integer value """ & s & """" severity failure;
+            pos := pos + 1;
+        end if;
+
+        scan_exponent(ss, pos, exponent);
+        assert exponent >= 0
+            report "negative exponent in integer value """ & s & """"
+            severity failure;
+        while exponent > 0 and result /= 0 loop
+            result := result * base;
+            exponent := exponent - 1;
+        end loop;
 
         used := pos - 1;
         value := result;
@@ -308,144 +402,80 @@ package body text_util is
         return value;
     end function;
 
-    type t_real_array is array (natural range <>) of real;
-
     function string_to_real (s : string) return real is
-        -- Derived from strtod implementation in FreeBSD
-        constant length       : natural := s'length;
-        alias ss              : string(1 to length) is s;
-        variable pos          : positive := 1;
-        constant max_exponent : integer := 511;
-        constant powers_of_10 : t_real_array(0 to 8) := (
-            10.0, 100.0, 1.0e4, 1.0e8, 1.0e16, 1.0e32, 1.0e64, 1.0e128, 1.0e256 );
-        variable sign         : boolean;
-        variable exp_sign     : boolean;
-        variable fraction     : real;
-        variable dbl_exp      : real;
-        variable exp          : integer := 0;
-        variable frac_exp     : integer := 0;
-        variable mant_size    : integer := 0;
-        variable dec_pt       : integer := -1;
-        variable char         : character;
-        variable frac1, frac2 : integer;
-        constant ascii_zero   : natural := character'pos('0');
-        variable p_exp        : positive;
+        constant length     : natural := s'length;
+        alias ss            : string(1 to length) is s;
+        variable pos        : positive := 1;
+        variable buf        : string(1 to length);
+        variable first      : natural;
+        variable num_digits : natural := 0;
+        variable have_point : boolean := false;
+        variable sign       : real := 1.0;
+        variable base       : real;
+        variable scale      : real := 1.0;
+        variable digit      : integer;
+        variable exponent   : integer;
+        variable result     : real;
     begin
         while pos <= length and isspace(ss(pos)) loop
             pos := pos + 1;
         end loop;
 
-        if ss(pos) = '-' then
-            sign := true;
-            pos := pos + 1;
-        elsif ss(pos) = '+' then
-            pos := pos + 1;
-        end if;
-
-        -- Count the number of digits in the mantissa and locate the
-        -- decimal point
-        while pos <= length loop
-            char := ss(pos);
-            if not isdigit(char) then
-                if char /= '.' or dec_pt >= 0 then
-                    exit;
-                end if;
-                dec_pt := mant_size;
+        if pos <= length and (ss(pos) = '-' or ss(pos) = '+') then
+            if ss(pos) = '-' then
+                sign := -1.0;
             end if;
             pos := pos + 1;
-            mant_size := mant_size + 1;
+        end if;
+
+        first := pos;
+        while pos <= length loop
+            if ss(pos) = '.' then
+                exit when have_point;
+                have_point := true;
+            elsif isdigit(ss(pos)) then
+                num_digits := num_digits + 1;
+            else
+                exit when ss(pos) /= '_' or num_digits = 0;
+            end if;
+            pos := pos + 1;
         end loop;
 
-        -- Collect the digits in the mantissa
-        p_exp := pos;
-        pos := pos - mant_size;
-        if dec_pt < 0 then
-            dec_pt := mant_size;
-        else
-            mant_size := mant_size - 1;
-        end if;
-        if mant_size > 18 then
-            frac_exp := dec_pt - 18;
-            mant_size := 18;
-        else
-            frac_exp := dec_pt - mant_size;
-        end if;
-
-        assert mant_size > 0
+        assert num_digits > 0
             report "zero sized mantissa: " & s severity failure;
 
-        frac1 := 0;
-        while mant_size > 9 loop
-            char := ss(pos);
+        if pos < length and ss(pos) = '#' and not have_point then
+            base := decimal_to_real(strip_underscores(ss(first to pos - 1)));
+            assert base >= 2.0 and base <= 16.0
+                report "invalid base in """ & s & """" severity failure;
+            result := 0.0;
             pos := pos + 1;
-            if char = '.' then
-                char := ss(pos);
-                pos := pos + 1;
-            end if;
-            frac1 := 10*frac1 + (character'pos(char) - ascii_zero);
-            mant_size := mant_size - 1;
-        end loop;
-        frac2 := 0;
-        while mant_size > 0 loop
-            char := ss(pos);
-            pos := pos + 1;
-            if char = '.' then
-                char := ss(pos);
-                pos := pos + 1;
-            end if;
-            frac2 := 10*frac2 + (character'pos(char) - ascii_zero);
-            mant_size := mant_size - 1;
-        end loop;
-        fraction := (1.0e9 * real(frac1)) + real(frac2);
-
-        -- Skim off the exponent
-        pos := p_exp;
-        if pos <= length and (ss(pos) = 'E' or ss(pos) = 'e') then
-            pos := pos + 1;
-            if ss(pos) = '-' then
-                exp_sign := true;
-                pos := pos + 1;
-            elsif ss(pos) = '+' then
-                pos := pos + 1;
-            end if;
-            while pos <= length loop
-                char := ss(pos);
-                exit when not isdigit(char);
-                exp := exp * 10 + (character'pos(char) - ascii_zero);
+            while pos <= length and ss(pos) /= '#' loop
+                if ss(pos) = '.' then
+                    assert not have_point
+                        report "invalid real value """ & s & """"
+                        severity failure;
+                    have_point := true;
+                elsif ss(pos) /= '_' then
+                    digit := digit_value(ss(pos));
+                    assert digit >= 0 and real(digit) < base
+                        report "invalid digit in """ & s & """"
+                        severity failure;
+                    result := result * base + real(digit);
+                    if have_point then
+                        scale := scale * base;
+                    end if;
+                end if;
                 pos := pos + 1;
             end loop;
-        end if;
-
-        if exp_sign then
-            exp := frac_exp - exp;
+            assert pos <= length
+                report "invalid real value """ & s & """" severity failure;
+            pos := pos + 1;
+            scan_exponent(ss, pos, exponent);
+            result := (result / scale) * (base ** exponent);
         else
-            exp := frac_exp + exp;
-        end if;
-
-        -- Generate a floating-point number that represents the exponent
-        if exp < 0 then
-            exp_sign := true;
-            exp := -exp;
-        else
-            exp_sign := false;
-        end if;
-
-        assert exp <= max_exponent
-            report "exponent too large: " & s severity failure;
-
-        dbl_exp := 1.0;
-        for d in powers_of_10'range loop
-            exit when exp = 0;
-            if (exp rem 2) = 1 then
-                dbl_exp := dbl_exp * powers_of_10(d);
-            end if;
-            exp := exp / 2;
-        end loop;
-
-        if exp_sign then
-            fraction := fraction / dbl_exp;
-        else
-            fraction := fraction * dbl_exp;
+            scan_exponent(ss, pos, exponent);
+            result := decimal_to_real(strip_underscores(ss(first to pos - 1)));
         end if;
 
         for i in pos to length loop
@@ -454,11 +484,135 @@ package body text_util is
                         & """ after value """ & s & """") severity failure;
         end loop;
 
-        if sign then
-            return -fraction;
-        else
-            return fraction;
+        return sign * result;
+    end function;
+
+    procedure scan_number (s : in string; used : out natural) is
+        constant length      : natural := s'length;
+        alias ss             : string(1 to length) is s;
+        variable pos         : positive := 1;
+        variable num_digits  : natural := 0;
+        variable based       : boolean := false;
+        variable exponent    : integer;
+    begin
+        while pos <= length and isspace(ss(pos)) loop
+            pos := pos + 1;
+        end loop;
+
+        if pos <= length and (ss(pos) = '-' or ss(pos) = '+') then
+            pos := pos + 1;
         end if;
+
+        while pos <= length loop
+            if ss(pos) = '#' then
+                based := not based;
+                if not based then
+                    pos := pos + 1;
+                    exit;
+                end if;
+            elsif based then
+                null;
+            elsif isdigit(ss(pos)) then
+                num_digits := num_digits + 1;
+            else
+                exit when ss(pos) /= '_'
+                    and (ss(pos) /= '.' or num_digits = 0);
+            end if;
+            pos := pos + 1;
+        end loop;
+
+        assert num_digits > 0 and not based
+            report "invalid physical value """ & s & """" severity failure;
+
+        scan_exponent(ss, pos, exponent);
+        used := pos - 1;
+    end procedure;
+
+    function physical_value (s : string; unit : t_int64) return t_int64 is
+        constant length      : natural := s'length;
+        alias ss             : string(1 to length) is s;
+        variable digits      : string(1 to length);
+        variable pos         : positive := 1;
+        variable count       : natural := 0;
+        variable point       : integer := -1;
+        variable is_negative : boolean := false;
+        variable exponent    : integer;
+        variable digit       : t_int64;
+        variable result      : t_int64 := 0;
+        variable fraction    : t_int64 := 0;
+        variable first       : positive := 1;
+    begin
+        for i in 1 to length loop
+            if ss(i) = '#' then
+                return string_to_int(ss) * unit;
+            end if;
+        end loop;
+
+        while isspace(ss(pos)) loop
+            pos := pos + 1;
+        end loop;
+
+        if ss(pos) = '-' or ss(pos) = '+' then
+            is_negative := ss(pos) = '-';
+            pos := pos + 1;
+        end if;
+
+        while pos <= length and ss(pos) /= 'e' and ss(pos) /= 'E' loop
+            if ss(pos) = '.' then
+                assert point < 0
+                    report "invalid physical value """ & s & """"
+                    severity failure;
+                point := count;
+            elsif ss(pos) /= '_' then
+                count := count + 1;
+                digits(count) := ss(pos);
+            end if;
+            pos := pos + 1;
+        end loop;
+
+        if point < 0 then
+            point := count;
+        end if;
+
+        scan_exponent(ss, pos, exponent);
+        point := point + exponent;
+
+        -- The digits before the point: subtract to avoid problems
+        -- around TIME'LOW
+        for i in 1 to point loop
+            digit := 0;
+            if i <= count then
+                digit := t_int64(digit_value(digits(i)));
+            end if;
+            result := result * 10 - digit;
+            exit when i > count and result = 0;
+        end loop;
+        result := result * unit;
+        if point > 0 then
+            first := point + 1;
+        end if;
+
+        -- The digits after the point are truncated to a multiple of the
+        -- primary unit: divide in two parts as nine units may overflow
+        for i in count downto first loop
+            digit := t_int64(digit_value(digits(i)));
+            fraction := digit * (unit / 10)
+                        + (digit * (unit rem 10) + fraction) / 10;
+        end loop;
+        for i in point to -1 loop
+            fraction := fraction / 10;
+        end loop;
+
+        if is_negative then
+            return result - fraction;
+        else
+            return fraction - result;
+        end if;
+    end function;
+
+    function decimal_to_real (s : string) return real is
+    begin
+        assert false severity failure;
     end function;
 
     function change_bounds (s : string; l, r : positive) return string is

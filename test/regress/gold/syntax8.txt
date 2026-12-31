@@ -426,7 +426,7 @@ exit 1
   fatal: 0ms+0: value 2147483647 outside of INTEGER range -2147483648 to 2147483646 for attribute 'SUCC
 entity t is end; architecture a of t is  begin process begin report integer'image(integer'value("12x")); wait; end process; end;
 exit 1
-  :303:20: failure: 0ms+0: found invalid characters "x" after value "12x"
+  :397:20: failure: 0ms+0: found invalid characters "x" after value "12x"
 entity t is end; architecture a of t is  begin process begin report integer'image(bit'pos('1', 2)); wait; end process; end;
 exit 1
   :1:94: error: unexpected , while parsing attribute name, expecting one of ** or )
