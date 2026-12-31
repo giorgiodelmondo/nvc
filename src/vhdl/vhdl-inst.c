@@ -134,6 +134,9 @@ static void rename_mangled(copy_ctx_t *ctx, ident_t dotted,
 
 static void collect_generic_types(type_t type, object_copy_ctx_t *ctx)
 {
+   if (type_kind(type) != T_GENERIC)
+      return;   // Already replaced by the actual in an instance
+
    type_copy_mark(type, ctx);
 
    // Also collect any anonymous generic types
@@ -201,10 +204,10 @@ static void collect_decls(tree_t t, object_copy_ctx_t *ctx)
 
       switch (tree_kind(d)) {
       case T_PACKAGE:
+      case T_PACK_INST:
          collect_generics(d, ctx);
          // Fall-through
       case T_PACK_BODY:
-      case T_PACK_INST:
          collect_decls(d, ctx);
          break;
       case T_TYPE_DECL:

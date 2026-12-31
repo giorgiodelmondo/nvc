@@ -3130,6 +3130,14 @@ static vcode_type_t lower_var_type(tree_t decl)
 
 static bool package_contains(tree_t pack, tree_t decl)
 {
+   if (tree_kind(decl) == T_GENERIC_DECL) {
+      const int ngenerics = tree_generics(pack);
+      for (int i = 0; i < ngenerics; i++) {
+         if (tree_generic(pack, i) == decl)
+            return true;
+      }
+   }
+
    const int ndecls = tree_decls(pack);
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(pack, i);
@@ -3378,9 +3386,11 @@ static vcode_reg_t lower_generic_ref(lower_unit_t *lu, tree_t decl,
    vcode_reg_t ptr_reg = VCODE_INVALID_REG;
 
    if (var == VCODE_INVALID_VAR) {
-      tree_t unit;
-      if (tree_kind((unit = tree_container(decl))) == T_PACK_INST) {
-         vcode_reg_t context = emit_link_package(tree_ident(unit));
+      tree_t unit = tree_container(decl);
+      if (is_package(unit) && !is_uninstantiated_package(unit)) {
+         ident_t unit_name = tree_ident(unit);
+         vcode_reg_t context = emit_link_package(unit_name);
+         context = lower_link_nested(unit, unit_name, decl, context);
          ptr_reg = emit_link_var(context, tree_ident(decl), lower_type(type));
       }
       else if (lu->mode == LOWER_THUNK) {
@@ -13714,6 +13724,7 @@ static void lower_pack_body(lower_unit_t *lu, object_t *obj)
    const bool has_scope =
       lower_push_package_scope(pack) || lower_push_package_scope(body);
 
+   lower_generics(lu, pack, NULL);
    lower_decls(lu, pack, &gs);
    lower_decls(lu, body, &gs);
 
