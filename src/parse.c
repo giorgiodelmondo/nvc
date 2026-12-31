@@ -89,6 +89,7 @@ static tree_t p_subprogram_body(tree_t spec);
 static tree_t p_subprogram_specification(void);
 static tree_t p_name(name_mask_t stop_mask);
 static tree_t p_block_configuration(tree_t of);
+static tree_t p_attribute_name(tree_t prefix);
 static tree_t p_protected_type_body(ident_t id);
 static type_t p_signature(void);
 static type_t p_type_mark(tree_t head);
@@ -3269,6 +3270,29 @@ static tree_t p_actual_part(class_t class, type_t constraint, tree_t head,
    return actual;
 }
 
+static bool looking_at_attribute_signature(void)
+{
+   // True if the next tokens are a signature followed by a tick as in
+   // the attribute name "f[return bit]'attr"
+
+   if (peek() != tLSQUARE)
+      return false;
+
+   for (int n = 2; n < TOKENQ_SIZE - 1; n++) {
+      switch (peek_nth(n)) {
+      case tRSQUARE:
+         return peek_nth(n + 1) == tTICK;
+      case tSEMI:
+      case tEOF:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static bool looking_at_named_association(void)
 {
    // True if "=>" (or a "[" signature) follows at parenthesis depth zero
@@ -3341,10 +3365,14 @@ static tree_t p_association_element(tree_t unit, int pos, tree_t formal,
 
       head = p_name(0);
 
-      if (formal_scope && !scan(tASSOC, tLSQUARE))
+      const bool attr_name = looking_at_attribute_signature();
+
+      if (formal_scope && (attr_name || !scan(tASSOC, tLSQUARE)))
          pop_scope(nametab);
 
-      if (scan(tASSOC, tLSQUARE)) {
+      if (attr_name)
+         head = p_attribute_name(head);
+      else if (scan(tASSOC, tLSQUARE)) {
          if (!formal_scope)
             push_scope_for_formals(nametab, kind, unit);
 

@@ -5009,6 +5009,36 @@ static tree_t solve_array_slice(nametab_t *tab, tree_t t)
    return t;
 }
 
+static tree_t solve_attr_subprogram(nametab_t *tab, tree_t name)
+{
+   // The name of a subprogram in a package as the prefix of an attribute
+   // denotes the subprogram and not a call to it
+
+   tree_t prefix = solve_types(tab, tree_value(name), NULL);
+   tree_set_value(name, prefix);
+
+   tree_t pack = get_container_ref(prefix);
+   if (pack == NULL || !is_package(pack) || is_uninstantiated_package(pack))
+      return NULL;
+
+   const symbol_t *sym =
+      symbol_for(private_scope_for(tab, pack), tree_ident(name));
+   if (sym == NULL)
+      return NULL;
+
+   tree_t decl = try_resolve_name(tab, sym);
+   if (decl == NULL || !is_subprogram(decl))
+      return NULL;
+
+   tree_t ref = tree_new(T_REF);
+   tree_set_loc(ref, tree_loc(name));
+   tree_set_ident(ref, ident_prefix(tree_ident(prefix), tree_ident(name), '.'));
+   tree_set_ref(ref, decl);
+   tree_set_type(ref, tree_type(decl));
+
+   return ref;
+}
+
 static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
 {
    if (tree_has_type(t))
@@ -5042,6 +5072,11 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
                tree_set_type(name, tree_type(decl));
 
             prefix = name;
+            break;
+         }
+         else if (tree_kind(name) == T_RECORD_REF && !tree_has_type(name)
+                  && (prefix = solve_attr_subprogram(tab, name)) != NULL) {
+            tree_set_name(t, prefix);
             break;
          }
       }
@@ -5274,11 +5309,20 @@ static tree_t try_solve_attr_ref(nametab_t *tab, tree_t t)
             // Hack to strip off any WORK. prefix
             id = ident_rfrom(id, '.') ?: id;
 
+            // The attributes of a design unit are specified inside it
+            // and those of other entities in the enclosing region
             scope_t *s = tab->top_scope;
-            if (is_container(decl))
+            if (is_design_unit(decl) || is_package(decl))
                s = private_scope_for(tab, decl);
 
             const symbol_t *sym = symbol_for(s, attr);
+            if (sym == NULL && s == tab->top_scope && tree_frozen(decl)) {
+               // The declaration may be only visible by selection
+               tree_t region = tree_container(decl);
+               if (is_package(region))
+                  sym = symbol_for(private_scope_for(tab, region), attr);
+            }
+
             if (sym != NULL) {
                for (int i = 0; i < sym->ndecls; i++) {
                   const decl_t *dd = get_decl(sym, i);
