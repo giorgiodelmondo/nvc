@@ -2209,3 +2209,4 @@ recport1        verilog
 vlogconst1      verilog
 syntax12        shell
 comb21          verilog
+bigproc2        verilog

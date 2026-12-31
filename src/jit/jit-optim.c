@@ -85,43 +85,100 @@ static inline bool cfg_writes_result(jit_ir_t *ir)
    return ir->result != JIT_REG_INVALID && ir->op != MACRO_CASE;
 }
 
-static void cfg_liveness(jit_cfg_t *cfg, jit_func_t *f)
+static void cfg_number_live(jit_cfg_t *cfg, jit_func_t *f, unsigned *map)
 {
-   // Algorithm from "Engineering a Compiler" chapter 8.6
+   // Most registers are only used inside a single block so to keep the
+   // liveness masks small only number those that are read in some block
+   // before they are written.  Bit cfg->nlive is used for the flags.
+
+   cfg->live = xmalloc_array(f->nregs + 1, sizeof(jit_reg_t));
+
+   if (f->nregs < 64) {
+      // The masks do not need any extra storage
+      for (int i = 0; i < f->nregs; i++)
+         cfg->live[i] = map[i] = i;
+
+      cfg->nlive = f->nregs;
+      return;
+   }
+
+   unsigned *written LOCAL = xcalloc_array(f->nregs, sizeof(unsigned));
+
+   for (int i = 0; i < f->nregs; i++)
+      map[i] = UINT_MAX;
 
    for (int i = 0; i < cfg->nblocks; i++) {
       jit_block_t *b = &(cfg->blocks[i]);
-      mask_init(&b->livein, f->nregs + 1);
-      mask_init(&b->varkill, f->nregs + 1);
-      mask_init(&b->liveout, f->nregs + 1);
 
       for (int j = b->first; j <= b->last; j++) {
          jit_ir_t *ir = &(f->irbuf[j]);
 
-         jit_reg_t reg1 = cfg_get_reg(ir->arg1);
-         if (reg1 != JIT_REG_INVALID && !mask_test(&b->varkill, reg1))
-            mask_set(&b->livein, reg1);
+         const jit_reg_t reads[] = {
+            cfg_get_reg(ir->arg1),
+            cfg_get_reg(ir->arg2),
+            cfg_reads_result(ir) ? ir->result : JIT_REG_INVALID,
+         };
 
-         jit_reg_t reg2 = cfg_get_reg(ir->arg2);
-         if (reg2 != JIT_REG_INVALID && !mask_test(&b->varkill, reg2))
-            mask_set(&b->livein, reg2);
-
-         if (cfg_reads_result(ir) && !mask_test(&b->varkill, ir->result))
-            mask_set(&b->livein, ir->result);
+         for (int k = 0; k < ARRAY_LEN(reads); k++) {
+            const jit_reg_t reg = reads[k];
+            if (reg != JIT_REG_INVALID && written[reg] != i + 1
+                && map[reg] == UINT_MAX) {
+               cfg->live[cfg->nlive] = reg;
+               map[reg] = cfg->nlive++;
+            }
+         }
 
          if (cfg_writes_result(ir))
-            mask_set(&b->varkill, ir->result);
+            written[ir->result] = i + 1;
+      }
+   }
+}
+
+static inline void cfg_live_read(jit_block_t *b, const unsigned *map,
+                                 jit_reg_t reg)
+{
+   if (reg != JIT_REG_INVALID && map[reg] != UINT_MAX
+       && !mask_test(&b->varkill, map[reg]))
+      mask_set(&b->livein, map[reg]);
+}
+
+static void cfg_liveness(jit_cfg_t *cfg, jit_func_t *f)
+{
+   // Algorithm from "Engineering a Compiler" chapter 8.6
+
+   unsigned *map LOCAL = xmalloc_array(f->nregs + 1, sizeof(unsigned));
+   cfg_number_live(cfg, f, map);
+
+   const int flags = cfg->nlive;
+
+   for (int i = 0; i < cfg->nblocks; i++) {
+      jit_block_t *b = &(cfg->blocks[i]);
+      mask_init(&b->livein, cfg->nlive + 1);
+      mask_init(&b->varkill, cfg->nlive + 1);
+      mask_init(&b->liveout, cfg->nlive + 1);
+
+      for (int j = b->first; j <= b->last; j++) {
+         jit_ir_t *ir = &(f->irbuf[j]);
+
+         cfg_live_read(b, map, cfg_get_reg(ir->arg1));
+         cfg_live_read(b, map, cfg_get_reg(ir->arg2));
+
+         if (cfg_reads_result(ir))
+            cfg_live_read(b, map, ir->result);
+
+         if (cfg_writes_result(ir) && map[ir->result] != UINT_MAX)
+            mask_set(&b->varkill, map[ir->result]);
 
          if (jit_writes_flags(ir))
-            mask_set(&b->varkill, f->nregs);
-         else if (jit_reads_flags(ir) && !mask_test(&b->varkill, f->nregs))
-            mask_set(&b->livein, f->nregs);
+            mask_set(&b->varkill, flags);
+         else if (jit_reads_flags(ir) && !mask_test(&b->varkill, flags))
+            mask_set(&b->livein, flags);
       }
    }
 
    bit_mask_t new, tmp;
-   mask_init(&new, f->nregs + 1);
-   mask_init(&tmp, f->nregs + 1);
+   mask_init(&new, cfg->nlive + 1);
+   mask_init(&tmp, cfg->nlive + 1);
 
    bool changed;
    do {
@@ -230,6 +287,7 @@ void jit_free_cfg(jit_cfg_t *cfg)
       if (b->out.max > 4) free(b->out.u.external);
    }
 
+   free(cfg->live);
    free(cfg);
 }
 
@@ -1364,8 +1422,10 @@ static void lscan_walk_cfg(jit_func_t *f, jit_cfg_t *cfg, int bi,
 
    jit_block_t *b = &(cfg->blocks[bi]);
 
-   for (size_t bit = -1; mask_iter(&b->livein, &bit);)
-      lscan_grow_range(bit, li, b->first);
+   for (size_t bit = -1; mask_iter(&b->livein, &bit);) {
+      if (bit < cfg->nlive)
+         lscan_grow_range(cfg->live[bit], li, b->first);
+   }
 
    for (int i = b->first; i <= b->last; i++) {
       jit_ir_t *ir = &(f->irbuf[i]);
@@ -1380,8 +1440,10 @@ static void lscan_walk_cfg(jit_func_t *f, jit_cfg_t *cfg, int bi,
          lscan_grow_range(ir->arg2.reg, li, i);
    }
 
-   for (size_t bit = -1; mask_iter(&b->liveout, &bit); )
-      lscan_grow_range(bit, li, b->last);
+   for (size_t bit = -1; mask_iter(&b->liveout, &bit); ) {
+      if (bit < cfg->nlive)
+         lscan_grow_range(cfg->live[bit], li, b->last);
+   }
 
    for (int i = 0; i < b->out.count; i++) {
       const int next = jit_get_edge(&(b->out), i);

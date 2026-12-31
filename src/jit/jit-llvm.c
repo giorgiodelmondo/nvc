@@ -197,13 +197,20 @@ typedef struct _llvm_obj {
    unsigned              opt_hint;
 } llvm_obj_t;
 
+typedef struct {
+   unsigned     index;
+   LLVMValueRef value;
+} cgen_live_t;
+
 typedef struct _cgen_block {
    LLVMBasicBlockRef  bbref;
    LLVMBasicBlockRef  last_bb;   // Different if the block was split
    LLVMValueRef       inflags;
    LLVMValueRef       outflags;
-   LLVMValueRef      *inregs;
-   LLVMValueRef      *outregs;
+   LLVMValueRef      *outregs;   // Shared by all blocks in the function
+   LLVMValueRef      *phis;      // In the order of the live-in set
+   cgen_live_t       *liveout;   // Values at the end sorted by index
+   unsigned           nliveout;
    jit_block_t       *source;
    cgen_func_t       *func;
 } cgen_block_t;
@@ -3196,6 +3203,9 @@ static void cgen_basic_blocks(llvm_obj_t *obj, cgen_func_t *func,
 {
    func->blocks = xcalloc_array(cfg->nblocks, sizeof(cgen_block_t));
 
+   LLVMValueRef *outregs =
+      xcalloc_array(func->source->nregs, sizeof(LLVMValueRef));
+
    for (int i = 0; i < cfg->nblocks; i++) {
 #ifdef DEBUG
       char name[32];
@@ -3209,9 +3219,44 @@ static void cgen_basic_blocks(llvm_obj_t *obj, cgen_func_t *func,
       cgb->last_bb = cgb->bbref;
       cgb->source = &(cfg->blocks[i]);
       cgb->func   = func;
+      cgb->outregs = outregs;
+   }
+}
 
-      cgb->inregs  = xcalloc_array(func->source->nregs, sizeof(LLVMValueRef));
-      cgb->outregs = xcalloc_array(func->source->nregs, sizeof(LLVMValueRef));
+static LLVMValueRef cgen_live_value(cgen_block_t *cgb, unsigned index)
+{
+   for (int low = 0, high = cgb->nliveout - 1; low <= high; ) {
+      const int mid = (low + high) / 2;
+      if (cgb->liveout[mid].index < index)
+         low = mid + 1;
+      else if (cgb->liveout[mid].index > index)
+         high = mid - 1;
+      else
+         return cgb->liveout[mid].value;
+   }
+
+   should_not_reach_here();
+}
+
+static void cgen_save_live(cgen_block_t *cgb, jit_cfg_t *cfg)
+{
+   // The number of blocks times the number of registers can be very
+   // large so only keep the values which are used by later blocks
+
+   const size_t count = mask_popcount(&cgb->source->liveout);
+   if (count == 0)
+      return;
+
+   cgb->liveout = xmalloc_array(count, sizeof(cgen_live_t));
+
+   for (size_t bit = -1; mask_iter(&cgb->source->liveout, &bit);) {
+      if (bit < cfg->nlive) {
+         LLVMValueRef value = cgb->outregs[cfg->live[bit]];
+         assert(value != NULL);
+
+         cgen_live_t live = { bit, value };
+         cgb->liveout[cgb->nliveout++] = live;
+      }
    }
 }
 
@@ -3433,7 +3478,7 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
 
          cgb->inflags = zero_flag;
 
-         if (mask_test(&cgb->source->livein, func->source->nregs)) {
+         if (mask_test(&cgb->source->livein, cfg->nlive)) {
              if (ndom == 1) {
                 // Skip generating a phi instruction if there is just
                 // one dominating block
@@ -3448,31 +3493,37 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
 
          cgb->outflags = cgb->inflags;
 
-         for (int j = 0; j < func->source->nregs; j++) {
-            if (mask_test(&cgb->source->livein, j)) {
-               LLVMValueRef dom_in = NULL;
-               for (int k = 0; k < ndom; k++) {
-                  assert(dom[k]->outregs[j] != NULL);
-                  if (dom_in == NULL)
-                     dom_in = dom[k]->outregs[j];
-                  else if (dom[k]->outregs[j] != dom_in) {
-                     // Need a phi
-                     dom_in = NULL;
-                     break;
-                  }
-               }
+         const size_t nlivein = mask_popcount(&cgb->source->livein);
+         if (nlivein > 0)
+            cgb->phis = xcalloc_array(nlivein, sizeof(LLVMValueRef));
 
-               if (dom_in != NULL) {
-                  cgb->inregs[j] = cgb->outregs[j] = dom_in;
-                  continue;
-               }
+         int nth = 0;
+         for (size_t bit = -1; mask_iter(&cgb->source->livein, &bit); nth++) {
+            if (bit >= cfg->nlive)
+               break;   // Flags
 
-               llvm_type_t type = LLVM_INT64;
-               const char *name = cgen_reg_name(j);
-               LLVMValueRef init = cgb->source->in.count == 0
-                  ? LLVMConstNull(obj->types[type])
-                  : LLVMBuildPhi(obj->builder, obj->types[type], name);
-               cgb->inregs[j] = cgb->outregs[j] = init;
+            const jit_reg_t reg = cfg->live[bit];
+
+            LLVMValueRef dom_in = NULL;
+            for (int k = 0; k < ndom; k++) {
+               LLVMValueRef value = cgen_live_value(dom[k], bit);
+               if (dom_in == NULL)
+                  dom_in = value;
+               else if (value != dom_in) {
+                  // Need a phi
+                  dom_in = NULL;
+                  break;
+               }
+            }
+
+            if (dom_in != NULL)
+               cgb->outregs[reg] = dom_in;
+            else if (cgb->source->in.count == 0)
+               cgb->outregs[reg] = LLVMConstNull(obj->types[LLVM_INT64]);
+            else {
+               const char *name = cgen_reg_name(reg);
+               cgb->outregs[reg] = cgb->phis[nth] =
+                  LLVMBuildPhi(obj->builder, obj->types[LLVM_INT64], name);
             }
          }
 
@@ -3499,6 +3550,7 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
             }
          }
 
+         cgen_save_live(cgb, cfg);
          cgb++;
       }
    }
@@ -3515,7 +3567,7 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
          continue;
 
       // Flags
-      if (mask_test(&cgb->source->livein, func->source->nregs)
+      if (mask_test(&cgb->source->livein, cfg->nlive)
           && LLVMIsAPHINode(cgb->inflags)
           && LLVMGetInstructionParent(cgb->inflags) == cgb->bbref) {
 
@@ -3528,26 +3580,26 @@ static void cgen_function(llvm_obj_t *obj, cgen_func_t *func)
       }
 
       // Live-in registers
-      for (int j = 0; j < func->source->nregs; j++) {
-         if (cgb->inregs[j] != NULL && LLVMIsAPHINode(cgb->inregs[j])
-             && LLVMGetInstructionParent(cgb->inregs[j]) == cgb->bbref) {
+      int nth = 0;
+      for (size_t bit = -1; mask_iter(&bb->livein, &bit); nth++) {
+         if (cgb->phis[nth] == NULL)
+            continue;
 
-            for (int k = 0; k < bb->in.count; k++) {
-               const int edge = jit_get_edge(&bb->in, k);
-               assert(func->blocks[edge].outregs[j] != NULL);
-               phi_in[k] = func->blocks[edge].outregs[j];
-               phi_bb[k] = func->blocks[edge].last_bb;
-            }
-            LLVMAddIncoming(cgb->inregs[j], phi_in, phi_bb, bb->in.count);
+         for (int k = 0; k < bb->in.count; k++) {
+            const int edge = jit_get_edge(&bb->in, k);
+            phi_in[k] = cgen_live_value(&(func->blocks[edge]), bit);
+            phi_bb[k] = func->blocks[edge].last_bb;
          }
+         LLVMAddIncoming(cgb->phis[nth], phi_in, phi_bb, bb->in.count);
       }
    }
 
+   free(func->blocks[0].outregs);
+
    for (int i = 0; i < cfg->nblocks; i++) {
       cgen_block_t *cgb = &(func->blocks[i]);
-      free(cgb->inregs);
-      free(cgb->outregs);
-      cgb->inregs = cgb->outregs = NULL;
+      free(cgb->phis);
+      free(cgb->liveout);
    }
 
    LLVMPositionBuilderAtEnd(obj->builder, entry_bb);

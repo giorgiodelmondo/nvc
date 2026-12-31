@@ -1277,6 +1277,62 @@ START_TEST(test_cfg1)
 }
 END_TEST
 
+START_TEST(test_cfg2)
+{
+   jit_t *j = get_jit();
+
+   // Only registers used outside the block that defines them are tracked
+   // when there are too many to fit in a single word
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_cat(tb, "    RECV    R0, #0       \n"
+              "    MOV     R1, #0       \n");
+
+   for (int i = 2; i < 100; i++)
+      tb_printf(tb, "    ADD     R%d, R%d, #1   \n", i, i == 2 ? 0 : i - 1);
+
+   tb_cat(tb, "L1: ADD     R1, R1, R99  \n"
+              "    SUB     R0, R0, #1   \n"
+              "    CMP.EQ  R0, #0       \n"
+              "    JUMP.F  L1           \n"
+              "    ADD     R50, R1, #1  \n"
+              "    SEND    #0, R50      \n"
+              "    RET                  \n");
+
+   jit_handle_t h1 = jit_assemble(j, ident_new("myfunc"), tb_get(tb));
+
+   tlab_t tlab = jit_null_tlab(j);
+   jit_scalar_t result, p0 = { .integer = 5 };
+   fail_unless(jit_fastcall(j, h1, &result, p0, p0, &tlab));
+
+   ck_assert_int_eq(result.integer, 5 * (5 + 98) + 1);
+
+   jit_func_t *f = jit_get_func(j, h1);
+   ck_assert_int_eq(f->nregs, 100);
+
+   jit_cfg_t *cfg = jit_get_cfg(f);
+
+   ck_assert_int_eq(cfg->nblocks, 3);
+   ck_assert_int_eq(cfg->nlive, 3);
+   ck_assert_int_eq(cfg->live[0], 1);
+   ck_assert_int_eq(cfg->live[1], 99);
+   ck_assert_int_eq(cfg->live[2], 0);
+
+   ck_assert_int_eq(cfg->blocks[0].livein.size, 4);
+   ck_assert_int_eq(cfg->blocks[0].livein.bits, 0);
+   ck_assert_int_eq(cfg->blocks[0].varkill.bits, 0b111);
+   ck_assert_int_eq(cfg->blocks[0].liveout.bits, 0b111);
+   ck_assert_int_eq(cfg->blocks[1].livein.bits, 0b111);
+   ck_assert_int_eq(cfg->blocks[1].varkill.bits, 0b1101);
+   ck_assert_int_eq(cfg->blocks[1].liveout.bits, 0b111);
+   ck_assert_int_eq(cfg->blocks[2].livein.bits, 0b001);
+   ck_assert_int_eq(cfg->blocks[2].liveout.bits, 0);
+
+   jit_free_cfg(cfg);
+   jit_free(j);
+}
+END_TEST
+
 START_TEST(test_lvn1)
 {
    jit_t *j = jit_new(NULL, NULL);
@@ -2380,6 +2436,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_assemble1);
    tcase_add_test(tc, test_assemble2);
    tcase_add_test(tc, test_cfg1);
+   tcase_add_test(tc, test_cfg2);
    tcase_add_test(tc, test_lvn1);
    tcase_add_test(tc, test_lvn2);
    tcase_add_test(tc, test_lvn3);

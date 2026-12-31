@@ -328,6 +328,8 @@ typedef struct _jit_block {
 
 typedef struct {
    unsigned    nblocks;
+   unsigned    nlive;      // Registers tracked by the liveness masks
+   jit_reg_t  *live;       // Maps a bit in these masks to a register
    jit_block_t blocks[0];
 } jit_cfg_t;
 

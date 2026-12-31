@@ -47,7 +47,9 @@ typedef struct {
    unsigned        returns : 1;
    cfg_edge_list_t in;
    cfg_edge_list_t out;
-   bit_mask_t      dom;
+   unsigned        idom;       // Immediate dominator or UINT_MAX
+   unsigned        dom_first;  // Preorder number in dominator tree
+   unsigned        dom_count;  // Number of blocks dominated by this one
    bit_mask_t      livein;
    bit_mask_t      varkill;
    bit_mask_t      liveout;
@@ -93,6 +95,8 @@ typedef struct {
    cfg_block_t *cfg;
    gvn_state_t *gvn;
    ra_state_t  *ra;
+   unsigned    *live;    // Maps a bit in the liveness masks to a node
+   unsigned     nlive;
 } mir_optim_t;
 
 static void mir_dump_optim(mir_unit_t *mu, mir_optim_t *an);
@@ -211,7 +215,6 @@ static void mir_free_cfg(mir_unit_t *mu, cfg_block_t *cfg)
       if (cb->in.max > CFG_EMBED_EDGES) free(cb->in.u.external);
       if (cb->out.max > CFG_EMBED_EDGES) free(cb->out.u.external);
 
-      mask_free(&cb->dom);
       mask_free(&cb->livein);
       mask_free(&cb->varkill);
       mask_free(&cb->liveout);
@@ -223,65 +226,185 @@ static void mir_free_cfg(mir_unit_t *mu, cfg_block_t *cfg)
 ////////////////////////////////////////////////////////////////////////////////
 // Dominator tree construction
 
-static void mir_dominator_tree(mir_unit_t *mu, cfg_block_t *cfg)
+static void cfg_visit_postorder(cfg_block_t *cfg, mir_block_t block,
+                                bit_mask_t *visited, mir_block_t **tailp)
 {
-   // TODO: use more efficient algorithm
+   if (mask_test_and_set(visited, block.id))
+      return;
 
-   for (int i = 0; i < mu->blocks.count; i++) {
-      mask_init(&cfg[i].dom, mu->blocks.count);
+   const cfg_block_t *cb = &(cfg[block.id]);
 
-      if (cfg[i].entry)
-         mask_set(&cfg[i].dom, i);
-      else
-         mask_setall(&cfg[i].dom);
+   for (int i = 0; i < cb->out.count; i++) {
+      mir_block_t next = cfg_get_edge(&(cb->out), i);
+      cfg_visit_postorder(cfg, next, visited, tailp);
    }
 
-   bit_mask_t tmp;
-   mask_init(&tmp, mu->blocks.count);
+   *(*tailp)++ = block;
+}
+
+static int cfg_postorder(mir_unit_t *mu, cfg_block_t *cfg,
+                         mir_block_t *postorder)
+{
+   LOCAL_BIT_MASK visited;
+   mask_init(&visited, mu->blocks.count);
+
+   mir_block_t *tailp = postorder;
+
+   for (int i = 0; i < mu->blocks.count; i++) {
+      if (cfg[i].entry) {
+         mir_block_t this = { .tag = MIR_TAG_BLOCK, .id = i };
+         cfg_visit_postorder(cfg, this, &visited, &tailp);
+      }
+   }
+   assert(tailp <= postorder + mu->blocks.count);
+
+   return tailp - postorder;
+}
+
+static inline bool cfg_dominates(const cfg_block_t *a, const cfg_block_t *b)
+{
+   return b->dom_first - a->dom_first < a->dom_count;
+}
+
+static void mir_dominator_tree(mir_unit_t *mu, cfg_block_t *cfg)
+{
+   //
+   // Keith D. Cooper, Timothy J. Harvey, and Ken Kennedy
+   // A Simple, Fast Dominance Algorithm
+   // Rice University, CS Technical Report 06-33870 (2001)
+   //
+
+   mir_block_t *postorder LOCAL =
+      xmalloc_array(mu->blocks.count, sizeof(mir_block_t));
+   const int npost = cfg_postorder(mu, cfg, postorder);
+
+   // Blocks are numbered from one in postorder and there is an artificial
+   // root which is the predecessor of all the entry blocks
+   const unsigned root = npost + 1;
+   unsigned *number LOCAL = xcalloc_array(mu->blocks.count, sizeof(unsigned));
+   unsigned *idom LOCAL = xcalloc_array(root + 1, sizeof(unsigned));
+
+   for (int i = 0; i < npost; i++)
+      number[postorder[i].id] = i + 1;
+
+   idom[root] = root;
 
    bool changes;
    do {
       changes = false;
 
-      for (int i = 0; i < mu->blocks.count; i++) {
-         if (cfg[i].entry) continue;
+      for (int i = npost; i > 0; i--) {
+         const cfg_block_t *cb = &(cfg[postorder[i - 1].id]);
+         unsigned new = cb->entry ? root : 0;
 
-         mask_setall(&tmp);
-
-         for (int j = 0; j < cfg[i].in.count; j++) {
-            mir_block_t pred = cfg_get_edge(&cfg[i].in, j);
-            mask_intersect(&tmp, &cfg[pred.id].dom);
+         for (int j = 0; j < cb->in.count; j++) {
+            unsigned pred = number[cfg_get_edge(&cb->in, j).id];
+            if (pred == 0 || idom[pred] == 0)
+               continue;   // Unreachable or not processed yet
+            else if (new == 0)
+               new = pred;
+            else {
+               while (new != pred) {
+                  while (new < pred) new = idom[new];
+                  while (pred < new) pred = idom[pred];
+               }
+            }
          }
 
-         mask_set(&tmp, i);
+         assert(new > i);
 
-         if (!changes && !mask_eq(&tmp, &cfg[i].dom))
+         if (idom[i] != new) {
+            idom[i] = new;
             changes = true;
-
-         mask_copy(&cfg[i].dom, &tmp);
+         }
       }
    } while (changes);
+
+   // Every block has a lower number than its immediate dominator
+   unsigned *count LOCAL = xcalloc_array(root + 1, sizeof(unsigned));
+   unsigned *next LOCAL = xcalloc_array(root + 1, sizeof(unsigned));
+
+   for (int i = 1; i <= npost; i++)
+      count[idom[i]] += ++count[i];
+
+   for (int i = 0; i < mu->blocks.count; i++) {
+      cfg[i].idom = UINT_MAX;
+      cfg[i].dom_first = npost + i;   // For unreachable blocks
+      cfg[i].dom_count = 1;
+   }
+
+   for (int i = npost; i > 0; i--) {
+      cfg_block_t *cb = &(cfg[postorder[i - 1].id]);
+      cb->dom_first = next[idom[i]];
+      cb->dom_count = count[i];
+
+      if (idom[i] != root)
+         cb->idom = postorder[idom[i] - 1].id;
+
+      next[idom[i]] += count[i];
+      next[i] = cb->dom_first + 1;
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // Liveness analysis
 
+static unsigned *live_number_nodes(mir_unit_t *mu, mir_optim_t *opt)
+{
+   // Most nodes are only used in the block that defines them so to keep
+   // the liveness masks small only number those used in other blocks
+
+   unsigned *map = xmalloc_array(mu->num_nodes + 1, sizeof(unsigned));
+   unsigned *defs LOCAL = xcalloc_array(mu->num_nodes + 1, sizeof(unsigned));
+
+   for (int i = 0; i < mu->num_nodes; i++)
+      map[i] = UINT_MAX;
+
+   opt->live = xmalloc_array(mu->num_nodes + 1, sizeof(unsigned));
+
+   for (int i = 0; i < mu->blocks.count; i++) {
+      const block_data_t *bd = mir_block_data(mu, opt->cfg[i].block);
+      for (int j = 0; j < bd->num_nodes; j++) {
+         const node_data_t *n = &(mu->nodes[bd->nodes[j]]);
+
+         defs[bd->nodes[j]] = i + 1;
+
+         if (n->op == MIR_OP_CONST || n->op == MIR_OP_CONST_REAL)
+            continue;   // Arguments have special encoding
+
+         const mir_value_t *args = mir_get_args(mu, n);
+         for (int k = 0; k < n->nargs; k++) {
+            if (args[k].tag == MIR_TAG_NODE && defs[args[k].id] != i + 1
+                && map[args[k].id] == UINT_MAX) {
+               opt->live[opt->nlive] = args[k].id;
+               map[args[k].id] = opt->nlive++;
+            }
+         }
+      }
+   }
+
+   return map;
+}
+
 static void mir_do_liveness(mir_unit_t *mu, mir_optim_t *opt)
 {
    // Algorithm from "Engineering a Compiler" chapter 8.6
 
+   unsigned *map LOCAL = live_number_nodes(mu, opt);
+
    for (int i = 0; i < mu->blocks.count; i++) {
       cfg_block_t *cb = &(opt->cfg[i]);
-      mask_init(&cb->livein, mu->num_nodes);
-      mask_init(&cb->varkill, mu->num_nodes);
-      mask_init(&cb->liveout, mu->num_nodes);
+      mask_init(&cb->livein, opt->nlive);
+      mask_init(&cb->varkill, opt->nlive);
+      mask_init(&cb->liveout, opt->nlive);
 
       const block_data_t *bd = mir_block_data(mu, cb->block);
       for (int j = 0; j < bd->num_nodes; j++) {
          mir_value_t node = { .tag = MIR_TAG_NODE, .id = bd->nodes[j] };
          const node_data_t *n = mir_node_data(mu, node);
 
-         mask_set(&cb->varkill, node.id);
+         if (map[node.id] != UINT_MAX)
+            mask_set(&cb->varkill, map[node.id]);
 
          if (n->op == MIR_OP_CONST || n->op == MIR_OP_CONST_REAL)
             continue;   // Arguments have special encoding
@@ -289,15 +412,16 @@ static void mir_do_liveness(mir_unit_t *mu, mir_optim_t *opt)
          const mir_value_t *args = mir_get_args(mu, n);
          for (int k = 0; k < n->nargs; k++) {
             mir_value_t arg = args[k];
-            if (arg.tag == MIR_TAG_NODE && !mask_test(&cb->varkill, arg.id))
-               mask_set(&cb->livein, arg.id);
+            if (arg.tag == MIR_TAG_NODE && map[arg.id] != UINT_MAX
+                && !mask_test(&cb->varkill, map[arg.id]))
+               mask_set(&cb->livein, map[arg.id]);
          }
       }
    }
 
    bit_mask_t new, tmp;
-   mask_init(&new, mu->num_nodes);
-   mask_init(&tmp, mu->num_nodes);
+   mask_init(&new, opt->nlive);
+   mask_init(&tmp, opt->nlive);
 
    bool changed;
    do {
@@ -473,7 +597,7 @@ static void gvn_generic(mir_unit_t *mu, mir_value_t node, mir_block_t block,
          tab->vn = opt->gvn->nodevn[node.id] = gvn_new_value(node, opt->gvn);
          return;
       }
-      else if (tab->hash == hash && mask_test(&cb->dom, tab->block.id)) {
+      else if (tab->hash == hash && cfg_dominates(&(opt->cfg[tab->block.id]), cb)) {
          const node_data_t *o = mir_node_data(mu, tab->value);
          if (gvn_compare(mu, n, o, opt->gvn)) {
             opt->gvn->nodevn[node.id] = tab->vn;
@@ -747,8 +871,9 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
    if (mask_test_and_set(&opt->gvn->visited, block.id))
       return;
 
-   for (size_t id = -1; mask_iter(&opt->cfg[block.id].dom, &id);) {
-      mir_block_t dom = { .tag = MIR_TAG_BLOCK, .id = id };
+   const unsigned idom = opt->cfg[block.id].idom;
+   if (idom != UINT_MAX) {
+      mir_block_t dom = { .tag = MIR_TAG_BLOCK, .id = idom };
       gvn_visit_block(mu, dom, opt);
    }
 
@@ -936,21 +1061,22 @@ static bool dce_check_assert(mir_unit_t *mu, mir_value_t node)
 
 static void mir_do_dce(mir_unit_t *mu, mir_optim_t *opt)
 {
-   bit_mask_t live;
-   mask_init(&live, mu->num_nodes);
+   // A node is live if its entry is equal to the number of the block
+   unsigned *live LOCAL = xcalloc_array(mu->num_nodes + 1, sizeof(unsigned));
 
    for (int i = mu->blocks.count - 1; i >= 0; i--) {
       mir_block_t this = { .tag = MIR_TAG_BLOCK, .id = i };
       const block_data_t *bd = mir_block_data(mu, this);
 
-      mask_copy(&live, &(opt->cfg[i].liveout));
+      for (size_t bit = -1; mask_iter(&(opt->cfg[i].liveout), &bit);)
+         live[opt->live[bit]] = i + 1;
 
       for (int j = bd->num_nodes - 1; j >= 0; j--) {
          mir_value_t node = { .tag = MIR_TAG_NODE, .id = bd->nodes[j] };
          node_data_t *n = mir_node_data(mu, node);
 
          bool dead = false;
-         if (!mir_is_null(n->type) && !mask_test(&live, node.id)) {
+         if (!mir_is_null(n->type) && live[node.id] != i + 1) {
             switch (n->op) {
             case MIR_OP_PACKAGE_INIT:
             case MIR_OP_INSTANCE_INIT:
@@ -977,14 +1103,14 @@ static void mir_do_dce(mir_unit_t *mu, mir_optim_t *opt)
                                    mir_op_string(op), node.id));
          }
 
-         mask_clear(&live, node.id);
+         live[node.id] = 0;
 
          const mir_value_t *args = mir_get_args(mu, n);
 
          for (int k = 0; k < n->nargs; k++) {
             mir_value_t arg = args[k];
             if (arg.tag == MIR_TAG_NODE)
-               mask_set(&live, arg.id);
+               live[arg.id] = i + 1;
          }
       }
    }
@@ -993,8 +1119,6 @@ static void mir_do_dce(mir_unit_t *mu, mir_optim_t *opt)
       mir_dump_optim(mu, opt);
 
    mir_compact(mu);
-
-   mask_free(&live);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1051,7 +1175,7 @@ static void ra_build_lrg(mir_unit_t *mu, mir_optim_t *opt, mir_block_t block,
    assert(first != UINT_MAX);
 
    for (size_t bit = -1; mask_iter(&cb->livein, &bit);) {
-      mir_value_t node = { .tag = MIR_TAG_NODE, .id = bit };
+      mir_value_t node = { .tag = MIR_TAG_NODE, .id = opt->live[bit] };
       ra_grow_range(node, first, opt->ra);
    }
 
@@ -1074,7 +1198,7 @@ static void ra_build_lrg(mir_unit_t *mu, mir_optim_t *opt, mir_block_t block,
    }
 
    for (size_t bit = -1; mask_iter(&cb->liveout, &bit); ) {
-      mir_value_t node = { .tag = MIR_TAG_NODE, .id = bit };
+      mir_value_t node = { .tag = MIR_TAG_NODE, .id = opt->live[bit] };
       ra_grow_range(node, first + bd->num_nodes - 1, opt->ra);
    }
 
@@ -1082,22 +1206,6 @@ static void ra_build_lrg(mir_unit_t *mu, mir_optim_t *opt, mir_block_t block,
       mir_block_t next = cfg_get_edge(&(cb->out), i);
       ra_build_lrg(mu, opt, next, visited);
    }
-}
-
-static void ra_compute_postorder(mir_optim_t *opt, mir_block_t block,
-                                 bit_mask_t *visited, mir_block_t **tailp)
-{
-   if (mask_test_and_set(visited, block.id))
-      return;
-
-   const cfg_block_t *cb = &(opt->cfg[block.id]);
-
-   for (int i = 0; i < cb->out.count; i++) {
-      mir_block_t next = cfg_get_edge(&(cb->out), i);
-      ra_compute_postorder(opt, next, visited, tailp);
-   }
-
-   *(*tailp)++ = block;
 }
 
 static int live_range_cmp(const void *a, const void *b)
@@ -1131,33 +1239,23 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
    for (int i = 0; i < mu->num_nodes; i++)
       opt->ra->lrg[i] = null_lrg;
 
-   bit_mask_t visited;
-   mask_init(&visited, mu->blocks.count);
-
    mir_block_t *postorder LOCAL =
       xmalloc_array(mu->blocks.count, sizeof(mir_block_t));
-   mir_block_t *tailp = postorder;
-
-   for (int i = 0; i < mu->blocks.count; i++) {
-      if (opt->cfg[i].entry) {
-         mir_block_t this = { .tag = MIR_TAG_BLOCK, .id = i };
-         ra_compute_postorder(opt, this, &visited, &tailp);
-      }
-   }
-   assert(tailp <= postorder + mu->blocks.count);
+   const int npost = cfg_postorder(mu, opt->cfg, postorder);
 
    opt->ra->block_start = xmalloc_array(mu->blocks.count, sizeof(unsigned));
    for (int i = 0; i < mu->blocks.count; i++)
       opt->ra->block_start[i] = UINT_MAX;
 
    // Number nodes in reverse post-order
-   for (int i = tailp - postorder - 1, index = 0; i >= 0; i--) {
+   for (int i = npost - 1, index = 0; i >= 0; i--) {
       mir_block_t this = postorder[i];
       opt->ra->block_start[this.id] = index;
       index += mir_block_data(mu, this)->num_nodes;
    }
 
-   mask_clearall(&visited);
+   bit_mask_t visited;
+   mask_init(&visited, mu->blocks.count);
 
    for (int i = 0; i < mu->blocks.count; i++) {
       if (opt->cfg[i].entry) {
@@ -1251,14 +1349,15 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
 
 // LCOV_EXCL_START /////////////////////////////////////////////////////////////
 
-static void dump_node_set(const bit_mask_t *mask, const char *tag)
+static void dump_node_set(const mir_optim_t *opt, const bit_mask_t *mask,
+                          const char *tag)
 {
    if (mask_popcount(mask) == 0)
       return;
 
    printf(" %s:{", tag);
    for (size_t bit = -1, nth = 0; mask_iter(mask, &bit); nth++)
-      printf("%s%%%zd", nth++ > 0 ? "," : "", bit);
+      printf("%s%%%u", nth > 0 ? "," : "", opt->live[bit]);
    printf("}");
 }
 
@@ -1289,16 +1388,18 @@ static int begin_block_cb(mir_unit_t *mu, mir_block_t block, int col, void *ctx)
          printf("%s%d", i > 0 ? "," : "", cfg_get_edge(&cb->out, i).id);
    }
 
-   if (cb->dom.size > 0) {
+   if (cb->dom_count > 0) {
       printf(" dom:");
 
-      for (size_t bit = -1, nth = 0; mask_iter(&(cb->dom), &bit); nth++)
-         printf("%s%zd", nth > 0 ? "," : "", bit);
+      for (int i = 0, nth = 0; i < mu->blocks.count; i++) {
+         if (cfg_dominates(&(opt->cfg[i]), cb))
+            printf("%s%d", nth++ > 0 ? "," : "", i);
+      }
    }
 
    if (cb->livein.size > 0) {
-      dump_node_set(&cb->livein, "livein");
-      dump_node_set(&cb->liveout, "liveout");
+      dump_node_set(opt, &cb->livein, "livein");
+      dump_node_set(opt, &cb->liveout, "liveout");
    }
 
    if (cb->returns) printf(" returns");
@@ -1405,4 +1506,6 @@ void mir_optimise(mir_unit_t *mu, mir_pass_t passes)
 
    if (passes & need_cfg)
       mir_free_cfg(mu, opt.cfg);
+
+   free(opt.live);
 }
