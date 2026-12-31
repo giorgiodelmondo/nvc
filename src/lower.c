@@ -6550,8 +6550,10 @@ static void lower_fill_target_parts(lower_unit_t *lu, tree_t target,
          lower_fill_target_parts(lu, value, newkind, ptr);
 
          vcode_reg_t len_reg;
-         if (newkind == PART_SLICE)
+         if (newkind == PART_SLICE && tree_kind(value) == T_AGGREGATE)
             len_reg = (*ptr - 1)->off;
+         else if (newkind == PART_SLICE)
+            len_reg = lower_array_len(lu, tree_type(value), 0, (*ptr - 1)->reg);
          else
             len_reg = emit_const(vtype_offset(), 1);
 
@@ -6647,6 +6649,7 @@ static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
                                     tree_t where, vcode_reg_t rhs,
                                     type_t rhs_type, vcode_reg_t *total)
 {
+   const vcode_reg_t whole_reg = rhs;
    int fieldno = 0;
    for (const target_part_t *p = (*ptr)++; p->kind != PART_POP; p = (*ptr)++) {
       vcode_reg_t src_reg = rhs;
@@ -6679,8 +6682,14 @@ static void lower_var_assign_target(lower_unit_t *lu, target_part_t **ptr,
       else if (p->reg == VCODE_INVALID_REG)
          continue;
 
-      if (p->kind == PART_ELEM)
-         src_type = type_elem(src_type);
+      if (p->kind == PART_ELEM) {
+         type_t elem = type_elem(src_type);
+         if (type_is_array(elem) && !type_const_bounds(elem)
+             && vcode_reg_kind(whole_reg) == VCODE_TYPE_UARRAY)
+            src_reg = lower_wrap_element(lu, src_type, whole_reg, src_reg);
+
+         src_type = elem;
+      }
 
       type_t type = tree_type(p->target);
 
@@ -6958,6 +6967,7 @@ static void lower_signal_assign_target(lower_unit_t *lu, target_part_t **ptr,
                                        type_t rhs_type, vcode_reg_t reject,
                                        vcode_reg_t after, vcode_reg_t *total)
 {
+   const vcode_reg_t whole_reg = rhs;
    int fieldno = 0;
    for (const target_part_t *p = (*ptr)++; p->kind != PART_POP; p = (*ptr)++) {
       vcode_reg_t src_reg = rhs;
@@ -6992,8 +7002,14 @@ static void lower_signal_assign_target(lower_unit_t *lu, target_part_t **ptr,
       else if (p->reg == VCODE_INVALID_REG)
          continue;
 
-      if (p->kind == PART_ELEM)
-         src_type = type_elem(src_type);
+      if (p->kind == PART_ELEM) {
+         type_t elem = type_elem(src_type);
+         if (type_is_array(elem) && !type_const_bounds(elem)
+             && vcode_reg_kind(whole_reg) == VCODE_TYPE_UARRAY)
+            src_reg = lower_wrap_element(lu, src_type, whole_reg, src_reg);
+
+         src_type = elem;
+      }
 
       type_t type = tree_type(p->target);
 
