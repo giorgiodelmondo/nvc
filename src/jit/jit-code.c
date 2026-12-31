@@ -869,17 +869,24 @@ static void debug_reloc(code_blob_t *blob, void *patch, const char *fmt, ...)
 static void arm64_patch_page_offset21(code_blob_t *blob, uint32_t *patch,
                                       void *ptr)
 {
-   switch ((*patch >> 23) & 0x7f) {
-   case 0b1111010:   // LDR (immediate, SIMD&FP)
-   case 0b1110010:   // LDR (immediate)
-      assert(*patch & (1 << 30));  // Quadword
-      assert(((uintptr_t)ptr & 7) == 0);
-      *patch |= (((uintptr_t)ptr & 0xfff) >> 3) << 10;
-      break;
-   case 0b0100010:   // ADD (immediate)
-      *patch |= ((uintptr_t)ptr & 0xfff) << 10;
-      break;
-   default:
+   const uint32_t insn = *patch, offset = (uintptr_t)ptr & 0xfff;
+
+   if ((insn & 0x3b000000) == 0x39000000) {
+      // LDR (unsigned immediate) where the offset is scaled by the size of
+      // the access: vector registers of 128 bits have the size field zero
+      // and the high bit of the opcode set
+      int scale = insn >> 30;
+      if ((insn & (1 << 26)) && (insn & (1 << 23)))
+         scale += 4;
+
+      if (offset & ((1 << scale) - 1))
+         fatal_trace("address %p is not aligned to %d bytes", ptr, 1 << scale);
+
+      *patch |= (offset >> scale) << 10;
+   }
+   else if (((insn >> 23) & 0x7f) == 0b0100010)   // ADD (immediate)
+      *patch |= offset << 10;
+   else {
       blob->span->size = blob->wptr - blob->span->base;
       code_disassemble(blob->span, (uintptr_t)patch, NULL);
       fatal_trace("cannot patch instruction");

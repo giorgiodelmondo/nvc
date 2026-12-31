@@ -70,7 +70,8 @@ run() {
 }
 
 results() {
-  grep -a -o 'Report Note.*\|Note: .*[0-9] .[01].$\|^[0-9a-f]\{25\} .*' $1 || true
+  grep -a -o -e 'Report Note.*' -e 'Note: .*[0-9] .[01].$' \
+    -e '^[0-9a-f]\{25\} .*' $1 || true
 }
 
 run >plain.txt

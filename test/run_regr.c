@@ -691,7 +691,8 @@ static run_status_t run_cmd(FILE *log, arglist_t **args)
 
       signal(SIGALRM, signal_handler);
       signal(SIGCHLD, signal_handler);
-      alarm(TIMEOUT);
+      const char *timeout = getenv("NVC_TEST_TIMEOUT");   // For slow machines
+      alarm(timeout ? atoi(timeout) : TIMEOUT);
       pause();
       signal(SIGALRM, SIG_DFL);
       signal(SIGCHLD, SIG_DFL);

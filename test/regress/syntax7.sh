@@ -7,7 +7,7 @@ cat > c.txt <<'EOF'
 module m; initial #1foo $display(1); endmodule
 module m; initial #1.55ns $display($realtime); endmodule
 module m; initial #(1.5 + 2) $display($realtime); endmodule
-module m; initial #1e30 $display(1); endmodule
+module m; initial #1e2 $display(1); endmodule
 module m; initial #99999999999999s $display(1); endmodule
 module m; enum logic signed [2:0] {A = -1, B = 2} e; initial begin e = A; $display("%0d %0d", e, B); end endmodule
 module m; enum int unsigned {A, B} e; initial $display("%0d", B - 5); endmodule

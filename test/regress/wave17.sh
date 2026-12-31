@@ -54,7 +54,7 @@ cat > expect <<'END'
 3 wave17.s.f[7:0] 00100100
 3 wave17.s.u[7:5] 001
 END
-grep -v '^1 wave17.s.b 0$\|^1 wave17.s.l.n' expect | sort > expect2
+grep -v -e '^1 wave17.s.b 0$' -e '^1 wave17.s.l.n' expect | sort > expect2
 diff expect2 changes
 
 # Every element of an array of real numbers and times

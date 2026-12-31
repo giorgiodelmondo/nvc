@@ -37,6 +37,7 @@ for f in "$@"; do
       && grep -a -q '^Begin' all.txt \
       && ! grep -a -q 'Caught signal\|Assertion .* failed' all.txt \
       && echo ok >ok || true
+    tail -5 all.txt >end.txt
     rm all.txt
   )
 done
@@ -108,7 +109,7 @@ rc=0
 while read f; do
   if [ ! -f ${f%.*}/ok ]; then
     echo "$f failed"
-    cat ${f%.*}/cmp.txt
+    cat ${f%.*}/cmp.txt ${f%.*}/end.txt
     rc=1
   fi
 done < files.txt

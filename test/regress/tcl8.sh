@@ -204,6 +204,6 @@ grep -q "vhpi_handle type=vhpiSubpBody " trace.txt
 grep -q "vhpi_get property=vhpiIsSharedP " trace.txt
 test $(grep -o "type=vhpi[A-Za-z]*" trace.txt | sort -u | wc -l) -gt 130
 
-sed "s/@0x[0-9a-f]*//g" raw.txt >>out.txt
+sed -e "s/@0x[0-9a-f]*//g" -e "s/handle 0x0\$/handle (nil)/" raw.txt >>out.txt
 
 diff -u $TESTDIR/regress/gold/tcl8.txt out.txt

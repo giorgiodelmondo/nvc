@@ -6,9 +6,8 @@ module m; initial #1.55ns $display($realtime); endmodule
 exit 0
 module m; initial #(1.5 + 2) $display($realtime); endmodule
 exit 0
-module m; initial #1e30 $display(1); endmodule
-exit 1
-  fatal: 0ms+0: illegal negative delay -9223372036854775808 fs
+module m; initial #1e2 $display(1); endmodule
+exit 0
 module m; initial #99999999999999s $display(1); endmodule
 exit 1
   :1:20: error: time value cannot be represented

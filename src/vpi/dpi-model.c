@@ -160,6 +160,15 @@ static char *find_library_file(const char *name)
    if (get_file_info(tb_get(tb), &info) && info.type == FILE_REGULAR)
       return realpath(tb_get(tb), NULL);
 
+#ifdef __APPLE__
+   // Often given the same name as on other systems
+   tb_rewind(tb);
+   tb_printf(tb, "%s.so", name);
+
+   if (get_file_info(tb_get(tb), &info) && info.type == FILE_REGULAR)
+      return realpath(tb_get(tb), NULL);
+#endif
+
    return NULL;
 }
 

@@ -8,7 +8,7 @@ which nvc
 export TEST_NAME=vhpi39
 
 nvc --std=2008 -a $TESTDIR/regress/vhpi39.vhd -e vhpi39 \
-    -r --load=vhpi_test --vhpi-trace --vhpi-debug vhpi39 >out 2>&1
+    -r --load=vhpi_test --vhpi-trace --vhpi-debug vhpi39 >out 2>&1 || { tail -40 out; exit 1; }
 
 grep "all checks done" out
 grep -m1 "VHPI: vhpi_get property=vhpiKindP handle=.*INVALID" out
