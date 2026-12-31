@@ -1401,12 +1401,13 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    const bool have_dpi =
       prepare_foreign(top, state, tb_len(pli_plugins) == 0);
 
+   // The initial value of a variable can call a system function
+   pli_context_new(state, nglobal);
+
    if (state->model == NULL) {
       state->model = model_new(state->jit, state->cover);
       reheat(top, state->registry, state->mir, state->cover, state->model);
    }
-
-   pli_context_new(state, nglobal);
 
    const bool pli_init = tb_len(pli_plugins) > 0 || tb_len(state->plugins) > 0;
    if (pli_init) {
@@ -3300,6 +3301,7 @@ int main(int argc, char **argv)
          break;
       case 'S':
          opt_set_int(OPT_RANDOM_SEED, parse_int(optarg));
+         opt_set_int(OPT_VERILOG_SEED, opt_get_int(OPT_RANDOM_SEED));
          break;
       case '?':
          bad_option("global", argv);

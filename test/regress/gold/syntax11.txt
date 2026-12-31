@@ -1,0 +1,4 @@
+:7:18: error: invalid operands for binary expression
+:10:23: error: instance 'a1' cannot be used in an expression
+:12:20: error: value of type 'integral' is not compatible with 'class'
+:6:7: error: genvar 'g' is already used by an enclosing loop

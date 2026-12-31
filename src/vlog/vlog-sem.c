@@ -133,6 +133,7 @@ static type_mask_t get_type_mask(vlog_node_t v)
             return TM_INTEGRAL | TM_CONST;
       }
    case V_MOD_INST:
+   case V_GATE_INST:
    case V_INTERFACE_PORT:
       return TM_ERROR;   // Not a value
    default:
@@ -2746,7 +2747,7 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
                vlog_ident(decl));
       return TM_ERROR;
    }
-   else if (vlog_kind(decl) == V_MOD_INST
+   else if (vlog_kind(decl) == V_MOD_INST || vlog_kind(decl) == V_GATE_INST
             || vlog_kind(decl) == V_INTERFACE_PORT) {
       error_at(vlog_loc(v), "instance %pQ cannot be used in an expression",
                vlog_ident(decl));
@@ -3190,7 +3191,7 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
       break;
    case V_BINARY_WILD_EQ:
    case V_BINARY_WILD_NEQ:
-      allow = TM_INTEGRAL | TM_CONST;
+      allow = TM_INTEGRAL;
       result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
       break;
    case V_BINARY_CASE_EQ:

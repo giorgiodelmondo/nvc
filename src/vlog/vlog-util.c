@@ -3097,6 +3097,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_OP_ASSIGN:
       return vlog_get_type(vlog_target(v));
    case V_MOD_INST:
+   case V_GATE_INST:
    case V_MOD_REF:
    case V_TASK_DECL:
    case V_USER_TCALL:
@@ -3147,6 +3148,15 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       default:
          return NULL;
       }
+   case V_COND_EXPR:
+      return vlog_value_type(v);
+   case V_NUMBER:
+   case V_STRING:
+   case V_REAL:
+   case V_UNARY:
+   case V_BINARY:
+   case V_INSIDE:
+      return NULL;
    case V_NULL:
    case V_PATTERN_EXPR:
       if (vlog_has_type(v))

@@ -6777,6 +6777,60 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
    return b;
 }
 
+static void check_static_init_cb(vlog_node_t v, void *context);
+
+static void store_nonblocking_target(vlog_node_t v)
+{
+   // A static variable which is updated later must be stored in the module
+   // as a signal: it is also left in the scope where it is declared
+
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) != V_LOCAL_DECL || (vlog_flags(d) & VLOG_F_AUTOMATIC))
+      return;
+
+   vlog_node_t scope = vlog_symtab_static_scope(symtab) ?: unit_node;
+   assert(scope != NULL);
+
+   if (vlog_has_value(d))
+      vlog_visit(vlog_value(d), check_static_init_cb, NULL);
+
+   if (vlog_symtab_in_package(symtab))
+      vlog_set_flags(d, VLOG_F_PACKAGE);
+
+   vlog_change_kind(d, V_VAR_DECL);
+   vlog_set_ident(d, unique_name(istr(vlog_ident(d)), vlog_loc(d)));
+   vlog_add_decl(scope, d);
+}
+
+static void mark_nonblocking_target(vlog_node_t v)
+{
+   // Ignore names used in the indexes
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      store_nonblocking_target(v);
+      break;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      if (vlog_has_value(v))
+         mark_nonblocking_target(vlog_value(v));
+      break;
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            mark_nonblocking_target(vlog_param(v, i));
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
 {
    // variable_lvalue <= [ delay_or_event_control ] expression
@@ -6784,6 +6838,8 @@ static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
    BEGIN_WITH_HEAD("non-blocking assignment", lhs);
 
    consume(tLE);
+
+   mark_nonblocking_target(lhs);
 
    vlog_node_t v = vlog_new(V_NBASSIGN);
    vlog_set_target(v, lhs);
@@ -6976,6 +7032,9 @@ static vlog_node_t p_pattern_assignment(void)
    }
 
    for (int i = 0; i < values.count; i++) {
+      if (!blocking)
+         mark_nonblocking_target(targets.items[i]);
+
       vlog_node_t v = vlog_new(blocking ? V_BASSIGN : V_NBASSIGN);
       vlog_set_target(v, targets.items[i]);
       vlog_set_value(v, values.items[i]);
@@ -15977,6 +16036,11 @@ static vlog_node_t p_genvar_iteration(void)
    return v;
 }
 
+typedef struct _loop_genvar {
+   struct _loop_genvar *outer;
+   vlog_node_t          decl;
+} loop_genvar_t;
+
 static void p_loop_generate_construct(vlog_node_t parent)
 {
    // for ( genvar_initialization ; genvar_expression ; genvar_iteration )
@@ -15996,6 +16060,27 @@ static void p_loop_generate_construct(vlog_node_t parent)
    vlog_node_t var = NULL;
    vlog_set_left(v, p_genvar_initialization(&var));
 
+   static loop_genvar_t *loops = NULL;
+
+   loop_genvar_t this = { .outer = loops };
+   vlog_node_t init = vlog_left(v);
+   if (vlog_stmts(init) > 0) {
+      vlog_node_t target = vlog_target(vlog_stmt(init, 0));
+      if (vlog_has_ref(target))
+         this.decl = vlog_ref(target);
+   }
+
+   // See 1800-2023 section 27.4
+   for (loop_genvar_t *it = loops; it != NULL; it = it->outer) {
+      if (this.decl != NULL && it->decl == this.decl) {
+         parse_error(CURRENT_LOC, "genvar %pQ is already used by an enclosing "
+                     "loop", vlog_ident(this.decl));
+         break;
+      }
+   }
+
+   loops = &this;
+
    consume(tSEMI);
 
    vlog_set_value(v, p_constant_expression());
@@ -16008,6 +16093,8 @@ static void p_loop_generate_construct(vlog_node_t parent)
 
    vlog_node_t b = p_generate_block(false);
    vlog_add_stmt(v, b);
+
+   loops = this.outer;
 
    vlog_symtab_pop(symtab);
    vlog_symtab_put_block(symtab, b, v);

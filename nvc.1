@@ -198,6 +198,13 @@ function in the
 package, the
 .Fl \-shuffle
 option, and PSL union expressions.
+The default is a different seed for each run.
+This is also the initial seed of
+.Ql $random
+and
+.Ql $urandom
+in Verilog which give the same sequence for each run if this option is not
+used.
 .\" --std
 .It Fl \-std Ns = Ns Ar rev
 Select the VHDL standard revision to use.  VHDL standard revisions are

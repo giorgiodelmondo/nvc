@@ -10018,7 +10018,7 @@ static void vlog_uses_shared_cb(vlog_node_t v, void *context)
 
    int hops;
    mir_value_t var = mir_search_object(us->g->mu, d, &hops);
-   if (mir_is_null(var) || mir_is_signal(us->g->mu, var))
+   if (mir_is_null(var) || (hops == 0 && mir_is_signal(us->g->mu, var)))
       return;
 
    us->result = hops > 0 || us->g->fork != NULL || vlog_is_shared(us->g, d);

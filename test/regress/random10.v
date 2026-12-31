@@ -1,0 +1,1 @@
+module random10; integer s; initial begin $display("%h %h %h 12153524 c0895e81 8484d609", $random, $random, $random); s = 1; $display("%h", $random(s)); $display("%0d", $urandom_range(3,3)); end endmodule

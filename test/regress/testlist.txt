@@ -2133,3 +2133,7 @@ setuphold1      verilog,gold
 delay20         verilog,gold
 inout2          verilog,gold
 upcall1         verilog,gold
+nblocal1        verilog,gold
+random10        verilog,gold
+syntax11        shell
+init20          shell

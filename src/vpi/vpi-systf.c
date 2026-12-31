@@ -2350,7 +2350,9 @@ static PLI_INT32 stime_tf(PLI_BYTE8 *userdata)
 static void init_random_seeds(void)
 {
    if (!random_init) {
-      random_seed = urandom_seed = opt_get_int(OPT_RANDOM_SEED);
+      // The sequence is the same for every run unless there is a seed on
+      // the command line, see 1800-2023 section 20.14.1
+      random_seed = urandom_seed = opt_get_int(OPT_VERILOG_SEED);
       random_init = true;
    }
 }
