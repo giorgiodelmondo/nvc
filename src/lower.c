@@ -1200,6 +1200,17 @@ static vcode_reg_t lower_signal_record_aggregate(lower_unit_t *lu, tree_t expr)
 
       if (type_is_record(ftype))
          emit_copy(ptr_reg, val_reg, VCODE_INVALID_REG);
+      else if (type_is_array(ftype)) {
+         if (!type_is_unconstrained(ftype)) {
+            vcode_reg_t locus = lower_debug_locus(expr);
+            lower_check_array_sizes(lu, ftype, value_types[i],
+                                    VCODE_INVALID_REG, val_reg, locus);
+         }
+
+         vcode_reg_t array_reg =
+            lower_coerce_arrays(lu, value_types[i], ftype, val_reg);
+         emit_store_indirect(array_reg, ptr_reg);
+      }
       else
          emit_store_indirect(val_reg, ptr_reg);
    }
