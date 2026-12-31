@@ -2122,3 +2122,4 @@ macro12         verilog
 implicit13      verilog
 inout1          verilog
 shift4          verilog
+tcllib1         shell,tcl
