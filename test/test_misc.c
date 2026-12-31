@@ -1091,6 +1091,24 @@ START_TEST(test_decommit)
 END_TEST
 #endif
 
+START_TEST(test_reserve)
+{
+   const size_t align = 0x100000, size = 0x4000000, chunk = 0x10000;
+   char *mem = nvc_reserve(align, size);
+   ck_assert_int_eq((uintptr_t)mem % align, 0);
+
+   nvc_commit(mem, 0);
+   nvc_commit(mem, chunk);
+   memset(mem, 0x55, chunk);
+   nvc_commit(mem + chunk, chunk);
+   ck_assert_int_eq(mem[chunk], 0);
+   mem[chunk * 2 - 1] = 1;
+   ck_assert_int_eq(mem[chunk - 1], 0x55);
+
+   nvc_munmap(mem, size);
+}
+END_TEST
+
 START_TEST(test_hash_members)
 {
    hash_t *h = hash_new(8);
@@ -1373,6 +1391,7 @@ Suite *get_misc_tests(void)
    tcase_add_test(tc_util, test_pipe);
    tcase_add_test(tc_util, test_decommit);
 #endif
+   tcase_add_test(tc_util, test_reserve);
    tcase_add_test(tc_util, test_fbuf_checksum);
    tcase_add_test(tc_util, test_fbuf_formats);
    suite_add_tcase(s, tc_util);

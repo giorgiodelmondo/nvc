@@ -37,6 +37,9 @@ typedef A(object_t **) object_ptr_array_t;
 
 typedef enum { OBJ_DISK, OBJ_FRESH } obj_src_t;
 
+// Memory is taken from the system in blocks of this size
+#define COMMIT_SZ (1 << 22)
+
 // Bit in the flags on disk: the unit was analysed from Verilog source
 #define ARENA_F_VERILOG (UINT32_C(1) << 31)
 
@@ -44,6 +47,7 @@ typedef struct _object_arena {
    void           *base;
    void           *alloc;
    void           *limit;
+   void           *committed;   // End of the memory that can be used
    uint32_t       *forward;
    mark_mask_t    *mark_bits;
    size_t          mark_sz;
@@ -491,6 +495,15 @@ static bool is_gc_root(const object_class_t *class, int kind)
    return false;
 }
 
+static void object_arena_commit(object_arena_t *arena)
+{
+   const size_t remain = arena->limit - arena->committed;
+   const size_t chunk = MIN(remain, COMMIT_SZ);
+
+   nvc_commit(arena->committed, chunk);
+   arena->committed += chunk;
+}
+
 object_t *object_new(object_arena_t *arena,
                      const object_class_t *class, int kind)
 {
@@ -518,6 +531,9 @@ object_t *object_new(object_arena_t *arena,
       diag_emit(d);
       fatal_exit(EXIT_FAILURE);
    }
+
+   if (unlikely(arena->committed - arena->alloc < size))
+      object_arena_commit(arena);
 
    object_t *object = arena->alloc;
    arena->alloc = (char *)arena->alloc + size;
@@ -1294,9 +1310,10 @@ object_arena_t *object_arena_new(size_t size, unsigned std)
       APUSH(all_arenas, NULL);   // Dummy null arena
 
    object_arena_t *arena = xcalloc(sizeof(object_arena_t));
-   arena->base   = nvc_memalign(OBJECT_PAGE_SZ, size);
+   arena->base   = nvc_reserve(OBJECT_PAGE_SZ, size);
    arena->alloc  = arena->base;
    arena->limit  = (char *)arena->base + size;
+   arena->committed = arena->base;
    arena->key    = all_arenas.count;
    arena->source = OBJ_FRESH;
    arena->std    = std;
@@ -1331,11 +1348,11 @@ void object_arena_freeze(object_arena_t *arena)
    if (next_page < arena->limit) {
 #if OBJECT_UNMAP_UNUSED
       nvc_munmap(next_page, arena->limit - next_page);
-      arena->limit = next_page;
+      arena->limit = arena->committed = next_page;
 #else
       // This can be useful for debugging use-after-free
-      nvc_decommit(next_page, arena->limit - next_page);
-      nvc_memprotect(next_page, arena->limit - next_page, MEM_NONE);
+      nvc_decommit(next_page, arena->committed - next_page);
+      nvc_memprotect(next_page, arena->committed - next_page, MEM_NONE);
 #endif
    }
 

@@ -296,6 +296,8 @@ typedef enum {
 } mem_access_t;
 
 void *nvc_memalign(size_t align, size_t sz);
+void *nvc_reserve(size_t align, size_t sz);
+void nvc_commit(void *ptr, size_t length);
 void nvc_munmap(void *ptr, size_t length);
 void nvc_memprotect(void *ptr, size_t length, mem_access_t prot);
 void nvc_decommit(void *ptr, size_t length);

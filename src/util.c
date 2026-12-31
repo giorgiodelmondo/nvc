@@ -1195,6 +1195,34 @@ void *nvc_memalign(size_t align, size_t sz)
 #endif
 }
 
+void *nvc_reserve(size_t align, size_t sz)
+{
+   // Address space that must be passed to nvc_commit before it is used:
+   // other systems than Windows only count the pages that are touched
+
+#if defined __MINGW32__ && !ASAN_ENABLED
+   assert(is_power_of_2(align));
+   const size_t mapalign = MAX(align, nvc_page_size());
+
+   void *ptr = VirtualAlloc(NULL, sz + mapalign - 1, MEM_RESERVE,
+                            PAGE_READWRITE);
+   if (ptr == NULL)
+      fatal_win32("VirtualAlloc");
+
+   return ALIGN_UP(ptr, mapalign);
+#else
+   return nvc_memalign(align, sz);
+#endif
+}
+
+void nvc_commit(void *ptr, size_t length)
+{
+#if defined __MINGW32__ && !ASAN_ENABLED
+   if (length > 0 && !VirtualAlloc(ptr, length, MEM_COMMIT, PAGE_READWRITE))
+      fatal_win32("VirtualAlloc");
+#endif
+}
+
 void nvc_memprotect(void *ptr, size_t length, mem_access_t prot)
 {
 #if defined __MINGW32__
