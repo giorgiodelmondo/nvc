@@ -2703,7 +2703,9 @@ static bool sem_check_signal_target(tree_t target, nametab_t *tab, bool guarded)
 
       case T_EXTERNAL_NAME:
          {
-            if (tree_class(decl) != C_SIGNAL) {
+            if (tree_parts(decl) == 0)
+               return false;   // Was an earlier parse error
+            else if (tree_class(decl) != C_SIGNAL) {
                tree_t tail = tree_part(decl, tree_parts(decl) - 1);
                diag_t *d = diag_new(DIAG_ERROR, tree_loc(target));
                diag_printf(d, "external name %s is not a valid target of "
