@@ -2106,3 +2106,4 @@ tcl8            shell
 cmdline27       shell
 hiername3       verilog
 netport1        verilog
+inout1          verilog

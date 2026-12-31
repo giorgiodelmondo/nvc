@@ -16493,7 +16493,8 @@ static void vlog_lower_func_decl(mir_unit_t *mu, object_t *obj)
          mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
          ptrs[i] = mir_add_param(mu, t_pointer, pti->stamp, name);
 
-         if (!is_static)
+         // A static argument of kind output keeps its last value
+         if (!is_static || vlog_subkind(port) == V_PORT_INOUT)
             mir_build_store(mu, locals[i], mir_build_load(mu, ptrs[i]));
 
          if (mir_is_null(g.exit))
@@ -16584,7 +16585,8 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
          mir_type_t t_pointer = mir_pointer_type(mu, pti->type);
          mir_value_t param = mir_add_param(mu, t_pointer, pti->stamp, name);
 
-         if (!is_static)
+         // A static argument of kind output keeps its last value
+         if (!is_static || vlog_subkind(port) == V_PORT_INOUT)
             mir_build_store(mu, local, mir_build_load(mu, param));
 
          // The task may suspend so the pointer must be kept in a
