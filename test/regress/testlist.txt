@@ -2156,3 +2156,4 @@ genpack22       normal,2008
 genpack23       normal,2008
 block3          normal
 conv27          normal,2008
+psl38           fail,gold,2008,relaxed

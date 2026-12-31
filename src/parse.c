@@ -8288,6 +8288,8 @@ static void p_entity_declarative_item(tree_t entity)
    //   | disconnection_specification | use_clause | group_template_declaration
    //   | group_declaration | 2008: subprogram_instantiation_declaration
    //   | 2008: package_instantiation_declaration | 2019: mode_view_declaration
+   //   | 2008: psl_property_declaration | 2008: psl_sequence_declaration
+   //   | 2008: psl_clock_declaration
 
    BEGIN("entity declarative item");
 
@@ -8366,6 +8368,17 @@ static void p_entity_declarative_item(tree_t entity)
 
    case tVIEW:
       tree_add_decl(entity, p_mode_view_declaration());
+      break;
+
+   case tSTARTPSL:
+      consume(tSTARTPSL);
+      p_psl_declaration(entity);
+      break;
+
+   case tDEFAULT:
+   case tSEQUENCE:
+   case tPROPERTY:
+      p_psl_declaration(entity);
       break;
 
    default:
@@ -11269,6 +11282,16 @@ static void p_concurrent_statement_or_psl(tree_t parent)
       else
          tree_add_stmt(parent, p_psl_directive(NULL));
    }
+   else if (scan(tDEFAULT, tSEQUENCE, tPROPERTY, tENDPOINT)) {
+      const loc_t loc = *CURRENT_LOC;
+      p_psl_declaration(parent);
+
+      diag_t *d = pedantic_diag(&loc);
+      if (d != NULL) {
+         diag_printf(d, "PSL declarations must appear in a declarative part");
+         diag_emit(d);
+      }
+   }
    else
       tree_add_stmt(parent, p_concurrent_statement());
 }
@@ -11947,6 +11970,16 @@ static psl_node_t p_psl_builtin_function_call(void)
       }
       break;
 
+   case PSL_BUILTIN_STABLE:
+      {
+         psl_node_t p1 = p_hdl_expression(NULL, PSL_TYPE_ANY);
+         psl_add_operand(p, p1);
+
+         if (optional(tCOMMA))
+            (void)p_psl_clock_expression();
+      }
+      break;
+
    case PSL_BUILTIN_NEXT:
       {
          psl_node_t p1 = p_hdl_expression(NULL, PSL_TYPE_ANY);
@@ -11956,7 +11989,6 @@ static psl_node_t p_psl_builtin_function_call(void)
 
    case PSL_BUILTIN_FELL:
    case PSL_BUILTIN_ROSE:
-   case PSL_BUILTIN_STABLE:
       {
          psl_node_t p1 = p_hdl_expression(NULL, PSL_TYPE_BIT);
          psl_add_operand(p, p1);
@@ -13532,6 +13564,10 @@ static tree_t p_concurrent_statement(void)
          return p_concurrent_assertion_statement(label);
 
    case tCOVER:
+   case tASSUME:
+   case tASSUMEG:
+   case tRESTRICT:
+   case tRESTRICTG:
       return p_psl_directive(label);
 
    case tBLOCK:

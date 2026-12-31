@@ -1,0 +1,7 @@
+PSL declarations must appear in a declarative part
+7ns+0: rose s
+7ns+0: changed s
+11ns+0: a not followed by b
+11ns+0: fell s
+11ns+0: changed s
+13ns+0: changed v

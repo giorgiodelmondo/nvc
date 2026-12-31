@@ -28,6 +28,7 @@
 #include "type.h"
 #include "vcode.h"
 #include "vhdl/vhdl-phase.h"
+#include "vhdl/vhdl-util.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -45,11 +46,8 @@ static void psl_wait_cb(tree_t t, void *ctx)
    emit_sched_event(nets_reg, count_reg);
 }
 
-static vcode_reg_t psl_lower_boolean(lower_unit_t *lu, psl_node_t p)
+static vcode_reg_t psl_lower_condition(vcode_reg_t test_reg)
 {
-   assert(psl_kind(p) == P_HDL_EXPR);
-   vcode_reg_t test_reg = lower_rvalue(lu, psl_tree(p));
-
    if (!vtype_eq(vcode_reg_type(test_reg), vtype_bool())) {
       vcode_type_t std_logic = vtype_int(0, 8);
       vcode_reg_t one_reg = emit_const(std_logic, 3);
@@ -57,6 +55,12 @@ static vcode_reg_t psl_lower_boolean(lower_unit_t *lu, psl_node_t p)
    }
    else
       return test_reg;
+}
+
+static vcode_reg_t psl_lower_boolean(lower_unit_t *lu, psl_node_t p)
+{
+   assert(psl_kind(p) == P_HDL_EXPR);
+   return psl_lower_condition(lower_rvalue(lu, psl_tree(p)));
 }
 
 static vcode_reg_t lower_get_rand_bool(void)
@@ -88,6 +92,32 @@ vcode_reg_t psl_lower_union(lower_unit_t *lu, psl_node_t p)
    vcode_reg_t sel = lower_get_rand_bool();
 
    return emit_select(sel, lhs, rhs);
+}
+
+static vcode_reg_t psl_lower_array_equal(type_t type, vcode_reg_t left,
+                                         vcode_reg_t right)
+{
+   int64_t length;
+   const bool folded = folded_length(range_of(type, 0), &length);
+   assert(folded);   // Checked by psl_lower_prev_shift_reg
+
+   vcode_dim_t dims[1] = {
+      { .left  = emit_const(vtype_offset(), 1),
+        .right = emit_const(vtype_offset(), length),
+        .dir   = emit_const(vtype_bool(), RANGE_TO) },
+   };
+
+   vcode_reg_t args[2] = { left, right };
+   for (int i = 0; i < ARRAY_LEN(args); i++) {
+      if (vcode_reg_kind(args[i]) == VCODE_TYPE_UARRAY)
+         args[i] = emit_unwrap(args[i]);
+
+      args[i] = emit_wrap(args[i], dims, 1);
+   }
+
+   ident_t func = predef_func_name(type_base_recur(type), "=");
+   return emit_fcall(func, vtype_bool(), VCODE_INVALID_STAMP,
+                     args, ARRAY_LEN(args));
 }
 
 static vcode_reg_t psl_debug_locus(psl_node_t p)
@@ -382,7 +412,10 @@ static vcode_reg_t psl_lower_prev_shift_reg(lower_unit_t *lu, tree_t expr,
    vcode_reg_t count_reg = VCODE_INVALID_REG;
 
    const bool is_array = type_is_array(type);
-   if (is_array) {
+   if (!is_array && !type_is_scalar(type))
+      fatal_at(tree_loc(expr), "sorry, only expressions of scalar or array "
+               "type are supported");
+   else if (is_array) {
       int64_t length;
       if (!folded_length(range_of(type, 0), &length))
          fatal_at(tree_loc(expr), "sorry, only constant length arrays "
@@ -442,8 +475,8 @@ vcode_reg_t psl_lower_fcall(lower_unit_t *lu, psl_node_t p)
       {
          tree_t expr = psl_tree(psl_operand(p, 0));
          vcode_reg_t prev = psl_lower_prev_shift_reg(lu, expr, 1);
-         vcode_reg_t prev_n = emit_not(prev);
-         vcode_reg_t rhs = lower_rvalue(lu, expr);
+         vcode_reg_t prev_n = emit_not(psl_lower_condition(prev));
+         vcode_reg_t rhs = psl_lower_condition(lower_rvalue(lu, expr));
          return emit_and(prev_n, rhs);
       }
 
@@ -451,8 +484,8 @@ vcode_reg_t psl_lower_fcall(lower_unit_t *lu, psl_node_t p)
       {
          tree_t expr = psl_tree(psl_operand(p, 0));
          vcode_reg_t prev = psl_lower_prev_shift_reg(lu, expr, 1);
-         vcode_reg_t expr_n = emit_not(lower_rvalue(lu, expr));
-         return emit_and(prev, expr_n);
+         vcode_reg_t cur = psl_lower_condition(lower_rvalue(lu, expr));
+         return emit_and(psl_lower_condition(prev), emit_not(cur));
       }
 
    case PSL_BUILTIN_STABLE:
@@ -460,7 +493,12 @@ vcode_reg_t psl_lower_fcall(lower_unit_t *lu, psl_node_t p)
          tree_t expr = psl_tree(psl_operand(p, 0));
          vcode_reg_t prev = psl_lower_prev_shift_reg(lu, expr, 1);
          vcode_reg_t rhs = lower_rvalue(lu, expr);
-         return emit_cmp(VCODE_CMP_EQ, prev, rhs);
+
+         type_t type = tree_type(expr);
+         if (type_is_scalar(type))
+            return emit_cmp(VCODE_CMP_EQ, prev, rhs);
+         else
+            return psl_lower_array_equal(type, prev, rhs);
       }
 
    case PSL_BUILTIN_NONDET:
