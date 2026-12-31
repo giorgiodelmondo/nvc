@@ -12034,7 +12034,7 @@ static void lower_converter(lower_unit_t *parent, tree_t map,
                             type_t src_type, vcode_reg_t dst_reg,
                             type_t dst_type)
 {
-   tree_t conv = dir == PORT_IN ? tree_value(map) : tree_name(map);
+   tree_t conv = dir == PORT_OUT ? tree_name(map) : tree_value(map);
 
    const char *suffix;
    lower_fn_t fn;
@@ -12840,6 +12840,21 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
          break;
 
       case T_CONV_FUNC:
+         {
+            // LRM 08 section 6.5.6.3: the formal has the bounds of the
+            // parameter of the conversion function
+            type_t param_type = type_param(tree_type(tree_ref(name)), 0);
+            if (type_is_unconstrained(param_type))
+               param_type = tree_type(name);   // Not strictly legal
+
+            if (type_is_unconstrained(param_type))
+               fatal_at(tree_loc(name), "cannot determine the bounds of "
+                        "unconstrained port %pI from conversion function %s",
+                        tree_ident(port), istr(tree_ident(name)));
+
+            return lower_get_type_bounds(lu, param_type);
+         }
+
       case T_TYPE_CONV:
          return lower_get_type_bounds(lu, tree_type(name));
 

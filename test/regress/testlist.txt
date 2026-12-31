@@ -2136,3 +2136,5 @@ agg18           shell
 config7         normal
 genpack21       normal,2008
 ename20         normal,2008
+conv23          normal
+conv24          normal
