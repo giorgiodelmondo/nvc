@@ -12936,6 +12936,15 @@ static void lower_port_signal(lower_unit_t *lu, tree_t port,
                      VCODE_INVALID_REG, flags, bounds_reg);
 }
 
+static vcode_reg_t lower_conversion_bounds(lower_unit_t *lu, type_t type)
+{
+   // TODO: lower_get_type_bounds does not support records
+   if (type_is_record(type))
+      return lower_default_value(lu, type, VCODE_INVALID_REG);
+   else
+      return lower_get_type_bounds(lu, type);
+}
+
 static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
                                         tree_t block, vcode_reg_t *map_regs)
 {
@@ -12996,7 +13005,7 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
          // The subtype is constrained if the formal is not
          type_t type = tree_type(value);
          if (!type_is_unconstrained(type))
-            bounds_reg = lower_get_type_bounds(lu, type);
+            bounds_reg = lower_conversion_bounds(lu, type);
       }
       else {
          // Has conversion function or inertial expression
@@ -13005,12 +13014,7 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
          else
             assert(tree_kind(value) == T_CONV_FUNC);
 
-         // TODO: lower_get_type_bounds does not support records
-         type_t type = tree_type(value);
-         if (type_is_record(type))
-            bounds_reg = lower_default_value(lu, type, VCODE_INVALID_REG);
-         else
-            bounds_reg = lower_get_type_bounds(lu, type);
+         bounds_reg = lower_conversion_bounds(lu, tree_type(value));
       }
 
       type_t value_type = tree_type(value);
@@ -13099,11 +13103,11 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
                         "unconstrained port %pI from conversion function %s",
                         tree_ident(port), istr(tree_ident(name)));
 
-            return lower_get_type_bounds(lu, param_type);
+            return lower_conversion_bounds(lu, param_type);
          }
 
       case T_TYPE_CONV:
-         return lower_get_type_bounds(lu, tree_type(name));
+         return lower_conversion_bounds(lu, tree_type(name));
 
       default:
          // TODO: this should be an assert and a proper error generated
