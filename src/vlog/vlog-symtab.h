@@ -27,6 +27,7 @@ void vlog_symtab_free(vlog_symtab_t *st);
 void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v);
 void vlog_symtab_pop(vlog_symtab_t *st);
 void vlog_symtab_resolve(vlog_symtab_t *st);
+void vlog_symtab_initial_value(vlog_symtab_t *st, vlog_node_t value);
 void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind);
 
 void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v);

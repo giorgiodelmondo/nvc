@@ -412,6 +412,31 @@ static void need_declaration(vlog_symtab_t *st, vlog_node_t v)
    }
 }
 
+static void need_declaration_cb(vlog_node_t v, void *ctx)
+{
+   if (!vlog_has_ref(v))
+      need_declaration(ctx, v);
+}
+
+void vlog_symtab_initial_value(vlog_symtab_t *st, vlog_node_t value)
+{
+   // The initial values in a module are evaluated in the order of the
+   // declarations
+
+   if (st->top->container == NULL)
+      return;
+
+   switch (vlog_kind(st->top->container)) {
+   case V_MODULE:
+   case V_PROGRAM:
+   case V_GEN_BLOCK:
+      vlog_visit_only(value, need_declaration_cb, st, V_REF);
+      break;
+   default:
+      break;
+   }
+}
+
 void vlog_symtab_resolve(vlog_symtab_t *st)
 {
    // Bind names which were used before their declaration

@@ -12605,6 +12605,9 @@ static vlog_node_t p_variable_decl_assignment(vlog_node_t datatype,
          vlog_set_value(v, p_class_new(vlog_get_type(v)));
       else
          vlog_set_value(v, p_pattern_or_expression(v));
+
+      if (vlog_has_value(v))
+         vlog_symtab_initial_value(symtab, vlog_value(v));
    }
 
    vlog_set_loc(v, CURRENT_LOC);
