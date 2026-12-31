@@ -108,13 +108,13 @@ STATIC_ASSERT(sizeof(mir_stamp_t) == 4);
       })
 
 typedef struct {
-   uint16_t first;
-   uint16_t width;
+   uint32_t first;
+   uint32_t width;
 } mir_vreg_t;
 
-STATIC_ASSERT(sizeof(mir_vreg_t) == 4);
+STATIC_ASSERT(sizeof(mir_vreg_t) == 8);
 
-#define MIR_VREG_MAX UINT16_MAX
+#define MIR_VREG_MAX UINT32_MAX
 
 typedef enum {
    MIR_CMP_EQ,

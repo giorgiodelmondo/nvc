@@ -213,7 +213,7 @@ static jit_ir_t *irgen_append(jit_irgen_t *g)
 
 static jit_value_t irgen_alloc_reg(jit_irgen_t *g, int slots)
 {
-   if (unlikely(g->next_reg + slots > JIT_REG_INVALID))
+   if (unlikely(g->next_reg > JIT_REG_INVALID - slots))
       fatal("unit %s is too big to compile", istr(g->func->name));
    else {
       jit_value_t result = { .kind = JIT_VALUE_REG, .reg = g->next_reg };
