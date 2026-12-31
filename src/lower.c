@@ -7271,10 +7271,37 @@ static void lower_force_field_cb(lower_unit_t *lu, tree_t field,
                              lower_force_field_cb, NULL);
 }
 
+static void lower_check_force_mode(tree_t stmt, tree_t target)
+{
+   // The driving and effective values cannot be forced separately
+
+   tree_t ref = name_to_ref(target);
+   if (ref == NULL || tree_subkind(stmt) != PORT_IN)
+      return;
+
+   tree_t decl = tree_ref(ref);
+   if (tree_kind(decl) != T_PORT_DECL)
+      return;
+
+   switch (tree_subkind(decl)) {
+   case PORT_OUT:
+   case PORT_INOUT:
+   case PORT_BUFFER:
+      warn_at(tree_loc(stmt), "sorry, force mode IN also changes the driving "
+              "value of port %pI with mode %s", tree_ident(decl),
+              port_mode_str(tree_subkind(decl)));
+      break;
+   default:
+      break;
+   }
+}
+
 static void lower_force(lower_unit_t *lu, tree_t stmt)
 {
    tree_t target = tree_target(stmt);
    type_t type = tree_type(target);
+
+   lower_check_force_mode(stmt, target);
 
    vcode_reg_t nets = lower_lvalue(lu, target);
 
