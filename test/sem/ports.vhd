@@ -422,7 +422,7 @@ begin
             port map (
                 lb => ui,               -- Error
                 lo => ub,               -- Error
-                li => ub,               -- Error (1993)
+                li => ub,               -- OK
                 ll => ub                -- OK
             );
         begin

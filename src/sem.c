@@ -4907,9 +4907,8 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
 
          switch (mode) {
          case PORT_IN:
-            ok |= omode == PORT_IN || omode == PORT_INOUT;
-            if (standard() >= STD_02)
-               ok |= omode == PORT_BUFFER;
+            ok |= omode == PORT_IN || omode == PORT_INOUT
+               || omode == PORT_BUFFER;
             if (standard() >= STD_08)
                ok |= omode == PORT_OUT;
             break;
