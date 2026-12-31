@@ -2753,6 +2753,57 @@ static void elab_find_blocks(vlog_node_t ref, const elab_ctx_t *ctx,
    }
 }
 
+static void elab_find_slice(vlog_node_t ref, const elab_ctx_t *ctx,
+                            block_list_t *out)
+{
+   // Find a part of an array of instances such as "bus[4:7]"
+
+   int64_t first, last;
+   if (!vlog_get_const(vlog_param(ref, 0), &first)
+       || !vlog_get_const(vlog_param(ref, 1), &last))
+      return;
+
+   vlog_node_t whole = vlog_new(V_MOD_REF);
+   vlog_set_loc(whole, vlog_loc(ref));
+   vlog_set_ident(whole, vlog_ident(ref));
+
+   block_list_t all = AINIT, part = AINIT;
+   elab_find_blocks(whole, ctx, &all);
+
+   const int64_t low = MIN(first, last), high = MAX(first, last);
+   for (int64_t i = low; i <= high && i - low < all.count; i++) {
+      vlog_node_t num = vlog_new(V_NUMBER);
+      vlog_set_loc(num, vlog_loc(ref));
+      vlog_set_number(num, number_from_int(i));
+
+      vlog_node_t mr = vlog_new(V_MOD_REF);
+      vlog_set_loc(mr, vlog_loc(ref));
+      vlog_set_ident(mr, vlog_ident(ref));
+      vlog_add_param(mr, num);
+
+      block_list_t one = AINIT;
+      elab_find_blocks(mr, ctx, &one);
+      if (one.count == 1)
+         APUSH(part, one.items[0]);
+      ACLEAR(one);
+   }
+
+   if (part.count == high - low + 1) {
+      // Keep the order from left to right in the declaration
+      for (int i = 0; i < all.count; i++) {
+         for (int j = 0; j < part.count; j++) {
+            if (all.items[i] == part.items[j]) {
+               APUSH(*out, all.items[i]);
+               break;
+            }
+         }
+      }
+   }
+
+   ACLEAR(all);
+   ACLEAR(part);
+}
+
 static vlog_node_t elab_find_modport(vlog_node_t iface, ident_t id)
 {
    const int ndecls = vlog_decls(iface);
@@ -2804,7 +2855,10 @@ static bool elab_connect_interface(vlog_node_t port, vlog_node_t value,
 
    switch (vlog_kind(value)) {
    case V_MOD_REF:
-      elab_find_blocks(value, ctx->parent, &blocks);
+      if (vlog_params(value) > 1)
+         elab_find_slice(value, ctx->parent, &blocks);
+      else
+         elab_find_blocks(value, ctx->parent, &blocks);
       break;
    case V_HIER_REF:
       {
@@ -6439,21 +6493,38 @@ static vlog_node_t elab_fold_index_cb(vlog_node_t v, void *arg)
 
    const elab_ctx_t *ctx = arg;
 
-   int64_t index;
-   if (vlog_kind(v) != V_MOD_REF || vlog_params(v) == 0
-       || vlog_get_const(vlog_param(v, 0), &index))
+   if (vlog_kind(v) != V_MOD_REF)
       return v;
-   else if (!vlog_fold_value(vlog_param(v, 0), ctx->mir, ctx->jit, &index))
-      return v;   // Error is reported later
 
-   vlog_node_t num = vlog_new(V_NUMBER);
-   vlog_set_loc(num, vlog_loc(vlog_param(v, 0)));
-   vlog_set_number(num, number_from_int(index));
+   int64_t index[2];
+   bool constant = true;
+   const int nparams = vlog_params(v);
+   assert(nparams <= ARRAY_LEN(index));
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_get_const(p, &(index[i])))
+         continue;
+      else if (!vlog_fold_value(p, ctx->mir, ctx->jit, &(index[i])))
+         return v;   // Error is reported later
+
+      constant = false;
+   }
+
+   if (constant)
+      return v;
 
    vlog_node_t new = vlog_new(V_MOD_REF);
    vlog_set_loc(new, vlog_loc(v));
    vlog_set_ident(new, vlog_ident(v));
-   vlog_add_param(new, num);
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t num = vlog_new(V_NUMBER);
+      vlog_set_loc(num, vlog_loc(vlog_param(v, i)));
+      vlog_set_number(num, number_from_int(index[i]));
+      vlog_add_param(new, num);
+   }
+
    if (vlog_has_value(v))
       vlog_set_value(new, vlog_value(v));
 

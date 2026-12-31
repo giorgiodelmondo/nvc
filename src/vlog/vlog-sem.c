@@ -48,7 +48,8 @@ typedef uint32_t type_mask_t;
     | TM(DT_IMPLICIT))
 #define TM_REAL (TM(DT_REAL) | TM(DT_SHORTREAL))
 #define TM_CHANDLE TM(DT_CHANDLE)
-#define TM_QUEUE (TM(DT_SEMAPHORE) | TM(DT_MAILBOX) | TM_CHANDLE)
+#define TM_QUEUE (TM(DT_SEMAPHORE) | TM(DT_MAILBOX) | TM(DT_PROCESS) \
+                  | TM_CHANDLE)
 #define TM_STRICT (TM_STRUCT | TM_UNION | TM_CLASS | TM_QUEUE)
 #define TM_STRING TM(DT_STRING)
 
@@ -107,7 +108,16 @@ static type_mask_t get_type_mask(vlog_node_t v)
    case V_GENVAR_DECL:
       {
          type_mask_t mask = get_type_mask(vlog_type(v));
-         return mask == TM_ERROR ? TM_ERROR : mask | TM_CONST;
+         if (mask == TM_ERROR)
+            return TM_ERROR;
+
+         // Without a type this is the same as the literal
+         if (vlog_kind(v) != V_GENVAR_DECL && is_implicit_data_type(vlog_type(v))
+             && vlog_ranges(vlog_type(v)) == 0 && vlog_has_value(v)
+             && vlog_kind(vlog_value(v)) == V_STRING)
+            mask |= TM_STRING;
+
+         return mask | TM_CONST;
       }
    case V_VAR_DECL:
    case V_NET_DECL:
@@ -162,6 +172,7 @@ static const char *type_mask_str(type_mask_t tm)
    case TM(DT_EVENT): return "event";
    case TM(DT_SEMAPHORE): return "semaphore";
    case TM(DT_MAILBOX): return "mailbox";
+   case TM(DT_PROCESS): return "process";
    case TM_CHANDLE: return "chandle";
    default: return (tm & TM_INTEGRAL) ? "integral" : "unknown";
    }
@@ -4033,10 +4044,17 @@ static type_mask_t vlog_check_queue_method(vlog_node_t v, bool is_stmt)
       return TM_ERROR;
    }
 
-   vlog_check_expr(vlog_value(v));
+   if (method != V_METHOD_PROCESS_SELF)
+      vlog_check_expr(vlog_value(v));
 
    int min = 1, max = 1;
    switch (method) {
+   case V_METHOD_PROCESS_SELF:
+   case V_METHOD_PROCESS_STATUS:
+   case V_METHOD_PROCESS_KILL:
+   case V_METHOD_PROCESS_AWAIT:
+      min = max = 0;
+      break;
    case V_METHOD_KEY_GET:
    case V_METHOD_KEY_TRY_GET:
    case V_METHOD_KEY_PUT:
@@ -4055,6 +4073,8 @@ static type_mask_t vlog_check_queue_method(vlog_node_t v, bool is_stmt)
                vlog_ident(v));
       return TM_ERROR;
    }
+   else if (method == V_METHOD_PROCESS_SELF)
+      return TM(DT_PROCESS);
    else if (nparams == 0)
       return TM(DT_INT);
 

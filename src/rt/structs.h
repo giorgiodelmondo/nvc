@@ -136,7 +136,20 @@ typedef struct {
    rt_queue_t   *queue;     // Suspended until this has a message or keys
    rt_waiter_t  *waiter;
    rt_message_t *message;   // Received while the process was suspended
+   unsigned      handle;    // Position in the table of handles or zero
 } rt_fork_t;
+
+typedef enum {
+   PROCESS_FINISHED, PROCESS_RUNNING, PROCESS_WAITING, PROCESS_SUSPENDED,
+   PROCESS_KILLED
+} process_state_t;
+
+// Object of the process class, see 1800-2023 section 9.7
+typedef struct {
+   rt_proc_t       *proc;    // NULL if it has terminated
+   rt_queue_t      *queue;   // Processes which wait for this one
+   process_state_t  state;
+} rt_handle_t;
 
 // A process whose runs have no effect until something it uses changes
 typedef struct {

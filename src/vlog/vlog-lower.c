@@ -347,6 +347,7 @@ static bool vlog_is_vector_type(vlog_node_t v)
       case DT_STRING:
       case DT_SEMAPHORE:
       case DT_MAILBOX:
+      case DT_PROCESS:
       case DT_CHANDLE:
       case DT_REAL:
       case DT_SHORTREAL:
@@ -511,6 +512,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_EVENT:   // Changes value when triggered
    case DT_SEMAPHORE:   // Number of the object
    case DT_MAILBOX:
+   case DT_PROCESS:
    case DT_CHANDLE:     // Address
       ti->twostate = true;
       ti->size = vlog_size(v);
@@ -9191,6 +9193,11 @@ static mir_value_t vlog_lower_queue_method(vlog_gen_t *g, vlog_node_t v)
    const bool blocking = vlog_is_blocking_method(v);
    vlog_node_t target = vlog_method_target(v);
 
+   if (method == V_METHOD_PROCESS_SELF) {
+      const type_info_t *ti = vlog_type_info(g, vlog_get_type(v));
+      return vlog_string_op(g, PROCESS_SELF, ti->type, 0);
+   }
+
    mir_value_t queue = vlog_lower_rvalue(g, vlog_value(v));
    mir_value_t try = mir_const(g->mu, t_offset, !blocking);
    mir_value_t result;
@@ -9199,6 +9206,19 @@ static mir_value_t vlog_lower_queue_method(vlog_gen_t *g, vlog_node_t v)
    case V_METHOD_QUEUE_NUM:
       result = vlog_string_op(g, QUEUE_NUM, t_word, 1, queue);
       return mir_build_cast(g->mu, t_int, result);
+
+   case V_METHOD_PROCESS_STATUS:
+      result = vlog_string_op(g, PROCESS_STATUS, t_word, 1, queue);
+      return mir_build_cast(g->mu, t_int, result);
+
+   case V_METHOD_PROCESS_KILL:
+      // Suspended forever if the active process was terminated
+      result = vlog_string_op(g, PROCESS_KILL, t_word, 1, queue);
+      break;
+
+   case V_METHOD_PROCESS_AWAIT:
+      result = vlog_string_op(g, PROCESS_AWAIT, t_word, 1, queue);
+      break;
 
    case V_METHOD_KEY_GET:
    case V_METHOD_KEY_TRY_GET:
@@ -14134,6 +14154,12 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       mir_build_jump(g->mu, start_bb);
 }
 
+static void vlog_find_self_cb(vlog_node_t v, void *ctx)
+{
+   bool *found = ctx;
+   *found |= vlog_subkind(v) == V_METHOD_PROCESS_SELF;
+}
+
 static void vlog_lower_initial(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_find_shared(g, v);
@@ -14150,7 +14176,10 @@ static void vlog_lower_initial(vlog_gen_t *g, vlog_node_t v)
    vlog_lower_stmts(g, v, &gs);
 
    if (!mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
-      if (vlog_flags(v) & VLOG_F_PROGRAM)
+      bool has_self = false;
+      vlog_visit_only(v, vlog_find_self_cb, &has_self, V_METHOD_CALL);
+
+      if (has_self || (vlog_flags(v) & VLOG_F_PROGRAM))
          vlog_lower_fork_control(g, FORK_END, MIR_NULL_VALUE, 0);
 
       mir_build_return(g->mu, MIR_NULL_VALUE);

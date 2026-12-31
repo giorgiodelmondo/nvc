@@ -1,0 +1,7 @@
+ticks 3 status waiting
+ticks 3 status killed
+80: second branch
+80: joined
+100: ended 1 finished 1
+122: after itself
+last status 1

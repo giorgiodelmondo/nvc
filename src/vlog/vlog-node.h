@@ -256,6 +256,7 @@ typedef enum {
    DT_SEMAPHORE,
    DT_MAILBOX,
    DT_CHANDLE,
+   DT_PROCESS,
 } data_type_t;
 
 typedef enum {
@@ -490,6 +491,10 @@ typedef enum {
    V_METHOD_ASSOC_LAST,
    V_METHOD_ASSOC_NEXT,
    V_METHOD_ASSOC_PREV,
+   V_METHOD_PROCESS_SELF,       // First method of processes
+   V_METHOD_PROCESS_STATUS,
+   V_METHOD_PROCESS_KILL,
+   V_METHOD_PROCESS_AWAIT,
 } vlog_method_t;
 
 typedef enum {

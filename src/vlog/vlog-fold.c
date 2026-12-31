@@ -61,6 +61,34 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx);
 static bool format_message(text_buf_t *tb, vlog_node_t call, int first,
                            fold_ctx_t *ctx);
 
+static bool is_simple_sformatf(vlog_node_t v)
+{
+   // True if the result depends only on the values of the arguments.  The
+   // first argument is the time scale.
+
+   if (!icmp(vlog_ident(v), "$sformatf") || vlog_params(v) < 2)
+      return false;
+
+   vlog_node_t fmt = vlog_param(v, 1);
+   if (vlog_kind(fmt) != V_STRING)
+      return false;
+
+   number_t n = vlog_number(fmt);
+   for (int i = number_width(n) / 8 - 1; i >= 0; i--) {
+      if (number_byte(n, i) != '%')
+         continue;
+
+      do {
+         i--;
+      } while (i >= 0 && isdigit_iso88591(number_byte(n, i)));
+
+      if (i < 0 || strchr("%dhxobsc", number_byte(n, i)) == NULL)
+         return false;
+   }
+
+   return true;
+}
+
 static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
 {
    // State of the argument of $bits which depends only on its type and
@@ -417,7 +445,22 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
    case V_SYS_FCALL:
-      {
+      if (is_simple_sformatf(v)) {
+         // Not in the list in the standard but often used for the string
+         // parameters of an instance
+         fold_state_t state = FOLD_CONST;
+         const int nparams = vlog_params(v);
+         for (int i = 1; i < nparams; i++)
+            state = MAX(state, get_fold_state(vlog_param(v, i), ctx));
+
+         if (state != FOLD_NON_CONST) {
+            ctx->later++;   // Replaced by fold_sys_fcall
+            return FOLD_LATER;
+         }
+
+         return state;
+      }
+      else {
          // See 1800-2023 section 11.2.1 for list of constant system functions
          switch (vlog_subkind(v)) {
          case V_SYSTF_TYPE_MATCH:
@@ -1451,9 +1494,34 @@ static vlog_node_t fold_typename(vlog_node_t v, fold_ctx_t *ctx)
    return s;
 }
 
+static vlog_node_t fold_sformatf(vlog_node_t v, fold_ctx_t *ctx)
+{
+   const int nparams = vlog_params(v);
+   for (int i = 1; i < nparams; i++) {
+      const fold_state_t state = get_fold_state(vlog_param(v, i), ctx);
+      if (state != FOLD_CONST && state != FOLD_POSSIBLE)
+         return v;
+   }
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (!format_message(tb, v, 1, ctx))
+      return v;
+
+   // A literal argument of a task such as $display is a format string
+   if (strchr(tb_get(tb), '%') != NULL)
+      return v;
+
+   vlog_node_t s = vlog_new(V_STRING);
+   vlog_set_loc(s, vlog_loc(v));
+   vlog_set_number(s, number_from_string(tb_get(tb), tb_len(tb)));
+   return s;
+}
+
 static vlog_node_t fold_sys_fcall(vlog_node_t v, fold_ctx_t *ctx)
 {
-   if (!vlog_is_type_query(vlog_subkind(v)))
+   if (is_simple_sformatf(v))
+      return fold_sformatf(v, ctx);
+   else if (!vlog_is_type_query(vlog_subkind(v)))
       return v;
 
    int64_t result;

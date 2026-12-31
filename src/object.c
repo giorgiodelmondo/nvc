@@ -153,15 +153,20 @@ static bool object_marked_p(object_t *object, generation_t generation)
    const uintptr_t bit = ((void *)object - arena->base) >> OBJECT_ALIGN_BITS;
    const uintptr_t word = bit / 64;
 
-   if (unlikely(arena->mark_bits == NULL)) {
-      const size_t nbits = (arena->limit - arena->base) / OBJECT_ALIGN;
-      arena->mark_sz = ALIGN_UP(nbits, 64) / 8;
-      arena->mark_bits = xmalloc(arena->mark_sz);
-      arena->mark_bits[word] = 0;
-      arena->mark_low = arena->mark_high = word;
-      arena->generation = generation;
+   if (unlikely(word >= arena->mark_sz)) {
+      // Only for the part in use as the limit can be very large
+      const bool first = arena->mark_bits == NULL;
+      const size_t used = (arena->alloc - arena->base) / OBJECT_ALIGN / 64;
+
+      arena->mark_sz = MAX(MAX(used, word) + 1, arena->mark_sz * 2);
+      arena->mark_bits =
+         xrealloc_array(arena->mark_bits, arena->mark_sz, sizeof(uint64_t));
+
+      if (first)
+         arena->generation = generation - 1;
    }
-   else if (arena->generation != generation) {
+
+   if (arena->generation != generation) {
       arena->mark_bits[word] = 0;
       arena->mark_low = arena->mark_high = word;
       arena->generation = generation;

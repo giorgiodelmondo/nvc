@@ -93,7 +93,7 @@ typedef enum {
    FORK_LEAVE,      // Terminate the fork which contains the active process
    FORK_STATUS,     // Why the active process was resumed after a join
    FORK_REPORT,     // The last process is the report of an assertion
-   FORK_END,        // An initial procedure of a program has reached its end
+   FORK_END,        // An initial procedure has reached its end
    FORK_KILL,       // Terminate the program which contains the process
    FORK_BLOCK,      // The last processes execute the block with this number
    FORK_STOP,       // Terminate the processes which execute a block
@@ -114,6 +114,10 @@ typedef enum {
    OBJECT_RESUME,
    OBJECT_STAMP,          // New value of a named event in an object
    OBJECT_TRIGGERED,
+   PROCESS_SELF,          // Number of the active process
+   PROCESS_STATUS,
+   PROCESS_KILL,          // True if the active process can continue
+   PROCESS_AWAIT,         // True if the process has finished
 } queue_op_t;
 
 typedef enum {

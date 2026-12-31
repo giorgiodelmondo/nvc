@@ -277,6 +277,25 @@ static bool has_event(vlog_node_t ctrl, vlog_node_t v)
    return false;
 }
 
+static void ignore_loop_variables(vlog_node_t init, hset_t *set)
+{
+   // The loop does not depend on the earlier value of a variable which it
+   // initialises.  Procedures which use the same variable for their loops
+   // would otherwise resume each other forever.
+
+   const int nstmts = vlog_stmts(init);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(init, i);
+      if (vlog_kind(s) != V_BASSIGN)
+         continue;
+
+      vlog_node_t target = vlog_target(s);
+      if (vlog_kind(target) == V_REF && vlog_has_ref(target)
+          && !hset_contains(set, vlog_ref(target)))
+         hset_insert(set, vlog_ref(target));
+   }
+}
+
 static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
                               bool is_comb)
 {
@@ -515,6 +534,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_FOR_LOOP:
       {
          build_sensitivity(ctrl, vlog_left(v), set, is_comb);
+         ignore_loop_variables(vlog_left(v), set);
          if (vlog_has_value(v))
             build_sensitivity(ctrl, vlog_value(v), set, is_comb);
          build_sensitivity(ctrl, vlog_right(v), set, is_comb);

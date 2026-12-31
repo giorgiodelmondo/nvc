@@ -681,6 +681,10 @@ static void lookup_queue_method(vlog_node_t v, data_type_t dt)
       { "try_peek", DT_MAILBOX, V_METHOD_QUEUE_TRY_PEEK },
       { "try_put",  DT_MAILBOX, V_METHOD_QUEUE_TRY_PUT },
       { "num",      DT_MAILBOX, V_METHOD_QUEUE_NUM },
+      { "self",     DT_PROCESS, V_METHOD_PROCESS_SELF },
+      { "status",   DT_PROCESS, V_METHOD_PROCESS_STATUS },
+      { "kill",     DT_PROCESS, V_METHOD_PROCESS_KILL },
+      { "await",    DT_PROCESS, V_METHOD_PROCESS_AWAIT },
    };
 
    for (int i = 0; i < ARRAY_LEN(tab); i++) {
@@ -691,8 +695,23 @@ static void lookup_queue_method(vlog_node_t v, data_type_t dt)
    }
 
    vlog_set_subkind(v, V_METHOD_USER);
+
+   if (dt == DT_PROCESS) {
+      static const char *const other[] = {
+         "suspend", "resume", "srandom", "get_randstate", "set_randstate"
+      };
+
+      for (int i = 0; i < ARRAY_LEN(other); i++) {
+         if (icmp(vlog_ident(v), other[i])) {
+            error_at(vlog_loc(v), "sorry, method %pQ of a process is not "
+                     "supported", vlog_ident(v));
+            return;
+         }
+      }
+   }
+
    error_at(vlog_loc(v), "a %s has no method named %pQ",
-            dt == DT_MAILBOX ? "mailbox" : "semaphore", vlog_ident(v));
+            dt == DT_PROCESS ? "process" : dt == DT_MAILBOX ? "mailbox" : "semaphore", vlog_ident(v));
 }
 
 static void lookup_method_call(vlog_symtab_t *st, vlog_node_t v)
@@ -1312,8 +1331,29 @@ static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack)
 vlog_node_t vlog_symtab_query_package(vlog_symtab_t *st, vlog_node_t pack,
                                       ident_t name)
 {
+   // The package may be the one which is being analysed
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container == pack && vlog_kind(pack) == V_PACKAGE) {
+         const vlog_symbol_t *own = scope_find(s, name);
+         return own != NULL && own->node != POISON_NODE ? own->node : NULL;
+      }
+   }
+
    const vlog_symbol_t *sym = scope_find(scope_for_package(st, pack), name);
    return sym != NULL ? sym->node : NULL;
+}
+
+vlog_node_t vlog_symtab_own_package(vlog_symtab_t *st, ident_t name)
+{
+   // The package with this name if it contains the current scope
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL && vlog_kind(s->container) == V_PACKAGE
+          && vlog_ident2(s->container) == name)
+         return s->container;
+   }
+
+   return NULL;
 }
 
 void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)

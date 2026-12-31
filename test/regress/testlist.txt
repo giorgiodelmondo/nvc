@@ -2185,3 +2185,7 @@ config8         normal
 guard6          normal
 config9         normal,2008
 delay7          normal
+comb20          verilog
+process1        verilog,gold
+ifslice1        verilog,gold
+strparam1       verilog,gold

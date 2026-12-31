@@ -655,9 +655,14 @@ void write_u8(uint8_t u, fbuf_t *f)
 
 void write_raw(const void *buf, size_t len, fbuf_t *f)
 {
-   fbuf_maybe_flush(f, len, false);
-   memcpy(f->wbuf + f->wpend, buf, len);
-   f->wpend += len;
+   while (len > 0) {
+      const size_t chunk = MIN(len, BLOCK_SIZE);
+      fbuf_maybe_flush(f, chunk, false);
+      memcpy(f->wbuf + f->wpend, buf, chunk);
+      f->wpend += chunk;
+      buf += chunk;
+      len -= chunk;
+   }
 }
 
 void write_double(double d, fbuf_t *f)

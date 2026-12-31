@@ -388,7 +388,7 @@ static vlog_node_t find_unit(ident_t id, bool interface)
 
 static vlog_node_t find_package(ident_t id)
 {
-   return find_unit(id, false);
+   return vlog_symtab_own_package(symtab, id) ?: find_unit(id, false);
 }
 
 static ident_t unit_scope(void)
@@ -742,7 +742,7 @@ static vlog_node_t get_data_type(ident_t id)
 static int scan_queue_type(void)
 {
    // Number of tokens in the name if this is the name of one of the
-   // built-in classes, see 1800-2023 sections 15.3 and 15.4
+   // built-in classes, see 1800-2023 sections 9.7, 15.3 and 15.4
 
    if (peek() != tID)
       return 0;
@@ -756,7 +756,7 @@ static int scan_queue_type(void)
    }
 
    ident_t id = peek_ident(ntokens);
-   if (!icmp(id, "mailbox") && !icmp(id, "semaphore"))
+   if (!icmp(id, "mailbox") && !icmp(id, "semaphore") && !icmp(id, "process"))
       return 0;
    else if (ntokens == 1 && vlog_symtab_query(symtab, id) != NULL)
       return 0;   // Hidden by another declaration
@@ -805,6 +805,7 @@ static bool scan_queue_declaration(void)
 static vlog_node_t p_queue_type(void)
 {
    // [ std :: ] semaphore | [ std :: ] mailbox [ # ( data_type ) ]
+   //   | [ std :: ] process
 
    BEGIN("built-in class type");
 
@@ -813,10 +814,14 @@ static vlog_node_t p_queue_type(void)
       consume(tSCOPE);
    }
 
-   const bool is_mailbox = icmp(p_identifier(), "mailbox");
+   ident_t id = p_identifier();
+   const bool is_mailbox = icmp(id, "mailbox");
 
    vlog_node_t v = vlog_new(V_DATA_TYPE);
-   vlog_set_subkind(v, is_mailbox ? DT_MAILBOX : DT_SEMAPHORE);
+   if (icmp(id, "process"))
+      vlog_set_subkind(v, DT_PROCESS);
+   else
+      vlog_set_subkind(v, is_mailbox ? DT_MAILBOX : DT_SEMAPHORE);
 
    if (is_mailbox && optional(tHASH)) {
       consume(tLPAREN);
@@ -2567,7 +2572,7 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
 static vlog_node_t p_instance_reference(ident_t id)
 {
    // Interface instance or port connected to an interface port
-   //   interface_identifier [ constant_expression ]
+   //   interface_identifier [ constant_expression | constant_range ]
 
    EXTEND("instance reference");
 
@@ -2577,7 +2582,39 @@ static vlog_node_t p_instance_reference(ident_t id)
    vlog_symtab_lookup(symtab, mr);
 
    if (optional(tLSQUARE)) {
-      vlog_add_param(mr, p_constant_expression());
+      vlog_node_t left = p_constant_expression();
+      vlog_add_param(mr, left);
+
+      if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
+         // Part of an array of instances: the first and the last index
+         const token_t tok = one_of(tCOLON, tINDEXPOS, tINDEXNEG);
+         vlog_node_t right = p_constant_expression();
+
+         if (tok != tCOLON) {
+            vlog_node_t one = vlog_new(V_NUMBER);
+            vlog_set_loc(one, CURRENT_LOC);
+            vlog_set_number(one, number_from_int(1));
+
+            vlog_node_t end = vlog_new(V_BINARY);
+            vlog_set_loc(end, CURRENT_LOC);
+            vlog_set_subkind(end, tok == tINDEXPOS
+                             ? V_BINARY_PLUS : V_BINARY_MINUS);
+            vlog_set_left(end, left);
+            vlog_set_right(end, right);
+
+            vlog_node_t last = vlog_new(V_BINARY);
+            vlog_set_loc(last, CURRENT_LOC);
+            vlog_set_subkind(last, tok == tINDEXPOS
+                             ? V_BINARY_MINUS : V_BINARY_PLUS);
+            vlog_set_left(last, end);
+            vlog_set_right(last, one);
+
+            right = last;
+         }
+
+         vlog_add_param(mr, right);
+      }
+
       consume(tRSQUARE);
       vlog_set_loc(mr, CURRENT_LOC);
    }
@@ -5414,6 +5451,58 @@ static vlog_node_t p_typed_new(void)
    return p_class_new(scope_class(d));
 }
 
+static bool scan_process_scope(void)
+{
+   // The static members of the built-in process class
+
+   return peek() == tID && peek_nth(2) == tSCOPE && peek_nth(3) == tID
+      && icmp(peek_ident(1), "process")
+      && vlog_symtab_query(symtab, peek_ident(1)) == NULL
+      && find_package(peek_ident(1)) == NULL;
+}
+
+static vlog_node_t p_process_member(void)
+{
+   // process :: self [ ( ) ] | process :: state_name
+
+   BEGIN("member of process class");
+
+   static const char *const states[] = {
+      "FINISHED", "RUNNING", "WAITING", "SUSPENDED", "KILLED"
+   };
+
+   consume(tID);
+   consume(tSCOPE);
+
+   ident_t id = peek_ident(1);
+   for (int i = 0; i < ARRAY_LEN(states); i++) {
+      if (id == ident_new(states[i])) {
+         consume(tID);
+
+         vlog_node_t v = vlog_new(V_NUMBER);
+         vlog_set_number(v, number_from_int(i));
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+   }
+
+   vlog_node_t dt = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(dt, DT_PROCESS);
+   vlog_set_loc(dt, CURRENT_LOC);
+
+   vlog_node_t null = vlog_new(V_NULL);
+   vlog_set_type(null, dt);
+   vlog_set_loc(null, CURRENT_LOC);
+
+   vlog_node_t v = vlog_new(V_METHOD_CALL);
+   vlog_set_value(v, null);
+   p_method_call_body(v);
+   vlog_set_loc(v, CURRENT_LOC);
+
+   vlog_symtab_lookup(symtab, v);
+   return v;
+}
+
 static vlog_node_t p_primary(void)
 {
    // primary_literal | empty_queue
@@ -5436,6 +5525,10 @@ static vlog_node_t p_primary(void)
    case tID:
       if (peek_scope() == 0 && is_let(peek_reference())) {
          head = p_let_expression();
+         break;
+      }
+      else if (scan_process_scope()) {
+         head = p_process_member();
          break;
       }
       else if (peek_scope() && peek_nth(peek_scope() + 1) == tNEW) {
@@ -7270,6 +7363,11 @@ static vlog_node_t p_subroutine_call_statement(void)
       }
       break;
    case tID:
+      if (scan_process_scope()) {
+         v = p_method_call_statement(p_member_select(p_process_member()));
+         break;
+      }
+      // Fall-through
    default:
       v = p_subroutine_call(V_USER_TCALL);
       if (peek() == tDOT && vlog_kind(v) == V_USER_TCALL

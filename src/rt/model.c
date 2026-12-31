@@ -226,6 +226,7 @@ typedef struct _rt_model {
    unsigned           ntriggers;
    uint64_t           fork_serial;
    A(rt_queue_t *)    queues;
+   A(rt_handle_t)     handles;    // Objects of the process class
    rt_queue_t        *objects;    // Processes waiting for a change of objects
    uint64_t           nruns;      // Processes that ran since the last check
    uint64_t           nwaits;     // Those that only evaluated a condition
@@ -881,6 +882,10 @@ void model_free(rt_model_t *m)
    for (int i = 0; i < m->queues.count; i++)
       free_queue(m, m->queues.items[i]);
    ACLEAR(m->queues);
+
+   for (int i = 0; i < m->handles.count; i++)
+      free_queue(m, m->handles.items[i].queue);
+   ACLEAR(m->handles);
 
    if (m->objects != NULL)
       free_queue(m, m->objects);
@@ -3953,6 +3958,20 @@ static void remove_child(rt_proc_t *proc)
    proc->fork->parent = NULL;
 }
 
+static void end_handle(rt_model_t *m, rt_proc_t *proc, process_state_t state)
+{
+   if (proc->fork->handle == 0)
+      return;
+
+   rt_handle_t *h = AREF(m->handles, proc->fork->handle - 1);
+   h->proc = NULL;
+   h->state = state;
+   proc->fork->handle = 0;
+
+   while (h->queue->waiters != NULL)
+      resume_waiter(m, h->queue, h->queue->waiters);
+}
+
 static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
 {
    // Called each time a process suspends if it takes part in a fork
@@ -3966,6 +3985,8 @@ static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
       return;
 
    TRACE("forked process %s has finished", istr(proc->name));
+
+   end_handle(m, proc, PROCESS_FINISHED);
 
    rt_proc_t *parent = f->parent;
    remove_child(proc);
@@ -4011,6 +4032,7 @@ static void kill_process(rt_model_t *m, rt_proc_t *proc)
       kill_process(m, f->children.items[f->children.count - 1]);
 
    remove_child(proc);
+   end_handle(m, proc, PROCESS_KILLED);
 
    if (proc->wakeable.delayed)
       heap_delete(m->eventq_heap, heap_delete_proc_cb, proc);
@@ -4045,6 +4067,76 @@ static void flush_reports(rt_model_t *m, rt_proc_t *proc)
       if (child->fork->report != REPORT_NONE && !child->fork->orphan)
          kill_process(m, child);
    }
+}
+
+static void kill_static_process(rt_model_t *m, rt_proc_t *p)
+{
+   rt_fork_t *f = get_fork(p);
+   while (f->children.count > 0)
+      kill_process(m, f->children.items[f->children.count - 1]);
+
+   end_handle(m, p, PROCESS_KILLED);
+
+   if (p->wakeable.delayed) {
+      heap_delete(m->eventq_heap, heap_delete_proc_cb, p);
+      p->wakeable.delayed = false;
+   }
+
+   if (f->armed != NULL)
+      clear_event(m, &(f->armed->pending), &(p->wakeable));
+
+   if (f->queue != NULL)
+      leave_queue(m, p);
+
+   p->wakeable.zombie = true;
+}
+
+static bool kill_handle(rt_model_t *m, rt_handle_t *h)
+{
+   // Returns true if the active process was terminated too
+
+   rt_proc_t *p = h->proc, *active = get_active_proc();
+   if (p == NULL)
+      return false;
+
+   rt_proc_t *parent = p->fork->parent;
+   if (parent == NULL)
+      kill_static_process(m, p);
+   else {
+      rt_join_t *join = p->fork->join;
+      if (join != NULL)
+         join->refs++;
+
+      kill_process(m, p);
+
+      // The parent does not wait for this process any more
+      if (join != NULL) {
+         if (join->remaining > 0 && --(join->remaining) == 0
+             && join->waiter != NULL) {
+            join->waiter->fork->keep = true;
+            wakeup_one(m, &(join->waiter->wakeable));
+            join->waiter = NULL;
+         }
+
+         if (--(join->refs) == 0)
+            free(join);
+      }
+
+      if (parent->fork->waiting) {
+         bool more = false;
+         for (int i = 0; i < parent->fork->children.count; i++)
+            more |= !parent->fork->children.items[i]->fork->adopted;
+
+         if (!more) {
+            parent->fork->waiting = false;
+            wakeup_one(m, &(parent->wakeable));
+         }
+      }
+   }
+
+   return active != NULL
+      && (active->wakeable.zombie
+          || (active->fork != NULL && active->fork->killed));
 }
 
 static void kill_program(rt_model_t *m, rt_scope_t *s)
@@ -7888,6 +7980,14 @@ static rt_queue_t *get_queue(rt_model_t *m, int64_t id)
    return m->queues.items[id - 1];
 }
 
+static rt_handle_t *get_handle(rt_model_t *m, int64_t id)
+{
+   if (id <= 0 || id > m->handles.count)
+      jit_msg(NULL, DIAG_FATAL, "process is null");
+
+   return AREF(m->handles, id - 1);
+}
+
 void x_unique_fail(unique_op_t op, object_t *where)
 {
    rt_proc_t *proc = get_active_proc();
@@ -8132,6 +8232,55 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
       }
       break;
 
+   case PROCESS_SELF:
+      {
+         rt_proc_t *proc = get_active_proc();
+         if (proc == NULL)
+            break;   // Null object
+
+         rt_fork_t *f = get_fork(proc);
+         if (f->handle == 0) {
+            const rt_handle_t new = {
+               .proc  = proc,
+               .queue = new_queue(),
+               .state = PROCESS_RUNNING,
+            };
+            APUSH(m->handles, new);
+            f->handle = m->handles.count;
+         }
+
+         result = f->handle;
+      }
+      break;
+
+   case PROCESS_STATUS:
+      {
+         const rt_handle_t *h = get_handle(m, arg0);
+         if (h->proc == NULL)
+            result = h->state;
+         else if (h->proc == get_active_proc())
+            result = PROCESS_RUNNING;
+         else
+            result = PROCESS_WAITING;
+      }
+      break;
+
+   case PROCESS_KILL:
+      result = !kill_handle(m, get_handle(m, arg0));
+      break;
+
+   case PROCESS_AWAIT:
+      {
+         rt_handle_t *h = get_handle(m, arg0);
+         if (h->proc == NULL)
+            result = 1;
+         else if (h->proc == get_active_proc())
+            jit_msg(NULL, DIAG_FATAL, "a process cannot wait for itself");
+         else
+            wait_for_queue(h->queue);
+      }
+      break;
+
    default:
       should_not_reach_here();
    }
@@ -8325,6 +8474,8 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
 
    case FORK_END:
       {
+         end_handle(m, proc, PROCESS_FINISHED);
+
          rt_scope_t *s = program_scope(proc->scope);
          if (s->n_initial == 1)
             end_program(m, s);

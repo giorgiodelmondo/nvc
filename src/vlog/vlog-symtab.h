@@ -36,6 +36,7 @@ void vlog_symtab_put_block(vlog_symtab_t *st, vlog_node_t b, vlog_node_t group);
 void vlog_symtab_poison(vlog_symtab_t *st, ident_t name);
 void vlog_symtab_put_skipped(vlog_symtab_t *st, ident_t name, const char *what);
 void vlog_symtab_open(vlog_symtab_t *st, vlog_node_t v);
+vlog_node_t vlog_symtab_own_package(vlog_symtab_t *st, ident_t name);
 void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v);
 
 void vlog_symtab_suppress(vlog_symtab_t *st);

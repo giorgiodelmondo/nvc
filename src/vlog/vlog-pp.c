@@ -715,8 +715,8 @@ static void p_text_macro_definition(void)
       }
    }
 
-   if (peek() == tEOF && macro_locs.count > 0)
-      return;   // At the end of the text of another macro
+   if (peek() == tEOF)
+      return;   // At the end of the file or the text of another macro
 
    consume(tNEWLINE);
    tb_append(output, '\n');

@@ -196,6 +196,7 @@ unsigned vlog_size(vlog_node_t v)
          else if (vlog_kind(v) == V_DATA_TYPE
                   && (vlog_subkind(v) == DT_SEMAPHORE
                       || vlog_subkind(v) == DT_MAILBOX
+                      || vlog_subkind(v) == DT_PROCESS
                       || vlog_subkind(v) == DT_CHANDLE))
             size *= 64;   // Number of the object or a pointer
          else if (vlog_kind(v) == V_DATA_TYPE
@@ -547,6 +548,7 @@ int64_t vlog_bits(vlog_node_t v)
       case DT_EVENT:
       case DT_SEMAPHORE:
       case DT_MAILBOX:
+      case DT_PROCESS:
       case DT_CHANDLE:
          return 0;
       default:
@@ -709,6 +711,7 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
          case DT_EVENT:
          case DT_SEMAPHORE:
          case DT_MAILBOX:
+         case DT_PROCESS:
          case DT_CHANDLE:
             return false;
          case DT_REAL:
@@ -971,6 +974,7 @@ bool vlog_is_signed(vlog_node_t v)
       case V_METHOD_QUEUE_TRY_PUT:
       case V_METHOD_QUEUE_NUM:
       case V_METHOD_KEY_TRY_GET:
+      case V_METHOD_PROCESS_STATUS:
          return true;
       default:
          return false;
@@ -2049,6 +2053,7 @@ bool is_twostate_type(vlog_node_t dt)
       case DT_BYTE:
       case DT_SEMAPHORE:
       case DT_MAILBOX:
+      case DT_PROCESS:
       case DT_CHANDLE:
          return true;
       default:
@@ -3144,6 +3149,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       case V_METHOD_ENUM_LAST:
       case V_METHOD_ENUM_NEXT:
       case V_METHOD_ENUM_PREV:
+      case V_METHOD_PROCESS_SELF:
          return vlog_get_type(vlog_value(v));
       default:
          return NULL;
@@ -4253,6 +4259,7 @@ static void format_packed_type(vlog_node_t v, text_buf_t *tb)
             [DT_SEMAPHORE] = { "semaphore", false, false },
             [DT_MAILBOX]   = { "mailbox", false, false },
             [DT_CHANDLE]   = { "chandle", false, false },
+            [DT_PROCESS]   = { "process", false, false },
          };
 
          const data_type_t dt = vlog_subkind(v);
@@ -4345,14 +4352,14 @@ void vlog_type_name(vlog_node_t type, text_buf_t *tb)
 
 bool vlog_is_queue(vlog_node_t v)
 {
-   // True for a semaphore or mailbox
+   // True for a semaphore, mailbox or process
 
    vlog_node_t type = vlog_get_type(v);
    if (type == NULL || vlog_kind(type) != V_DATA_TYPE || vlog_has_type(type))
       return false;
 
    const data_type_t dt = vlog_subkind(type);
-   return dt == DT_SEMAPHORE || dt == DT_MAILBOX;
+   return dt == DT_SEMAPHORE || dt == DT_MAILBOX || dt == DT_PROCESS;
 }
 
 bool vlog_is_chandle(vlog_node_t v)
@@ -4399,6 +4406,8 @@ bool vlog_is_blocking_method(vlog_node_t v)
    case V_METHOD_QUEUE_PEEK:
    case V_METHOD_QUEUE_PUT:
    case V_METHOD_KEY_GET:
+   case V_METHOD_PROCESS_KILL:   // May be the active process
+   case V_METHOD_PROCESS_AWAIT:
       return true;
    default:
       return false;
@@ -4870,6 +4879,7 @@ bool vlog_has_samples(vlog_node_t d)
    switch (vlog_subkind(dt)) {
    case DT_EVENT:
    case DT_MAILBOX:
+   case DT_PROCESS:
    case DT_SEMAPHORE:
       return false;
    default:

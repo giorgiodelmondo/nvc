@@ -894,6 +894,7 @@ static void vlog_dump_data_type(vlog_node_t v, int indent)
    case DT_SEMAPHORE: print_syntax("semaphore"); break;
    case DT_MAILBOX: print_syntax("mailbox"); break;
    case DT_CHANDLE: print_syntax("#chandle"); break;
+   case DT_PROCESS: print_syntax("process"); break;
    default: should_not_reach_here();
    }
 
