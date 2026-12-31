@@ -2583,6 +2583,19 @@ void build_wait(tree_t expr, build_wait_fn_t fn, void *ctx)
    case T_OPEN:
       break;
 
+   case T_ALL:
+      build_wait(tree_value(expr), fn, ctx);
+      break;
+
+   case T_NEW:
+      {
+         // The qualified expression has no value for a subtype indication
+         tree_t value = tree_value(expr);
+         if (tree_has_value(value))
+            build_wait(tree_value(value), fn, ctx);
+      }
+      break;
+
    default:
       fatal_trace("Cannot handle tree kind %s in wait expression",
                   tree_kind_str(tree_kind(expr)));
