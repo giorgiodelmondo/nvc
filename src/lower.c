@@ -13209,6 +13209,8 @@ static void lower_pack_inst_generics(lower_unit_t *lu, tree_t inst, tree_t map)
             vcode_reg_t src_reg = lower_array_data(ptr_reg);
             emit_copy(dest_reg, src_reg, count_reg);
          }
+         else
+            emit_store(emit_load_indirect(ptr_reg), var);
       }
       else {
          vcode_reg_t dest_reg = emit_index(var, VCODE_INVALID_REG);
