@@ -6253,6 +6253,22 @@ tree_t solve_known_subtype(nametab_t *tab, tree_t expr, tree_t target)
    return result;
 }
 
+static bool is_constrained_array_def(type_t type)
+{
+   // The index subtypes of the base type have the direction given in the
+   // definition for a type such as "array (3 downto 1) of BIT"
+
+   while (type_kind(type) == T_SUBTYPE) {
+      type_t base = type_base(type);
+      if (type_kind(base) == T_ARRAY)
+         return type_has_ident(type) && type_ident(type) == type_ident(base);
+
+      type = base;
+   }
+
+   return false;
+}
+
 tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
 {
    type_t value_type = NULL;
@@ -6264,6 +6280,28 @@ tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
       value_type = get_type_or_null(value);
 
       type_set_pop(tab, &ts);
+
+      const assoc_kind_t first = tree_assocs(target) > 0
+         ? tree_subkind(tree_assoc(target, 0)) : A_OTHERS;
+
+      if ((first == A_NAMED || first == A_RANGE) && value_type != NULL
+          && type_is_array(value_type) && !type_is_unconstrained(value_type)
+          && !is_constrained_array_def(value_type)) {
+         // The target of an assignment is not one of the contexts in LRM
+         // 08 section 9.3.3.3 so the direction of an aggregate with
+         // named choices is that of the base type and not of the value
+         type_t base = type_base_recur(value_type);
+         if (dimension_of(base) == 1) {
+            // Keep any constraints of the elements
+            type_t sub = type_new(T_SUBTYPE);
+            type_set_base(sub, base);
+            type_set_elem(sub, type_elem(value_type));
+
+            value_type = sub;
+         }
+         else
+            value_type = base;
+      }
    }
 
    return solve_types(tab, target, value_type);
