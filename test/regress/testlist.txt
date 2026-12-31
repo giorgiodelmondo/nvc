@@ -2104,3 +2104,4 @@ dbgout2         shell
 dump6           shell
 tcl8            shell
 cmdline27       shell
+hiername3       verilog

@@ -367,13 +367,81 @@ void free_hier_refs(rt_scope_t *s)
    s->hier_refs = NULL;
 }
 
-static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
-                          jit_scalar_t *args)
+static bool has_context(rt_scope_t *s, void *context)
+{
+   return s->kind == SCOPE_INSTANCE && s->where != NULL
+      && tree_kind(s->where) == T_BLOCK && *mptr_get(s->privdata) == context;
+}
+
+static rt_scope_t *search_context(rt_scope_t *s, void *context)
+{
+   if (has_context(s, context))
+      return s;
+
+   for (int i = 0; i < s->children.count; i++) {
+      rt_scope_t *c = s->children.items[i];
+      if (c->kind != SCOPE_INSTANCE)
+         continue;
+
+      rt_scope_t *r = search_context(c, context);
+      if (r != NULL)
+         return r;
+   }
+
+   return NULL;
+}
+
+static void cache_hier_ref(rt_scope_t *s, const void *key, rt_scope_t *scope,
+                           void *context, void *pointer)
+{
+   if (s->hier_refs == NULL)
+      s->hier_refs = hash_new(16);
+
+   hier_ref_t *hr = hash_get(s->hier_refs, key);
+   if (hr == NULL) {
+      hr = xcalloc(sizeof(hier_ref_t));
+      hash_put(s->hier_refs, key, hr);
+   }
+
+   hr->scope   = scope;
+   hr->context = context;
+   hr->pointer = pointer;
+}
+
+static rt_scope_t *find_context(rt_model_t *m, rt_scope_t *active,
+                                void *context)
+{
+   // The instance that contains the subroutine being executed which may
+   // not be the one with the process that called it
+
+   for (rt_scope_t *s = active; s != NULL; s = s->parent) {
+      if (has_context(s, context))
+         return s;
+   }
+
+   if (active->hier_refs != NULL) {
+      hier_ref_t *hr = hash_get(active->hier_refs, context);
+      if (hr != NULL && has_context(hr->scope, context))
+         return hr->scope;
+   }
+
+   rt_scope_t *s = search_context(root_scope(m), context);
+   if (s == NULL)
+      return active;   // Still being initialised
+
+   cache_hier_ref(active, context, s, context, NULL);
+   return s;
+}
+
+static void bind_hier_ref(vlog_node_t v, jit_scalar_t *args)
 {
    assert(vlog_kind(v) == V_HIER_REF);
 
    rt_model_t *m = get_model();
    rt_scope_t *s = get_active_scope(m);
+
+   if (args[2].pointer != NULL)
+      s = find_context(m, s, args[2].pointer);
 
    // The search is only done the first time as processes often read and
    // write signals in an interface
@@ -428,18 +496,7 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
 
    args[0].pointer = jit_get_frame_var(j, handle, ctx, vlog_ident(v));
 
-   if (s->hier_refs == NULL)
-      s->hier_refs = hash_new(16);
-
-   hier_ref_t *hr = hash_get(s->hier_refs, v);
-   if (hr == NULL) {
-      hr = xcalloc(sizeof(hier_ref_t));
-      hash_put(s->hier_refs, v, hr);
-   }
-
-   hr->scope   = rts;
-   hr->context = ctx;
-   hr->pointer = args[0].pointer;
+   cache_hier_ref(s, v, rts, ctx, args[0].pointer);
 }
 
 void x_bind_external(object_t *where, jit_handle_t scope, jit_scalar_t *args)
@@ -450,5 +507,5 @@ void x_bind_external(object_t *where, jit_handle_t scope, jit_scalar_t *args)
 
    vlog_node_t v = vlog_from_object(where);
    if (v != NULL)
-      bind_hier_ref(v, scope, args);
+      bind_hier_ref(v, args);
 }

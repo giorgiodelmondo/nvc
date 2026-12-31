@@ -2596,6 +2596,27 @@ static void vlog_warn_reversed(const loc_t *loc, int64_t left, int64_t right)
            "to the declaration and does not select any bits", left, right);
 }
 
+static mir_value_t vlog_bind_hier_ref(vlog_gen_t *g, vlog_node_t v,
+                                      mir_type_t type, mir_stamp_t stamp)
+{
+   assert(vlog_kind(v) == V_HIER_REF);
+
+   // A subroutine may be called from another instance but its names are
+   // relative to the instance which contains it
+   mir_value_t context = mir_const(g->mu, mir_offset_type(g->mu), 0);
+   const mir_unit_kind_t kind = mir_get_kind(g->mu);
+   if (kind == MIR_UNIT_FUNCTION || kind == MIR_UNIT_PROCEDURE
+       || (kind == MIR_UNIT_PROCESS && g->fork != NULL)) {
+      const int hops = mir_find_instance(g->mu);
+      if (hops > 0 && !g->constfunc)
+         context = mir_build_context_upref(g->mu, hops);
+   }
+
+   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   return mir_build_bind_external(g->mu, locus, mir_get_parent(g->mu), type,
+                                  stamp, &context, 1);
+}
+
 static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 {
    PUSH_DEBUG_INFO(g->mu, v);
@@ -2701,11 +2722,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
                type = mir_carray_type(g->mu, nelems, type);
          }
 
-         mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
-         ident_t scope = mir_get_parent(g->mu);
-
-         mir_value_t ptr = mir_build_bind_external(g->mu, locus, scope,
-                                                   type, ti->stamp, NULL, 0);
+         mir_value_t ptr = vlog_bind_hier_ref(g, v, type, ti->stamp);
 
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
@@ -7486,13 +7503,8 @@ static mir_value_t vlog_context_for_call(vlog_gen_t *g, vlog_node_t v)
       ident_t parent = vlog_ident2(vlog_ref(v));
       mir_type_t t_context = mir_context_type(g->mu, parent);
 
-      vlog_node_t href = vlog_value(v);
-      mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(href));
-      ident_t scope = mir_get_parent(g->mu);
-
-      mir_value_t ptr = mir_build_bind_external(g->mu, locus, scope,
-                                                t_context, MIR_NULL_STAMP,
-                                                NULL, 0);
+      mir_value_t ptr = vlog_bind_hier_ref(g, vlog_value(v), t_context,
+                                           MIR_NULL_STAMP);
       return mir_build_load(g->mu, ptr);
    }
    else if (vlog_flags(vlog_ref(v)) & VLOG_F_METHOD)
