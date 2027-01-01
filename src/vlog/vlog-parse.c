@@ -1876,6 +1876,35 @@ static vlog_node_t p_virtual_interface_type(void)
    return logic_type();
 }
 
+static void declare_enum_names(vlog_node_t dt)
+{
+   // The names of an enumeration declared inside a structure belong to the
+   // scope which contains the structure, see 1800-2023 section 6.19
+
+   switch (vlog_kind(dt)) {
+   case V_ENUM_DECL:
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(dt);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(dt, i);
+            if (vlog_kind(d) == V_ENUM_NAME)
+               vlog_symtab_put(symtab, d);
+            else
+               declare_enum_names(vlog_type(d));
+         }
+      }
+      break;
+   case V_DATA_TYPE:
+      if (vlog_has_type(dt))
+         declare_enum_names(vlog_type(dt));
+      break;
+   default:
+      break;
+   }
+}
+
 static vlog_node_t p_data_type(void)
 {
    // integer_vector_type [ signing ] { packed_dimension }
@@ -1951,6 +1980,7 @@ static vlog_node_t p_data_type(void)
          } while (not_at_token(tRBRACE));
 
          vlog_symtab_pop(symtab);
+         declare_enum_names(v);
 
          consume(tRBRACE);
 
@@ -2514,7 +2544,10 @@ static vlog_node_t p_hierarchical_identifier(ident_t id)
    vlog_node_t mr = vlog_new(V_MOD_REF);
    vlog_set_ident(mr, id);
    vlog_set_loc(mr, CURRENT_LOC);
-   vlog_symtab_lookup(symtab, mr);
+
+   vlog_node_t d = vlog_symtab_query(symtab, id);
+   if (d == NULL || !is_data_type(d))
+      vlog_symtab_lookup(symtab, mr);
 
    if (optional(tLSQUARE)) {
       vlog_add_param(mr, p_constant_expression());
@@ -3385,8 +3418,11 @@ static vlog_node_t p_select(ident_t id)
       if (vlog_kind(prefix) == V_HIER_REF && vlog_has_ref(prefix))
          prefix = p_member_select(prefix);
    }
-   else if (d == NULL && peek() == tDOT) {
-      // Assume this is a hierarchical reference to a later instance
+   else if (peek() == tDOT
+            && (d == NULL || (is_data_type(d)
+                              && !vlog_symtab_declaring_scope(symtab, d)))) {
+      // Assume this is a hierarchical reference to a later instance or to
+      // a block with the same name as a type
       prefix = p_hierarchical_identifier(id);
    }
    else if (d == NULL && peek() == tLSQUARE && scan_hier_select()) {
@@ -13436,6 +13472,8 @@ static vlog_node_t p_function_data_type_or_implicit(void)
                return p_data_type();
             }
          }
+         else if (peek_nth(2) == tLPAREN || peek_nth(2) == tSEMI)
+            return p_implicit_data_type();   // Hides the name of a type
          else if (dt != NULL && is_data_type(dt))
             return p_data_type();
          else
@@ -13877,6 +13915,10 @@ static void p_list_of_param_assignments(vlog_node_t parent,
       vlog_node_t v = p_param_assignment(datatype, kind);
       vlog_symtab_put(symtab, v);
       vlog_add_decl(parent, v);
+
+      // In the header the next name may be the type of another parameter
+      if (peek_nth(3) == tID || peek_nth(3) == tSCOPE)
+         break;
    } while (peek_nth(2) == tID && optional(tCOMMA));
 }
 
@@ -19209,6 +19251,43 @@ void vlog_apply_bind(vlog_node_t mod, vlog_node_t bind)
    }
 }
 
+static bool scan_named_instance(void)
+{
+   // True if there are port connections after the name of the object that
+   // is declared as in "t #(...) u (...)"
+
+   int n = 2;
+   if (peek_nth(n) == tHASH && peek_nth(++n) == tLPAREN) {
+      for (int depth = 0; n < TOKENQ_SIZE - 2; ) {
+         const token_t tok = peek_nth(n++);
+         if (tok == tLPAREN)
+            depth++;
+         else if (tok == tRPAREN && --depth == 0)
+            break;
+      }
+   }
+   else if (n > 2)
+      n++;
+
+   if (peek_nth(n) != tID)
+      return false;
+
+   for (n++; n < TOKENQ_SIZE - 2; n++) {
+      switch (peek_nth(n)) {
+      case tLPAREN:
+         return true;
+      case tLSQUARE:
+         while (n < TOKENQ_SIZE - 2 && peek_nth(n) != tRSQUARE)
+            n++;
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
 static bool scan_instantiation(void)
 {
    // True if the tokens after an identifier can only belong to the
@@ -19501,7 +19580,8 @@ static void p_module_or_generate_item(vlog_node_t mod)
             check_program_item("an instance");
             break;
          }
-         else if (!peek_scope() && !is_data_type(ref) && scan_instantiation()) {
+         else if (!peek_scope() && scan_instantiation()
+                  && (!is_data_type(ref) || scan_named_instance())) {
             // Modules have a separate name space, see 1800-2023 section 3.13
             p_module_or_udp_instantiation(mod);
             check_program_item("an instance");
