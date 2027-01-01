@@ -324,6 +324,7 @@ exit 1
   :1:144: error: void function 'v' cannot be used in an expression
 module m; task t(input int a, output int b, inout int c, ref int d); b = a + 1; c = c + 1; d = d + 1; endtask int x, y = 1, z = 1; initial begin t(1, x, y, z); $display(x, y, z); end endmodule
 exit 0
+  :1:58: warning: 't' should be declared automatic as argument 'd' is passed by reference
           2          2          2
 module m; task automatic t(input int a, output int b, inout int c, ref int d, const ref int e); b = a + 1; c = c + 1; d = d + e; endtask int x, y = 1, z = 1; initial begin t(1, x, y, z, x); $display(x, y, z); end endmodule
 exit 0
@@ -423,7 +424,8 @@ module m; typedef enum {A[3], B[2:4], C[5:4]} t; initial $display(A0, A2, B2, B4
 exit 0
           0          2          3          5          6          7
 module m; typedef enum bit [1:0] {A, B, C, D, E} t; endmodule
-exit 0
+exit 1
+  :1:47: error: enum name 'E' has no value as the value before it is the largest of the base type with 2 bits
 module m; typedef enum {A, B = 0} t; endmodule
 exit 1
   :1:28: error: enum names 'A' and 'B' both have value 0
@@ -1046,7 +1048,7 @@ exit 1
   :1:65: error: (init): expected at most 1 port connections for module 's' but found 2
 module s(input a); endmodule module m; s u(.a(1), 2); endmodule
 exit 1
-  :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
+  :1:44: error: an ordered port connection cannot follow a named one
 module s(input [3:0] a, output [3:0] b); assign b = a; endmodule module m; reg [7:0] x = 8'h5a; wire [7:0] y; s u[1:0](x, y); initial #1 $display("%h", y); endmodule
 exit 0
 5a
@@ -1414,6 +1416,7 @@ exit 0
   :1:62: warning: (init): variable 'r' is driven by an always_ff procedure and cannot also be driven by an initial or final procedure
 module m; logic r, c; always_ff r <= 1; always_comb begin #1 r = 0; end endmodule
 exit 1
+  :1:23: error: an always_ff procedure must have an event control
   :1:59: error: always_comb and always_latch procedures cannot contain timing controls
 module m; logic r, c = 1, e = 1; always_latch if (e) r = c; initial #1 $display(r); endmodule
 exit 0
@@ -1438,6 +1441,7 @@ exit 1
   :1:97: error: target cannot be assigned in a procedural block
 module m; function int f(ref int a); return 1; endfunction int x; initial begin x = f(5); end endmodule
 exit 1
+  :1:26: warning: 'f' should be declared automatic as argument 'a' is passed by reference
   :1:87: error: the argument for 'a' must be a variable, an element of an unpacked array, or a member of an unpacked structure as it is passed by reference
 module m; function automatic int f(ref int a); a++; return a; endfunction int x[2]; int q[$] = '{4}; initial begin $display(f(x[1])); $display(f(q[0])); $display(x[1], q[0]); end endmodule
 exit 0

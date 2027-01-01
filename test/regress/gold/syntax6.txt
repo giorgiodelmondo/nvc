@@ -111,7 +111,7 @@ module s(input a); endmodule module m; s u(.b(1)); endmodule
 module s(input a); endmodule module m; s u(.a(1), .a(1)); endmodule
 1: :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
 module s(input a); endmodule module m; s u(.a(1), 2); endmodule
-1: :1:42: error: (init): expected at most 1 port connections for module 's' but found 2
+1: :1:44: error: an ordered port connection cannot follow a named one
 module s(input a); endmodule module m; s u(.*); endmodule
 1: :1:42: error: (init): missing port connection for 'a'
 module s(output a); endmodule module m; s u(1); endmodule
@@ -251,7 +251,7 @@ module m; struct {int a;} x; initial $display(x + 1); endmodule
 module m; enum {A, B} e; initial e = 5; endmodule
 0: :1:38: warning: an integer value should have a cast to be assigned to 'e' which has an enumerated type
 module m; enum bit {A, B, C} e; endmodule
-0: 
+1: :1:27: error: enum name 'C' has no value as the value before it is the largest of the base type with 1 bit
 module m; enum {A = 1, B = 1} e; endmodule
 1: :1:24: error: enum names 'A' and 'B' both have value 1
 module m; enum {A = 1, B, C = 2} e; endmodule
@@ -297,9 +297,9 @@ module m; int x, n; initial x = n'(3); endmodule
 module m; int x; initial x = 0'(3); endmodule
 1: :1:30: error: the size of a cast must be a positive integer
 module m; int x; initial x = {0{1'b1}}; endmodule
-0: 
+0: :1:31: warning: (init): a replication count of zero gives an empty value
 module m; int x; initial x = {-1{1'b1}}; endmodule
-0: 
+0: :1:31: warning: (init): the replication count -1 is negative and gives an empty value
 module m; int x; initial x = {x{1'b1}}; endmodule
 1: :1:31: error: cannot reference variable 'x' in constant expression
 module m; int x; initial x = {5}; endmodule
@@ -335,7 +335,7 @@ module m; int x; always_comb #1 x = 1; endmodule
 module m; int x; always_comb x = 1; always_comb x = 2; endmodule
 1: :1:49: error: (init): variable 'x' is driven by an always_comb procedure and cannot also be driven by another
 module m; int x; always_ff @(posedge x) begin @(x); end endmodule
-0: 
+0: :1:47: warning: an always_ff procedure should not contain timing controls after the event control
 module m; always_latch fork join endmodule
 1: :1:24: error: always_comb and always_latch procedures cannot contain timing controls
 module m; final #1; endmodule
@@ -347,7 +347,7 @@ module m; function void f; return 1; endfunction endmodule
 module m; function int f(output int x); endfunction int y; initial y = f(5); endmodule
 1: :1:74: error: target cannot be assigned in a procedural block
 module m; function int f(ref int x); endfunction int y; initial y = f(5); endmodule
-1: :1:71: error: the argument for 'x' must be a variable, an element of an unpacked array, or a member of an unpacked structure as it is passed by reference
+1: :1:26: warning: 'f' should be declared automatic as argument 'x' is passed by reference
 module m; function int f(int x); endfunction int y; initial y = f(); endmodule
 1: :1:65: error: expected 1 argument for 'f' but have 0
 module m; function int f(int x); endfunction int y; initial y = f(1, 2); endmodule
@@ -487,7 +487,7 @@ class a; extern function int f; endclass module m; endmodule
 class a; endclass function int a::f; endfunction module m; endmodule
 1: :1:35: error: class 'a' does not have an extern declaration of function 'f'
 class a; extern function int f; endclass function void a::f; endfunction module m; endmodule
-0: 
+1: :1:59: error: the result is not the same as in the extern declaration of 'f'
 class a; static int x; function int f; return this.x; endfunction static function int g; return this.x; endfunction endclass module m; endmodule
 1: :1:97: error: this can only be used in a method of a class which is not static
 class a; int x; static function int g; return x; endfunction endclass module m; endmodule

@@ -104,7 +104,7 @@ exit 1
   :1:150: error: formal generic G already has an actual
 entity t is end; architecture a of t is for u : nosuch use open; begin  end;
 exit 1
-  :1:41: error: no visible declaration for NOSUCH
+  :1:49: error: no visible declaration for NOSUCH
   :1:45: error: instance U not found
 entity t is end; architecture a of t is component c is end component; for u : c use entity work.nosuch; begin u: c; end;
 exit 1
