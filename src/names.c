@@ -1420,6 +1420,17 @@ static scope_t *private_scope_for(nametab_t *tab, tree_t unit)
          }
          break;
 
+      case T_FUNC_BODY:
+      case T_PROC_BODY:
+         {
+            const int nports = tree_ports(unit);
+            for (int i = 0; i < nports; i++) {
+               tree_t p = tree_port(unit, i);
+               make_visible_fast(s, tree_ident(p), p);
+            }
+         }
+         break;
+
       default:
          break;
       }
@@ -3184,6 +3195,11 @@ void insert_names_for_config(nametab_t *tab, tree_t unit)
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(unit, i);
       switch (tree_kind(d)) {
+      case T_USE:
+         // The scope of a use clause in a block extends to the block
+         // configuration, LRM 08 section 12.4
+         insert_names_from_use(tab, d);
+         break;
       case T_COMPONENT:
       case T_TYPE_DECL:
       case T_SUBTYPE_DECL:

@@ -88,6 +88,37 @@ static bool is_implicit_block(tree_t block)
    return tree_subkind(hier) == T_COMPONENT;
 }
 
+typedef struct {
+   tree_t name;
+   bool   found;
+} find_name_t;
+
+static void find_external_name_cb(tree_t t, void *ctx)
+{
+   find_name_t *f = ctx;
+   f->found |= t == f->name;
+}
+
+static rt_scope_t *get_declaring_scope(rt_scope_t *active, tree_t name)
+{
+   // A relative pathname in a subprogram starts from the region which
+   // contains the subprogram and not from the region of the caller
+
+   const unsigned kind = tree_subkind(tree_part(name, 0));
+   if (kind != PE_RELATIVE && kind != PE_CARET)
+      return active;
+
+   for (rt_scope_t *s = active; s != NULL && s->kind == SCOPE_INSTANCE;
+        s = s->parent) {
+      find_name_t f = { .name = name };
+      tree_visit_only(s->where, find_external_name_cb, &f, T_EXTERNAL_NAME);
+      if (f.found)
+         return s;
+   }
+
+   return active;
+}
+
 static void bind_external_name(tree_t name, jit_handle_t scope,
                                jit_scalar_t *args)
 {
@@ -104,6 +135,9 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
          active = active->parent;
 
       assert(active->kind == SCOPE_INSTANCE);
+
+      active = get_declaring_scope(active, name);
+
       where = active->where;
       path  = active->name;
    }

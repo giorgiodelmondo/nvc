@@ -2510,12 +2510,13 @@ static void declare_generic_ops(tree_t parent, type_t type)
       add_generic_type_op(parent, 1, type, std_string, "TO_STRING");
       // Fall-through
    case GTYPE_ARRAY:
-   case GTYPE_FILE:
    case GTYPE_ACCESS:
    case GTYPE_PRIVATE:
       add_generic_type_op(parent, 2, type, std_bool, "\"=\"");
       add_generic_type_op(parent, 2, type, std_bool, "\"/=\"");
       break;
+   case GTYPE_FILE:
+      break;   // No operators are defined for file types
    }
 
    if (class == GTYPE_ACCESS) {
@@ -9309,7 +9310,8 @@ static ident_list_t *p_instantiation_list(void)
    }
 }
 
-static ident_list_t *p_component_specification(ident_t *comp_name)
+static ident_list_t *p_component_specification(ident_t *comp_name,
+                                               tree_t *comp)
 {
    // instantiation_list : name
 
@@ -9317,7 +9319,30 @@ static ident_list_t *p_component_specification(ident_t *comp_name)
 
    ident_list_t *ids = p_instantiation_list();
    consume(tCOLON);
-   *comp_name = p_identifier();
+
+   if (peek_nth(2) == tDOT) {
+      tree_t name = solve_types(nametab, p_name(N_SUBPROGRAM), NULL);
+
+      *comp_name = error_marker();
+      *comp = NULL;
+
+      if (tree_kind(name) == T_REF) {
+         *comp_name = tree_ident(name);
+         if (tree_has_ref(name))
+            *comp = tree_ref(name);
+      }
+      else
+         parse_error(tree_loc(name), "invalid component name");
+   }
+   else {
+      *comp_name = p_identifier();
+      *comp = resolve_name(nametab, CURRENT_LOC, *comp_name);
+   }
+
+   if (*comp != NULL && tree_kind(*comp) != T_COMPONENT) {
+      parse_error(CURRENT_LOC, "%pI does not name a component", *comp_name);
+      *comp = NULL;
+   }
 
    return ids;
 }
@@ -9443,13 +9468,8 @@ static void p_configuration_specification(tree_t parent)
    consume(tFOR);
 
    ident_t comp_name;
-   LOCAL_IDENT_LIST ids = p_component_specification(&comp_name);
-
-   tree_t comp = resolve_name(nametab, CURRENT_LOC, comp_name);
-   if (comp != NULL && tree_kind(comp) != T_COMPONENT) {
-      parse_error(CURRENT_LOC, "%pI does not name a component", comp_name);
-      comp = NULL;
-   }
+   tree_t comp;
+   LOCAL_IDENT_LIST ids = p_component_specification(&comp_name, &comp);
 
    push_scope(nametab);
 
@@ -9537,13 +9557,8 @@ static void p_component_configuration(tree_t unit)
    consume(tFOR);
 
    ident_t comp_name;
-   LOCAL_IDENT_LIST ids = p_component_specification(&comp_name);
-
-   tree_t comp = resolve_name(nametab, CURRENT_LOC, comp_name);
-   if (comp != NULL && tree_kind(comp) != T_COMPONENT) {
-      parse_error(CURRENT_LOC, "%pI does not name a component", comp_name);
-      comp = NULL;
-   }
+   tree_t comp;
+   LOCAL_IDENT_LIST ids = p_component_specification(&comp_name, &comp);
 
    push_scope(nametab);
 
@@ -10985,7 +11000,12 @@ static tree_t p_sequential_statement(void)
       consume(tCOLON);
    }
 
-   switch (peek()) {
+   // An expanded name may start with the operator symbol of an enclosing
+   // function
+   const token_t first = peek();
+   const bool is_name = first == tSTRING && peek_nth(2) == tDOT;
+
+   switch (is_name ? tID : first) {
    case tWAIT:
       return p_wait_statement(label);
 
