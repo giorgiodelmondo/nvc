@@ -365,6 +365,16 @@ static bool vlog_is_vector_type(vlog_node_t v)
    }
 }
 
+static unsigned vlog_type_size(vlog_node_t v)
+{
+   const unsigned size = vlog_size(v);
+   if (size == VLOG_SIZE_MAX)
+      fatal_at(vlog_loc(v), "sorry, this type is larger than the maximum "
+               "supported %u bits", MAX_SIGNAL_BYTES);
+
+   return size;
+}
+
 static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
 {
    const vlog_kind_t kind = vlog_kind(v);
@@ -392,7 +402,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
       break;
    case V_TYPE_DECL:
       // Addresses of one or more dynamic arrays
-      ti->size     = vlog_size(v);
+      ti->size     = vlog_type_size(v);
       ti->type     = vlog_twostate_type(g, ti->size, false);
       ti->twostate = true;
       return ti;
@@ -435,7 +445,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
             ti->twostate = vlog_type_info(g, vlog_type(d))->twostate;
          }
 
-         ti->size     = vlog_size(v);
+         ti->size     = vlog_type_size(v);
          ti->type     = ti->twostate
             ? vlog_twostate_type(g, ti->size, issigned)
             : mir_vec4_type(g->mu, ti->size, issigned);
@@ -506,7 +516,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_IMPLICIT:
    case DT_INTEGER:
    case DT_TIME:
-      ti->size = vlog_size(v);
+      ti->size = vlog_type_size(v);
       ti->type = mir_vec4_type(g->mu, ti->size, issigned);
       break;
    case DT_BIT:
@@ -520,12 +530,12 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_PROCESS:
    case DT_CHANDLE:     // Address
       ti->twostate = true;
-      ti->size = vlog_size(v);
+      ti->size = vlog_type_size(v);
       ti->type = vlog_twostate_type(g, ti->size, issigned);
       break;
    case DT_STRING:
       ti->twostate = true;
-      ti->size = vlog_size(v);
+      ti->size = vlog_type_size(v);
       ti->type = ti->size == 32
          ? mir_vstring_type(g->mu) : vlog_twostate_type(g, ti->size, false);
       break;
@@ -16660,11 +16670,26 @@ static mir_value_t vlog_wired_resolution(vlog_gen_t *g, vlog_node_t net)
    return mir_build_link_var(g->mu, pkg, ident_new(name), t_resolution);
 }
 
+static int vlog_local_size(vlog_node_t v)
+{
+   const unsigned nelems = vlog_size(v);
+   if (nelems > INT32_MAX)
+      fatal_at(vlog_loc(v), "sorry, %pQ has more than the maximum supported "
+               "%d elements", vlog_ident(v), INT32_MAX);
+
+   return nelems;
+}
+
 static unsigned vlog_signal_size(vlog_node_t v, const type_info_t *ti)
 {
    // The runtime keeps several values with one byte for each bit
 
-   const uint64_t total = (uint64_t)ti->size * vlog_size(v);
+   const unsigned nelems = vlog_size(v);
+   if (nelems == VLOG_SIZE_MAX)
+      fatal_at(vlog_loc(v), "sorry, %pQ is larger than the maximum supported "
+               "%u bits", vlog_ident(v), MAX_SIGNAL_BYTES);
+
+   const uint64_t total = (uint64_t)ti->size * nelems;
    if (total * ti->elemsz > MAX_SIGNAL_BYTES)
       fatal_at(vlog_loc(v), "sorry, %pQ has %"PRIu64" bits which is more than "
                "the maximum supported %u", vlog_ident(v), total,
@@ -16975,7 +17000,7 @@ static void vlog_lower_static_storage(vlog_gen_t *g, vlog_node_t tf)
    for (unsigned i = 0; i < count; i++) {
       vlog_node_t d = list[i];
       const type_info_t *ti = vlog_decl_info(g, d);
-      const int nelems = vlog_kind(d) == V_LOCAL_DECL ? vlog_size(d) : 1;
+      const int nelems = vlog_kind(d) == V_LOCAL_DECL ? vlog_local_size(d) : 1;
 
       mir_type_t type = ti->type;
       if (nelems > 1)
@@ -17027,7 +17052,7 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
 
             const type_info_t *ti = vlog_decl_info(g, d);
 
-            const int nelems = vlog_size(d);
+            const int nelems = vlog_local_size(d);
 
             if (vlog_has_value(d)
                 && !(is_process && vlog_is_static_init(d))) {

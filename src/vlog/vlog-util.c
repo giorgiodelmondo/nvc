@@ -189,6 +189,11 @@ bool vlog_bounds(vlog_node_t v, int64_t *left, int64_t *right)
    return is_defined;
 }
 
+static unsigned mul_size(unsigned a, unsigned b)
+{
+   return MIN((uint64_t)a * b, VLOG_SIZE_MAX);
+}
+
 unsigned vlog_size(vlog_node_t v)
 {
    switch (vlog_kind(v)) {
@@ -207,25 +212,27 @@ unsigned vlog_size(vlog_node_t v)
          for (int i = 0; i < nranges; i++) {
             vlog_node_t r = vlog_range(v, i);
             if (vlog_is_dynamic_dim(r))   // Address of the array
-               return vlog_kind(v) == V_DATA_TYPE ? size * HANDLE_SIZE : size;
+               return vlog_kind(v) == V_DATA_TYPE
+                  ? mul_size(size, HANDLE_SIZE) : size;
 
-            size *= vlog_size(r);
+            size = mul_size(size, vlog_size(r));
          }
 
          if (vlog_kind(v) == V_DATA_TYPE && vlog_has_type(v))
-            size *= vlog_size(vlog_type(v));   // Packed array of structures
+            // Packed array of structures
+            size = mul_size(size, vlog_size(vlog_type(v)));
          else if (vlog_kind(v) == V_DATA_TYPE && vlog_subkind(v) == DT_STRING)
-            size *= 32;   // Number of an entry in the table of strings
+            size = mul_size(size, 32);   // Number of an entry in the table
          else if (vlog_kind(v) == V_DATA_TYPE
                   && (vlog_subkind(v) == DT_SEMAPHORE
                       || vlog_subkind(v) == DT_MAILBOX
                       || vlog_subkind(v) == DT_PROCESS
                       || vlog_subkind(v) == DT_CHANDLE))
-            size *= 64;   // Number of the object or a pointer
+            size = mul_size(size, 64);   // Number of the object or a pointer
          else if (vlog_kind(v) == V_DATA_TYPE
                   && (vlog_subkind(v) == DT_REAL
                       || vlog_subkind(v) == DT_SHORTREAL))
-            size *= 64;   // In an array or structure
+            size = mul_size(size, 64);   // In an array or structure
 
          return size;
       }
@@ -258,9 +265,9 @@ unsigned vlog_size(vlog_node_t v)
             return 0;  // Undefined
 
          if (left < right)
-            return right - left + 1;
+            return MIN(right - left + 1, VLOG_SIZE_MAX);
          else
-            return left - right + 1;
+            return MIN(left - right + 1, VLOG_SIZE_MAX);
       }
    case V_TYPE_DECL:
       if (vlog_has_dynamic_dims(v)) {
@@ -285,16 +292,17 @@ unsigned vlog_size(vlog_node_t v)
    case V_STRUCT_DECL:
       {
          // An unpacked structure is stored in the same way
-         unsigned width = 0;
+         uint64_t width = 0;
 
          const unsigned align =
             vlog_has_handles(v) || vlog_has_objects(v) ? HANDLE_SIZE : 1;
 
          const int ndecls = vlog_decls(v);
          for (int i = 0; i < ndecls; i++)
-            width += ALIGN_UP(vlog_size(vlog_type(vlog_decl(v, i))), align);
+            width += ALIGN_UP((uint64_t)vlog_size(vlog_type(vlog_decl(v, i))),
+                              align);
 
-         return width;
+         return MIN(width, VLOG_SIZE_MAX);
       }
    case V_CLASS_DECL:
       return HANDLE_SIZE;   // Address of the object
@@ -1960,9 +1968,9 @@ unsigned vlog_shape_width(vlog_shape_t s)
    vlog_node_t base = NULL, r;
    for (int i = 0; (r = shape_iter(s, i, &base)) != NULL; i++) {
       if (vlog_is_dynamic_dim(r))
-         return width * HANDLE_SIZE;
+         return mul_size(width, HANDLE_SIZE);
 
-      width *= vlog_size(r);
+      width = mul_size(width, vlog_size(r));
    }
 
    vlog_node_t tmp;
@@ -1977,16 +1985,16 @@ unsigned vlog_shape_width(vlog_shape_t s)
    switch (vlog_kind(base)) {
    case V_DATA_TYPE:
       if (vlog_subkind(base) == DT_STRING)
-         return part ? 8 : width * 32;
+         return part ? 8 : mul_size(width, 32);
       else if (vlog_is_queue(base) || vlog_is_chandle(base))
-         return width * 64;
+         return mul_size(width, 64);
       else
          return width;
    case V_STRUCT_DECL:
    case V_UNION_DECL:
-      return part ? 1 : width * vlog_size(base);
+      return part ? 1 : mul_size(width, vlog_size(base));
    case V_CLASS_DECL:
-      return width * HANDLE_SIZE;
+      return mul_size(width, HANDLE_SIZE);
    default:
       return 0;
    }

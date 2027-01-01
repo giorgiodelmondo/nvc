@@ -36,6 +36,9 @@ bool vlog_is_const(vlog_node_t v);
 bool vlog_is_fill(vlog_node_t v);
 bool vlog_is_up(vlog_node_t v);
 bool vlog_bounds(vlog_node_t v, int64_t *left, int64_t *right);
+// Result of vlog_size if the number of bits cannot be represented
+#define VLOG_SIZE_MAX UINT32_MAX
+
 unsigned vlog_size(vlog_node_t v);
 unsigned vlog_width(vlog_node_t v);
 int64_t vlog_bits(vlog_node_t v);
