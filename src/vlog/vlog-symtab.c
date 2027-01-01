@@ -1435,7 +1435,8 @@ static void export_imported(vlog_symtab_t *st, vlog_node_t v)
 static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack)
 {
    // Also used for the names in an interface
-   assert(vlog_kind(pack) == V_PACKAGE || vlog_is_interface(pack));
+   assert(vlog_kind(pack) == V_PACKAGE || vlog_kind(pack) == V_NAMESPACE
+          || vlog_is_interface(pack));
 
    vlog_scope_t *s = hash_get(st->scopes, pack);
    if (s != NULL)

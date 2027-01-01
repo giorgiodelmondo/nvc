@@ -18763,6 +18763,43 @@ static vlog_node_t p_ordered_port_connection(void)
    return v;
 }
 
+static void import_unit_scope(void)
+{
+   // The objects in the compilation unit scope can be connected by .* but
+   // this is only expanded when the ports are known
+
+   vlog_node_t scope = vlog_symtab_static_scope(symtab);
+   if (scope == NULL)
+      return;
+
+   for (int i = 0; i < namespaces.count; i++) {
+      vlog_node_t unit = namespaces.items[i];
+
+      bool found = false;
+      const int nunit = vlog_decls(unit);
+      for (int j = 0; j < nunit && !found; j++) {
+         const vlog_kind_t kind = vlog_kind(vlog_decl(unit, j));
+         found = kind == V_VAR_DECL || kind == V_NET_DECL;
+      }
+
+      const int ndecls = vlog_decls(scope);
+      for (int j = 0; j < ndecls && found; j++) {
+         vlog_node_t d = vlog_decl(scope, j);
+         if (vlog_kind(d) == V_IMPORT_DECL && vlog_has_ref(d)
+             && vlog_ref(d) == unit)
+            found = false;   // Already there
+      }
+
+      if (found) {
+         vlog_node_t d = vlog_new(V_IMPORT_DECL);
+         vlog_set_loc(d, CURRENT_LOC);
+         vlog_set_ref(d, unit);
+
+         vlog_add_decl(scope, d);
+      }
+   }
+}
+
 static vlog_node_t p_named_port_connection(void)
 {
    // { attribute_instance } . port_identifier [ ( [ expression ] ) ]
@@ -18778,6 +18815,7 @@ static vlog_node_t p_named_port_connection(void)
       // Expanded during elaboration when the ports are known
       vlog_set_ident(v, ident_new("*"));
       vlog_set_loc(v, CURRENT_LOC);
+      import_unit_scope();
       return v;
    }
 
@@ -20170,6 +20208,17 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    ident_t id, ext;
    p_external_identifier(&id, &ext);
 
+   if (*kind != V_PORT_REF)
+      ;
+   else if (*is_net || is_implicit_data_type(*dt))
+      *kind = V_PORT_INOUT;   // See 1800-2023 section 23.2.2.3
+   else {
+      // The same rule applies here but this is more often a mistake
+      warn_at(&state.last_loc, "port %pQ without a direction is treated as "
+              "an input port", id);
+      *kind = V_PORT_INPUT;
+   }
+
    vlog_node_t v = vlog_new(V_PORT_DECL);
    vlog_set_subkind(v, *kind);
    vlog_set_ident(v, id);
@@ -20214,7 +20263,7 @@ static void p_list_of_port_declarations(vlog_node_t mod)
    consume(tLPAREN);
 
    if (peek() != tRPAREN) {
-      v_port_kind_t kind = V_PORT_INPUT;
+      v_port_kind_t kind = V_PORT_REF;   // No direction yet
       vlog_net_kind_t net = V_NET_WIRE;
       bool is_net = false, is_var = false;
       vlog_node_t dt = NULL, iface = NULL;

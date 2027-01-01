@@ -2469,7 +2469,8 @@ static bool elab_can_clone_instance(elab_instance_t *ei, const elab_ctx_t *ctx)
 
 static vlog_node_t elab_imported_name(ident_t name, vlog_node_t body)
 {
-   // Find a constant which is imported into this scope from a package
+   // Find a constant which is imported into this scope from a package or
+   // an object in the compilation unit scope
 
    vlog_symtab_t *st = NULL;
    vlog_node_t result = NULL;
@@ -2489,6 +2490,9 @@ static vlog_node_t elab_imported_name(ident_t name, vlog_node_t body)
       vlog_node_t p = vlog_symtab_query_package(st, vlog_ref(d), name);
       if (p == NULL || p == result)
          continue;
+      else if ((vlog_kind(p) == V_VAR_DECL || vlog_kind(p) == V_NET_DECL)
+               && vlog_kind(vlog_ref(d)) == V_NAMESPACE)
+         ;   // Variable in the compilation unit scope
       else if (vlog_kind(p) != V_LOCALPARAM && vlog_kind(p) != V_ENUM_NAME)
          continue;
       else if (vlog_has_ident(d)) {
@@ -2544,7 +2548,11 @@ static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
                return ref;
             }
             break;
+         case V_IMPORT_DECL:
+            break;
          default:
+            if (vlog_has_ident(d) && vlog_ident(d) == name)
+               return NULL;   // Hides objects in the enclosing scopes
             break;
          }
       }
