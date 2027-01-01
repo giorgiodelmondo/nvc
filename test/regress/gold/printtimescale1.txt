@@ -1,6 +1,6 @@
 Time scale of (printtimescale1) is 1us / 1ns
 Time scale of (printtimescale1.u) is 10ns / 10ps
-Time scale of (printtimescale1.v) is unknown / 10ps
+Time scale of (printtimescale1.v) is 10ns / 10ps
 Time scale of (printtimescale1.gg.w) is 10ns / 10ps
 ** Warning: 0ms+0: cannot find zz for $printtimescale
 Time scale of (printtimescale1.gg) is 1us / 1ns

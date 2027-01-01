@@ -1,0 +1,9 @@
+Time scale of (printtimescale3) is 10ns / 100ps
+Time scale of (printtimescale3.u1) is 100us / 1ns
+Time scale of (printtimescale3.u2) is 1s / 10ms
+Time scale of (printtimescale3.u3) is 100us / 1ps
+Time scale of (printtimescale3.u4) is 1fs / 1fs
+Time scale of ($unit::) is 100ps / 10ps
+Time scale of (printtimescale3_pack::) is 10us / 100ns
+Time scale of (printtimescale3_pack::) is 10us / 100ns
+12600

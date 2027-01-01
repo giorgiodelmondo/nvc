@@ -1502,11 +1502,12 @@ vlog_node_t vlog_symtab_query_package(vlog_symtab_t *st, vlog_node_t pack,
 
 vlog_node_t vlog_symtab_own_package(vlog_symtab_t *st, ident_t name)
 {
-   // The package with this name if it contains the current scope
+   // The package with this name if it contains the current scope, or the
+   // package around the current scope if the name is NULL
 
    for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
       if (s->container != NULL && vlog_kind(s->container) == V_PACKAGE
-          && vlog_ident2(s->container) == name)
+          && (name == NULL || vlog_ident2(s->container) == name))
          return s->container;
    }
 

@@ -142,6 +142,8 @@ vlog_node_t vlog_class_member(vlog_node_t class, ident_t id,
                               vlog_node_t *owner);
 bool vlog_has_objects(vlog_node_t v);
 bool vlog_is_package_block(tree_t block);
+int64_t vlog_pack_time_scale(uint64_t unit, uint64_t precision);
+void vlog_unpack_time_scale(int64_t value, int64_t *unit, int64_t *precision);
 
 #define CANNOT_HANDLE(v) do {                                           \
       fatal_at(vlog_loc(v), "cannot handle %pK in %s" ,                 \

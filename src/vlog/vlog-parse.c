@@ -1186,7 +1186,9 @@ static void p_timeunits_declaration(vlog_node_t parent)
       return;   // In the compilation unit
 
    if (vlog_kind(parent) == V_MODULE)
-      vlog_set_ival(parent, MIN(time_precision, time_scale));
+      vlog_set_ival(parent, vlog_pack_time_scale(time_scale,
+                                                 MIN(time_precision,
+                                                     time_scale)));
 
    if (time_scale == old_scale && time_precision == old_precision)
       return;   // Can be repeated anywhere
@@ -4148,7 +4150,9 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    vlog_set_ident(v, id);
    vlog_set_subkind(v, subk);
 
-   if (kind == V_SYS_TCALL)
+   if (icmp(id, "$printtimescale"))
+      vlog_set_ival(v, vlog_pack_time_scale(time_scale, time_precision));
+   else if (kind == V_SYS_TCALL)
       vlog_set_ival(v, time_scale);
    else if (icmp(id, "$sformatf")) {
       // Needed to format times but a function call cannot store it
@@ -4175,6 +4179,24 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
       else
          p_list_of_arguments(v);
       consume(tRPAREN);
+   }
+
+   if (icmp(id, "$printtimescale") && vlog_params(v) == 0
+       && vlog_symtab_in_package(symtab)) {
+      // The instance is that of the caller
+      LOCAL_TEXT_BUF tb = tb_new();
+      vlog_node_t pack = vlog_symtab_own_package(symtab, NULL);
+      if (pack != NULL)
+         tb_istr(tb, vlog_ident2(pack));
+      else
+         tb_cat(tb, "$unit");
+      tb_cat(tb, "::");
+
+      vlog_node_t name = vlog_new(V_STRING);
+      vlog_set_number(name, number_from_string(tb_get(tb), tb_len(tb)));
+      vlog_set_loc(name, CURRENT_LOC);
+
+      vlog_add_param(v, name);
    }
 
    vlog_set_loc(v, CURRENT_LOC);
@@ -20999,7 +21021,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    const uint64_t save_scale = time_scale, save_prec = time_precision;
 
    vlog_node_t mod = vlog_new(V_MODULE);
-   vlog_set_ival(mod, time_precision);
+   vlog_set_ival(mod, vlog_pack_time_scale(time_scale, time_precision));
 
    optional_attributes();
 
@@ -22160,6 +22182,9 @@ static void p_resetall_directive(void)
 
    implicit_kind = V_NET_WIRE;
    unconnected_drive = 0;
+   time_scale = 1;
+   time_precision = 0;
+   have_timescale = false;
 }
 
 static void p_directive_list(void)

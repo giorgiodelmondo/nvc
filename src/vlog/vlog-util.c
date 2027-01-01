@@ -5249,3 +5249,28 @@ bool vlog_is_package_block(tree_t block)
    return body != NULL && vlog_kind(body) == V_INST_BODY
       && (vlog_flags(body) & VLOG_F_PACKAGE);
 }
+
+#define TIME_UNIT_SHIFT 57
+
+int64_t vlog_pack_time_scale(uint64_t unit, uint64_t precision)
+{
+   // Both are powers of ten femtoseconds up to 100 s, so there is space
+   // for the exponent of the unit above the precision
+
+   int64_t exp = 1;
+   for (; unit >= 10; unit /= 10)
+      exp++;
+
+   return (exp << TIME_UNIT_SHIFT) | precision;
+}
+
+void vlog_unpack_time_scale(int64_t value, int64_t *unit, int64_t *precision)
+{
+   // The unit is zero if it was not stored
+
+   *precision = value & ((INT64_C(1) << TIME_UNIT_SHIFT) - 1);
+   *unit = 0;
+
+   for (int exp = value >> TIME_UNIT_SHIFT; exp > 0; exp--)
+      *unit = *unit == 0 ? 1 : *unit * 10;
+}

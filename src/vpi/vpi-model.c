@@ -266,7 +266,8 @@ static void scan_time_precision(tree_t scope, int64_t *precision)
             vlog_node_t v = tree_vlog(wrap);
             if (vlog_kind(v) == V_INST_BODY) {
                // Zero if the module has no `timescale directive
-               const int64_t p = vlog_ival(v);
+               int64_t p, unit;
+               vlog_unpack_time_scale(vlog_ival(v), &unit, &p);
                if (p > 0 && p < *precision)
                   *precision = p;
             }
@@ -2403,36 +2404,26 @@ vlog_node_t vpi_scope_body(rt_scope_t *s)
    return tree_kind(wrap) == T_VERILOG ? tree_vlog(wrap) : NULL;
 }
 
-static void find_time_unit_cb(vlog_node_t v, void *context)
-{
-   int64_t *unit = context;
-   if (vlog_kind(v) == V_SYS_TCALL)
-      *unit = vlog_ival(v);
-}
-
 void vpi_scope_timescale(rt_scope_t *s, int64_t *unit, int64_t *precision)
 {
-   // Only the calls of system tasks store the time unit so it is zero for
-   // a module without any
+   // The time scale of the call is that of a package if there is no scope
 
    vpi_context_t *c = vpi_context();
    *unit = *precision = 0;
 
-   if (c->call != NULL && s == vpi_calling_scope())
-      *unit = vlog_ival(c->call->tfcall.where);
+   if (s == NULL && c->call != NULL)
+      vlog_unpack_time_scale(vlog_ival(c->call->tfcall.where), unit,
+                             precision);
 
    for (; s != NULL; s = s->parent) {
       vlog_node_t body = vpi_scope_body(s);
       if (body == NULL)
          break;
 
-      if (*unit == 0)
-         vlog_visit(body, find_time_unit_cb, unit);
-
       ident_t name = vlog_ident(body);
       if (ident_rfrom(name, '%') == name
           || (vlog_flags(body) & VLOG_F_NESTED)) {
-         *precision = vlog_ival(body);
+         vlog_unpack_time_scale(vlog_ival(body), unit, precision);
          break;
       }
 
