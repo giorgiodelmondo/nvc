@@ -506,6 +506,7 @@ static int mir_dump_release_mode(mir_value_t value)
    switch (value.id) {
    case RELEASE_RECOMPUTE: return nvc_printf("$green$recompute$$");
    case RELEASE_RETAIN:    return nvc_printf("$green$retain$$");
+   case RELEASE_DEASSIGN:  return nvc_printf("$green$deassign$$");
    default:                return nvc_printf("$red$invalid$$");
    }
 }

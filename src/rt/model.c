@@ -1669,7 +1669,8 @@ static bool same_transaction(rt_nexus_t *n, const waveform_t *a,
 
 static inline bool is_pseudo_source(source_kind_t kind)
 {
-   return kind == SOURCE_FORCING || kind == SOURCE_DEPOSIT;
+   return kind == SOURCE_FORCING || kind == SOURCE_ASSIGN
+      || kind == SOURCE_DEPOSIT;
 }
 
 static void check_multiple_sources(rt_nexus_t *n, source_kind_t kind)
@@ -1782,9 +1783,9 @@ static rt_source_t *add_source(rt_model_t *m, rt_nexus_t *n, source_kind_t kind)
       break;
 
    case SOURCE_DEPOSIT:
-      src->disconnected = 1;   // Has no value until the update happens
-      // Fall-through
    case SOURCE_FORCING:
+   case SOURCE_ASSIGN:
+      src->disconnected = 1;   // Has no value until the update happens
       src->u.pseudo.nexus = n;
       src->u.pseudo.waveforms.when  = TIME_HIGH;
       src->u.pseudo.waveforms.next  = NULL;
@@ -2086,6 +2087,7 @@ static void clone_source(rt_model_t *m, rt_nexus_t *nexus,
       break;
 
    case SOURCE_FORCING:
+   case SOURCE_ASSIGN:
    case SOURCE_DEPOSIT:
       {
          new->u.pseudo.context = old->u.pseudo.context;
@@ -2466,6 +2468,7 @@ static void *source_value(rt_nexus_t *nexus, rt_source_t *src)
          return nexus_effective(src->u.port.input);
 
    case SOURCE_FORCING:
+   case SOURCE_ASSIGN:
    case SOURCE_DEPOSIT:
       assert(src->disconnected);
       return NULL;
@@ -2636,6 +2639,22 @@ static rt_source_t *get_pseudo_source(rt_model_t *m, rt_nexus_t *n,
    }
 
    return add_source(m, n, kind);
+}
+
+static void update_forced_flag(rt_nexus_t *n)
+{
+   // The signal may still be controlled by a procedural assign after the
+   // release of a force and the other way round
+
+   n->flags &= ~NET_F_FORCED;
+
+   if (n->n_sources > 0) {
+      for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+         if (!s->disconnected
+             && (s->tag == SOURCE_FORCING || s->tag == SOURCE_ASSIGN))
+            set_slow_flag(n, NET_F_FORCED);
+      }
+   }
 }
 
 static inline bool is_default_value(rt_source_t *s)
@@ -2892,10 +2911,14 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
    res_memo_t *r = n->signal->resolution;
 
    int nonnull = 0;
-   rt_source_t *s0 = NULL;
+   rt_source_t *s0 = NULL, *assign = NULL;
    for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
       if (s->disconnected)
          continue;
+      else if (s->tag == SOURCE_ASSIGN) {
+         assign = s;   // There may also be a force
+         continue;
+      }
       else if (s->tag == SOURCE_FORCING) {
          // If S is driving-value forced, the driving value of S is
          // unchanged from its previous value; no further steps are
@@ -2918,7 +2941,9 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
       nonnull++;
    }
 
-   if (unlikely(s0 == NULL)) {
+   if (unlikely(assign != NULL))
+      put_driving(m, n, value_ptr(n, &(assign->u.pseudo.waveforms.value)));
+   else if (unlikely(s0 == NULL)) {
       // If S is of signal kind register and all the sources of S have
       // values determined by the null transaction, then the driving
       // value of S is unchanged from its previous value.
@@ -5943,6 +5968,11 @@ static void force_from_site(rt_model_t *m, rt_signal_t *s, const void *values,
    TRACE("force signal %s+%d to %s", istr(tree_ident(s->where)), offset,
          fmt_values(values, count));
 
+   // A procedural assign has no effect until the force is released
+   const source_kind_t kind =
+      (site < 0 ? -site : site) & FORCE_SITE_ASSIGN
+      ? SOURCE_ASSIGN : SOURCE_FORCING;
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    const char *vptr = values;
    for (; count > 0; n = n->chain) {
@@ -5954,10 +5984,11 @@ static void force_from_site(rt_model_t *m, rt_signal_t *s, const void *values,
          continue;
       }
 
-      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      rt_source_t *src = get_pseudo_source(m, n, kind);
       if (site < 0) {
          // The expression changed after the statement was executed
-         if (src->site != -site || src->u.pseudo.context != context) {
+         if (src->disconnected || src->site != -site
+             || src->u.pseudo.context != context) {
             vptr += n->width * n->size;
             continue;
          }
@@ -6018,18 +6049,25 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
       count -= n->width;
       assert(count >= 0);
 
-      n->flags &= ~NET_F_FORCED;
+      const source_kind_t kind =
+         mode == RELEASE_DEASSIGN ? SOURCE_ASSIGN : SOURCE_FORCING;
 
-      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      rt_source_t *src = get_pseudo_source(m, n, kind);
       src->disconnected = 1;
 
-      switch (has_continuous_driver(n) ? RELEASE_RECOMPUTE : mode) {
+      update_forced_flag(n);
+
+      const bool recompute =
+         (n->flags & NET_F_FORCED) || has_continuous_driver(n);
+
+      switch (recompute ? RELEASE_RECOMPUTE : mode) {
       case RELEASE_RECOMPUTE:
          update_driving(m, n, true);
          if (n->flags & NET_F_EFFECTIVE)
             calculate_effective_value(m, n);
          break;
       case RELEASE_RETAIN:
+      case RELEASE_DEASSIGN:
          break;
       default:
          should_not_reach_here();
@@ -6416,9 +6454,9 @@ static void async_stimulus(rt_model_t *m, void *arg)
          vptr += n->width * n->size;
       }
       else {
-         n->flags &= ~NET_F_FORCED;
          src->disconnected = 1;
-         if (st->mode == RELEASE_RETAIN)
+         update_forced_flag(n);
+         if (st->mode == RELEASE_RETAIN && !(n->flags & NET_F_FORCED))
             continue;
       }
 
@@ -6793,9 +6831,12 @@ void get_forcing_value(rt_signal_t *s, uint8_t *value)
 
       assert(n->n_sources > 0);
       rt_source_t *s = NULL;
-      for (s = &(n->sources); s; s = s->chain_input) {
-         if (s->tag == SOURCE_FORCING)
-            break;
+      for (rt_source_t *it = &(n->sources); it; it = it->chain_input) {
+         if (it->tag == SOURCE_FORCING && (!it->disconnected || s == NULL))
+            s = it;
+         else if (it->tag == SOURCE_ASSIGN && !it->disconnected
+                  && (s == NULL || s->disconnected))
+            s = it;
       }
       assert(s != NULL);
 

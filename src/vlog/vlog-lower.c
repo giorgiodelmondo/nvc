@@ -11252,7 +11252,7 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
       unpacked = vlog_lower_cast(g, lvalues[0].type, value);
    }
 
-   const int site = vlog_kind(v) == V_FORCE ? vlog_ival(v) : 0;
+   const int site = vlog_kind(v) == V_FORCE ? vlog_ival(v) : FORCE_SITE_ASSIGN;
    mir_value_t context = MIR_NULL_VALUE;
    if (site != 0)
       context = mir_build_context_upref(g->mu, 1);
@@ -11351,8 +11351,12 @@ static void vlog_lower_release(vlog_gen_t *g, vlog_node_t v)
          mir_set_cursor(g->mu, guarded_bb, MIR_APPEND);
       }
 
-      const release_mode_t mode = vlog_is_net(nodes[i])
-         ? RELEASE_RECOMPUTE : RELEASE_RETAIN;
+      release_mode_t mode = RELEASE_RETAIN;
+      if (vlog_kind(v) == V_DEASSIGN)
+         mode = RELEASE_DEASSIGN;
+      else if (vlog_is_net(nodes[i]))
+         mode = RELEASE_RECOMPUTE;
+
       mir_build_release_signal(g->mu, nets, lvalues[i].count, mir_enum(mode));
 
       if (!mir_is_null(merge_bb)) {

@@ -2829,7 +2829,8 @@ void mir_build_force_follow(mir_unit_t *mu, mir_value_t target,
 {
    // A positive number identifies a statement in this context which forces
    // the signal and the same negative number only changes the value if that
-   // statement was the last to force it
+   // statement was the last to force it.  The bit FORCE_SITE_ASSIGN is set
+   // for a procedural assign.
 
    mir_build_5(mu, MIR_OP_FORCE_SIGNAL, MIR_NULL_TYPE, MIR_NULL_STAMP,
                target, count, values, context, site);
@@ -2850,8 +2851,7 @@ void mir_build_release_signal(mir_unit_t *mu, mir_value_t target,
    MIR_ASSERT(mir_is_signal(mu, target), "release target is not signal");
    MIR_ASSERT(mir_is_offset(mu, count), "release net count is not offset type");
    MIR_ASSERT(mode.tag == MIR_TAG_ENUM, "release mode is not an enum");
-   MIR_ASSERT(mode.id == RELEASE_RECOMPUTE || mode.id == RELEASE_RETAIN,
-              "invalid release mode");
+   MIR_ASSERT(mode.id <= RELEASE_DEASSIGN, "invalid release mode");
 }
 
 void mir_build_disconnect(mir_unit_t *mu, mir_value_t target, mir_value_t count,

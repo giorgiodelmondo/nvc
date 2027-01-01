@@ -20,6 +20,7 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "rt/defs.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
@@ -1501,7 +1502,11 @@ static vlog_node_t simp_force(vlog_node_t v, simp_ctx_t *ctx)
    if (vlog_params(ctrl) == 0)
       return v;
 
-   const int site = ++(ctx->nforces);
+   int site = ++(ctx->nforces);
+   ident_t name = ident_sprintf("force#%d", site);
+
+   if (vlog_kind(v) == V_ASSIGN)
+      site |= FORCE_SITE_ASSIGN;
 
    vlog_node_t stmts[2];
    for (int i = 0; i < 2; i++) {
@@ -1520,7 +1525,7 @@ static vlog_node_t simp_force(vlog_node_t v, simp_ctx_t *ctx)
    vlog_node_t always = vlog_new(V_ALWAYS);
    vlog_set_loc(always, vlog_loc(v));
    vlog_set_subkind(always, V_ALWAYS_PLAIN);
-   vlog_set_ident(always, ident_sprintf("force#%d", site));
+   vlog_set_ident(always, name);
    vlog_add_stmt(always, timing);
 
    APUSH(ctx->pending, always);

@@ -214,6 +214,7 @@ typedef enum {
    SOURCE_DRIVER,
    SOURCE_PORT,
    SOURCE_FORCING,
+   SOURCE_ASSIGN,       // Procedural assign, overridden by a force
    SOURCE_DEPOSIT,
    SOURCE_ACTIVE,
 } source_kind_t;

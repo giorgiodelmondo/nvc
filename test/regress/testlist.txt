@@ -2236,3 +2236,4 @@ crline1         gold
 ppjoin1         verilog
 escinst1        verilog
 repport1        verilog
+assignforce1    verilog

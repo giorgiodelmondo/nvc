@@ -45,7 +45,7 @@ typedef enum {
    R_COMPOSITE = (1 << 2),
 } res_flags_t;
 
-#define NET_F_FORCED       (1 << 0)
+#define NET_F_FORCED       (1 << 0)   // Or has a procedural assign
 #define NET_F_INOUT        (1 << 1)
 #define NET_F_CACHE_EVENT  (1 << 2)
 #define NET_F_R_IDENT      (1 << 3)
@@ -82,7 +82,11 @@ typedef uint32_t sig_flags_t;
 typedef enum {
    RELEASE_RECOMPUTE,
    RELEASE_RETAIN,
+   RELEASE_DEASSIGN,      // Ends a procedural assign but not a force
 } release_mode_t;
+
+// Added to the number of a statement that forces a signal
+#define FORCE_SITE_ASSIGN (1 << 26)
 
 typedef enum {
    FORK_JOIN,       // Wait until the last processes started have finished
