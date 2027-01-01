@@ -2268,3 +2268,4 @@ escname1        verilog
 printtimescale2 verilog,gold
 syntax14        shell
 printtimescale3 verilog,gold
+format2         verilog

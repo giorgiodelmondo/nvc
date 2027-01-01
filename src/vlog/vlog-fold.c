@@ -2250,7 +2250,9 @@ static bool format_arg(text_buf_t *out, vlog_node_t v, char conv, int width,
       return false;
 
    if (vlog_kind(value) == V_REAL) {
-      const char fmt = conv == 'e' || conv == 'f' ? conv : 'g';
+      const char lower = tolower_iso88591(conv);
+      const char fmt =
+         lower == 'e' || lower == 'f' || lower == 'g' ? conv : 'g';
       const char spec[] = { '%', '.', '*', fmt, '\0' };
       char *str LOCAL =
          xasprintf(spec, precision < 0 ? 6 : precision, vlog_dval(value));
@@ -2288,8 +2290,10 @@ static bool format_arg(text_buf_t *out, vlog_node_t v, char conv, int width,
       }
       return true;
    case 'e':
+   case 'E':
    case 'f':
    case 'g':
+   case 'G':
       if (number_is_defined(n)) {
          const char spec[] = { '%', '.', '*', conv, '\0' };
          char *str LOCAL = xasprintf(spec, precision < 0 ? 6 : precision,
@@ -2394,7 +2398,10 @@ static bool format_message(text_buf_t *tb, vlog_node_t call, int first,
                if (conv == 'p' && width < 0)
                   width = 0;
 
-               if (!format_arg(tb, vlog_param(call, i), conv, width, precision,
+               // The case is only important for real numbers
+               const char fmt = conv == 'e' || conv == 'g' ? *s : conv;
+
+               if (!format_arg(tb, vlog_param(call, i), fmt, width, precision,
                                left, pad, ctx))
                   return false;
             }

@@ -97,10 +97,11 @@ typedef struct {
    int  width;       // Or -1 if not given
    int  precision;   // Or -1 if not given
    bool left;        // Left justify
+   bool upper;       // The conversion is an upper case letter
    char pad;
 } format_spec_t;
 
-static const format_spec_t default_spec = { -1, -1, false, ' ' };
+static const format_spec_t default_spec = { -1, -1, false, false, ' ' };
 
 static void format_padded(ostream_t *out, const char *str, size_t len,
                           int width, const format_spec_t *spec)
@@ -179,6 +180,9 @@ static void format_real(ostream_t *out, vpiHandle arg, char conv,
 
    if (vpi_chk_error(NULL))
       return;
+
+   if (spec->upper && conv != 'f')
+      conv = toupper_iso88591(conv);
 
    char fmt[16];
    checked_sprintf(fmt, sizeof(fmt), "%%%s%s*%s%c", spec->left ? "-" : "",
@@ -533,6 +537,8 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
          }
 
          const char conv = tolower_iso88591(*p);
+         spec.upper = conv != *p;
+
          switch (conv) {
          case 's':
             format_string(out, it, &spec);
