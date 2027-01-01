@@ -168,12 +168,10 @@ static vlog_node_t bind_parameter(vlog_node_t decl, int nth, vlog_node_t inst)
             p = vlog_param(inst, i);
             if (!vlog_has_ident(p))
                continue;
-            else if (vlog_ident(p) != id)
+            else if (vlog_ident(p) != id || !vlog_has_value(p))
                continue;
 
-            if (vlog_has_value(p))
-               value = vlog_value(p);
-
+            value = vlog_value(p);
             break;
          }
       }
@@ -571,10 +569,17 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
 
    if (inst != NULL) {
       const int nparams = vlog_params(inst);
-      if (pidx < nparams)
+      int nvalues = 0;
+      for (int i = 0; i < nparams; i++) {
+         // No value is assigned in ".name()"
+         vlog_node_t p = vlog_param(inst, i);
+         nvalues += !vlog_has_ident(p) || vlog_has_value(p);
+      }
+
+      if (pidx < nvalues)
          error_at(vlog_loc(inst), "module %s has %d parameter%s but %d "
                   "values given", istr(vlog_ident2(mod)), pidx,
-                  pidx != 1 ? "s" : "", nparams);
+                  pidx != 1 ? "s" : "", nvalues);
 
       for (int i = 0; i < nparams; i++) {
          vlog_node_t p = vlog_param(inst, i);
@@ -1002,8 +1007,10 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
          if (vlog_has_ident(p) ? vlog_ident(p) == vlog_ident(d) : j == nth) {
             mask_set(&used, j);
 
-            if (vlog_has_value(p))
-               value = vlog_value(p);
+            if (!vlog_has_value(p))
+               continue;
+
+            value = vlog_value(p);
             break;
          }
       }

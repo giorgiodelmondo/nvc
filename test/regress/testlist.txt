@@ -2256,3 +2256,4 @@ portexpr1       verilog
 constfunc8      verilog
 patnet1         verilog
 typename2       verilog
+paramset1       verilog

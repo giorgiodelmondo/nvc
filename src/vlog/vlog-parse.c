@@ -6383,6 +6383,9 @@ static vlog_node_t p_delay_value(void)
       }
    case tID:
       {
+         if (peek_scope())
+            return scale_delay(p_package_scoped_select());
+
          return scale_delay(make_reference(p_identifier()));
       }
    case tTIMELIT:
@@ -19022,7 +19025,23 @@ static vlog_node_t p_defparam_assignment(void)
    BEGIN("defparam assignment");
 
    vlog_node_t v = vlog_new(V_DEFPARAM);
-   vlog_set_target(v, p_hierarchical_identifier(NULL));
+
+   vlog_node_t scope = vlog_symtab_static_scope(symtab);
+   if (peek_nth(2) == tEQ && vlog_kind(scope) == V_MODULE) {
+      // Parameter of the module which contains the statement
+      vlog_node_t mr = vlog_new(V_MOD_REF);
+      vlog_set_ident(mr, vlog_ident2(scope));
+
+      vlog_node_t target = vlog_new(V_HIER_REF);
+      vlog_set_ident(target, p_identifier());
+      vlog_set_value(target, mr);
+      vlog_set_loc(target, &state.last_loc);
+      vlog_set_loc(mr, &state.last_loc);
+
+      vlog_set_target(v, target);
+   }
+   else
+      vlog_set_target(v, p_hierarchical_identifier(NULL));
 
    consume(tEQ);
 

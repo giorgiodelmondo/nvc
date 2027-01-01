@@ -3454,6 +3454,31 @@ static void elab_apply_defparams(vlog_node_t mod, vlog_node_t body,
    }
 }
 
+static void elab_own_defparams(vlog_node_t mod, vlog_node_t body)
+{
+   // Parameter overrides in a module for its own parameters
+
+   if (vlog_kind(mod) != V_MODULE)
+      return;
+
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_DEFPARAM)
+         continue;
+
+      vlog_node_t mr = vlog_value(vlog_target(s));
+      if (vlog_has_value(mr) || vlog_params(mr) > 0
+          || vlog_ident(mr) != vlog_ident2(mod))
+         continue;
+
+      elab_defparam_t dp = { .node = s };
+      defparam_entry_t e = { .defparam = &dp };
+      const defparam_list_t list = { .items = &e, .count = 1 };
+      elab_apply_defparams(mod, body, &list);
+   }
+}
+
 static vlog_node_t elab_parse_param_string(vlog_node_t param, const char *str)
 {
    // Value of a parameter given on the command line: a Verilog number, a
@@ -3835,12 +3860,52 @@ static vlog_node_t elab_local_interface(elab_local_t *local, vlog_node_t prefix)
    return NULL;
 }
 
+static void elab_gen_block_name_cb(vlog_node_t v, void *arg)
+{
+   // The size of an object in a generate block of the same module can be
+   // used in a declaration
+
+   elab_local_t *local = arg;
+
+   vlog_node_t prefix = vlog_value(v);
+   if (vlog_has_ref(v) || vlog_has_value(prefix) || vlog_params(prefix) > 0)
+      return;
+
+   const int nstmts = vlog_stmts(local->body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(local->body, i);
+      if (vlog_kind(s) != V_GEN_BLOCK || vlog_ident(s) != vlog_ident(prefix))
+         continue;
+
+      const int ndecls = vlog_decls(s);
+      for (int j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(s, j);
+         const vlog_kind_t kind = vlog_kind(d);
+         if ((kind == V_NET_DECL || kind == V_VAR_DECL)
+             && vlog_ident(d) == vlog_ident(v)) {
+            vlog_set_ref(v, d);
+            local->count++;
+         }
+      }
+   }
+}
+
 static vlog_node_t elab_local_names_cb(vlog_node_t v, void *arg)
 {
    elab_local_t *local = arg;
 
-   if (vlog_kind(v) != V_HIER_REF || v == local->defparam)
+   switch (vlog_kind(v)) {
+   case V_DIMENSION:
+   case V_LOCALPARAM:
+      vlog_visit_only(v, elab_gen_block_name_cb, local, V_HIER_REF);
       return v;
+   case V_HIER_REF:
+      if (v == local->defparam)
+         return v;
+      break;
+   default:
+      return v;
+   }
 
    vlog_node_t prefix = vlog_value(v);
    if (vlog_has_value(prefix))
@@ -4657,6 +4722,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       ei->body = vlog_new_instance(mod, list, id);
       ei->first = b;
 
+      elab_own_defparams(mod, ei->body);
+
       if (defparams.count > 0)
          elab_apply_defparams(mod, ei->body, &defparams);
 
@@ -5268,10 +5335,28 @@ static elab_defparam_t *elab_new_defparam(vlog_node_t v,
    dp->path  = path;
    dp->npath = npath;
 
-   // A name starting with the enclosing scope refers to the same place
-   if (npath > 1 && path[0] == tree_ident(ctx->out)) {
-      dp->path++;
-      dp->npath--;
+   // A name starting with an enclosing scope refers to the same place if
+   // the other scopes up to this one follow
+   ident_t names[64];
+   int depth = 0;
+   for (const elab_ctx_t *it = ctx;
+        it->parent != NULL && depth < ARRAY_LEN(names); it = it->parent) {
+      names[depth++] = tree_ident(it->out);
+
+      bool match = path[0] == names[depth - 1]
+         || (!it->generate && it->module != NULL
+             && vlog_ident2(it->module) == path[0]);
+
+      for (int i = 1; match && i < depth; i++)
+         match = i < npath && path[i] == names[depth - 1 - i];
+
+      if (match && depth == npath && !it->generate && it == ctx)
+         return NULL;   // See elab_own_defparams
+      else if (match && depth < npath) {
+         dp->path += depth;
+         dp->npath -= depth;
+         break;
+      }
    }
 
    return dp;
