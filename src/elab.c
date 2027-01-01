@@ -659,7 +659,7 @@ static bool elab_find_module_cb(lib_t lib, void *__ctx)
 {
    find_module_params_t *params = __ctx;
 
-   ident_t qual = ident_prefix(lib_name(lib), params->name, '.');
+   ident_t qual = lib_vlog_name(lib, params->name);
    params->result = lib_get_generic(lib, qual, NULL);
 
    return params->result == NULL;
@@ -3742,20 +3742,12 @@ static object_t *elab_find_verilog_module(ident_t modname,
    if (nested != NULL)
       return vlog_to_object(nested);
 
-   LOCAL_TEXT_BUF tb = tb_new();
-   tb_istr(tb, lib_name(ctx->library));
-   tb_append(tb, '.');
-   tb_istr(tb, modname);
-   tb_upcase(tb);
-
-   ident_t qual = ident_new(tb_get(tb));
+   ident_t qual = lib_vlog_name(ctx->library, modname);
 
    object_t *obj = lib_get_generic(ctx->library, qual, NULL);
    if (obj == NULL) {
       // Look in the other libraries on the command line as well
-      find_module_params_t params = {
-         .name = ident_rfrom(qual, '.')
-      };
+      find_module_params_t params = { .name = modname };
       lib_for_all(elab_find_module_cb, &params);
       obj = params.result;
    }

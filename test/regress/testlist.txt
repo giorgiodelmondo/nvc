@@ -2292,3 +2292,5 @@ enum9           verilog
 package41       verilog
 writemem2       verilog
 genblk_bare2    verilog
+namecase1       verilog
+namecase2       shell

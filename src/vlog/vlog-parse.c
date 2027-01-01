@@ -368,7 +368,7 @@ static bool is_replaced_later(lib_t lib, ident_t qual, vlog_node_t v)
 static bool find_package_cb(lib_t lib, void *context)
 {
    find_package_t *params = context;
-   ident_t qual = ident_prefix(lib_name(lib), params->name, '.');
+   ident_t qual = lib_vlog_name(lib, params->name);
 
    if (params->interface && lib_is_outdated(lib, qual))
       return true;   // Most likely a module that is analysed again later
@@ -384,17 +384,44 @@ static bool find_package_cb(lib_t lib, void *context)
    return params->result == NULL;
 }
 
+static ident_t new_unit_name(ident_t id, ident_t ext)
+{
+   // Names in Verilog are case sensitive but a unit is stored with its name
+   // in upper case, so that VHDL can use it.  When there is another unit
+   // whose name differs only in case this one is stored with the exact name.
+
+   lib_t work = lib_work();
+   ident_t qual = ident_prefix(lib_name(work), ext, '.');
+
+   if (ident_char(id, 0) == '\\')
+      return qual;
+
+   vlog_node_t v = vlog_from_object(lib_get_previous(work, qual));
+   if (v == NULL || vlog_kind(v) == V_NAMESPACE || vlog_ident2(v) == id)
+      return qual;
+
+   if (!lib_is_dirty(work, qual)) {
+      // The unit may have another name now
+      const char *file = loc_file_str(vlog_loc(v));
+      const char *this_file = loc_file_str(&file_loc);
+      file_info_t info;
+
+      if (file == NULL || this_file == NULL || !get_file_info(file, &info)
+          || strcmp(base_name(file), base_name(this_file)) == 0
+          || is_replaced_later(work, qual, v))
+         return qual;
+   }
+
+   return lib_exact_name(work, id);
+}
+
 static vlog_node_t find_unit(ident_t id, bool interface)
 {
    // Look in the working library first and then in the other libraries on
    // the command line
 
-   LOCAL_TEXT_BUF tb = tb_new();
-   tb_istr(tb, id);
-   tb_upcase(tb);
-
    find_package_t params = {
-      .name      = ident_new(tb_get(tb)),
+      .name      = id,
       .interface = interface
    };
    if (find_package_cb(lib_work(), &params))
@@ -21190,7 +21217,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
       vlog_set_flags(mod, VLOG_F_NESTED);
    }
    else
-      qual = ident_prefix(lib_name(lib_work()), ext, '.');
+      qual = new_unit_name(id, ext);
 
    vlog_set_ident(mod, qual);
 
@@ -21396,8 +21423,7 @@ static vlog_node_t p_udp_nonansi_declaration(void)
    p_external_identifier(&id, &ext);
    vlog_set_ident2(udp, id);
 
-   ident_t qual = ident_prefix(lib_name(lib_work()), ext, '.');
-   vlog_set_ident(udp, qual);
+   vlog_set_ident(udp, new_unit_name(id, ext));
 
    consume(tLPAREN);
 
@@ -21889,8 +21915,7 @@ static vlog_node_t p_udp_ansi_declaration(bool *has_reg)
    p_external_identifier(&id, &ext);
    vlog_set_ident2(udp, id);
 
-   ident_t qual = ident_prefix(lib_name(lib_work()), ext, '.');
-   vlog_set_ident(udp, qual);
+   vlog_set_ident(udp, new_unit_name(id, ext));
 
    vlog_symtab_push(symtab, udp);
 
@@ -21988,8 +22013,7 @@ static vlog_node_t p_package_declaration(void)
    p_external_identifier(&id, &ext);
    vlog_set_ident2(v, id);
 
-   ident_t qual = ident_prefix(lib_name(lib_work()), ext, '.');
-   vlog_set_ident(v, qual);
+   vlog_set_ident(v, new_unit_name(id, ext));
 
    consume(tSEMI);
 

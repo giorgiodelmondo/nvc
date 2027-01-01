@@ -115,6 +115,9 @@ static ident_t to_unit_name(const char *str)
       *p = toupper_iso88591(*p);
    }
 
+   if (lparen == NULL)
+      return lib_vlog_name(lib_work(), ident_new(str));
+
    return ident_prefix(lib_name(lib_work()), ident_new(name), '.');
 }
 

@@ -1089,6 +1089,44 @@ static bool lib_outdated_handler(ident_t qual)
    return lib == NULL || lib_is_outdated(lib, qual);
 }
 
+ident_t lib_exact_name(lib_t lib, ident_t id)
+{
+   // Unit name for a Verilog identifier when there is already a unit whose
+   // name differs only in the case of the letters.  This is like an
+   // extended identifier in VHDL.
+
+   return ident_sprintf("%s.\\%s\\", istr(lib->name), istr(id));
+}
+
+ident_t lib_vlog_name(lib_t lib, ident_t id)
+{
+   // Find the unit name for a Verilog identifier: all the letters are upper
+   // case unless there are several units which differ only in that
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, id);
+   tb_upcase(tb);
+
+   ident_t upper = ident_prefix(lib->name, ident_new(tb_get(tb)), '.');
+   ident_t exact = lib_exact_name(lib, id);
+
+   if (ghash_get(lib->lookup, exact) == NULL
+       && lib_find_in_index(lib, exact) == NULL)
+      return upper;
+
+   lib_unit_t *lu = lib_get_aux(lib, upper);
+   if (lu != NULL) {
+      vlog_node_t v = vlog_from_object(lu->object);
+      if (v != NULL && is_top_level(v) && vlog_kind(v) != V_NAMESPACE
+          && vlog_ident2(v) == id)
+         return upper;   // The other one is from an earlier analysis
+   }
+
+   // Could also be an extended identifier in VHDL
+   lu = lib_get_aux(lib, exact);
+   return lu != NULL && vlog_from_object(lu->object) != NULL ? exact : upper;
+}
+
 bool lib_is_outdated(lib_t lib, ident_t ident)
 {
    // True if the unit cannot be loaded as something it depends on was
@@ -1119,6 +1157,24 @@ bool lib_is_outdated(lib_t lib, ident_t ident)
 
    file_unlock(lib->lock_fd);
    return result;
+}
+
+object_t *lib_get_previous(lib_t lib, ident_t ident)
+{
+   // The unit which is about to be replaced by a new one.  There is no
+   // warning if its source file has changed.
+
+   if (lib_is_outdated(lib, ident))
+      return NULL;
+
+   lib_unit_t *lu = ghash_get(lib->lookup, ident);
+   if (lu == NULL && lib_find_in_index(lib, ident) != NULL) {
+      file_read_lock(lib->lock_fd);
+      lu = lib_read_unit(lib, ident);
+      file_unlock(lib->lock_fd);
+   }
+
+   return lu != NULL ? lu->object : NULL;
 }
 
 bool lib_is_dirty(lib_t lib, ident_t ident)
