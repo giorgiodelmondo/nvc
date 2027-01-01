@@ -6523,13 +6523,14 @@ static vlog_node_t save_index(vlog_node_t block, vlog_node_t index)
 
 static vlog_node_t save_count(vlog_node_t block, vlog_node_t count)
 {
-   // The number of events may need more bits than an integer
+   // The number of events may need more bits than an integer and must
+   // remain positive if the expression is unsigned
 
    if (is_constant_value(count))
       return count;
 
    vlog_node_t left = vlog_new(V_NUMBER);
-   vlog_set_number(left, number_from_int(63));
+   vlog_set_number(left, number_from_int(127));
 
    vlog_node_t right = vlog_new(V_NUMBER);
    vlog_set_number(right, number_from_int(0));

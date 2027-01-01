@@ -11698,11 +11698,22 @@ static void vlog_lower_repeat(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    if (mir_is_vector(g->mu, rvalue)) {
       mir_type_t type = mir_get_type(g->mu, rvalue);
-      if (mir_get_size(g->mu, type) == 64 && !mir_get_signed(g->mu, type)) {
+      const int size = mir_get_size(g->mu, type);
+      const bool is_signed = mir_get_signed(g->mu, type);
+      if (size > 64 || (size == 64 && !is_signed)) {
          // This many iterations will never finish
-         mir_value_t large = mir_build_cmp(g->mu, MIR_CMP_LT, limit, zero);
-         limit = mir_build_select(g->mu, t_count, large,
+         mir_type_t t_high = vlog_slice_type(g, type, size - 63, false);
+         mir_value_t pos = mir_const(g->mu, mir_offset_type(g->mu), 0);
+         mir_value_t high = mir_build_extract(g->mu, t_high, rvalue, pos);
+         limit = mir_build_select(g->mu, t_count, vlog_lower_test(g, high),
                                   mir_const(g->mu, t_count, INT64_MAX), limit);
+
+         if (is_signed) {
+            mir_type_t t_bit = vlog_slice_type(g, type, 1, false);
+            mir_value_t sign = mir_build_extract(g->mu, t_bit, rvalue, pos);
+            limit = mir_build_select(g->mu, t_count, vlog_lower_test(g, sign),
+                                     zero, limit);
+         }
       }
    }
 
