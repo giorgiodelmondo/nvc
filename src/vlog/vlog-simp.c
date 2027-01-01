@@ -1212,10 +1212,23 @@ static void add_writemem_print(vlog_node_t block, vlog_node_t v,
    vlog_add_stmt(block, print);
 }
 
+static void add_writemem_addr(vlog_node_t block, vlog_node_t v,
+                              vlog_node_t file, const char *name,
+                              vlog_node_t addr, vlog_node_t next,
+                              vlog_node_t step)
+{
+   // The address is only necessary when it does not follow the last one
+
+   vlog_node_t c = loop_if(loop_binary(V_BINARY_LOG_NEQ, addr, next), block);
+   add_writemem_print(c, v, file, name, addr, NULL);
+
+   add_loop_assign(block, next, loop_binary(V_BINARY_PLUS, addr, step));
+}
+
 static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
 {
-   // Write the elements with $fdisplay.  The file has the addresses only
-   // for an associative array, see 1800-2023 section 21.5.3.
+   // Write the elements with $fdisplay.  The file has addresses only for
+   // the gaps in an associative array, see 1800-2023 section 21.5.3.
 
    const loc_t *loc = vlog_loc(v);
    vlog_node_t mem = vlog_param(v, 1);
@@ -1275,6 +1288,12 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
 
    const char *print = hex ? "$fdisplayh" : "$fdisplayb";
 
+   vlog_node_t expect = NULL;
+   if (assoc != NULL) {
+      expect = add_loop_local(b, "expect", type);
+      add_loop_assign(b, expect, nparams > 2 ? addr : loop_number(0, loc));
+   }
+
    if (assoc != NULL && nparams < 4) {
       vlog_node_t loop = vlog_new(V_FOREACH);
       vlog_set_loc(loop, loc);
@@ -1291,7 +1310,7 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
       if (nparams > 2)
          body = loop_if(loop_binary(V_BINARY_GEQ, key, addr), loop);
 
-      add_writemem_print(body, v, file, print, key, NULL);
+      add_writemem_addr(body, v, file, print, key, expect, step);
       add_writemem_print(body, v, file, print, NULL, next);
       vlog_add_stmt(b, loop);
    }
@@ -1312,7 +1331,7 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
          vlog_add_param(exists, addr);
 
          body = loop_if(exists, loop);
-         add_writemem_print(body, v, file, print, addr, NULL);
+         add_writemem_addr(body, v, file, print, addr, expect, step);
       }
 
       add_writemem_print(body, v, file, print, NULL, elem);

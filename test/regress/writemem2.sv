@@ -1,5 +1,5 @@
-// The files of $writememh and $writememb of an associative array have the
-// address of each element, see 1800-2023 section 21.5.3
+// The files of $writememh and $writememb of an associative array have an
+// address after each gap, see 1800-2023 section 21.5.3
 module writemem2;
   logic [7:0] aa [int], back [longint];
   string lines [$];
@@ -40,7 +40,14 @@ module writemem2;
     $writememh("writemem2.txt", aa, 10, 2);
     check(3, '{"@9", "xx", "@3", "33"});
     $writememh("writemem2.txt", aa, 3, 9);
-    check(4, '{"@3", "33", "@9", "xx"});
+    check(4, '{"33", "@9", "xx"});
+    aa[4] = 8'h44; aa[10] = 8'haa;
+    $writememh("writemem2.txt", aa);
+    check(5, '{"@3", "33", "44", "@9", "xx", "aa", "@3e8", "11"});
+    $writememh("writemem2.txt", aa, 3, 4);
+    check(6, '{"33", "44"});
+    $writememh("writemem2.txt", aa, 10, 3);
+    check(7, '{"aa", "xx", "@4", "44", "33"});
     if (errors == 0) $display("PASSED");
   end
 endmodule
