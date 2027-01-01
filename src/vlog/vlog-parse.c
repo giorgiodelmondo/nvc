@@ -20210,8 +20210,11 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
 
    if (*kind != V_PORT_REF)
       ;
-   else if (*is_net || is_implicit_data_type(*dt))
+   else if (*is_net || is_implicit_data_type(*dt)) {
       *kind = V_PORT_INOUT;   // See 1800-2023 section 23.2.2.3
+      if (vlog_kind(mod) == V_MODULE)
+         vlog_set_flags(mod, VLOG_F_NO_DIR);
+   }
    else {
       // The same rule applies here but this is more often a mistake
       warn_at(&state.last_loc, "port %pQ without a direction is treated as "

@@ -16101,7 +16101,11 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    vlog_node_t port = vlog_ref(v);
    assert(vlog_kind(port) == V_PORT_DECL);
 
-   if (vlog_subkind(port) == V_PORT_INOUT) {
+   v_port_kind_t kind = vlog_subkind(port);
+   if (kind == V_PORT_INOUT && !vlog_is_net(vlog_value(v)))
+      kind = V_PORT_INPUT;   // Declared without a direction
+
+   if (kind == V_PORT_INOUT) {
       vlog_lower_inout_map(g, v);
       return;
    }
@@ -16119,7 +16123,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 
    // The value is copied by the kernel if there is no conversion
    bool copied = false;
-   const bool path_delay = vlog_subkind(port) == V_PORT_OUTPUT
+   const bool path_delay = kind == V_PORT_OUTPUT
       && vlog_has_path_delay(vlog_value(v));
    const bool can_copy = !vlog_has_delay(v) && !path_delay
       && !vlog_is_array(port)
@@ -16139,7 +16143,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    }, other;
 
    {
-      switch (vlog_subkind(port)) {
+      switch (kind) {
       case V_PORT_INPUT:
          {
             mir_value_t count = mir_const(g->mu, t_offset, total_size);
@@ -16194,7 +16198,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
    mir_value_t resize;
    uint8_t strength;
 
-   switch(vlog_subkind(port)) {
+   switch(kind) {
    case V_PORT_OUTPUT:
       {
          vlog_node_t target = vlog_value(v);

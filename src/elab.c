@@ -3222,6 +3222,10 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
 {
    assert(vlog_kind(inst) == V_MOD_INST);
 
+   const vlog_kind_t mod_kind = vlog_kind(mod);
+   const bool no_dir = (mod_kind == V_MODULE || mod_kind == V_INST_BODY)
+      && (vlog_flags(mod) & VLOG_F_NO_DIR);
+
    const int nports = vlog_kind(mod) == V_PROGRAM ? 0 : vlog_ports(mod);
    const int nparams = vlog_params(inst);
 
@@ -3344,7 +3348,18 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
             continue;
       }
 
-      const v_port_kind_t kind = vlog_subkind(port);
+      v_port_kind_t kind = vlog_subkind(port);
+      if (kind == V_PORT_INOUT && no_dir && !vlog_is_net(value)) {
+         // Often meant as an input, see vlog_lower_port_map
+         diag_t *d = diag_new(DIAG_WARN, loc);
+         diag_printf(d, "port %pQ without a direction is treated as an input "
+                     "port as it is not connected to a net", port_name);
+         diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+         diag_hint(d, loc, "connection of %pQ", port_name);
+         diag_emit(d);
+         kind = V_PORT_INPUT;
+      }
+
       if (kind != V_PORT_INPUT && !vlog_is_net(value)
           && (kind != V_PORT_OUTPUT || !elab_can_drive_from_port(value))) {
          diag_t *d = diag_new(DIAG_ERROR, loc);

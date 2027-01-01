@@ -558,6 +558,7 @@ typedef enum {
    VLOG_F_EVENT = (1 << 20),     // Named event which is part of an object
    VLOG_F_PULL0 = (1 << 21),     // Value of unconnected input ports
    VLOG_F_PULL1 = (1 << 22),
+   VLOG_F_NO_DIR = (1 << 24),    // Header starts without a port direction
 } vlog_flags_t;
 
 typedef enum {
