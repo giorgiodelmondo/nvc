@@ -25,6 +25,7 @@
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
+#include "vpi/vpi-model.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -434,9 +435,14 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
          // Ignore local variables
          build_decl_sensitivity(ctrl, v, set, is_comb);
 
+         // The process must not wait for a variable which is assigned in the
+         // subroutine called to report a deferred assertion
+         const bool body = is_comb
+            && (vlog_kind(v) != V_FORK || vlog_subkind(v) < V_JOIN_OBSERVED);
+
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
-            build_sensitivity(ctrl, vlog_stmt(v, i), set, is_comb);
+            build_sensitivity(ctrl, vlog_stmt(v, i), set, body);
       }
       break;
    case V_USER_FCALL:
@@ -1064,7 +1070,8 @@ static vlog_node_t capture_call(vlog_node_t fork, vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
-      if (sub == NULL || vlog_subkind(vlog_port(sub, i)) == V_PORT_INPUT)
+      if (sub == NULL ? !vpi_is_output_arg(vlog_ident(v), i)
+          : vlog_subkind(vlog_port(sub, i)) == V_PORT_INPUT)
          p = capture_argument(fork, p);
 
       vlog_add_param(copy, p);

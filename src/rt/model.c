@@ -8605,7 +8605,7 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
       for (int i = f->children.count - 1; i >= 0; i--) {
          rt_proc_t *child = f->children.items[i];
          if (child->fork->serial >= arg0
-             && child->fork->report == REPORT_NONE)
+             && (child->fork->report == REPORT_NONE || arg1))
             kill_process(m, child);
       }
       return 0;

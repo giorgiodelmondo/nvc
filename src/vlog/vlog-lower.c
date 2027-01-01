@@ -13480,11 +13480,15 @@ static mir_value_t vlog_lower_fork_mark(vlog_gen_t *g, vlog_node_t v)
    return var;
 }
 
-static void vlog_lower_leave_block(vlog_gen_t *g, const block_info_t *block)
+static void vlog_lower_leave_block(vlog_gen_t *g, const block_info_t *block,
+                                   bool outermost)
 {
+   // The reports of deferred assertions are only cancelled if the block is
+   // the outermost scope of the process, see 1800-2023 section 16.4.2
+
    if (!mir_is_null(block->mark))
       vlog_lower_fork_control(g, FORK_DISABLE,
-                              mir_build_load(g->mu, block->mark), 0);
+                              mir_build_load(g->mu, block->mark), outermost);
 
    mir_build_jump(g->mu, block->exit_bb);
 }
@@ -13609,7 +13613,9 @@ static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    for (gen_stack_t *it = gs; it != NULL; it = it->up) {
       if (it->block != NULL && it->block->name == name) {
-         vlog_lower_leave_block(g, it->block);
+         const bool outermost = it->up != NULL && it->up->up == NULL
+            && mir_get_kind(g->mu) == MIR_UNIT_PROCESS;
+         vlog_lower_leave_block(g, it->block, outermost);
          return;
       }
    }
@@ -13893,7 +13899,7 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          mir_build_cond(g->mu, cmp, leave_bb, next_bb);
 
          mir_set_cursor(g->mu, leave_bb, MIR_APPEND);
-         vlog_lower_leave_block(g, &(info.targets.items[i]));
+         vlog_lower_leave_block(g, &(info.targets.items[i]), false);
 
          mir_set_cursor(g->mu, next_bb, MIR_APPEND);
       }
