@@ -48,6 +48,7 @@ typedef struct _lib_list    lib_list_t;
 typedef struct _lib_unit    lib_unit_t;
 
 #define INDEX_FILE_MAGIC 0x55225511
+#define MAX_FILE_NAME    150
 
 struct _lib_unit {
    object_t     *object;
@@ -862,6 +863,8 @@ static void lib_encode_file_name(ident_t id, text_buf_t *tb)
    // value of the ISO-8859-1 code points to avoid illegal characters
    // and case sensitivity issues on Windows and macOS
 
+   const size_t start = tb_len(tb);
+
    bool esc = false;
    for (const char *p = istr(id); *p; p++) {
       if (*p == '\\') {
@@ -878,8 +881,18 @@ static void lib_encode_file_name(ident_t id, text_buf_t *tb)
          tb_cat(tb, p);
          break;
       }
+      else if (strchr("<>:\"/|?*", *p) != NULL)
+         tb_printf(tb, "+%02x+", *p);   // From an escaped Verilog name
       else
          tb_append(tb, toupper_iso88591(*p));
+   }
+
+   if (tb_len(tb) - start > MAX_FILE_NAME) {
+      char hash[SHA_HEX_LEN];
+      get_hex_hash(istr(id), hash);
+
+      tb_trim(tb, start + MAX_FILE_NAME - SHA_HEX_LEN);
+      tb_printf(tb, "+%s", hash);
    }
 }
 
