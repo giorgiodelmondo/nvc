@@ -205,10 +205,14 @@ static FILE *tmpfile_open(char **nam)
         } else {
             uRetVal = GetTempFileName(lpTempPathBuffer, TEXT("FSTW"), 0, szTempFileName);
             if (uRetVal == 0) {
+                /* without TMP the path is the Windows directory, which is not writable */
+                uRetVal = GetTempFileName(TEXT("."), TEXT("FSTW"), 0, szTempFileName);
+            }
+            if (uRetVal == 0) {
                 fprintf(stderr,
-                        FST_APIMESS "GetTempFileName() failed in " __FILE__ " line %d, exiting.\n",
+                        FST_APIMESS "GetTempFileName() failed in " __FILE__ " line %d.\n",
                         __LINE__);
-                exit(255);
+                return NULL;
             } else {
                 fname = strdup(szTempFileName);
             }
