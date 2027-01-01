@@ -49,6 +49,12 @@ typedef struct {
    vlog_node_t limit;
 } tcheck_limit_t;
 
+typedef struct {
+   vlog_node_t port;   // Reference in the list of ports
+   vlog_node_t expr;   // May be NULL
+   ident_t     name;   // External name or NULL
+} port_expr_t;
+
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
 static bool             untyped_pattern;
@@ -70,6 +76,8 @@ static unsigned         next_namespace;
 static unsigned         next_bind;
 static loc_t            file_loc;
 static A(vlog_node_t)   namespaces;
+static A(port_expr_t)   port_exprs;      // Ports with an expression
+static unsigned         first_port_expr;
 static vlog_node_t      unit_node;
 static bool             unit_open;
 static unsigned         loop_depth;
@@ -704,6 +712,28 @@ static vlog_gate_kind_t get_gate_kind(token_t tok)
    }
 }
 
+static bool in_port_expression(vlog_node_t expr, ident_t id)
+{
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      return vlog_ident(expr) == id;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      return in_port_expression(vlog_value(expr), id);
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(expr);
+         for (int i = 0; i < nparams; i++) {
+            if (in_port_expression(vlog_param(expr, i), id))
+               return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 static void declare_port(vlog_node_t mod, vlog_node_t port)
 {
    ident_t id = vlog_ident(port);
@@ -716,6 +746,11 @@ static void declare_port(vlog_node_t mod, vlog_node_t port)
          vlog_set_ref(p, port);
          found = true;
       }
+   }
+
+   for (int i = first_port_expr; !found && i < port_exprs.count; i++) {
+      const port_expr_t *pe = &(port_exprs.items[i]);
+      found = pe->expr != NULL && in_port_expression(pe->expr, id);
    }
 
    if (!found) {
@@ -20094,6 +20129,27 @@ static vlog_node_t p_port_reference(void)
    vlog_node_t v = vlog_new(V_REF);
    vlog_set_ident(v, p_identifier());
    vlog_set_loc(v, CURRENT_LOC);
+
+   if (optional(tLSQUARE)) {
+      vlog_node_t first = p_constant_expression(), s;
+      if (optional(tCOLON)) {
+         s = vlog_new(V_PART_SELECT);
+         vlog_set_subkind(s, V_RANGE_CONST);
+         vlog_set_left(s, first);
+         vlog_set_right(s, p_constant_expression());
+      }
+      else {
+         s = vlog_new(V_BIT_SELECT);
+         vlog_add_param(s, first);
+      }
+
+      consume(tRSQUARE);
+
+      vlog_set_value(s, v);
+      vlog_set_loc(s, CURRENT_LOC);
+      return s;
+   }
+
    return v;
 }
 
@@ -20103,7 +20159,19 @@ static vlog_node_t p_port_expression(void)
 
    BEGIN("port expression");
 
-   return p_port_reference();
+   if (!optional(tLBRACE))
+      return p_port_reference();
+
+   vlog_node_t v = vlog_new(V_CONCAT);
+
+   do {
+      vlog_add_param(v, p_port_reference());
+   } while (optional(tCOMMA));
+
+   consume(tRBRACE);
+
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
 }
 
 static vlog_node_t p_port(void)
@@ -20112,7 +20180,63 @@ static vlog_node_t p_port(void)
 
    BEGIN("port");
 
-   return p_port_expression();
+   port_expr_t pe = {};
+
+   if (optional(tDOT)) {
+      pe.name = p_identifier();
+
+      consume(tLPAREN);
+
+      if (peek() != tRPAREN)
+         pe.expr = p_port_expression();
+
+      consume(tRPAREN);
+   }
+   else if (!scan(tCOMMA, tRPAREN))
+      pe.expr = p_port_expression();
+
+   if (pe.expr != NULL && vlog_kind(pe.expr) == V_REF
+       && (pe.name == NULL || pe.name == vlog_ident(pe.expr)))
+      return pe.expr;
+
+   // Connected when the directions in the body of the module are known
+   pe.port = vlog_new(V_REF);
+   vlog_set_ident(pe.port, default_label(pe.expr != NULL ? "port" : "null"));
+   vlog_set_loc(pe.port, CURRENT_LOC);
+
+   APUSH(port_exprs, pe);
+   return pe.port;
+}
+
+static void check_port_name(vlog_node_t mod, vlog_node_t port)
+{
+   // A port without an explicit name can be in the list more than once,
+   // see 1800-2023 section 23.2.2.1
+
+   ident_t name = vlog_ident(port);
+   bool found = false, explicit = false;
+
+   for (int i = first_port_expr; i < port_exprs.count; i++) {
+      if (port_exprs.items[i].port == port) {
+         name = port_exprs.items[i].name;
+         explicit = true;
+      }
+   }
+
+   if (name == NULL)
+      return;
+
+   for (int i = first_port_expr; i < port_exprs.count; i++) {
+      const port_expr_t *pe = &(port_exprs.items[i]);
+      found |= pe->port != port && pe->name == name;
+   }
+
+   const int nports = vlog_ports(mod);
+   for (int i = 0; i < nports && explicit; i++)
+      found |= vlog_ident(vlog_port(mod, i)) == name;
+
+   if (found)
+      error_at(vlog_loc(port), "duplicate port name %pQ", name);
 }
 
 static void p_list_of_ports(vlog_node_t mod)
@@ -20124,7 +20248,9 @@ static void p_list_of_ports(vlog_node_t mod)
    consume(tLPAREN);
 
    do {
-      vlog_add_port(mod, p_port());
+      vlog_node_t port = p_port();
+      check_port_name(mod, port);
+      vlog_add_port(mod, port);
    } while (optional(tCOMMA));
 
    consume(tRPAREN);
@@ -20360,6 +20486,283 @@ static void split_repeated_port(vlog_node_t mod, int nth)
    vlog_set_ref(ref, new);
 }
 
+static vlog_node_t last_bit(vlog_node_t expr, int first, const loc_t *loc)
+{
+   // Index of the leftmost bit of the expression or of the part of a
+   // concatenation which starts at FIRST
+
+   if (first > 0) {
+      vlog_node_t part = vlog_new(V_CONCAT);
+      vlog_set_loc(part, loc);
+
+      const int nparams = vlog_params(expr);
+      for (int i = first; i < nparams; i++)
+         vlog_add_param(part, vlog_param(expr, i));
+
+      expr = part;
+   }
+
+   vlog_node_t bits = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(bits, well_known(W_DLR_BITS));
+   vlog_set_subkind(bits, V_SYSTF_BITS);
+   vlog_add_param(bits, expr);
+   vlog_set_loc(bits, loc);
+
+   return make_binary(V_BINARY_MINUS, bits, make_number(1, loc), loc);
+}
+
+static vlog_node_t bits_type(vlog_node_t expr)
+{
+   // Type of a vector with the same size as the expression
+
+   const loc_t *loc = vlog_loc(expr);
+
+   vlog_node_t dim = vlog_new(V_DIMENSION);
+   vlog_set_subkind(dim, V_DIM_PACKED);
+   vlog_set_left(dim, last_bit(expr, 0, loc));
+   vlog_set_right(dim, make_number(0, loc));
+   vlog_set_loc(dim, loc);
+
+   vlog_node_t type = logic_type();
+   vlog_add_range(type, dim);
+   vlog_set_loc(type, loc);
+   return type;
+}
+
+static void join_nets(vlog_node_t mod, vlog_node_t target, vlog_node_t value)
+{
+   vlog_node_t v = vlog_new(V_ASSIGN);
+   vlog_set_ident(v, default_label("assign"));
+   vlog_set_target(v, target);
+   vlog_set_value(v, value);
+   vlog_set_loc(v, vlog_loc(target));
+
+   vlog_add_stmt(mod, v);
+}
+
+static vlog_node_t internal_port_cb(vlog_node_t v, void *context)
+{
+   hash_t *nets = context;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t net = hash_get(nets, vlog_ref(v));
+         if (net != NULL)
+            vlog_set_ref(v, net);
+      }
+      return v;
+   case V_PORT_DECL:
+      return hash_get(nets, v) != NULL ? NULL : v;
+   default:
+      return v;
+   }
+}
+
+static vlog_node_t port_declaration(vlog_node_t mod, ident_t id)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_kind(d) == V_PORT_DECL && vlog_ident(d) == id)
+         return d;
+   }
+
+   return NULL;
+}
+
+static void connect_port_expression(vlog_node_t mod, port_expr_t *pe,
+                                    hash_t *nets)
+{
+   // The names in the expression are nets or variables inside the module
+   // which are connected to a new port, see 1800-2023 section 23.2.2.1
+
+   vlog_node_t pieces = pe->expr;
+   if (pieces != NULL && vlog_kind(pieces) != V_CONCAT) {
+      pieces = vlog_new(V_CONCAT);
+      vlog_set_loc(pieces, vlog_loc(pe->expr));
+      vlog_add_param(pieces, pe->expr);
+   }
+
+   unsigned mask = 0;
+   const int npieces = pieces != NULL ? vlog_params(pieces) : 0;
+   for (int i = 0; i < npieces; i++) {
+      vlog_node_t ref = vlog_param(pieces, i);
+      if (vlog_kind(ref) != V_REF)
+         ref = vlog_value(ref);
+
+      vlog_node_t d = port_declaration(mod, vlog_ident(ref));
+      if (d == NULL) {
+         error_at(vlog_loc(ref), "no port declaration for %pQ",
+                  vlog_ident(ref));
+         return;
+      }
+
+      if (vlog_has_ref(d))
+         ;
+      else if (vlog_subkind(d) == V_PORT_OUTPUT
+               && !is_implicit_data_type(vlog_type(d)))
+         add_port_var(mod, d);
+      else
+         add_port_net(mod, d, V_NET_WIRE);
+
+      vlog_node_t net = vlog_ref(d);
+      if (vlog_has_unpacked_dims(net)) {
+         error_at(vlog_loc(ref), "sorry, array %pQ cannot be used in a port "
+                  "expression", vlog_ident(ref));
+         return;
+      }
+
+      hash_put(nets, d, net);
+      vlog_set_ref(ref, net);
+
+      mask |= 1 << vlog_subkind(d);
+   }
+
+   v_port_kind_t kind = V_PORT_INOUT;
+   if (mask == 1 << V_PORT_INPUT || mask == 0)
+      kind = V_PORT_INPUT;
+   else if (mask == 1 << V_PORT_OUTPUT)
+      kind = V_PORT_OUTPUT;
+
+   // The external name may be used for something else in the module
+   ident_t id = vlog_ident(pe->port);
+   if (pe->name != NULL) {
+      bool used = false;
+      const int ndecls = vlog_decls(mod);
+      for (int i = 0; i < ndecls && !used; i++) {
+         vlog_node_t d = vlog_decl(mod, i);
+         used = vlog_has_ident(d) && vlog_ident(d) == pe->name;
+      }
+
+      if (!used)
+         id = pe->name;
+   }
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, pe->name ?: id);
+   tb_upcase(tb);
+
+   vlog_node_t port = vlog_new(V_PORT_DECL);
+   vlog_set_subkind(port, kind);
+   vlog_set_ident(port, id);
+   vlog_set_ident2(port, ident_new(tb_get(tb)));
+   vlog_set_type(port, pieces != NULL ? bits_type(pieces) : logic_type());
+   vlog_set_loc(port, vlog_loc(pe->port));
+
+   vlog_add_decl(mod, port);
+   add_port_net(mod, port, V_NET_WIRE);
+
+   vlog_set_ident(pe->port, pe->name ?: id);
+   vlog_set_ref(pe->port, port);
+
+   if (npieces == 0)
+      return;
+
+   for (int i = 0; i < npieces; i++) {
+      vlog_node_t p = vlog_param(pieces, i);
+      const loc_t *loc = vlog_loc(p);
+      vlog_node_t name = vlog_kind(p) == V_REF ? p : vlog_value(p);
+      vlog_node_t d = port_declaration(mod, vlog_ident(name));
+
+      vlog_node_t select = port_name_ref(vlog_ref(port), loc);
+      if (npieces > 1) {
+         // The last name has the rightmost bits
+         vlog_node_t part = vlog_new(V_PART_SELECT);
+         vlog_set_subkind(part, V_RANGE_CONST);
+         vlog_set_value(part, select);
+         vlog_set_left(part, last_bit(pieces, i, loc));
+         vlog_set_right(part, i + 1 == npieces ? make_number(0, loc)
+                        : make_binary(V_BINARY_PLUS,
+                                      last_bit(pieces, i + 1, loc),
+                                      make_number(1, loc), loc));
+         vlog_set_loc(part, loc);
+
+         select = part;
+      }
+
+      switch (vlog_subkind(d)) {
+      case V_PORT_INPUT:
+         join_nets(mod, p, select);
+         break;
+      case V_PORT_OUTPUT:
+         join_nets(mod, select, p);
+         break;
+      default:
+         {
+            vlog_node_t v = vlog_new(V_GATE_INST);
+            vlog_set_subkind(v, V_GATE_TRAN);
+            vlog_set_ident(v, default_label("gate"));
+            vlog_add_param(v, p);
+            vlog_set_target(v, select);
+            vlog_set_loc(v, loc);
+
+            vlog_node_t r = vlog_range(bits_type(p), 0);
+            vlog_set_subkind(r, V_DIM_UNPACKED);
+            vlog_add_range(v, r);
+
+            vlog_add_stmt(mod, v);
+         }
+         break;
+      }
+   }
+}
+
+static void connect_port_expressions(vlog_node_t mod)
+{
+   if (port_exprs.count == first_port_expr)
+      return;
+
+   hash_t *nets = hash_new(16);
+
+   for (int i = first_port_expr; i < port_exprs.count; i++) {
+      port_expr_t *pe = &(port_exprs.items[i]);
+
+      if (pe->expr != NULL && vlog_kind(pe->expr) == V_REF) {
+         // Only a different name unless it is also used elsewhere
+         ident_t id = vlog_ident(pe->expr);
+
+         int uses = 0;
+         for (int j = first_port_expr; j < port_exprs.count; j++) {
+            if (port_exprs.items[j].expr != NULL)
+               uses += in_port_expression(port_exprs.items[j].expr, id);
+         }
+
+         const int nports = vlog_ports(mod);
+         for (int j = 0; j < nports; j++) {
+            vlog_node_t p = vlog_port(mod, j);
+            uses += p != pe->port && vlog_ident(p) == id;
+         }
+
+         vlog_node_t d = port_declaration(mod, id);
+         if (d != NULL && uses == 1) {
+            LOCAL_TEXT_BUF tb = tb_new();
+            tb_istr(tb, pe->name);
+            tb_upcase(tb);
+
+            vlog_set_ident2(d, ident_new(tb_get(tb)));
+            vlog_set_ident(pe->port, pe->name);
+            vlog_set_ref(pe->port, d);
+            continue;
+         }
+      }
+
+      connect_port_expression(mod, pe, nets);
+   }
+
+   // A name which is also in the list of ports must remain a port
+   const int nports = vlog_ports(mod);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(mod, i);
+      if (vlog_has_ref(p))
+         hash_delete(nets, vlog_ref(p));
+   }
+
+   vlog_rewrite(mod, NULL, internal_port_cb, nets);
+
+   hash_free(nets);
+}
+
 static vlog_node_t p_module_or_interface(token_t start, token_t end)
 {
    EXTEND(start == tINTERFACE ? "interface declaration"
@@ -20415,6 +20818,9 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    const unsigned first_item = check_items.count;
    const unsigned first_import = modport_imports.count;
 
+   const unsigned save_port_expr = first_port_expr;
+   first_port_expr = port_exprs.count;
+
    const unsigned save_count = genblk_count;
    genblk_count = 0;
 
@@ -20426,9 +20832,12 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
       param_kind = V_LOCALPARAM;
    }
 
-   const bool ansi = !(peek() == tLPAREN && peek_nth(2) == tID
-                       && peek_nth(3) != tID && peek_nth(3) != tSCOPE
-                       && peek_nth(3) != tDOT);
+   const bool ansi = !(peek() == tLPAREN
+                       && ((peek_nth(2) == tID
+                            && peek_nth(3) != tID && peek_nth(3) != tSCOPE
+                            && peek_nth(3) != tDOT)
+                           || peek_nth(2) == tDOT || peek_nth(2) == tLBRACE
+                           || peek_nth(2) == tCOMMA));
    if (ansi)
       p_module_ansi_header(mod);
    else
@@ -20511,6 +20920,10 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    genblk_count = save_count;
 
    vlog_symtab_pop(symtab);
+
+   connect_port_expressions(mod);
+   ATRIM(port_exprs, first_port_expr);
+   first_port_expr = save_port_expr;
 
    free_instances();
 
@@ -21585,6 +21998,7 @@ static vlog_node_t end_of_file(void)
    }
 
    ACLEAR(namespaces);
+   ACLEAR(port_exprs);
 
    vlog_symtab_pop(symtab);
    vlog_symtab_free(symtab);

@@ -3254,7 +3254,8 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
       if (!is_iface)
          port = vlog_ref(vlog_port(ei->body, pos++));
 
-      ident_t port_name = vlog_ident(port);
+      // The name in a port expression can be different inside the module
+      ident_t port_name = vlog_ident(vlog_port(mod, i));
 
       if (i < nparams && vlog_param(inst, i) != star) {
          conn = vlog_param(inst, i);
@@ -3301,7 +3302,9 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
          value = vlog_value(port);   // Default value
 
       if (value == NULL && star == NULL) {
-         APUSH(missing, port);
+         // An empty position in the list of ports does not have a name
+         if (!ident_starts_with(port_name, ident_new("null#")))
+            APUSH(missing, port);
 
          if ((value = elab_unconnected_port(mod, port)) == NULL)
             continue;
