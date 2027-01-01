@@ -2249,3 +2249,4 @@ accept2         normal,2019
 callindex1      normal,2008
 uwire1          verilog
 vlogchk1        shell
+tfevent1        verilog

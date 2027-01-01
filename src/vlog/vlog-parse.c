@@ -921,7 +921,7 @@ static bool scan_tf_item_declaration(void)
       return true;
 
    return scan(tINPUT, tOUTPUT, tINOUT, tREF, tLOCALPARAM, tPARAMETER, tCONST,
-               tVAR, tSTATIC, tAUTOMATIC, tIMPORT);
+               tVAR, tSTATIC, tAUTOMATIC, tIMPORT, tEVENT);
 }
 
 static ident_t p_identifier(void)
@@ -8141,6 +8141,8 @@ static vlog_node_t p_event_trigger(void)
 
    if (peek_scope())
       vlog_set_target(v, p_package_scoped_select());
+   else if (scan(tTHIS, tSUPER))
+      vlog_set_target(v, p_variable_lvalue());
    else
       vlog_set_target(v, p_select(p_identifier()));
 
@@ -12900,6 +12902,9 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
             if (is_automatic)
                parse_error(&state.last_loc, "sorry, automatic variables with "
                            "event type are not supported");
+            else if (flags & VLOG_F_AUTOMATIC)
+               warn_at(&state.last_loc, "sorry, this named event is shared by "
+                       "all the concurrent calls of the subroutine");
 
             flags &= ~VLOG_F_AUTOMATIC;
             is_static = true;
@@ -14701,6 +14706,12 @@ static vlog_node_t copy_function(vlog_node_t class)
          vlog_node_t d = vlog_decl(c, i);
          if (!is_object_property(d))
             continue;
+         else if (vlog_flags(d) & VLOG_F_EVENT) {
+            warn_at(&state.last_loc, "sorry, the copy of an object of class "
+                    "%pQ does not share the named event %pQ with the original",
+                    vlog_ident(class), vlog_ident(d));
+            continue;
+         }
 
          vlog_node_t side[2];
          for (int j = 0; j < 2; j++) {
