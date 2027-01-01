@@ -270,7 +270,12 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
       }
       // Fall-through
    case V_MEMBER_REF:
-      vlog_check_variable_lvalue(vlog_value(v), v);
+      {
+         // A constant handle can be used to change the object
+         vlog_node_t type = vlog_value_type(vlog_value(v));
+         if (type == NULL || vlog_kind(type) != V_CLASS_DECL)
+            vlog_check_variable_lvalue(vlog_value(v), v);
+      }
       return;
    case V_CONCAT:
    case V_STREAM:
@@ -611,11 +616,25 @@ static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
            ? "the result of" : "assigned to", vlog_ident(target));
 }
 
+static void vlog_set_null_type(vlog_node_t v, vlog_node_t target)
+{
+   // Null in both branches of a conditional expression
+
+   if (vlog_kind(v) == V_COND_EXPR) {
+      vlog_set_null_type(vlog_left(v), target);
+      vlog_set_null_type(vlog_right(v), target);
+   }
+   else if (vlog_kind(v) == V_NULL && !vlog_has_type(v))
+      vlog_set_type(v, vlog_get_type(target));
+}
+
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
+   else if (vlog_kind(left) == V_NULL && vlog_kind(right) == V_NULL)
+      return;   // The type is not known
    else if (vlog_is_dynamic(left) || vlog_is_dynamic(right))
       vlog_check_dynamic_types(left, right);
    else if (vlog_kind(left) == V_STREAM || vlog_kind(right) == V_STREAM)
@@ -649,6 +668,8 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
          vlog_set_type(left, vlog_get_type(right));
       else if (vlog_kind(right) == V_NULL)
          vlog_set_type(right, vlog_get_type(left));
+      else if (rtype == NULL && vlog_kind(right) == V_COND_EXPR)
+         vlog_set_null_type(right, left);
       else if (ltype == NULL || rtype == NULL
                || vlog_kind(ltype) != V_CLASS_DECL
                || vlog_kind(rtype) != V_CLASS_DECL
@@ -3630,6 +3651,24 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
    return TM_ERROR;
 }
 
+static bool vlog_have_common_class(vlog_node_t left, vlog_node_t right)
+{
+   // True if objects of the classes of both expressions can be assigned to
+   // a variable of the type of the conditional expression
+
+   vlog_node_t ltype = vlog_value_type(left), rtype = vlog_value_type(right);
+   if (ltype == NULL || rtype == NULL || vlog_kind(ltype) != V_CLASS_DECL
+       || vlog_kind(rtype) != V_CLASS_DECL)
+      return false;
+
+   for (; ltype != NULL; ltype = vlog_base_class(ltype)) {
+      if (vlog_is_derived(rtype, ltype))
+         return true;
+   }
+
+   return false;
+}
+
 static type_mask_t vlog_check_cond_expr(vlog_node_t v)
 {
    type_mask_t vmask = vlog_check_condition(vlog_value(v));
@@ -3647,7 +3686,8 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
    else if (vlog_is_array(v)
             || ((lmask | rmask) & (TM_STRUCT | TM_CLASS | TM_CHANDLE))
             || vlog_is_dynamic(left) || vlog_is_dynamic(right)) {
-      vlog_check_same_type(left, lmask, right, rmask);
+      if (!vlog_have_common_class(left, right))
+         vlog_check_same_type(left, lmask, right, rmask);
       return lmask & (rmask | ~TM_CONST) & (vmask | ~TM_CONST);
    }
    else if (only_string(lmask) || only_string(rmask)) {

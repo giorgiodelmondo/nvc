@@ -5862,6 +5862,16 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       return vlog_widen_vector(g, vlog_lower_array_equal(g, v), context);
 
    const vlog_binary_t op = vlog_subkind(v);
+
+   if (vlog_kind(vlog_left(v)) == V_NULL && vlog_kind(vlog_right(v)) == V_NULL
+       && !vlog_has_type(vlog_left(v)) && !vlog_has_type(vlog_right(v))) {
+      // There is no class for the handles
+      const bool equal = op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ;
+      mir_value_t result =
+         mir_const_vec(g->mu, mir_vec2_type(g->mu, 1, false), equal, 0);
+      return vlog_widen_vector(g, result, context);
+   }
+
    const bool propagate_context =
       op == V_BINARY_AND || op == V_BINARY_OR || op == V_BINARY_XOR
       || op == V_BINARY_XNOR || op == V_BINARY_NAND || op == V_BINARY_NOR

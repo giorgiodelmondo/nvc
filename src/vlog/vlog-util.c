@@ -2627,7 +2627,21 @@ vlog_node_t vlog_value_type(vlog_node_t v)
    case V_OP_ASSIGN:
       return vlog_value_type(vlog_target(v));
    case V_COND_EXPR:
-      return vlog_value_type(vlog_left(v)) ?: vlog_value_type(vlog_right(v));
+      {
+         vlog_node_t left = vlog_value_type(vlog_left(v));
+         vlog_node_t right = vlog_value_type(vlog_right(v));
+         if (left == NULL || right == NULL
+             || vlog_kind(left) != V_CLASS_DECL
+             || vlog_kind(right) != V_CLASS_DECL)
+            return left ?: right;
+
+         // The closest class which both extend, see 1800-2023 section 11.4.11
+         vlog_node_t c = left;
+         while (c != NULL && !vlog_is_derived(right, c))
+            c = vlog_base_class(c);
+
+         return c ?: left;
+      }
    case V_STRUCT_DECL:
    case V_UNION_DECL:
    case V_ENUM_DECL:

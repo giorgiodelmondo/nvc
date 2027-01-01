@@ -101,8 +101,7 @@ exit 1
 module m; function int f; return 3; endfunction initial void'(f()); endmodule
 exit 0
 class c; int q[$]; function c me; return this; endfunction task go; $display("go"); endtask endclass module m; c o = new; initial begin o.me().go(); o.me().q.push_back(3); $display(o.q.size()); end endmodule
-exit 1
-  :1:150: error: target cannot be assigned in a procedural block
+exit 0
 class c; int a[3] = '{1, 2, 3}; function void f; foreach (this.a[i]) $display(a[i]); endfunction endclass module m; c o = new; initial o.f(); endmodule
 exit 0
 class b; int a[2] = '{7, 8}; endclass class c extends b; function void f; foreach (super.a[i]) $display(a[i]); endfunction endclass module m; c o = new; initial o.f(); endmodule

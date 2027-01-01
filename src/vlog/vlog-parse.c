@@ -5612,6 +5612,18 @@ static vlog_node_t p_process_member(void)
    return v;
 }
 
+static bool scan_class_function(void)
+{
+   // True for the name of a class method which can be called without the
+   // parentheses, see 1800-2023 section 13.5.5.  Inside the function this is
+   // the variable with the result.
+
+   vlog_node_t d = peek_reference();
+   return d != NULL && vlog_kind(d) == V_FUNC_DECL && vlog_has_type(d)
+      && vlog_ident(d) != peek_ident(peek_scope() + 1)
+      && !vlog_symtab_inside(symtab, d);
+}
+
 static vlog_node_t p_primary(void)
 {
    // primary_literal | empty_queue
@@ -5679,7 +5691,9 @@ static vlog_node_t p_primary(void)
          }
          // Fall-through
       default:
-         if (peek_scope())
+         if (scan_class_function())
+            head = p_subroutine_call(V_USER_FCALL);
+         else if (peek_scope())
             head = p_package_scoped_select();
          else
             head = p_select(p_identifier());
