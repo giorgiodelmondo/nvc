@@ -888,21 +888,18 @@ START_TEST(test_casename)
 {
    input_from_file(TESTDIR "/vlog/casename.v");
 
-   const error_t expect[] = {
-      {  4, "design unit WORK.NAME replaces a previously analysed unit with "
-         "the same name" },
-      { -1, NULL }
-   };
-   expect_errors(expect);
+   // The names of Verilog units are case sensitive
+   static const char *names[] = { "WORK.NAME", "WORK.\\name\\" };
 
    for (int i = 0; i < 2; i++) {
       vlog_node_t m = do_parse_check(V_MODULE);
+      ck_assert_str_eq(istr(vlog_ident(m)), names[i]);
       lib_put_vlog(lib_work(), m);
    }
 
    fail_unless(vlog_parse() == NULL);
 
-   check_expected_errors();
+   fail_if_errors();
 }
 END_TEST
 

@@ -345,7 +345,7 @@ static const char *base_name(const char *path)
    return base;
 }
 
-static bool is_replaced_later(lib_t lib, ident_t qual, vlog_node_t v)
+static bool is_replaced_later(lib_t lib, ident_t qual, const char *file)
 {
    // An interface can be declared after the modules that use it: the unit
    // from an earlier run will be obsolete if its file is analysed again
@@ -353,7 +353,6 @@ static bool is_replaced_later(lib_t lib, ident_t qual, vlog_node_t v)
    if (n_pending_files == 0 || lib != lib_work() || lib_is_dirty(lib, qual))
       return false;
 
-   const char *file = loc_file_str(vlog_loc(v));
    if (file == NULL)
       return false;
 
@@ -377,7 +376,8 @@ static bool find_package_cb(lib_t lib, void *context)
    if (v == NULL)
       ;
    else if (params->interface
-            ? vlog_is_interface(v) && !is_replaced_later(lib, qual, v)
+            ? vlog_is_interface(v)
+              && !is_replaced_later(lib, qual, loc_file_str(vlog_loc(v)))
             : vlog_kind(v) == V_PACKAGE)
       params->result = vlog_to_object(v);
 
@@ -396,19 +396,19 @@ static ident_t new_unit_name(ident_t id, ident_t ext)
    if (ident_char(id, 0) == '\\')
       return qual;
 
-   vlog_node_t v = vlog_from_object(lib_get_previous(work, qual));
-   if (v == NULL || vlog_kind(v) == V_NAMESPACE || vlog_ident2(v) == id)
+   const char *file = NULL;
+   ident_t previous = lib_get_vlog_name(work, qual, &file);
+   if (previous == NULL || previous == id)
       return qual;
 
    if (!lib_is_dirty(work, qual)) {
       // The unit may have another name now
-      const char *file = loc_file_str(vlog_loc(v));
       const char *this_file = loc_file_str(&file_loc);
       file_info_t info;
 
-      if (file == NULL || this_file == NULL || !get_file_info(file, &info)
+      if (this_file == NULL || !get_file_info(file, &info)
           || strcmp(base_name(file), base_name(this_file)) == 0
-          || is_replaced_later(work, qual, v))
+          || is_replaced_later(work, qual, file))
          return qual;
    }
 

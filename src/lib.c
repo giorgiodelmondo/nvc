@@ -48,6 +48,7 @@ typedef struct _lib_list    lib_list_t;
 typedef struct _lib_unit    lib_unit_t;
 
 #define INDEX_FILE_MAGIC 0x55225511
+#define NAMES_FILE_MAGIC 0x55225512
 #define MAX_FILE_NAME    150
 
 struct _lib_unit {
@@ -58,11 +59,14 @@ struct _lib_unit {
    lib_unit_t   *next;
    tree_kind_t   kind;
    bool          dirty;
+   bool          analysed;    // In this run
    bool          error;
 };
 
 struct _lib_index {
    ident_t      name;
+   ident_t      vlog_name;    // Exact name of a Verilog unit
+   ident_t      vlog_file;    // Source file of a Verilog unit
    tree_kind_t  kind;
    lib_index_t *next;
 };
@@ -122,7 +126,8 @@ static ident_t upcase_name(const char *name)
    return ident_new(name_up);
 }
 
-static void lib_add_to_index(lib_t lib, ident_t name, tree_kind_t kind)
+static void lib_add_to_index(lib_t lib, ident_t name, tree_kind_t kind,
+                             object_t *object)
 {
    // Keep the index in sorted order to make library builds reproducible
    lib_index_t **it;
@@ -136,13 +141,94 @@ static void lib_add_to_index(lib_t lib, ident_t name, tree_kind_t kind)
       (*it)->kind = kind;
    }
    else {
-      lib_index_t *new = xmalloc(sizeof(lib_index_t));
+      lib_index_t *new = xcalloc(sizeof(lib_index_t));
       new->name = name;
       new->kind = kind;
       new->next = *it;
 
       *it = new;
    }
+
+   (*it)->vlog_name = (*it)->vlog_file = NULL;
+
+   vlog_node_t v = vlog_from_object(object);
+   if (v != NULL && is_top_level(v) && vlog_kind(v) != V_NAMESPACE) {
+      const char *file = loc_file_str(vlog_loc(v));
+      if (file != NULL) {
+         (*it)->vlog_name = vlog_ident2(v);
+         (*it)->vlog_file = ident_new(file);
+      }
+   }
+}
+
+static void lib_read_names(lib_t lib)
+{
+   // The exact names of the Verilog units are in another file so that the
+   // format of the index does not change
+
+   fbuf_t *f = lib_fbuf_open(lib, "_names", FBUF_IN, FBUF_CS_NONE);
+   if (f == NULL)
+      return;
+
+   if (read_u32(f) == NAMES_FILE_MAGIC) {
+      ident_rd_ctx_t ictx = ident_read_begin(f);
+
+      const int entries = read_u32(f);
+      lib_index_t *it = lib->index;
+      for (int i = 0; i < entries; i++) {
+         ident_t name = ident_read(ictx);
+         ident_t vlog_name = ident_read(ictx);
+         ident_t vlog_file = ident_read(ictx);
+
+         // Both files have the same order
+         while (it != NULL && ident_compare(it->name, name) < 0)
+            it = it->next;
+
+         if (it != NULL && it->name == name) {
+            it->vlog_name = vlog_name;
+            it->vlog_file = vlog_file;
+         }
+      }
+
+      ident_read_end(ictx);
+   }
+
+   fbuf_close(f, NULL);
+}
+
+static void lib_write_names(lib_t lib)
+{
+   int count = 0;
+   for (lib_index_t *it = lib->index; it != NULL; it = it->next)
+      count += it->vlog_name != NULL;
+
+   if (count == 0) {
+      LOCAL_TEXT_BUF path = lib_file_path(lib, "_names");
+      file_info_t info;
+      if (!get_file_info(tb_get(path), &info))
+         return;
+   }
+
+   fbuf_t *f = lib_fbuf_open(lib, "_names", FBUF_OUT, FBUF_CS_NONE);
+   if (f == NULL)
+      fatal_errno("failed to create names file in library %s",
+                  istr(lib->name));
+
+   write_u32(NAMES_FILE_MAGIC, f);
+
+   ident_wr_ctx_t ictx = ident_write_begin(f);
+
+   write_u32(count, f);
+   for (lib_index_t *it = lib->index; it != NULL; it = it->next) {
+      if (it->vlog_name != NULL) {
+         ident_write(it->name, ictx);
+         ident_write(it->vlog_name, ictx);
+         ident_write(it->vlog_file, ictx);
+      }
+   }
+
+   ident_write_end(ictx);
+   fbuf_close(f, NULL);
 }
 
 static void lib_read_index(lib_t lib)
@@ -180,7 +266,7 @@ static void lib_read_index(lib_t lib)
             insert = &((*insert)->next);
          }
          else {
-            lib_index_t *new = xmalloc(sizeof(lib_index_t));
+            lib_index_t *new = xcalloc(sizeof(lib_index_t));
             new->name = name;
             new->kind = kind;
             new->next = *insert;
@@ -192,6 +278,8 @@ static void lib_read_index(lib_t lib)
 
       ident_read_end(ictx);
       fbuf_close(f, NULL);
+
+      lib_read_names(lib);
    }
 }
 
@@ -402,6 +490,9 @@ static lib_unit_t *lib_put_aux(lib_t lib, object_t *object, bool dirty,
    where->mtime  = mtime;
    where->kind   = kind;
 
+   if (dirty)
+      where->analysed = true;
+
    if (meta != NULL)
       where->meta = *meta;
 
@@ -414,7 +505,7 @@ static lib_unit_t *lib_put_aux(lib_t lib, object_t *object, bool dirty,
       *it = where;
    }
 
-   lib_add_to_index(lib, name, where->kind);
+   lib_add_to_index(lib, name, where->kind, object);
 
    ghash_put(lib->lookup, name, where);
 
@@ -1098,6 +1189,22 @@ ident_t lib_exact_name(lib_t lib, ident_t id)
    return ident_sprintf("%s.\\%s\\", istr(lib->name), istr(id));
 }
 
+ident_t lib_get_vlog_name(lib_t lib, ident_t ident, const char **file)
+{
+   // Return the exact name and the source file of a Verilog unit without
+   // loading it.  The result is NULL for VHDL and for a library which was
+   // written by an earlier version.
+
+   lib_index_t *it = lib_find_in_index(lib, ident);
+   if (it == NULL || it->vlog_name == NULL)
+      return NULL;
+
+   if (file != NULL)
+      *file = istr(it->vlog_file);
+
+   return it->vlog_name;
+}
+
 ident_t lib_vlog_name(lib_t lib, ident_t id)
 {
    // Find the unit name for a Verilog identifier: all the letters are upper
@@ -1110,21 +1217,13 @@ ident_t lib_vlog_name(lib_t lib, ident_t id)
    ident_t upper = ident_prefix(lib->name, ident_new(tb_get(tb)), '.');
    ident_t exact = lib_exact_name(lib, id);
 
-   if (ghash_get(lib->lookup, exact) == NULL
-       && lib_find_in_index(lib, exact) == NULL)
-      return upper;
-
-   lib_unit_t *lu = lib_get_aux(lib, upper);
-   if (lu != NULL) {
-      vlog_node_t v = vlog_from_object(lu->object);
-      if (v != NULL && is_top_level(v) && vlog_kind(v) != V_NAMESPACE
-          && vlog_ident2(v) == id)
-         return upper;   // The other one is from an earlier analysis
-   }
-
    // Could also be an extended identifier in VHDL
-   lu = lib_get_aux(lib, exact);
-   return lu != NULL && vlog_from_object(lu->object) != NULL ? exact : upper;
+   if (lib_get_vlog_name(lib, exact, NULL) == NULL)
+      return upper;
+   else if (lib_get_vlog_name(lib, upper, NULL) == id)
+      return upper;   // The other one is from an earlier analysis
+   else
+      return exact;
 }
 
 bool lib_is_outdated(lib_t lib, ident_t ident)
@@ -1157,24 +1256,6 @@ bool lib_is_outdated(lib_t lib, ident_t ident)
 
    file_unlock(lib->lock_fd);
    return result;
-}
-
-object_t *lib_get_previous(lib_t lib, ident_t ident)
-{
-   // The unit which is about to be replaced by a new one.  There is no
-   // warning if its source file has changed.
-
-   if (lib_is_outdated(lib, ident))
-      return NULL;
-
-   lib_unit_t *lu = ghash_get(lib->lookup, ident);
-   if (lu == NULL && lib_find_in_index(lib, ident) != NULL) {
-      file_read_lock(lib->lock_fd);
-      lu = lib_read_unit(lib, ident);
-      file_unlock(lib->lock_fd);
-   }
-
-   return lu != NULL ? lu->object : NULL;
 }
 
 bool lib_is_dirty(lib_t lib, ident_t ident)
@@ -1297,6 +1378,11 @@ void lib_save(lib_t lib)
          // Library was updated concurrently: re-read the index while we
          // have the lock
          lib_read_index(lib);
+
+         for (lib_unit_t *lu = lib->units; lu; lu = lu->next) {
+            if (lu->analysed)
+               lib_add_to_index(lib, lu->name, lu->kind, lu->object);
+         }
       }
    }
 
@@ -1318,6 +1404,8 @@ void lib_save(lib_t lib)
 
    ident_write_end(ictx);
    fbuf_close(f, NULL);
+
+   lib_write_names(lib);
 
    if (!get_file_info(tb_get(index_path), &info))
       fatal_errno("%s", tb_get(index_path));
