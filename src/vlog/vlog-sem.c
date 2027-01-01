@@ -1040,11 +1040,14 @@ static void vlog_check_consistent(vlog_node_t a, vlog_node_t b)
    vlog_node_t at = vlog_type(a);
    vlog_node_t bt = vlog_type(b);
 
-   if (at == bt)
+   const int adims = vlog_unpacked_dims(a);
+   const bool same_dims = adims == 0 || adims == vlog_unpacked_dims(b);
+
+   if (at == bt && same_dims)
       return;
 
    const int aranges = vlog_ranges(at);
-   if (aranges != vlog_ranges(bt)) {
+   if (!same_dims || aranges != vlog_ranges(bt)) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(b));
       diag_printf(d, "inconsistent dimensions for %pQ", vlog_ident(b));
       diag_hint(d, vlog_loc(a), "earlier declaration here");

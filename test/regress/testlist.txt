@@ -2283,3 +2283,5 @@ class_err3      shell
 upcall2         verilog
 pattern21       verilog
 defer3          verilog
+vport5          verilog
+syntax15        shell

@@ -1,0 +1,2 @@
+portdims
+:4:14: error: inconsistent dimensions for 'b'
