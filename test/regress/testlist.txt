@@ -2297,3 +2297,5 @@ namecase2       shell
 callindex2      normal,2008
 lazymap1        shell
 textio9         normal,gold,fail
+config10        normal,gg=5,gu1.n=7
+sdf3            shell

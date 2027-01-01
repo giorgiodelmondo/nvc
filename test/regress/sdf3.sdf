@@ -1,0 +1,10 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "sdf3_ent")
+  (DIVIDER /)
+  (TIMESCALE 1 ns)
+  (CELL
+    (CELLTYPE "sdf3_buf")
+    (INSTANCE u1)
+    (DELAY (ABSOLUTE (IOPATH a y (3) (3)))))
+)

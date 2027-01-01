@@ -1552,6 +1552,9 @@ static tree_t elab_override_instance_generics(tree_t t, const elab_ctx_t *ctx)
    for (int i = 0; i < nparams; i++)
       tree_add_param(new, tree_param(t, i));
 
+   if (tree_has_spec(t))
+      tree_set_spec(new, tree_spec(t));
+
    return new;
 }
 
@@ -2190,6 +2193,9 @@ static tree_t elab_sdf_instance_generics(tree_t t, const elab_ctx_t *ctx)
    const int nparams = tree_params(t);
    for (int i = 0; i < nparams; i++)
       tree_add_param(new, tree_param(t, i));
+
+   if (tree_has_spec(t))
+      tree_set_spec(new, tree_spec(t));
 
    hash_free(values);
    return new;
