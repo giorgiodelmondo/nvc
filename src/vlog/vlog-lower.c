@@ -90,6 +90,7 @@ typedef struct {
    mir_block_t exit_bb;
    mir_value_t mark;      // Set if there may be processes to terminate
    bool        is_task;   // Left by a return statement
+   int64_t     number;    // Used by a disable statement
 } block_info_t;
 
 struct _gen_stack {
@@ -13510,14 +13511,21 @@ static void vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    ident_t name = vlog_ident(v);
 
-   if (vlog_ival(v) != 0) {
-      // The statement is not inside the block
+   const int64_t number = vlog_ival(v);
+
+   bool outside = number != 0;
+   for (gen_stack_t *it = gs; outside && it != NULL; it = it->up)
+      outside = it->block == NULL || it->block->number != number;
+
+   if (outside) {
+      // The statement is not inside the block or other processes may
+      // execute it as well
       if (mir_get_kind(g->mu) == MIR_UNIT_FUNCTION)
          fatal_at(vlog_loc(v), "sorry, cannot disable %pQ from here", name);
 
       mir_type_t t_offset = mir_offset_type(g->mu);
       vlog_lower_terminate(g, FORK_STOP,
-                           mir_const(g->mu, t_offset, vlog_ival(v)));
+                           mir_const(g->mu, t_offset, number));
       return;
    }
 
@@ -13935,6 +13943,7 @@ static void vlog_lower_seq_block(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
          .name    = vlog_ident(v),
          .exit_bb = exit_bb,
          .mark    = vlog_lower_fork_mark(g, v),
+         .number  = vlog_ival(v),
       };
 
       gen_stack_t this = vlog_push_block(gs, &block);
@@ -17241,6 +17250,7 @@ static void vlog_lower_task_decl(mir_unit_t *mu, object_t *obj)
       .exit_bb = g.exit,
       .mark    = vlog_lower_fork_mark(&g, v),
       .is_task = true,
+      .number  = vlog_ival(v),
    };
 
    gen_stack_t top = {};

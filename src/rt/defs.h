@@ -103,6 +103,9 @@ typedef enum {
    FORK_STOP,       // Terminate the processes which execute a block
 } fork_op_t;
 
+// Set in the number of a block which is not part of a module
+#define DISABLE_GLOBAL (1 << 30)
+
 typedef enum {
    QUEUE_NEW = 0x40,      // Create a semaphore or mailbox
    QUEUE_ADD,             // Append to the message being built

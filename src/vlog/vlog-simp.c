@@ -1533,6 +1533,25 @@ static vlog_node_t simp_force(vlog_node_t v, simp_ctx_t *ctx)
    return stmts[0];
 }
 
+static void calls_task_cb(vlog_node_t v, void *context)
+{
+   bool *result = context;
+   *result |= !vlog_has_ref(v) || vlog_kind(vlog_ref(v)) == V_TASK_DECL;
+}
+
+static bool can_be_disabled(vlog_node_t v)
+{
+   // No other process can be inside a block that does not wait for
+   // anything but a task called by it may contain the disable statement
+
+   if (vlog_may_suspend(v))
+      return true;
+
+   bool calls_task = false;
+   vlog_visit_only(v, calls_task_cb, &calls_task, V_USER_TCALL);
+   return calls_task;
+}
+
 static vlog_node_t simp_block(vlog_node_t v)
 {
    // A block which is disabled from outside runs in a process of its own
@@ -1541,6 +1560,8 @@ static vlog_node_t simp_block(vlog_node_t v)
 
    const int64_t number = vlog_ival(v);
    if (number == 0 || !vlog_has_ident(v) || vlog_kind(v) == V_FORK)
+      return v;
+   else if (!can_be_disabled(v))
       return v;
 
    vlog_set_ival(v, 0);
@@ -1558,7 +1579,7 @@ static vlog_node_t simp_task_decl(vlog_node_t v)
    // The same for all statements of a task
 
    const int64_t number = vlog_ival(v);
-   if (number == 0 || vlog_stmts(v) == 0)
+   if (number == 0 || vlog_stmts(v) == 0 || !can_be_disabled(v))
       return v;
 
    vlog_node_t b = vlog_new(V_SEQ_BLOCK);

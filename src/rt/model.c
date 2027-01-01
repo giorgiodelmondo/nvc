@@ -4101,6 +4101,8 @@ static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
       child->fork->parent = parent;
       child->fork->adopted = true;
       child->fork->orphan = true;
+      if (child->fork->block == 0)
+         child->fork->block = f->block;   // Ends with the enclosing block
       APUSH(parent->fork->children, child);
    }
    ACLEAR(f->children);
@@ -8519,6 +8521,18 @@ static rt_proc_t *find_block(const proc_list_t *list, int64_t number)
    return NULL;
 }
 
+static void stop_block(rt_model_t *m, rt_scope_t *s, int64_t number)
+{
+   rt_proc_t *p;
+   while ((p = find_block(&(s->procs), number)) != NULL)
+      leave_fork(m, p, 0);
+
+   if (number & DISABLE_GLOBAL) {
+      for (int i = 0; i < s->children.count; i++)
+         stop_block(m, s->children.items[i], number);
+   }
+}
+
 int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
 {
    rt_model_t *m = get_model();
@@ -8625,10 +8639,13 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
 
    case FORK_STOP:
       // True if the active process was terminated too
+      if (arg0 & DISABLE_GLOBAL) {
+         stop_block(m, m->root, arg0);   // Called from any instance
+         return f->killed;
+      }
+
       for (rt_scope_t *s = proc->scope; s != NULL; s = s->parent) {
-         rt_proc_t *p;
-         while ((p = find_block(&(s->procs), arg0)) != NULL)
-            leave_fork(m, p, 0);
+         stop_block(m, s, arg0);
 
          if (s->kind != SCOPE_INSTANCE)
             break;

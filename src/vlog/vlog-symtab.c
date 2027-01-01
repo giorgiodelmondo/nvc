@@ -22,6 +22,7 @@
 #include "ident.h"
 #include "object.h"
 #include "printf.h"
+#include "rt/defs.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-symtab.h"
 #include "vlog/vlog-util.h"
@@ -222,6 +223,59 @@ static void find_block_cb(vlog_node_t v, void *context)
    }
 }
 
+static bool inside_module(vlog_symtab_t *st)
+{
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL && vlog_kind(s->container) == V_MODULE)
+         return true;
+   }
+
+   return false;
+}
+
+static int64_t disable_number(vlog_symtab_t *st)
+{
+   // The processes of a module may also run the blocks of packages and
+   // classes, which must have different numbers
+
+   ident_t unit = NULL;
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      if (s->container != NULL)
+         unit = object_ident(vlog_to_object(s->container)) ?: unit;
+   }
+
+   int64_t number = ++(st->ndisable);
+   if (unit != NULL)
+      number += (int64_t)(ident_hash(unit) & 0xffff) << 12;
+   if (!inside_module(st))
+      number |= DISABLE_GLOBAL;
+
+   return number;
+}
+
+static bool may_run_twice(vlog_scope_t *s)
+{
+   // True if several processes can execute a block declared in this scope
+   // at the same time
+
+   for (vlog_scope_t *it = s; it != NULL; it = it->parent) {
+      if (it->container == NULL)
+         continue;
+
+      switch (vlog_kind(it->container)) {
+      case V_TASK_DECL:
+      case V_FORK:
+         return true;
+      case V_FUNC_DECL:
+         return false;   // Cannot contain timing controls
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
 {
    // Find the block named by a disable statement in this scope.  A block
@@ -285,16 +339,23 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
          }
 
          if (vlog_ival(block) == 0)
-            vlog_set_ival(block, ++(st->ndisable));
+            vlog_set_ival(block, disable_number(st));
 
          vlog_set_ival(v, vlog_ival(block));
+      }
+      else if (may_run_twice(s)) {
+         // The statement is inside the block but ends it in all processes
+         if (vlog_ival(d) == 0)
+            vlog_set_ival(d, disable_number(st));
+
+         vlog_set_ival(v, vlog_ival(d));
       }
       break;
    case V_TASK_DECL:
       {
          for (vlog_scope_t *it = st->top; it != NULL; it = it->parent) {
             if (it->container == d)
-               return true;   // Inside the task
+               break;
             else if (it->container != NULL
                      && vlog_kind(it->container) == V_FUNC_DECL)
                return true;   // Cannot wait for a process
@@ -308,7 +369,7 @@ static bool bind_disable(vlog_symtab_t *st, vlog_scope_t *s, vlog_node_t v)
          }
 
          if (vlog_ival(d) == 0)
-            vlog_set_ival(d, ++(st->ndisable));
+            vlog_set_ival(d, disable_number(st));
 
          vlog_set_ival(v, vlog_ival(d));
       }
@@ -361,16 +422,6 @@ static bool can_declare_later(vlog_node_t v)
    default:
       return false;
    }
-}
-
-static bool inside_module(vlog_symtab_t *st)
-{
-   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
-      if (s->container != NULL && vlog_kind(s->container) == V_MODULE)
-         return true;
-   }
-
-   return false;
 }
 
 static void undeclared_error(vlog_symtab_t *st, vlog_node_t v)

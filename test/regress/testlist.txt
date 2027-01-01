@@ -2239,3 +2239,4 @@ repport1        verilog
 assignforce1    verilog
 delayedsig1     verilog
 enumneg1        verilog
+disall1         verilog
