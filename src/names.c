@@ -4135,6 +4135,23 @@ static tree_t overload_find_port(tree_t decl, tree_t param)
    return NULL;
 }
 
+static bool overload_argument_is_index(overload_t *o, tree_t d, tree_t p,
+                                       type_t type)
+{
+   // True if F(X) can be a call to D without arguments where the value of
+   // the parameter P is an index of the result
+
+   if (!o->could_be_index || tree_subkind(p) != P_POS || type == NULL)
+      return false;
+
+   type_t itype = get_call_index_type(o->nametab, d);
+   if (itype == NULL)
+      return false;
+
+   type_t index = index_type_of(itype, tree_pos(p));
+   return index != NULL && type_eq(index, type);
+}
+
 static void overload_next_argument(overload_t *o, tree_t p)
 {
    assert(tree_kind(p) == T_PARAM);
@@ -4201,10 +4218,16 @@ static void overload_next_argument(overload_t *o, tree_t p)
 
       if (first_match == -1 && found_port) {
          // No candidates matched this positional argument. Delete all
-         // those that were speculatively allowed through.
-         for (unsigned i = 0; i < wptr; i++)
-            overload_prune_candidate(o, i);
-         ATRIM(o->candidates, 0);
+         // those that were speculatively allowed through except where the
+         // value can be an index of the result.
+         unsigned wptr2 = 0;
+         for (unsigned i = 0; i < wptr; i++) {
+            if (overload_argument_is_index(o, o->candidates.items[i], p, type))
+               o->candidates.items[wptr2++] = o->candidates.items[i];
+            else
+               overload_prune_candidate(o, i);
+         }
+         ATRIM(o->candidates, wptr2);
       }
    }
 
@@ -4212,6 +4235,32 @@ static void overload_next_argument(overload_t *o, tree_t p)
    // cannot be an indexed name
    if (o->could_be_index && !type_is_discrete(type))
       o->could_be_index = false;
+
+   if (o->initial > 1 && o->candidates.count > 1 && type != NULL
+       && !type_is_none(type) && tree_subkind(p) == P_POS) {
+      // Remove functions without this argument where the value cannot be
+      // an index of the result unless that leaves none
+      LOCAL_BIT_MASK keep;
+      mask_init(&keep, o->candidates.count);
+
+      for (unsigned i = 0; i < o->candidates.count; i++) {
+         tree_t d = o->candidates.items[i];
+         if (overload_find_port(d, p) != NULL
+             || overload_argument_is_index(o, d, p, type))
+            mask_set(&keep, i);
+      }
+
+      if (mask_popcount(&keep) > 0) {
+         unsigned wptr = 0;
+         for (unsigned i = 0; i < o->candidates.count; i++) {
+            if (mask_test(&keep, i))
+               o->candidates.items[wptr++] = o->candidates.items[i];
+            else
+               overload_prune_candidate(o, i);
+         }
+         ATRIM(o->candidates, wptr);
+      }
+   }
 
    if (type != NULL && type_is_none(type))
       o->error = true;  // Suppress further errors
