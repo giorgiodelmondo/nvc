@@ -224,6 +224,7 @@ static void elab_vhdl_block(tree_t t, const elab_ctx_t *ctx);
 static void elab_vhdl_processes(tree_t t, const elab_ctx_t *ctx);
 static void elab_vhdl_sub_blocks(tree_t t, const elab_ctx_t *ctx);
 static void elab_verilog_sub_blocks(vlog_node_t v, const elab_ctx_t *ctx);
+static void elab_split_gate_arrays(vlog_node_t body);
 static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx);
 static void elab_decls(tree_t t, const elab_ctx_t *ctx);
 static void elab_push_scope(tree_t t, elab_ctx_t *ctx);
@@ -4782,6 +4783,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       tree_set_loc(ei->block, vlog_loc(list));
       tree_set_ident(ei->block, ndotted);
 
+      elab_split_gate_arrays(ei->body);
       vlog_trans(ei->body, ei->block);
 
       if (ncells > 0) {
@@ -5026,6 +5028,7 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
       tree_set_loc(block, vlog_loc(v));
       tree_set_ident(block, ndotted);
 
+      elab_split_gate_arrays(body);
       vlog_trans(body, block);
       vlog_lower_instance(ctx->mir, body, ctx->cloned, block);
 
@@ -5265,6 +5268,110 @@ static void elab_verilog_message(vlog_node_t v, const elab_ctx_t *ctx)
       diag_printf(d, "%s in %s", istr(id), istr(scope));
    diag_hint(d, vlog_loc(v), "while elaborating %s", istr(scope));
    diag_emit(d);
+}
+
+static int elab_shared_gate_output(vlog_node_t v)
+{
+   // Returns the number of gates in an array which all drive the same net
+   // or zero
+
+   if (vlog_kind(v) != V_GATE_INST || vlog_ranges(v) == 0
+       || vlog_kind(vlog_target(v)) == V_CONCAT)
+      return 0;
+
+   switch (vlog_subkind(v)) {
+   case V_GATE_TRAN:
+   case V_GATE_RTRAN:
+   case V_GATE_TRANIF0:
+   case V_GATE_TRANIF1:
+   case V_GATE_RTRANIF0:
+   case V_GATE_RTRANIF1:
+      return 0;
+   default:
+      break;
+   }
+
+   int64_t left, right;
+   if (!vlog_bounds(vlog_range(v, 0), &left, &right))
+      return 0;
+
+   const unsigned ninst = vlog_size(vlog_range(v, 0));
+   if (ninst == 1 || vlog_width(vlog_target(v)) != 1)
+      return 0;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) != V_STRENGTH && vlog_width(p) != 1
+          && vlog_width(p) != ninst)
+         return 0;   // There is an error when this is lowered
+   }
+
+   return ninst;
+}
+
+static void elab_split_gate(vlog_node_t body, vlog_node_t v, int ninst)
+{
+   // Every gate has its own driver, see 1800-2023 section 28.3.6
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < ninst; i++) {
+      vlog_node_t g = vlog_new(V_GATE_INST);
+      vlog_set_loc(g, vlog_loc(v));
+      vlog_set_ident(g, ident_sprintf("%s[%d]", istr(vlog_ident(v)), i));
+      vlog_set_subkind(g, vlog_subkind(v));
+      vlog_set_target(g, vlog_target(v));
+      if (vlog_has_delay(v))
+         vlog_set_delay(g, vlog_delay(v));
+
+      for (int j = 0; j < nparams; j++) {
+         vlog_node_t p = vlog_param(v, j);
+         if (vlog_kind(p) != V_STRENGTH && vlog_width(p) != 1) {
+            vlog_node_t bit = vlog_slice(p, i, 1);
+            if (bit == NULL) {
+               vlog_node_t pos = vlog_new(V_NUMBER);
+               vlog_set_loc(pos, vlog_loc(p));
+               vlog_set_number(pos, number_from_int(i));
+
+               bit = vlog_new(V_BINARY);
+               vlog_set_loc(bit, vlog_loc(p));
+               vlog_set_subkind(bit, V_BINARY_SHIFT_RL);
+               vlog_set_left(bit, p);
+               vlog_set_right(bit, pos);
+            }
+            p = bit;
+         }
+
+         vlog_add_param(g, p);
+      }
+
+      vlog_add_stmt(body, g);
+   }
+}
+
+static void elab_split_gate_arrays(vlog_node_t body)
+{
+   bool found = false;
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; !found && i < nstmts; i++)
+      found = elab_shared_gate_output(vlog_stmt(body, i)) > 0;
+
+   if (!found)
+      return;
+
+   vlog_node_t *stmts LOCAL = xmalloc_array(nstmts, sizeof(vlog_node_t));
+   for (int i = 0; i < nstmts; i++)
+      stmts[i] = vlog_stmt(body, i);
+
+   vlog_trim_stmts(body);
+
+   for (int i = 0; i < nstmts; i++) {
+      const int ninst = elab_shared_gate_output(stmts[i]);
+      if (ninst > 0)
+         elab_split_gate(body, stmts[i], ninst);
+      else
+         vlog_add_stmt(body, stmts[i]);
+   }
 }
 
 static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
