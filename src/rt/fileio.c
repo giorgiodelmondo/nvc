@@ -225,6 +225,17 @@ void __nvc_file_close(jit_scalar_t *args)
    *handle = 0;
 }
 
+static void file_read_failed(file_slot_t *slot, bool at_end)
+{
+   if (ferror(slot->file))
+      jit_msg(NULL, DIAG_FATAL, "read from file failed");
+   else if (at_end)
+      jit_msg(NULL, DIAG_FATAL, "read past the end of file %s", slot->name);
+   else
+      jit_msg(NULL, DIAG_FATAL, "file %s ends in the middle of a value",
+              slot->name);
+}
+
 DLLEXPORT
 void __nvc_endfile(jit_scalar_t *args)
 {
@@ -241,6 +252,23 @@ void __nvc_endfile(jit_scalar_t *args)
       ungetc(c, slot->file);
       args[0].integer = 0;
    }
+}
+
+DLLEXPORT
+void __nvc_read_char(jit_scalar_t *args)
+{
+   file_handle_t *handle = args[1].pointer;
+   const bool first = args[2].integer;
+
+   file_slot_t *slot = decode_handle(*handle);
+   if (slot == NULL)
+      jit_msg(NULL, DIAG_FATAL, "read from closed file");
+
+   int c = fgetc(slot->file);
+   if (c == EOF && (first || ferror(slot->file)))
+      file_read_failed(slot, true);
+
+   args[0].integer = c == EOF ? -1 : c;
 }
 
 DLLEXPORT
@@ -477,17 +505,6 @@ void x_file_write(void **_fp, void *data, int64_t size, int64_t count)
 
    if (fwrite(data, size, count, slot->file) != count)
       jit_msg(NULL, DIAG_FATAL, "write to file failed");
-}
-
-static void file_read_failed(file_slot_t *slot, bool at_end)
-{
-   if (ferror(slot->file))
-      jit_msg(NULL, DIAG_FATAL, "read from file failed");
-   else if (at_end)
-      jit_msg(NULL, DIAG_FATAL, "read past the end of file %s", slot->name);
-   else
-      jit_msg(NULL, DIAG_FATAL, "file %s ends in the middle of a value",
-              slot->name);
 }
 
 int64_t x_file_read(void **_fp, void *data, int64_t size, int64_t count,

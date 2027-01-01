@@ -1,0 +1,2 @@
+last line
+read past the end of file textio9.a

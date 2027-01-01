@@ -668,10 +668,21 @@ package body textio is
     constant LINE_BUFFER_SIZE : positive := 127;
 
     procedure readline (file f: text; l: inout line) is
-        variable tmp  : line;
-        variable ch   : string(1 to 1);
-        variable used : natural;
-        variable got  : integer;
+        -- Returns -1 at the end of the file, which is an error if FIRST
+        impure function read_char (file f : text;
+                                   first  : boolean ) return integer is
+        begin
+            return -1;          -- Has a foreign implementation
+        end function;
+
+        attribute foreign of read_char : function is
+            "INTERNAL __nvc_read_char";
+
+        variable tmp   : line;
+        variable code  : integer;
+        variable ch    : character;
+        variable used  : natural;
+        variable first : boolean := true;
     begin
         if l /= null then
             deallocate(l);
@@ -679,19 +690,20 @@ package body textio is
 
         tmp := new string(1 to LINE_BUFFER_SIZE);
         loop
-            read(f, ch, got);
-            exit when got /= 1;
+            code := read_char(f, first);
+            exit when code < 0;  -- The last line may end without LF
 
-            next when ch(1) = CR;
+            first := false;
+            ch := character'val(code);
 
-            if ch(1) = LF then
+            if ch = LF then
                 exit;
-            else
+            elsif ch /= CR then
                 if used = tmp'length then
                     grow(tmp, LINE_BUFFER_SIZE, used);
                 end if;
                 used := used + 1;
-                tmp(used) := ch(1);
+                tmp(used) := ch;
             end if;
         end loop;
 

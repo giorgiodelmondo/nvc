@@ -67,6 +67,7 @@
 
   # Exported from src/rt/fileio.c
   __nvc_endfile;
+  __nvc_read_char;
   __nvc_file_canseek;
   __nvc_file_close;
   __nvc_file_mode;
