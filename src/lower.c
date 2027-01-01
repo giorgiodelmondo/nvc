@@ -169,6 +169,9 @@ static void lower_driver_field_cb(lower_unit_t *lu, tree_t field,
                                   vcode_reg_t locus, void *__ctx);
 static void lower_dependencies(lower_unit_t *lu, tree_t unit);
 static bool lower_push_package_scope(tree_t pack);
+static bool lower_is_arith_call(tree_t expr);
+static vcode_reg_t lower_arith_call(lower_unit_t *lu, tree_t fcall,
+                                    vcode_type_t wide);
 
 typedef vcode_reg_t (*lower_signal_flag_fn_t)(vcode_reg_t, vcode_reg_t);
 typedef vcode_reg_t (*arith_fn_t)(vcode_reg_t, vcode_reg_t);
@@ -1407,6 +1410,9 @@ static vcode_reg_t lower_subprogram_arg(lower_unit_t *lu, tree_t fcall,
       lower_check_scalar_bounds(lu, scalar_reg, port_type, value, port);
       return reg;
    }
+   else if (type_kind(port_type) == T_REAL
+            && is_open_coded_builtin(tree_subkind(decl)))
+      return reg;   // The operators are those of the base type
    else {
       lower_check_scalar_bounds(lu, reg, port_type, value, port);
       return reg;
@@ -2333,12 +2339,174 @@ static vcode_reg_t lower_std_ulogic_op(lower_unit_t *lu, tree_t fcall,
    return result_reg;
 }
 
+static bool lower_is_arith_call(tree_t expr)
+{
+   // True for a call to a predefined operator whose result has the base
+   // type of its left operand
+
+   if (tree_kind(expr) != T_FCALL)
+      return false;
+
+   switch (tree_subkind(tree_ref(expr))) {
+   case S_ADD:
+   case S_SUB:
+   case S_MUL:
+   case S_DIV:
+   case S_MOD:
+   case S_REM:
+   case S_EXP:
+   case S_NEGATE:
+   case S_ABS:
+   case S_IDENTITY:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static vcode_type_t lower_wide_type(type_t type)
+{
+   // LRM 08 section 5.2.3.1: the range in an integer type definition is
+   // that of a subtype and the operators are those of the base type which
+   // may have a larger range.  Returns the type used for the intermediate
+   // values of expressions or VCODE_INVALID_TYPE if the normal type will do.
+
+   type_t base = type_base_recur(type);
+   if (type_kind(base) != T_INTEGER)
+      return VCODE_INVALID_TYPE;
+
+   int64_t low, high;
+   if (!folded_bounds(type_dim(base, 0), &low, &high) || low > high)
+      return VCODE_INVALID_TYPE;
+   else if (low == INT32_MIN && high == INT32_MAX)
+      return VCODE_INVALID_TYPE;
+   else if (low >= INT32_MIN && high <= INT32_MAX)
+      return vtype_int(INT32_MIN, INT32_MAX);
+   else if (low == INT64_MIN && high == INT64_MAX)
+      return VCODE_INVALID_TYPE;
+   else
+      return vtype_int(INT64_MIN, INT64_MAX);
+}
+
+static vcode_reg_t lower_wide_value(lower_unit_t *lu, tree_t value,
+                                    vcode_type_t wide)
+{
+   int64_t folded;
+   if (folded_int(value, &folded))
+      return emit_const(wide, folded);
+   else if (lower_is_arith_call(value))
+      return lower_arith_call(lu, value, wide);
+   else
+      return emit_cast(wide, VCODE_INVALID_STAMP, lower_rvalue(lu, value));
+}
+
+static vcode_reg_t lower_arith_call(lower_unit_t *lu, tree_t fcall,
+                                    vcode_type_t wide)
+{
+   // Evaluate a predefined operator and its operands with a wide type
+
+   const subprogram_kind_t kind = tree_subkind(tree_ref(fcall));
+
+   vcode_reg_t r0 = lower_wide_value(lu, tree_value(tree_param(fcall, 0)), wide);
+
+   switch (kind) {
+   case S_NEGATE:
+      return emit_trap_neg(r0, lower_debug_locus(fcall));
+   case S_ABS:
+      return emit_abs(r0);
+   case S_IDENTITY:
+      return r0;
+   case S_EXP:
+      {
+         vcode_reg_t r1 = lower_subprogram_arg(lu, fcall, 1, VCODE_INVALID_REG);
+         emit_exponent_check(r1, lower_debug_locus(fcall));
+         return lower_arith(fcall, kind, r0,
+                            emit_cast(wide, VCODE_INVALID_STAMP, r1));
+      }
+   default:
+      {
+         tree_t right = tree_value(tree_param(fcall, 1));
+         vcode_reg_t r1 = lower_wide_value(lu, right, wide);
+
+         if (kind == S_DIV || kind == S_MOD || kind == S_REM)
+            emit_zero_check(r1, lower_debug_locus(fcall));
+
+         return lower_arith(fcall, kind, r0, r1);
+      }
+   }
+}
+
+static bool lower_has_wide_operand(tree_t fcall, type_t type)
+{
+   int64_t low, high, folded;
+   if (!folded_bounds(type_dim(type_base_recur(type), 0), &low, &high))
+      return false;
+
+   const int nparams = tree_params(fcall);
+   for (int i = 0; i < nparams; i++) {
+      tree_t value = tree_value(tree_param(fcall, i));
+      if (folded_int(value, &folded)) {
+         if (folded < low || folded > high)
+            return true;
+      }
+      else if (lower_is_arith_call(value))
+         return true;
+   }
+
+   return false;
+}
+
+static vcode_reg_t lower_wide_builtin(lower_unit_t *lu, tree_t fcall,
+                                      subprogram_kind_t builtin,
+                                      vcode_reg_t *out_r0, vcode_reg_t *out_r1)
+{
+   // Returns VCODE_INVALID_REG if the operands can have the normal type
+
+   switch (builtin) {
+   case S_SCALAR_EQ:
+   case S_SCALAR_NEQ:
+   case S_SCALAR_LT:
+   case S_SCALAR_GT:
+   case S_SCALAR_LE:
+   case S_SCALAR_GE:
+      break;
+   default:
+      if (!lower_is_arith_call(fcall))
+         return VCODE_INVALID_REG;
+   }
+
+   type_t type = lower_arg_type(fcall, 0);
+   vcode_type_t wide = lower_wide_type(type);
+   if (wide == VCODE_INVALID_TYPE || !lower_has_wide_operand(fcall, type))
+      return VCODE_INVALID_REG;
+
+   if (lower_is_arith_call(fcall)) {
+      type_t base = type_base_recur(type);
+      vcode_reg_t result = lower_arith_call(lu, fcall, wide);
+      lower_check_scalar_bounds(lu, result, base, fcall, NULL);
+      return emit_cast(lower_type(base), VCODE_INVALID_STAMP, result);
+   }
+
+   vcode_reg_t r0 = lower_wide_value(lu, tree_value(tree_param(fcall, 0)), wide);
+   vcode_reg_t r1 = lower_wide_value(lu, tree_value(tree_param(fcall, 1)), wide);
+
+   if (out_r0 != NULL) *out_r0 = r0;
+   if (out_r1 != NULL) *out_r1 = r1;
+
+   return lower_comparison(lu, fcall, builtin, r0, r1);
+}
+
 static vcode_reg_t lower_builtin(lower_unit_t *lu, tree_t fcall,
                                  subprogram_kind_t builtin,
                                  vcode_reg_t *out_r0, vcode_reg_t *out_r1)
 {
    if (vhdl_is_short_circuit(builtin))
       return lower_short_circuit(lu, fcall, builtin);
+
+   vcode_reg_t wide_reg =
+      lower_wide_builtin(lu, fcall, builtin, out_r0, out_r1);
+   if (wide_reg != VCODE_INVALID_REG)
+      return wide_reg;
 
    vcode_reg_t r0 = lower_subprogram_arg(lu, fcall, 0, VCODE_INVALID_REG);
    vcode_reg_t r1 = lower_subprogram_arg(lu, fcall, 1, VCODE_INVALID_REG);
@@ -5438,6 +5606,18 @@ static vcode_reg_t lower_type_conv(lower_unit_t *lu, tree_t expr)
 
    type_t from = tree_type(value);
    type_t to   = tree_type(expr);
+
+   vcode_type_t wide;
+   if (lower_is_arith_call(value)
+       && (wide = lower_wide_type(from)) != VCODE_INVALID_TYPE) {
+      type_t to_base = type_base_recur(to);
+      vcode_reg_t wide_reg = lower_arith_call(lu, value, wide);
+
+      if (type_kind(to_base) != T_REAL)
+         lower_check_scalar_bounds(lu, wide_reg, to, expr, NULL);
+
+      return emit_cast(lower_type(to), VCODE_INVALID_STAMP, wide_reg);
+   }
 
    vcode_reg_t value_reg = lower_rvalue(lu, value);
    return lower_conversion(lu, value_reg, expr, from, to);

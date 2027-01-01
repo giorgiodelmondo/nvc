@@ -125,6 +125,48 @@ static void bounds_check_scalar(tree_t value, type_t type, tree_t hint)
    }
 }
 
+static bool bounds_is_base_operand(tree_t decl, type_t type, tree_t value)
+{
+   // LRM 08 section 5.2.3.1: the operands of a predefined operator belong
+   // to the base type whose range may be larger than the declared one
+
+   switch (tree_subkind(decl)) {
+   case S_ADD:
+   case S_SUB:
+   case S_MUL:
+   case S_DIV:
+   case S_MOD:
+   case S_REM:
+   case S_NEGATE:
+   case S_ABS:
+   case S_IDENTITY:
+   case S_SCALAR_EQ:
+   case S_SCALAR_NEQ:
+   case S_SCALAR_LT:
+   case S_SCALAR_LE:
+   case S_SCALAR_GT:
+   case S_SCALAR_GE:
+      break;
+   case S_EXP:
+      if (type_kind(type) == T_REAL)
+         break;
+      // Fall-through
+   default:
+      return false;
+   }
+
+   int64_t folded;
+   switch (type_kind(type)) {
+   case T_REAL:
+      return true;
+   case T_INTEGER:
+      return folded_int(value, &folded)
+         && folded >= INT32_MIN && folded <= INT32_MAX;
+   default:
+      return false;
+   }
+}
+
 static void bounds_check_array(tree_t value, type_t type, tree_t hint)
 {
    if (type_is_unconstrained(type))
@@ -288,7 +330,8 @@ static tree_t bounds_check_call_args(tree_t t)
             }
          }
       }
-      else if (type_is_scalar(ftype))
+      else if (type_is_scalar(ftype)
+               && !bounds_is_base_operand(decl, ftype, value))
          bounds_check_scalar(value, ftype, port);
    }
 
