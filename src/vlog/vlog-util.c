@@ -91,7 +91,22 @@ bool vlog_get_const(vlog_node_t v, int64_t *value)
    case V_PARAM_DECL:
       return vlog_get_const(vlog_value(v), value);
    case V_ENUM_NAME:
-      return vlog_has_value(v) && vlog_get_const(vlog_value(v), value);
+      {
+         if (!vlog_has_value(v) || !vlog_get_const(vlog_value(v), value))
+            return false;
+
+         // The value is converted to the base type
+         const unsigned width = vlog_width(v);
+         if (width > 0 && width < 64) {
+            const uint64_t bits = (uint64_t)*value << (64 - width);
+            if (vlog_is_signed(v))
+               *value = (int64_t)bits >> (64 - width);
+            else
+               *value = bits >> (64 - width);
+         }
+
+         return true;
+      }
    case V_CONCAT:
       if (vlog_params(v) == 1 && !vlog_has_value(v))
          return vlog_get_const(vlog_param(v, 0), value);

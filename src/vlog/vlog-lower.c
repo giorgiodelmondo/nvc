@@ -9169,7 +9169,7 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
          fatal_at(vlog_loc(vlog_param(v, 0)), "sorry, the argument of %pQ "
                   "must be a constant", vlog_ident(v));
 
-      step %= ndecls;
+      step = (uint32_t)step % ndecls;   // The argument is an int unsigned
       if (method == V_METHOD_ENUM_PREV)
          step = -step;
       if (step < 0)
