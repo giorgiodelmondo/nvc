@@ -514,6 +514,36 @@ static ident_t p_macro_identifier(void)
    return len > 0 ? ident_new_n(text, len) : id;
 }
 
+static bool at_joined_identifier(scan_buf_t buf)
+{
+   // Must not consume any input, see p_named_macro_usage
+
+   char ch;
+   for (int i = 0; i < 2; i++) {
+      if (!scan_next(&buf, &ch) || ch != '`')
+         return false;
+   }
+
+   return scan_peek(buf, &ch) && (isalnum_iso88591(ch) || ch == '_');
+}
+
+static ident_t p_joined_macro_identifier(void)
+{
+   // The name in a directive which is part of the text of a macro may be
+   // made of several parts such as PREFIX_``ARG
+
+   ident_t name = p_macro_identifier();
+
+   while (macro_locs.count > 0 && at_joined_identifier(get_input_buffer())) {
+      consume(tMACROJOIN);
+
+      ident_t part = p_macro_identifier();
+      name = ident_sprintf("%s%s", istr(name), istr(part));
+   }
+
+   return name;
+}
+
 static void p_formal_argument_space(void)
 {
    // New lines and comments are allowed between the formal arguments
@@ -600,7 +630,7 @@ static macro_t *p_text_macro_name(void)
    optional(tWHITESPACE);
 
    macro_t *m = xcalloc(sizeof(macro_t));
-   m->name = p_macro_identifier();
+   m->name = p_joined_macro_identifier();
    m->loc  = state.last_loc;
    m->text = tb_new();
 
@@ -1039,19 +1069,6 @@ static void p_list_of_actual_arguments(macro_t *m)
 
 static void p_named_macro_usage(ident_t name);
 
-static bool at_joined_identifier(scan_buf_t buf)
-{
-   // Must not consume any input, see p_named_macro_usage
-
-   char ch;
-   for (int i = 0; i < 2; i++) {
-      if (!scan_next(&buf, &ch) || ch != '`')
-         return false;
-   }
-
-   return scan_peek(buf, &ch) && (isalnum_iso88591(ch) || ch == '_');
-}
-
 static void p_text_macro_usage(void)
 {
    // `text_macro_identifier [ ( list_of_actual_arguments ) ]
@@ -1289,7 +1306,7 @@ static bool p_ifdef_condition(void)
    switch (peek()) {
    case tID:
       {
-         ident_t id = p_macro_identifier();
+         ident_t id = p_joined_macro_identifier();
          cond = hash_get(macros, id) != NULL;
       }
       break;
@@ -1470,7 +1487,7 @@ static void p_undef_compiler_directive(void)
 
    optional(tWHITESPACE);
 
-   ident_t id = p_macro_identifier();
+   ident_t id = p_joined_macro_identifier();
 
    hash_delete(macros, id);
 }
