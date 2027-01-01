@@ -1172,15 +1172,57 @@ static vlog_node_t loop_bound(vlog_node_t v, int nth)
    return c;
 }
 
+static vlog_node_t loop_if(vlog_node_t test, vlog_node_t loop)
+{
+   // Conditional statement in the body of a loop
+
+   vlog_node_t c = vlog_new(V_COND);
+   vlog_set_loc(c, vlog_loc(loop));
+   vlog_set_value(c, test);
+
+   vlog_node_t s = vlog_new(V_IF);
+   vlog_set_loc(s, vlog_loc(loop));
+   vlog_add_cond(s, c);
+
+   vlog_add_stmt(loop, s);
+   return c;
+}
+
+static void add_writemem_print(vlog_node_t block, vlog_node_t v,
+                               vlog_node_t file, const char *name,
+                               vlog_node_t addr, vlog_node_t elem)
+{
+   vlog_node_t print = vlog_new(V_SYS_TCALL);
+   vlog_set_loc(print, vlog_loc(v));
+   vlog_set_ident(print, ident_new(name));
+   vlog_set_ival(print, vlog_ival(v));
+   vlog_add_param(print, file);
+
+   if (addr != NULL) {
+      vlog_node_t fmt = vlog_new(V_STRING);
+      vlog_set_loc(fmt, vlog_loc(v));
+      vlog_set_number(fmt, number_from_string("@%0h", 4));
+
+      vlog_add_param(print, fmt);
+      vlog_add_param(print, addr);
+   }
+   else
+      vlog_add_param(print, elem);
+
+   vlog_add_stmt(block, print);
+}
+
 static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
 {
-   // Write the elements with $fdisplay
+   // Write the elements with $fdisplay.  The file has the addresses only
+   // for an associative array, see 1800-2023 section 21.5.3.
 
    const loc_t *loc = vlog_loc(v);
    vlog_node_t mem = vlog_param(v, 1);
    const int nparams = vlog_params(v);
 
-   if (nparams < 4 && vlog_assoc_dim(mem) != NULL)
+   vlog_node_t assoc = vlog_assoc_dim(mem);
+   if (nparams < 4 && assoc != NULL && !vlog_has_type(assoc))
       return v;   // The addresses are not known
 
    vlog_node_t b = vlog_new(V_SEQ_BLOCK);
@@ -1213,8 +1255,12 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
    vlog_node_t one = loop_number(1, loc);
 
    add_loop_assign(b, file, open);
-   add_loop_assign(b, addr, loop_bound(v, 2));
-   add_loop_assign(b, last, loop_bound(v, 3));
+
+   if (assoc == NULL || nparams > 2)
+      add_loop_assign(b, addr, loop_bound(v, 2));
+
+   if (assoc == NULL || nparams > 3)
+      add_loop_assign(b, last, loop_bound(v, 3));
 
    // The addresses go down if the first is the highest
    vlog_node_t dir = one;
@@ -1227,21 +1273,53 @@ static vlog_node_t simp_writemem(vlog_node_t v, bool hex)
    }
    add_loop_assign(b, step, dir);
 
-   vlog_node_t loop = vlog_new(V_WHILE);
-   vlog_set_loc(loop, loc);
-   vlog_set_value(loop, loop_binary(V_BINARY_LOG_NEQ, addr,
-                                    loop_binary(V_BINARY_PLUS, last, step)));
+   const char *print = hex ? "$fdisplayh" : "$fdisplayb";
 
-   vlog_node_t print = vlog_new(V_SYS_TCALL);
-   vlog_set_loc(print, loc);
-   vlog_set_ident(print, ident_new(hex ? "$fdisplayh" : "$fdisplayb"));
-   vlog_set_ival(print, vlog_ival(v));
-   vlog_add_param(print, file);
-   vlog_add_param(print, elem);
-   vlog_add_stmt(loop, print);
+   if (assoc != NULL && nparams < 4) {
+      vlog_node_t loop = vlog_new(V_FOREACH);
+      vlog_set_loc(loop, loc);
+      vlog_set_value(loop, mem);
 
-   add_loop_assign(loop, addr, loop_binary(V_BINARY_PLUS, addr, step));
-   vlog_add_stmt(b, loop);
+      vlog_node_t key = add_loop_local(loop, "key", vlog_type(assoc));
+
+      vlog_node_t next = vlog_new(V_BIT_SELECT);
+      vlog_set_loc(next, vlog_loc(mem));
+      vlog_set_value(next, mem);
+      vlog_add_param(next, key);
+
+      vlog_node_t body = loop;
+      if (nparams > 2)
+         body = loop_if(loop_binary(V_BINARY_GEQ, key, addr), loop);
+
+      add_writemem_print(body, v, file, print, key, NULL);
+      add_writemem_print(body, v, file, print, NULL, next);
+      vlog_add_stmt(b, loop);
+   }
+   else {
+      vlog_node_t loop = vlog_new(V_WHILE);
+      vlog_set_loc(loop, loc);
+      vlog_set_value(loop, loop_binary(V_BINARY_LOG_NEQ, addr,
+                                       loop_binary(V_BINARY_PLUS, last,
+                                                   step)));
+
+      vlog_node_t body = loop;
+      if (assoc != NULL) {
+         vlog_node_t exists = vlog_new(V_ARRAY_METHOD);
+         vlog_set_loc(exists, loc);
+         vlog_set_ident(exists, ident_new("exists"));
+         vlog_set_subkind(exists, V_METHOD_ASSOC_EXISTS);
+         vlog_set_value(exists, mem);
+         vlog_add_param(exists, addr);
+
+         body = loop_if(exists, loop);
+         add_writemem_print(body, v, file, print, addr, NULL);
+      }
+
+      add_writemem_print(body, v, file, print, NULL, elem);
+
+      add_loop_assign(loop, addr, loop_binary(V_BINARY_PLUS, addr, step));
+      vlog_add_stmt(b, loop);
+   }
 
    vlog_node_t close = vlog_new(V_SYS_TCALL);
    vlog_set_loc(close, loc);

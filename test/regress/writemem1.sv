@@ -1,6 +1,7 @@
 // $writememh and $writememb of dynamic and associative arrays
 module writemem1;
-  logic [11:0] aa [int unsigned], back [0:9], dyn [];
+  logic [11:0] aa [int unsigned], back [0:9], dyn [],
+    far [100:103], far2 [100:103];
   byte q [$];
   logic [7:0] n = 8'd4;
   task check(input string what, input [11:0] a, b);
@@ -9,12 +10,12 @@ module writemem1;
   initial begin
     aa[100] = 12'habc; aa[101] = 12'h00x; aa[103] = 12'h123;
     $writememh("writemem1.txt", aa, 100, 103);
-    $readmemh("writemem1.txt", back, 2, 5);
-    check("assoc 100", back[2], 12'habc); check("assoc 101", back[3], 12'h00x);
-    check("assoc 102", back[4], 12'hxxx); check("assoc 103", back[5], 12'h123);
+    $readmemh("writemem1.txt", far);
+    check("assoc 100", far[100], 12'habc); check("assoc 101", far[101], 12'h00x);
+    check("assoc 102", far[102], 12'hxxx); check("assoc 103", far[103], 12'h123);
     $writememb("writemem1.txt", aa, 103, 100);
-    $readmemb("writemem1.txt", back, 0, 3);
-    check("down 103", back[0], 12'h123); check("down 100", back[3], 12'habc);
+    $readmemb("writemem1.txt", far2);
+    check("down 103", far2[103], 12'h123); check("down 100", far2[100], 12'habc);
     dyn = '{1, 2, 3, 4};
     $writememh("writemem1.txt", dyn);
     $readmemh("writemem1.txt", back, 0, 3);
