@@ -1492,7 +1492,10 @@ static int verilog_keyword(int token, vlog_version_t vers)
    vlog_version_t cur;
    const bool explicit = get_verilog_keywords(&cur);
 
-   if (cur >= vers)
+   // The only difference is in the words of library configurations
+   if (cur == VLOG_1364_2001_NOCONFIG && vers == VLOG_1364_2001)
+      return token;
+   else if (cur >= vers)
       return token;
 
    static bool warned = false;
