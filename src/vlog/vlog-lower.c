@@ -14218,8 +14218,12 @@ static void vlog_find_inputs_cb(vlog_node_t v, void *context)
          }
       }
       break;
-   case V_LOCAL_DECL:
    case V_VAR_DECL:
+      // Stored in the module like the other signals
+      if (vlog_is_string(v) || vlog_is_handle_object(v))
+         fi->reject = true;
+      break;
+   case V_LOCAL_DECL:
       if (vlog_is_string(v) || vlog_is_handle_object(v))
          fi->reject = true;
       else if (!fi->in_func && !vlog_has_value(v)
@@ -17047,7 +17051,8 @@ static void vlog_lower_locals(vlog_gen_t *g, vlog_node_t v)
             int hops;
             if (!mir_is_null(mir_search_object(g->mu, d, &hops)))
                break;   // Static variable declared inside a fork
-            else if (vlog_package_subr(g, d) != NULL)
+            else if (vlog_package_subr(g, d) != NULL
+                     || (!g->constfunc && vlog_is_package_var(d)))
                break;   // Stored in the package
 
             const type_info_t *ti = vlog_decl_info(g, d);

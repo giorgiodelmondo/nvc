@@ -2251,3 +2251,4 @@ uwire1          verilog
 vlogchk1        shell
 tfevent1        verilog
 stmtlabel1      verilog
+hierlocal1      verilog

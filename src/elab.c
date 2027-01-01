@@ -60,6 +60,8 @@ typedef struct {
    rt_scope_t  *scope;
 } elab_href_t;
 
+typedef A(vlog_node_t) node_list_t;
+
 typedef A(elab_href_t) href_list_t;
 
 typedef struct {
@@ -148,6 +150,7 @@ typedef struct _elab_ctx {
    hash_t           *blockcache;
    bool              shared;      // Generate blocks can be shared
    hset_t           *names;       // Dotted names of the Verilog scopes
+   hset_t           *paths;       // Parts of the hierarchical names
 } elab_ctx_t;
 
 typedef struct {
@@ -189,6 +192,9 @@ typedef struct {
    bound_module_t *bound;
    unsigned  count;
    unsigned  unique;
+   vlog_node_t static_copy;  // With local variables stored in the module
+   unsigned  nstatic;
+   bool      visited;        // The names in it were collected
 } mod_cache_t;
 
 typedef struct {
@@ -2413,6 +2419,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->packages = parent->packages;
    ctx->blockcache = parent->blockcache;
    ctx->names    = parent->names;
+   ctx->paths    = parent->paths;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -4198,6 +4205,132 @@ static vlog_node_t elab_bound_module(vlog_node_t mod, const elab_ctx_t *ctx)
    return bm->module;
 }
 
+static void elab_collect_paths_cb(vlog_node_t v, void *arg)
+{
+   // Remember each pair of names as it is not known yet which of these are
+   // blocks and variables
+
+   elab_ctx_t *ctx = arg;
+
+   for (; vlog_has_value(v); v = vlog_value(v)) {
+      vlog_node_t prefix = vlog_value(v);
+      hset_insert(ctx->paths,
+                  ident_prefix(vlog_ident(prefix), vlog_ident(v), '.'));
+   }
+}
+
+typedef struct {
+   hset_t      *paths;
+   node_list_t  decls;
+} elab_static_t;
+
+static void elab_find_static_cb(vlog_node_t v, void *arg)
+{
+   elab_static_t *es = arg;
+
+   switch (vlog_kind(v)) {
+   case V_SEQ_BLOCK:
+   case V_FORK:
+   case V_TASK_DECL:
+   case V_FUNC_DECL:
+      break;
+   default:
+      return;
+   }
+
+   if (!vlog_has_ident(v))
+      return;
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_kind(d) == V_LOCAL_DECL && !vlog_has_value(d)
+          && !(vlog_flags(d) & VLOG_F_AUTOMATIC)
+          && hset_contains(es->paths,
+                           ident_prefix(vlog_ident(v), vlog_ident(d), '.')))
+         APUSH(es->decls, d);
+   }
+}
+
+static void elab_move_static(vlog_node_t scope, elab_static_t *es)
+{
+   ARESIZE(es->decls, 0);
+   vlog_visit(scope, elab_find_static_cb, es);
+
+   for (int i = 0; i < es->decls.count; i++) {
+      vlog_node_t d = es->decls.items[i];
+      const loc_t *loc = vlog_loc(d);
+
+      ident_t name, base =
+         ident_sprintf("%s#%d#%d", istr(vlog_ident(d)), loc->first_line,
+                       loc->first_column);
+
+      bool used = true;
+      for (int nth = 1; used; nth++) {
+         name = nth == 1 ? base : ident_sprintf("%s#%d", istr(base), nth);
+
+         used = false;
+         const int ndecls = vlog_decls(scope);
+         for (int j = 0; j < ndecls && !used; j++)
+            used = vlog_ident(vlog_decl(scope, j)) == name;
+      }
+
+      vlog_change_kind(d, V_VAR_DECL);
+      vlog_set_ident(d, name);
+      vlog_add_decl(scope, d);
+   }
+}
+
+static void elab_gen_block_cb(vlog_node_t v, void *arg)
+{
+   node_list_t *list = arg;
+   APUSH(*list, v);
+}
+
+static vlog_node_t elab_static_locals(vlog_node_t mod, const elab_ctx_t *ctx)
+{
+   // The static variables in blocks and subroutines which are referenced
+   // by a hierarchical name must be stored in the module or the generate
+   // block.  Returns a copy of the module with these changes or the
+   // original if there are none.
+
+   if (vlog_kind(mod) != V_MODULE || vlog_is_interface(mod))
+      return mod;
+
+   mod_cache_t *mc = elab_cached_module(vlog_to_object(mod), ctx);
+
+   if (!mc->visited) {
+      mc->visited = true;
+      if (vlog_global_flags(mod) & VLOG_GF_HIER_REF)
+         vlog_visit_only(mod, elab_collect_paths_cb, (void *)ctx, V_HIER_REF);
+   }
+
+   elab_static_t es = { .paths = ctx->paths };
+   vlog_visit(mod, elab_find_static_cb, &es);
+
+   if (es.decls.count == 0)
+      return mod;
+   else if (es.decls.count != mc->nstatic) {
+      mc->nstatic = es.decls.count;
+      mc->static_copy = vlog_copy(mod, NULL, NULL);
+
+      // The inner blocks are first in the list
+      node_list_t blocks = AINIT;
+      vlog_visit_only(mc->static_copy, elab_gen_block_cb, &blocks,
+                      V_GEN_BLOCK);
+
+      for (int i = 0; i < blocks.count; i++)
+         elab_move_static(blocks.items[i], &es);
+
+      elab_move_static(mc->static_copy, &es);
+
+      ACLEAR(blocks);
+   }
+
+   ACLEAR(es.decls);
+   return mc->static_copy;
+}
+
 static bool elab_is_root_path(vlog_node_t path, const elab_ctx_t *ctx)
 {
    const char *name = istr(vlog_ident(path));
@@ -4454,6 +4587,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       mod = es->module;
       list = es->list;
    }
+
+   if (!nested)
+      mod = elab_static_locals(mod, ctx);
 
    // The block has the location of the instance as for VHDL
    const loc_t *loc = inst != NULL ? vlog_loc(inst) : NULL;
@@ -6645,6 +6781,159 @@ static bool elab_is_block_path(vlog_node_t prefix, tree_t where)
    return vlog_find_first_block(tree_container(where), prefix) != NULL;
 }
 
+static void elab_proc_scope_cb(vlog_node_t v, void *arg)
+{
+   node_list_t *list = arg;
+
+   switch (vlog_kind(v)) {
+   case V_SEQ_BLOCK:
+   case V_FORK:
+   case V_GEN_BLOCK:
+      if (vlog_has_ident(v))
+         APUSH(*list, v);
+      break;
+   case V_TASK_DECL:
+   case V_FUNC_DECL:
+      APUSH(*list, v);
+      break;
+   default:
+      break;
+   }
+}
+
+static void elab_contains_cb(vlog_node_t v, void *arg)
+{
+   vlog_node_t *find = arg;
+   if (*find == v)
+      *find = NULL;
+}
+
+static vlog_node_t elab_find_proc_scope(vlog_node_t parent, ident_t id)
+{
+   // Find the named block or subroutine which is directly inside PARENT
+
+   node_list_t all = AINIT;
+   vlog_visit(parent, elab_proc_scope_cb, &all);
+
+   vlog_node_t result = NULL;
+   for (int i = 0; i < all.count && result == NULL; i++) {
+      vlog_node_t v = all.items[i];
+      if (v == parent || vlog_ident(v) != id || vlog_kind(v) == V_GEN_BLOCK)
+         continue;
+
+      // The blocks around this one follow it in the list
+      bool inner = false;
+      for (int j = i + 1; j < all.count && !inner; j++) {
+         if (all.items[j] != parent) {
+            vlog_node_t find = v;
+            vlog_visit(all.items[j], elab_contains_cb, &find);
+            inner = find == NULL;
+         }
+      }
+
+      if (!inner)
+         result = v;
+   }
+
+   ACLEAR(all);
+   return result;
+}
+
+static vlog_node_t elab_walk_proc_scopes(vlog_node_t prefix, tree_t where,
+                                         tree_t *block, vlog_node_t *path)
+{
+   // Find the named block or subroutine for a hierarchical name. BLOCK is
+   // the instance which contains this and PATH its name.
+
+   vlog_node_t parent = NULL;
+   *block = where;
+   *path = NULL;
+
+   if (vlog_has_value(prefix)) {
+      vlog_node_t up = vlog_value(prefix);
+      if (elab_is_block_path(up, where)) {
+         *block = vlog_walk_mod_refs(up, where);
+         *path = up;
+      }
+      else if ((parent = elab_walk_proc_scopes(up, where, block, path)) == NULL)
+         return NULL;
+   }
+
+   if (parent == NULL && (*block == NULL
+                          || (parent = vlog_block_body(*block)) == NULL))
+      return NULL;
+   else if (vlog_params(prefix) > 0)
+      return NULL;
+
+   return elab_find_proc_scope(parent, vlog_ident(prefix));
+}
+
+static vlog_node_t elab_find_static(vlog_node_t v, const elab_rewrite_t *rw)
+{
+   // Replace the name of a static variable in a named block or a subroutine
+   // by the name of the variable in the module: see 1800-2023 section 23.6
+
+   ident_t id = vlog_ident(v);
+   const size_t len = ident_len(id);
+
+   for (rt_scope_t *s = rw->scope; s != NULL; s = s->parent) {
+      if (s->where == NULL || tree_kind(s->where) != T_BLOCK)
+         continue;
+
+      tree_t b;
+      vlog_node_t path, p =
+         elab_walk_proc_scopes(vlog_value(v), s->where, &b, &path);
+      if (p == NULL)
+         continue;
+
+      const int ndecls = vlog_decls(p);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(p, i);
+         const vlog_kind_t kind = vlog_kind(d);
+
+         ident_t name = vlog_ident(d);
+         if (name == id && kind == V_LOCALPARAM) {
+            vlog_node_t ref = vlog_new(V_REF);
+            vlog_set_loc(ref, vlog_loc(v));
+            vlog_set_ident(ref, id);
+            vlog_set_ref(ref, d);
+            return ref;
+         }
+         else if (name == id && kind == V_LOCAL_DECL) {
+            if (vlog_flags(d) & VLOG_F_AUTOMATIC)
+               error_at(vlog_loc(v), "automatic variable %pQ cannot be "
+                        "referenced by a hierarchical name", id);
+            else
+               error_at(vlog_loc(v), "sorry, cannot reference %pQ in %pQ by a "
+                        "hierarchical name", id, vlog_ident(p));
+            return v;
+         }
+         else if (kind != V_VAR_DECL || ident_len(name) <= len
+                  || !ident_starts_with(name, id)
+                  || ident_char(name, len) != '#')
+            continue;
+
+         if (path == NULL) {
+            // Declared in this instance or one of those above it
+            path = vlog_new(V_MOD_REF);
+            vlog_set_loc(path, vlog_loc(v));
+            vlog_set_ident(path, vlog_ident2(vlog_block_body(b)));
+         }
+
+         vlog_node_t h = vlog_new(V_HIER_REF);
+         vlog_set_loc(h, vlog_loc(v));
+         vlog_set_ident(h, name);
+         vlog_set_value(h, path);
+         vlog_set_ref(h, d);
+         return h;
+      }
+
+      return NULL;
+   }
+
+   return NULL;
+}
+
 static vlog_node_t elab_find_enum_name(vlog_node_t body, ident_t id)
 {
    const int ndecls = vlog_decls(body);
@@ -6794,6 +7083,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 
    if (!elab_is_block_path(prefix, where)) {
       const int base_errors = error_count();
+
+      vlog_node_t var = early ? NULL : elab_find_static(v, rw);
+      if (var != NULL)
+         return var;
 
       vlog_node_t m = elab_split_hier_ref(v);
       if (m != NULL) {
@@ -7149,6 +7442,12 @@ static void elab_root_cb(void *arg)
    elab_ctx_t *ctx = arg;
 
    for (int i = 0; i < ctx->nroots; i++) {
+      vlog_node_t vlog = vlog_from_object(ctx->roots[i]);
+      if (vlog != NULL && (vlog_global_flags(vlog) & VLOG_GF_HIER_REF))
+         vlog_visit_only(vlog, elab_collect_paths_cb, ctx, V_HIER_REF);
+   }
+
+   for (int i = 0; i < ctx->nroots; i++) {
       tree_t vhdl = tree_from_object(ctx->roots[i]);
       if (vhdl != NULL)
          elab_vhdl_root(vhdl, ctx);
@@ -7263,6 +7562,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .modcache  = hash_new(16),
       .blockcache = hash_new(16),
       .names     = hset_new(64),
+      .paths     = hset_new(64),
       .mracache  = hash_new(16),
       .hrefs     = &hrefs,
       .dotted    = lib_name(work),
@@ -7318,6 +7618,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    hash_free(ctx.modcache);
    hash_free(ctx.blockcache);
    hset_free(ctx.names);
+   hset_free(ctx.paths);
    hash_free(ctx.mracache);
    pool_free(ctx.pool);
 

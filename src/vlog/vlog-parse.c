@@ -12879,7 +12879,8 @@ static void check_static_init_cb(vlog_node_t v, void *context)
    }
 }
 
-static void p_list_of_static_decl_assignments(vlog_node_t dt,
+static void p_list_of_static_decl_assignments(vlog_node_t parent,
+                                              vlog_node_t dt,
                                               vlog_flags_t flags)
 {
    // variable_decl_assignment { , variable_decl_assignment }
@@ -12905,6 +12906,12 @@ static void p_list_of_static_decl_assignments(vlog_node_t dt,
       vlog_set_ident(v, unique_name(istr(vlog_ident(v)), vlog_loc(v)));
 
       vlog_add_decl(scope, v);
+
+      // Also left here for hierarchical names and constant functions
+      if (vlog_kind(parent) == V_SEQ_BLOCK || vlog_kind(parent) == V_FORK
+          || vlog_kind(parent) == V_TASK_DECL
+          || vlog_kind(parent) == V_FUNC_DECL)
+         vlog_add_decl(parent, v);
    } while (optional(tCOMMA));
 }
 
@@ -12977,7 +12984,7 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
          }
 
          if (is_static && kind == V_LOCAL_DECL)
-            p_list_of_static_decl_assignments(dt, flags);
+            p_list_of_static_decl_assignments(parent, dt, flags);
          else {
             p_list_of_variable_decl_assignments(parent, dt, kind);
 
