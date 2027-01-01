@@ -3686,6 +3686,48 @@ static int param_compar(const void *pa, const void *pb)
       return INT_MAX;
 }
 
+static bool overload_direct_call(overload_t *o, tree_t d)
+{
+   // True if the result of the call itself, not an element of it, has a type
+   // which the context allows
+
+   type_set_t *ts = o->nametab->top_type_set;
+   type_t rtype = get_result_type(o->nametab, d);
+
+   if (ts->prefix_of != NULL)
+      return type_fits_prefix(o->nametab, ts->prefix_of, rtype, ts->down, true);
+   else
+      return type_set_contains(o->nametab, rtype);
+}
+
+static void overload_prefer_direct_call(overload_t *o)
+{
+   // The arguments match several functions. Remove those which are possible
+   // only if F(X) is an element of the result of a call without arguments.
+
+   type_set_t *ts = o->nametab->top_type_set;
+   if (ts == NULL || (ts->prefix_of == NULL && ts->members.count == 0))
+      return;
+
+   bool direct = false;
+   for (unsigned i = 0; !direct && i < o->candidates.count; i++)
+      direct = overload_direct_call(o, o->candidates.items[i]);
+
+   if (!direct)
+      return;
+
+   unsigned wptr = 0;
+   for (unsigned i = 0; i < o->candidates.count; i++) {
+      tree_t d = o->candidates.items[i];
+      if (get_call_index_type(o->nametab, d) != NULL
+          && !overload_direct_call(o, d))
+         overload_prune_candidate(o, i);
+      else
+         o->candidates.items[wptr++] = d;
+   }
+   ATRIM(o->candidates, wptr);
+}
+
 static tree_t finish_overload_resolution(overload_t *o)
 {
    assert(o->state == O_IDLE);
@@ -3757,6 +3799,11 @@ static tree_t finish_overload_resolution(overload_t *o)
       }
       ATRIM(o->candidates, wptr);
    }
+
+   if (o->candidates.count > 1 && o->nactuals > 0 && !o->trial
+       && o->tree != NULL && tree_kind(o->tree) != T_PCALL
+       && tree_kind(o->tree) != T_PROT_PCALL)
+      overload_prefer_direct_call(o);
 
    overload_trace_candidates(o, "final candidates");
 
