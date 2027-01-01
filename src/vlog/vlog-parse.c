@@ -19934,6 +19934,81 @@ static void p_modport_declaration(vlog_node_t mod)
    consume(tSEMI);
 }
 
+static vlog_node_t port_name_ref(vlog_node_t port, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_REF);
+   vlog_set_ident(v, vlog_ident(port));
+   vlog_set_ref(v, port);
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static void split_repeated_port(vlog_node_t mod, int nth)
+{
+   // A name may be more than once in the list of ports and the expressions
+   // connected to these are then joined by the net in the module.  Replace
+   // one of them by a new port with a connection to the first.
+
+   vlog_node_t ref = vlog_port(mod, nth);
+   if (!vlog_has_ref(ref))
+      return;   // Was an earlier error
+
+   vlog_node_t port = vlog_ref(ref);
+   if (vlog_kind(port) != V_PORT_DECL || !vlog_has_type(port))
+      return;
+
+   // The data type may be in a separate net declaration
+   vlog_node_t decl = vlog_has_ref(port) ? vlog_ref(port) : port;
+   vlog_node_t dt = vlog_type(decl);
+   if (vlog_ranges(decl) > 0 || vlog_kind(dt) != V_DATA_TYPE
+       || vlog_has_type(dt) || vlog_ranges(dt) > 1) {
+      parse_error(vlog_loc(ref), "sorry, port %pQ of this type cannot be "
+                  "repeated in the list of ports", vlog_ident(port));
+      return;
+   }
+
+   const v_port_kind_t kind = vlog_subkind(port);
+
+   vlog_node_t new = vlog_new(V_PORT_DECL);
+   vlog_set_subkind(new, kind);
+   vlog_set_ident(new, ident_sprintf("%s#%d", istr(vlog_ident(port)), nth));
+   vlog_set_ident2(new, vlog_ident2(port));
+   vlog_set_type(new, dt);
+   vlog_set_loc(new, vlog_loc(ref));
+
+   vlog_add_decl(mod, new);
+   add_port_net(mod, new, V_NET_WIRE);
+
+   vlog_node_t join;
+   if (kind == V_PORT_OUTPUT) {
+      join = vlog_new(V_ASSIGN);
+      vlog_set_ident(join, default_label("assign"));
+      vlog_set_value(join, port_name_ref(port, vlog_loc(ref)));
+   }
+   else {
+      join = vlog_new(V_GATE_INST);
+      vlog_set_subkind(join, V_GATE_TRAN);
+      vlog_set_ident(join, default_label("gate"));
+      vlog_add_param(join, port_name_ref(port, vlog_loc(ref)));
+
+      if (vlog_ranges(dt) > 0) {
+         vlog_node_t r = vlog_range(dt, 0), dim = vlog_new(V_DIMENSION);
+         vlog_set_subkind(dim, V_DIM_UNPACKED);
+         vlog_set_left(dim, vlog_left(r));
+         vlog_set_right(dim, vlog_right(r));
+         vlog_set_loc(dim, vlog_loc(r));
+         vlog_add_range(join, dim);
+      }
+   }
+
+   vlog_set_target(join, port_name_ref(new, vlog_loc(ref)));
+   vlog_set_loc(join, vlog_loc(ref));
+   vlog_add_stmt(mod, join);
+
+   vlog_set_ident(ref, vlog_ident(new));
+   vlog_set_ref(ref, new);
+}
+
 static vlog_node_t p_module_or_interface(token_t start, token_t end)
 {
    EXTEND(start == tINTERFACE ? "interface declaration"
@@ -20038,6 +20113,17 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
          if (vlog_kind(d) == V_PORT_DECL && !vlog_has_ref(d)
              && is_implicit_data_type(vlog_type(d)))
             add_default_port_net(mod, d);
+      }
+
+      const int nports = vlog_ports(mod);
+      for (int i = 1; i < nports; i++) {
+         ident_t name = vlog_ident(vlog_port(mod, i));
+         for (int j = 0; j < i; j++) {
+            if (vlog_ident(vlog_port(mod, j)) == name) {
+               split_repeated_port(mod, i);
+               break;
+            }
+         }
       }
    }
 
