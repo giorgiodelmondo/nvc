@@ -103,6 +103,7 @@ typedef struct _type_set {
    type_pred_t          pred;
    unsigned             watermark;
    tree_t               target;
+   tree_t               prefix_of;
 } type_set_t;
 
 typedef enum {
@@ -321,6 +322,82 @@ static bool type_set_contains(nametab_t *tab, type_t type)
    for (int i = 0; i < tab->top_type_set->members.count; i++) {
       type_t member = tab->top_type_set->members.items[i].type;
       if (type_eq(type, member))
+         return true;
+   }
+
+   return false;
+}
+
+static bool type_set_fits(nametab_t *tab, const type_set_t *ts, type_t type);
+
+static bool type_fits_prefix(nametab_t *tab, tree_t name, type_t type,
+                             const type_set_t *context, bool strict)
+{
+   // True if an object of this type may be the prefix of name. When strict
+   // the type of the result must also be one the context allows.
+
+   const bool is_access = type_is_access(type);
+   if (is_access) {
+      type = type_designated(type);
+      if (type_kind(type) == T_INCOMPLETE)
+         type = resolve_type(tab, type);
+   }
+
+   type_t result = NULL;
+   switch (tree_kind(name)) {
+   case T_ALL:
+      if (!is_access)
+         return false;
+      result = type;
+      break;
+   case T_RECORD_REF:
+      {
+         if (type_is_protected(type))
+            return true;
+         else if (!type_is_record(type))
+            return false;
+
+         const int nfields = type_fields(type);
+         for (int i = 0; i < nfields; i++) {
+            tree_t f = type_field(type, i);
+            if (tree_ident(f) == tree_ident(name)) {
+               result = tree_type(f);
+               break;
+            }
+         }
+
+         if (result == NULL)
+            return false;
+      }
+      break;
+   case T_ARRAY_REF:
+      if (!type_is_array(type) || dimension_of(type) != tree_params(name))
+         return false;
+      result = type_elem(type);
+      break;
+   case T_ARRAY_SLICE:
+      if (!type_is_array(type) || dimension_of(type) != 1)
+         return false;
+      result = type;
+      break;
+   default:
+      return true;
+   }
+
+   return !strict || type_set_fits(tab, context, result);
+}
+
+static bool type_set_fits(nametab_t *tab, const type_set_t *ts, type_t type)
+{
+   if (ts == NULL)
+      return true;
+   else if (ts->prefix_of != NULL)
+      return type_fits_prefix(tab, ts->prefix_of, type, ts->down, true);
+   else if (ts->members.count == 0)
+      return ts->pred == NULL || (*ts->pred)(type);
+
+   for (int i = 0; i < ts->members.count; i++) {
+      if (type_eq(type, ts->members.items[i].type))
          return true;
    }
 
@@ -1866,6 +1943,36 @@ static bool can_call_no_args(tree_t t)
    }
 }
 
+static type_t get_call_index_type(nametab_t *tab, tree_t decl)
+{
+   // Returns the array type that is indexed by X if the expression F(X) is
+   // a call to F without arguments or NULL if this is not possible
+
+   if (!can_call_no_args(decl))
+      return NULL;
+
+   type_t type = get_result_type(tab, decl);
+   if (type_is_access(type)) {
+      type = type_designated(type);
+      if (type_kind(type) == T_INCOMPLETE)
+         type = resolve_type(tab, type);
+   }
+
+   return type_is_array(type) ? type : NULL;
+}
+
+static tree_t solve_prefix(nametab_t *tab, tree_t name)
+{
+   // Solve the prefix of a selected, indexed or slice name. The name is
+   // used to choose between overloaded functions, LRM 08 section 12.5.
+
+   type_set_t ts = { .prefix_of = name };
+   type_set_push(tab, &ts);
+   tree_t result = _solve_types(tab, tree_value(name));
+   type_set_pop(tab, &ts);
+   return result;
+}
+
 static tree_t implicit_dereference(nametab_t *tab, tree_t t)
 {
    type_t type = get_type_or_null(t);
@@ -1948,6 +2055,20 @@ static type_t get_signature(nametab_t *tab)
    return NULL;
 }
 
+static bool call_fits_prefix(nametab_t *tab, tree_t decl)
+{
+   // True if the result of a call without arguments can be the prefix of
+   // the enclosing name
+
+   const type_set_t *ts = tab->top_type_set;
+   return ts != NULL && ts->prefix_of != NULL
+      && is_subprogram(decl)
+      && type_has_result(tree_type(decl))
+      && can_call_no_args(decl)
+      && type_fits_prefix(tab, ts->prefix_of, get_result_type(tab, decl),
+                          ts->down, true);
+}
+
 static tree_t try_resolve_name(nametab_t *tab, const symbol_t *sym)
 {
    if (sym->ndecls == 1) {
@@ -1987,6 +2108,10 @@ static tree_t try_resolve_name(nametab_t *tab, const symbol_t *sym)
          APUSH(m, dd->tree);
    }
 
+   bool only_prefix = false;
+   for (int i = 0; subprograms > 0 && i < m.count; i++)
+      only_prefix |= call_fits_prefix(tab, m.items[i]);
+
    tree_t enclosing = NULL;
    if (m.count > 1 && subprograms > 0) {
       unsigned wptr = 0;
@@ -2004,6 +2129,11 @@ static tree_t try_resolve_name(nametab_t *tab, const symbol_t *sym)
             // required predicate
             type_pred_t p = tab->top_type_set->pred;
             if (p != NULL && !(*p)(get_result_type(tab, m.items[i])))
+               continue;
+
+            // Remove subprograms where the result cannot be the prefix of
+            // the enclosing name
+            if (only_prefix && !call_fits_prefix(tab, m.items[i]))
                continue;
          }
 
@@ -2283,7 +2413,7 @@ static tree_t resolve_record_ref_or_call(nametab_t *tab, tree_t t, bool pcall)
    if (tree_has_type(t))
       return NULL;
 
-   tree_t prefix = solve_types(tab, tree_value(t), NULL);
+   tree_t prefix = solve_prefix(tab, t);
 
    if (get_library_ref(prefix) != NULL)
       return NULL;
@@ -2350,7 +2480,11 @@ static tree_t resolve_array_ref_or_call(nametab_t *tab, tree_t t)
    switch (tree_kind(value)) {
    case T_RECORD_REF:
       {
+         type_set_t ts = { .prefix_of = t };
+         type_set_push(tab, &ts);
          tree_t call = resolve_record_ref_or_call(tab, value, false);
+         type_set_pop(tab, &ts);
+
          if (call == NULL)
             return NULL;
 
@@ -3209,6 +3343,47 @@ static type_t get_protected_type(nametab_t *tab, tree_t t)
    }
 }
 
+static void overload_prefix_filter(overload_t *o)
+{
+   // Remove functions whose result cannot be the prefix of the enclosing
+   // name unless that leaves none
+
+   type_set_t *ts = o->nametab->top_type_set;
+   if (ts == NULL || ts->prefix_of == NULL)
+      return;
+
+   LOCAL_BIT_MASK keep;
+   mask_init(&keep, o->candidates.count);
+
+   for (int pass = 0; pass < 2 && mask_popcount(&keep) == 0; pass++) {
+      for (int i = 0; i < o->candidates.count; i++) {
+         tree_t d = o->candidates.items[i];
+         type_t rtype = get_result_type(o->nametab, d), itype;
+         if (type_fits_prefix(o->nametab, ts->prefix_of, rtype, ts->down,
+                              pass == 0))
+            mask_set(&keep, i);
+         else if (o->nactuals > 0
+                  && (itype = get_call_index_type(o->nametab, d))
+                  && dimension_of(itype) == o->nactuals
+                  && type_fits_prefix(o->nametab, ts->prefix_of,
+                                      type_elem(itype), ts->down, pass == 0))
+            mask_set(&keep, i);
+      }
+   }
+
+   if (mask_popcount(&keep) == 0)
+      return;
+
+   unsigned wptr = 0;
+   for (int i = 0; i < o->candidates.count; i++) {
+      if (mask_test(&keep, i))
+         o->candidates.items[wptr++] = o->candidates.items[i];
+      else
+         overload_prune_candidate(o, i);
+   }
+   ATRIM(o->candidates, wptr);
+}
+
 static void begin_overload_resolution(overload_t *o)
 {
    if (o->prefix != NULL) {
@@ -3265,7 +3440,14 @@ static void begin_overload_resolution(overload_t *o)
          type_t type = tree_type(o->candidates.items[i]);
          if (type_has_result(type)) {
             type_t result = type_result(type);
+            type_t itype;
             if (type_set_contains(o->nametab, result))
+               o->candidates.items[wptr++] = o->candidates.items[i];
+            else if (o->nactuals > 0
+                     && (itype = get_call_index_type(o->nametab,
+                                                     o->candidates.items[i]))
+                     && dimension_of(itype) == o->nactuals
+                     && type_set_contains(o->nametab, type_elem(itype)))
                o->candidates.items[wptr++] = o->candidates.items[i];
             else if (tree_subkind(o->candidates.items[i]) == S_DIV_PP) {
                // LRM 93 section 7.3.5 allows an implicit conversion of
@@ -3358,6 +3540,9 @@ static void begin_overload_resolution(overload_t *o)
       ATRIM(o->candidates, wptr);
    }
 
+   if (o->candidates.count > 1 && is_fcall)
+      overload_prefix_filter(o);
+
    if (o->candidates.count == 0 && !o->error && !o->trial) {
       diag_t *d = diag_new(DIAG_ERROR, tree_loc(o->tree));
 
@@ -3405,11 +3590,7 @@ static void begin_overload_resolution(overload_t *o)
    // Determine if this expression could be interpreted as an indexed name
    if (is_fcall && o->nactuals > 0) {
       for (unsigned i = 0; i < o->candidates.count; i++) {
-         if (!can_call_no_args(o->candidates.items[i]))
-            continue;
-
-         type_t rtype = get_result_type(o->nametab, o->candidates.items[i]);
-         if (!type_is_array(rtype))
+         if (get_call_index_type(o->nametab, o->candidates.items[i]) == NULL)
             continue;
 
          o->could_be_index = true;
@@ -3539,10 +3720,14 @@ static tree_t finish_overload_resolution(overload_t *o)
          bool found = false;
          for (unsigned j = 0; !found && j < o->candidates.count; j++) {
             type_t rtype = get_result_type(o->nametab, o->candidates.items[j]);
+            type_t itype = NULL;
+            if (o->could_be_index)
+               itype = get_call_index_type(o->nametab, o->candidates.items[j]);
+
             if (type_eq(rtype, ts->members.items[i].type))
                found = true;
-            else if (o->could_be_index && type_is_array(rtype)
-                     && type_eq(type_elem(rtype), ts->members.items[i].type))
+            else if (itype != NULL
+                     && type_eq(type_elem(itype), ts->members.items[i].type))
                found = true;
             else if (o->implicit_conversion
                      && tree_subkind(o->candidates.items[j]) == S_DIV_PP
@@ -3681,7 +3866,9 @@ static void overload_positional_argument(overload_t *o, int pos)
             overload_add_argument_type(o, type, d);
          o->candidates.items[wptr++] = d;
       }
-      else if (o->initial > 1)
+      else if (o->initial > 1
+               && !(o->could_be_index
+                    && get_call_index_type(o->nametab, d) != NULL))
          overload_prune_candidate(o, i);
       else
          o->candidates.items[wptr++] = d;
@@ -3690,11 +3877,9 @@ static void overload_positional_argument(overload_t *o, int pos)
 
    if (o->could_be_index) {
       for (unsigned i = 0; i < o->candidates.count; i++) {
-         if (!can_call_no_args(o->candidates.items[i]))
-            continue;
-
-         type_t rtype = get_result_type(o->nametab, o->candidates.items[i]);
-         if (!type_is_array(rtype))
+         type_t rtype =
+            get_call_index_type(o->nametab, o->candidates.items[i]);
+         if (rtype == NULL)
             continue;
 
          type_t index_type = index_type_of(rtype, pos);
@@ -3711,10 +3896,22 @@ static type_t overload_get_name_type(tree_t port, ident_t ident, tree_t name)
    if (tree_ident(port) != ident)
       return NULL;
 
+   type_t ptype;
+   switch (tree_kind(name)) {
+   case T_RECORD_REF:
+   case T_ARRAY_REF:
+   case T_ARRAY_SLICE:
+      // The prefix may also denote a part of the formal
+      if ((ptype = overload_get_name_type(port, ident, tree_value(name))))
+         break;
+      return NULL;
+   default:
+      return tree_type(port);
+   }
+
    switch (tree_kind(name)) {
    case T_RECORD_REF:
       {
-         type_t ptype = tree_type(port);
          if (!type_is_record(ptype))
             return NULL;
 
@@ -3736,7 +3933,6 @@ static type_t overload_get_name_type(tree_t port, ident_t ident, tree_t name)
       }
    case T_ARRAY_REF:
       {
-         type_t ptype = tree_type(port);
          if (!type_is_array(ptype))
             return NULL;
 
@@ -3744,7 +3940,6 @@ static type_t overload_get_name_type(tree_t port, ident_t ident, tree_t name)
       }
    case T_ARRAY_SLICE:
       {
-         type_t ptype = tree_type(port);
          if (!type_is_array(ptype))
             return NULL;
 
@@ -3913,21 +4108,27 @@ static void overload_next_argument(overload_t *o, tree_t p)
    if (o->trace)
       nvc_printf("%pI: next argument %pK %pT\n", o->name, value, type);
 
-   const bool is_partial =
-      tree_subkind(p) == P_NAMED
-      && tree_kind(tree_name(p)) != T_REF;
+   tree_t partial = NULL, ref;
+   if (tree_subkind(p) == P_NAMED && tree_kind(tree_name(p)) != T_REF)
+      partial = tree_name(p);
 
-   if (o->initial > 1 && !is_partial) {
+   if (o->initial > 1
+       && (partial == NULL || (ref = name_to_ref(partial)) != NULL)) {
       unsigned wptr = 0;
       int first_match = -1;
       bool found_port = false;
       for (unsigned i = 0; i < o->candidates.count; i++) {
          tree_t port = overload_find_port(o->candidates.items[i], p);
          if (port != NULL && type != NULL) {
-            type_t ptype = tree_type(port);
+            type_t ptype;
+            if (partial == NULL)
+               ptype = tree_type(port);
+            else
+               ptype = overload_get_name_type(port, tree_ident(ref), partial);
+
             found_port = true;
 
-            if (type_eq(ptype, type)) {
+            if (ptype != NULL && type_eq(ptype, type)) {
                // We've found at least one candidate with a matching
                // argument. Prune all the previous candidates that were
                // speculatively allowed through.
@@ -4292,17 +4493,19 @@ static tree_t resolve_fcall_or_index(nametab_t *tab, tree_t fcall, tree_t decl)
    type_t rtype = get_result_type(tab, decl);
    tree_set_type(fcall, rtype);
 
-   if (!type_is_array(rtype))
-      return fcall;
-
-   if (!can_call_no_args(decl))
+   type_t atype = get_call_index_type(tab, decl);
+   if (atype == NULL)
       return fcall;
 
    const int nparams = tree_params(fcall);
-   if (nparams != dimension_of(rtype))
+   if (nparams != dimension_of(atype))
       return fcall;
 
-   if (tab->top_type_set->members.count == 0)
+   // There is no other interpretation with too many arguments for a call
+   const bool must_index = nparams > candidate_ports(decl);
+
+   const type_set_t *ts = tab->top_type_set;
+   if (ts->members.count == 0 && ts->prefix_of == NULL && !must_index)
       return fcall;    // Context cannot disambiguate
 
    bool is_slice = false;
@@ -4314,21 +4517,31 @@ static tree_t resolve_fcall_or_index(nametab_t *tab, tree_t fcall, tree_t decl)
       is_slice = (get_type_ref(p0) != NULL);
    }
 
-   type_t etype = type_elem(rtype);
+   type_t etype = type_elem(atype);
 
-   if (!is_slice && !type_set_contains(tab, etype))
+   if (must_index)
+      ;
+   else if (ts->prefix_of != NULL) {
+      if (type_fits_prefix(tab, ts->prefix_of, rtype, ts->down, true)
+          || !type_fits_prefix(tab, ts->prefix_of, etype, ts->down, true))
+         return fcall;
+
+      is_slice = false;
+   }
+
+   if (!is_slice && !must_index && !type_set_contains(tab, etype))
       return fcall;
    else if (!is_slice) {
       // Prefer the function call interpretation if the array index
       // types do not match
       for (int i = 0; i < nparams; i++) {
-         type_t index_type = index_type_of(rtype, i);
+         type_t index_type = index_type_of(atype, i);
          tree_t value = tree_value(tree_param(fcall, i));
          if (tree_kind(value) == T_OPEN)
             return fcall;
 
-         type_t atype = tree_type(value);
-         if (index_type == NULL || !type_eq(atype, index_type))
+         type_t value_type = tree_type(value);
+         if (index_type == NULL || !type_eq(value_type, index_type))
             return fcall;
       }
    }
@@ -4368,7 +4581,7 @@ static tree_t resolve_fcall_or_index(nametab_t *tab, tree_t fcall, tree_t decl)
    }
    else {
       tree_t aref = tree_new(T_ARRAY_REF);
-      tree_set_value(aref, new);
+      tree_set_value(aref, implicit_dereference(tab, new));
       tree_set_type(aref, etype);
       tree_copy_params(aref, fcall);
 
@@ -4494,7 +4707,8 @@ static tree_t try_solve_fcall(nametab_t *tab, tree_t t)
 
    // This expression may stil be ambiguous between a function call and
    // an indexed name if the context has more than one type
-   if (o.could_be_index && tab->top_type_set->members.count > 1)
+   if (o.could_be_index && tab->top_type_set->members.count > 1
+       && o.nactuals <= candidate_ports(decl))
       return NULL;
 
    return resolve_fcall(tab, t, decl, o.could_be_index);
@@ -4853,7 +5067,7 @@ static tree_t solve_record_ref(nametab_t *tab, tree_t t)
    if (tree_has_type(t))
       return t;
 
-   tree_t prefix = solve_types(tab, tree_value(t), NULL);
+   tree_t prefix = solve_prefix(tab, t);
    tree_set_value(t, (prefix = implicit_dereference(tab, prefix)));
 
    tree_t select = resolve_selected_name(tab, t);
@@ -4941,7 +5155,7 @@ static tree_t solve_array_ref(nametab_t *tab, tree_t t)
    if (call != NULL)
       return _solve_types(tab, call);
 
-   tree_t prefix = solve_types(tab, tree_value(t), NULL);
+   tree_t prefix = solve_prefix(tab, t);
    tree_t deref = implicit_dereference(tab, prefix);
    tree_set_value(t, deref);
 
@@ -4992,7 +5206,7 @@ static tree_t solve_array_slice(nametab_t *tab, tree_t t)
    if (tree_has_type(t))
       return t;
 
-   tree_t value = _solve_types(tab, tree_value(t));
+   tree_t value = solve_prefix(tab, t);
    tree_t deref = implicit_dereference(tab, value);
    tree_set_value(t, deref);
 
@@ -5933,7 +6147,7 @@ static tree_t solve_all(nametab_t *tab, tree_t t)
    if (tree_has_type(t))
       return t;
 
-   tree_t prefix = solve_types(tab, tree_value(t), NULL);
+   tree_t prefix = solve_prefix(tab, t);
    tree_set_value(t, prefix);   // May be a call without arguments
 
    type_t type = get_type_or_null(prefix);

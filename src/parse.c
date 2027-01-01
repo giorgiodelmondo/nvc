@@ -3596,6 +3596,26 @@ static tree_t p_function_call(ident_t id, tree_t prefix)
       p_parameter_map_aspect(call);
    else if (optional(tLPAREN)) {
       p_actual_parameter_part(call);
+
+      if (tree_params(call) == 1) {
+         // This could be a slice of the result of a call without arguments
+         tree_t p0 = tree_param(call, 0), value = tree_value(p0);
+         if (tree_subkind(p0) == P_POS
+             && (peek() == tTO || peek() == tDOWNTO
+                 || (tree_kind(value) == T_ATTR_REF
+                     && vhdl_is_range_attr(value)))) {
+            tree_t new = tree_new(tree_kind(call));
+            tree_set_ident(new, id);
+            tree_set_loc(new, CURRENT_LOC);
+            if (prefix != NULL)
+               tree_set_name(new, prefix);
+            if (tree_has_ref(call))
+               tree_set_ref(new, tree_ref(call));
+
+            return p_slice_name(new, value);
+         }
+      }
+
       consume(tRPAREN);
    }
 

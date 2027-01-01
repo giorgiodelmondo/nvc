@@ -152,6 +152,8 @@ static void lower_predef_field_eq_cb(lower_unit_t *lu, tree_t field,
                                      vcode_reg_t locus, void *context);
 static void lower_check_indexes(lower_unit_t *lu, type_t from, type_t to,
                                 vcode_reg_t array, tree_t where);
+static void lower_check_index_constraint(lower_unit_t *lu, type_t type,
+                                         vcode_reg_t bounds_reg);
 static vcode_reg_t lower_conversion(lower_unit_t *lu, vcode_reg_t value_reg,
                                     tree_t where, type_t from, type_t to);
 static vcode_reg_t lower_get_type_bounds(lower_unit_t *lu, type_t type);
@@ -5329,7 +5331,7 @@ static vcode_reg_t lower_new(lower_unit_t *lu, tree_t expr)
             bounds_reg = lower_get_type_bounds(lu, type);
 
          if (!type_is_unconstrained(type))
-            lower_check_indexes(lu, type, type, bounds_reg, NULL);
+            lower_check_index_constraint(lu, type, bounds_reg);
       }
 
       vcode_reg_t length_reg =
@@ -8876,6 +8878,32 @@ static void lower_stmt(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
    }
 }
 
+static bool lower_range_in_index(tree_t r, type_t index)
+{
+   // True if the bounds are known to belong to the index subtype
+
+   if (tree_subkind(r) == RANGE_EXPR) {
+      // The range of another array with the same index subtype
+      tree_t value = tree_value(r);
+      if (tree_kind(value) != T_ATTR_REF)
+         return false;
+
+      const attr_kind_t kind = tree_subkind(value);
+      if ((kind != ATTR_RANGE && kind != ATTR_REVERSE_RANGE)
+          || tree_params(value) > 0)
+         return false;
+
+      type_t type = get_type_or_null(tree_name(value));
+      return type != NULL && type_is_array(type)
+         && index_type_of(type, 0) == index;
+   }
+
+   int64_t low, high, ilow, ihigh;
+   return folded_bounds(r, &low, &high)
+      && folded_bounds(range_of(index, 0), &ilow, &ihigh)
+      && (low > high || (low >= ilow && high <= ihigh));
+}
+
 static void lower_check_indexes(lower_unit_t *lu, type_t from, type_t to,
                                 vcode_reg_t array, tree_t where)
 {
@@ -8925,6 +8953,27 @@ static void lower_check_indexes(lower_unit_t *lu, type_t from, type_t to,
          vcode_select_block(after_bb);
       }
    }
+}
+
+static void lower_check_index_constraint(lower_unit_t *lu, type_t type,
+                                         vcode_reg_t bounds_reg)
+{
+   // Check the bounds of a constrained array subtype belong to the index
+   // subtypes
+
+   if (!type_is_unconstrained(type)) {
+      const int ndims = dimension_of(type);
+      int known = 0;
+      for (int i = 0; i < ndims; i++) {
+         if (lower_range_in_index(range_of(type, i), index_type_of(type, i)))
+            known++;
+      }
+
+      if (known == ndims)
+         return;
+   }
+
+   lower_check_indexes(lu, type, type, bounds_reg, NULL);
 }
 
 static vcode_reg_t lower_var_constraints(lower_unit_t *lu, type_t var_type,
@@ -9584,7 +9633,7 @@ static void lower_signal_decl(lower_unit_t *lu, tree_t decl, gen_stack_t *gs)
       bounds_reg = lower_get_type_bounds(lu, type);
 
    if (type_is_array(type) && !type_is_unconstrained(type))
-      lower_check_indexes(lu, type, type, bounds_reg, NULL);
+      lower_check_index_constraint(lu, type, bounds_reg);
 
    if (is_anonymous_subtype(type) && type_has_resolution(type))
       lower_resolution_var(lu, decl, type);

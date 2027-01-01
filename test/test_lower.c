@@ -5215,7 +5215,7 @@ START_TEST(test_attr2)
    vcode_unit_t vu = find_unit("WORK.ATTR2");
    vcode_select_unit(vu);
 
-   EXPECT_BB(3) = {
+   EXPECT_BB(5) = {
       { VCODE_OP_POP_SCOPE },
       { VCODE_OP_LOAD, .name = "R" },
       { VCODE_OP_LOAD, .name = "K" },
@@ -5240,7 +5240,7 @@ START_TEST(test_attr2)
       { VCODE_OP_RETURN },
    };
 
-   CHECK_BB(3);
+   CHECK_BB(5);
 }
 END_TEST
 
@@ -5468,23 +5468,48 @@ START_TEST(test_issue756)
       { VCODE_OP_CONTEXT_UPREF, .hops = 1 },
       { VCODE_OP_FCALL, .func = "WORK.ISSUE756.GET_SIZE()I" },
       { VCODE_OP_CONST, .value = 0 },
+      { VCODE_OP_NULL },
       { VCODE_OP_CONST, .value = 7 },
       { VCODE_OP_CONST, .value = 1 },
-      { VCODE_OP_RANGE_LENGTH },
-      { VCODE_OP_CONST, .value = 8 },
+      { VCODE_OP_WRAP },
+      { VCODE_OP_CONST, .value = INT32_MAX },
+      { VCODE_OP_CMP, .cmp = VCODE_CMP_GT },
+      { VCODE_OP_COND, .target = 3, .target_else = 2 },
+   };
+
+   CHECK_BB(1);
+
+   EXPECT_BB(2) = {
+      { VCODE_OP_DEBUG_LOCUS },
+      { VCODE_OP_INDEX_CHECK },
+      { VCODE_OP_JUMP, .target = 3 },
+   };
+
+   CHECK_BB(2);
+
+   EXPECT_BB(3) = {
+      { VCODE_OP_UARRAY_LEN },
+      { VCODE_OP_UARRAY_LEN, .dim = 1 },
       { VCODE_OP_MUL },
       { VCODE_OP_NEW },
       { VCODE_OP_ALL },
       { VCODE_OP_LOAD_INDIRECT },
       { VCODE_OP_UNWRAP },
+      { VCODE_OP_UARRAY_LEFT },
+      { VCODE_OP_UARRAY_RIGHT },
+      { VCODE_OP_UARRAY_DIR },
+      { VCODE_OP_UARRAY_LEFT, .dim = 1 },
+      { VCODE_OP_UARRAY_RIGHT, .dim = 1 },
+      { VCODE_OP_UARRAY_DIR, .dim = 1 },
       { VCODE_OP_WRAP },
+      { VCODE_OP_CONST, .value = 0 },
       { VCODE_OP_MEMSET },
       { VCODE_OP_STORE_INDIRECT },
       { VCODE_OP_STORE, .name = "PTR" },
-      { VCODE_OP_WAIT, .target = 2 },
+      { VCODE_OP_WAIT, .target = 4 },
    };
 
-   CHECK_BB(1);
+   CHECK_BB(3);
 }
 END_TEST
 

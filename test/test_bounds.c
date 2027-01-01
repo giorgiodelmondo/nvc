@@ -958,6 +958,8 @@ START_TEST(test_issue817)
 
    const error_t expect[] = {
       { 37, "length of value 7 does not match length of target 8" },
+      { 36, "some elements of formal port IN_A have no actual" },
+      { 38, "some elements of formal port OUTS have no actual" },
       { -1, NULL }
    };
    expect_errors(expect);

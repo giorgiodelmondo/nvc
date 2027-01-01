@@ -569,6 +569,13 @@ START_TEST(test_openinout)
 {
    input_from_file(TESTDIR "/elab/openinout.vhd");
 
+   const error_t expect[] = {
+      { 49, "subtype INTEGER of port Y2 has values outside the range of "
+        "subtype NATURAL of signal Y2" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
    tree_t e = run_elab();
 
    tree_t b_top = tree_stmt(e, 0);
@@ -607,7 +614,7 @@ START_TEST(test_openinout)
    tree_t p2s0w0 = tree_value(tree_waveform(p2s0, 0));
    fail_unless(tree_kind(p2s0w0) == T_FCALL);
 
-   fail_if_errors();
+   check_expected_errors();
 }
 END_TEST
 

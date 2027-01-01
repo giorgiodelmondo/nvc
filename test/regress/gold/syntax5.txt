@@ -523,7 +523,7 @@ C u : component nosuch;
 C u : configuration work.nosuch;
   1 error: design unit NOSUCH not found in library WORK
 C u : entity work.e(nosuch);
-  1 error: design unit E-NOSUCH not found in library WORK
+  0 warning: architecture NOSUCH of entity WORK.E has not been analysed yet
 C u : entity work.e port map (1);
   1 error: found at least 1 positional actuals but WORK.E has only 0 ports
 C u : entity work.e generic map (1);

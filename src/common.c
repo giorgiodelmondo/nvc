@@ -3071,18 +3071,20 @@ type_t calculate_aggregate_subtype(tree_t expr)
    type_t elem = type_elem(type);
    if (type_is_unconstrained(elem)) {
       tree_t a0 = tree_assoc(expr, 0);
+      type_t a0_elem = tree_type(tree_value(a0));
       switch (tree_subkind(a0)) {
       case A_CONCAT:
       case A_SLICE:
-         a0_type = type_elem(tree_type(tree_value(a0)));
+         a0_elem = type_elem(a0_elem);
          break;
       default:
-         a0_type = tree_type(tree_value(a0));
+         if (ndims > 1)
+            a0_elem = type_elem(a0_elem);   // Value is a sub-aggregate
          break;
       }
 
-      if (!type_is_unconstrained(a0_type))
-         elem = a0_type;
+      if (!type_is_unconstrained(a0_elem))
+         elem = a0_elem;
    }
 
    type_set_elem(sub, elem);

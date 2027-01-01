@@ -596,7 +596,8 @@ exit 1
   :1:48: error: design unit NOSUCH not found in library WORK
 entity t is end; architecture a of t is  begin u: entity work.t(nosuch); end;
 exit 1
-  :1:48: error: design unit T-NOSUCH not found in library WORK
+  :1:48: warning: architecture NOSUCH of entity WORK.T has not been analysed yet
+  fatal: (init): architecture WORK.T-NOSUCH not found in library WORK
 entity t is end; architecture a of t is  begin u: configuration work.nosuch; end;
 exit 1
   :1:48: error: design unit NOSUCH not found in library WORK
