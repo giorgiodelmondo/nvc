@@ -5132,8 +5132,13 @@ static vcode_reg_t lower_new(lower_unit_t *lu, tree_t expr)
                value_type = type;   // Has the bounds of the type mark
          }
       }
-      else if (wrap_value)
-         bounds_reg = lower_get_type_bounds(lu, type);
+      else {
+         if (wrap_value)
+            bounds_reg = lower_get_type_bounds(lu, type);
+
+         if (!type_is_unconstrained(type))
+            lower_check_indexes(lu, type, type, bounds_reg, NULL);
+      }
 
       vcode_reg_t length_reg =
          lower_array_total_len(lu, value_type, bounds_reg);
@@ -9371,6 +9376,9 @@ static void lower_signal_decl(lower_unit_t *lu, tree_t decl, gen_stack_t *gs)
    else if (needs_bounds_var(type))
       bounds_reg = lower_get_type_bounds(lu, type);
 
+   if (type_is_array(type) && !type_is_unconstrained(type))
+      lower_check_indexes(lu, type, type, bounds_reg, NULL);
+
    if (is_anonymous_subtype(type) && type_has_resolution(type))
       lower_resolution_var(lu, decl, type);
 
@@ -13174,6 +13182,33 @@ static vcode_reg_t lower_conversion_bounds(lower_unit_t *lu, type_t type)
       return lower_get_type_bounds(lu, type);
 }
 
+static vcode_reg_t lower_constrained_elem(lower_unit_t *lu, type_t elem)
+{
+   if (type_is_array(elem))
+      return lower_get_type_bounds(lu, elem);
+   else
+      return emit_null(vtype_pointer(lower_type(elem)));
+}
+
+static vcode_reg_t lower_element_bounds(lower_unit_t *lu, type_t type,
+                                        vcode_reg_t wrap_reg)
+{
+   // Drop the outer dimension of an array of arrays
+
+   const int ndims = vtype_dims(vcode_reg_type(wrap_reg)) - 1;
+   if (ndims <= 0)
+      return lower_array_data(wrap_reg);
+
+   vcode_dim_t *dims LOCAL = xmalloc_array(ndims, sizeof(vcode_dim_t));
+   for (int i = 0; i < ndims; i++) {
+      dims[i].left  = emit_uarray_left(wrap_reg, i + 1);
+      dims[i].right = emit_uarray_right(wrap_reg, i + 1);
+      dims[i].dir   = emit_uarray_dir(wrap_reg, i + 1);
+   }
+
+   return emit_wrap(lower_array_data(wrap_reg), dims, ndims);
+}
+
 static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
                                         tree_t block, vcode_reg_t *map_regs)
 {
@@ -13261,6 +13296,25 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
             return bounds_reg;
       }
 
+      // Only the outermost index or slice of a name such as X(I)(J) gives
+      // the bounds of the port if the elements are constrained
+      bool partial = false;
+      if (elem != NULL && !type_is_unconstrained(elem)) {
+         for (;;) {
+            const tree_kind_t kind = tree_kind(name);
+            if (kind != T_ARRAY_REF && kind != T_ARRAY_SLICE
+                && kind != T_RECORD_REF)
+               break;
+
+            tree_t prefix = tree_value(name);
+            if (tree_kind(prefix) == T_REF)
+               break;
+
+            name = prefix;
+            partial = true;
+         }
+      }
+
       switch (tree_kind(name)) {
       case T_ARRAY_REF:
          {
@@ -13281,7 +13335,9 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
                right_reg = emit_select(above_reg, value_reg, right_reg);
             }
 
-            if (nested_array && elem_reg == VCODE_INVALID_REG)
+            if (partial && elem_reg == VCODE_INVALID_REG)
+               elem_reg = lower_constrained_elem(lu, elem);
+            else if (nested_array && elem_reg == VCODE_INVALID_REG)
                elem_reg = lower_coerce_arrays(lu, value_type, elem, bounds_reg);
             else if (elem_reg == VCODE_INVALID_REG)
                elem_reg = bounds_reg;
@@ -13290,15 +13346,41 @@ static vcode_reg_t lower_constrain_port(lower_unit_t *lu, tree_t port, int pos,
 
       case T_ARRAY_SLICE:
          {
-            assert(left_reg == VCODE_INVALID_REG);
-            assert(right_reg == VCODE_INVALID_REG);
-
             tree_t r = tree_range(name, 0);
-            left_reg = lower_range_left(lu, r);
-            right_reg = lower_range_right(lu, r);
-            dir_reg = lower_range_dir(lu, r);
+            vcode_reg_t sleft_reg = lower_range_left(lu, r);
+            vcode_reg_t sright_reg = lower_range_right(lu, r);
 
-            elem_reg = emit_null(vtype_pointer(lower_type(elem)));
+            if (left_reg == VCODE_INVALID_REG) {
+               left_reg = sleft_reg;
+               right_reg = sright_reg;
+               dir_reg = lower_range_dir(lu, r);
+            }
+            else {
+               // Extend the bounds in the direction of the first slice
+               vcode_reg_t lt_reg =
+                  emit_cmp(VCODE_CMP_LT, sleft_reg, left_reg);
+               vcode_reg_t gt_reg =
+                  emit_cmp(VCODE_CMP_GT, sleft_reg, left_reg);
+               left_reg = emit_select(emit_select(dir_reg, gt_reg, lt_reg),
+                                      sleft_reg, left_reg);
+
+               lt_reg = emit_cmp(VCODE_CMP_LT, sright_reg, right_reg);
+               gt_reg = emit_cmp(VCODE_CMP_GT, sright_reg, right_reg);
+               right_reg = emit_select(emit_select(dir_reg, lt_reg, gt_reg),
+                                       sright_reg, right_reg);
+            }
+
+            if (elem_reg != VCODE_INVALID_REG)
+               ;
+            else if (type_is_unconstrained(elem)
+                     && bounds_reg != VCODE_INVALID_REG) {
+               // The elements have the bounds of those of the actual
+               vcode_reg_t wrap_reg =
+                  lower_coerce_arrays(lu, value_type, port_type, bounds_reg);
+               elem_reg = lower_element_bounds(lu, port_type, wrap_reg);
+            }
+            else
+               elem_reg = lower_constrained_elem(lu, elem);
          }
          break;
 

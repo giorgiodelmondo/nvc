@@ -2223,3 +2223,6 @@ lenelem1        fail,gold,2008
 transchk1       normal,fail,gold
 transchk2       normal,fail,gold
 portrange1      normal,gold
+partport1       normal,2008
+idxcons1        normal,fail,gold
+errchk1         shell

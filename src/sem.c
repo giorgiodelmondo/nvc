@@ -2984,6 +2984,46 @@ static bool sem_check_conversion(tree_t t, nametab_t *tab)
    return sem_check_closely_related(tree_type(value), tree_type(t), t);
 }
 
+static bool sem_check_view_writable(tree_t formal, tree_t actual)
+{
+   // An element of mode IN cannot be associated with a formal signal
+   // parameter that may drive it
+
+   tree_t view = sem_check_view_target(actual);
+   if (view == NULL)
+      return true;
+
+   type_t type = tree_type(actual);
+   if (type_is_array(type))
+      type = type_elem(type);
+
+   if (!type_is_record(type))
+      return true;
+
+   const int nfields = type_fields(type);
+   for (int i = 0; i < nfields; i++) {
+      tree_t f = type_field(type, i);
+
+      bool converse = false;
+      tree_t elem = find_element_mode_indication(view, f, &converse);
+      if (elem == NULL || converse_mode(elem, converse) != PORT_IN)
+         continue;
+
+      diag_t *d = diag_new(DIAG_ERROR, tree_loc(actual));
+      diag_printf(d, "cannot associate element %pI of mode IN with formal %pI "
+                  "of mode %s", tree_ident(f), tree_ident(formal),
+                  port_mode_str(tree_subkind(formal)));
+      diag_hint(d, tree_loc(elem), "element %pI declared with mode IN",
+                tree_ident(f));
+      diag_hint(d, tree_loc(actual), "associated with formal %pI here",
+                tree_ident(formal));
+      diag_emit(d);
+      return false;
+   }
+
+   return true;
+}
+
 static bool sem_check_compatible_view(tree_t formal, tree_t actual)
 {
    type_t type = tree_type(formal);
@@ -3229,6 +3269,9 @@ static bool sem_check_call_args(tree_t t, tree_t decl, nametab_t *tab)
                diag_emit(d);
                return false;
             }
+            else if (class == C_SIGNAL
+                     && !sem_check_view_writable(port, value))
+               return false;
             else if (decl_kind == T_SIGNAL_DECL && class == C_SIGNAL) {
                tree_t sub = find_enclosing(tab, S_SUBPROGRAM);
                if (sub != NULL && find_enclosing(tab, S_PROCESS) == NULL) {
@@ -4322,6 +4365,42 @@ static bool sem_check_attr_prefix(tree_t t, bool allow_range, nametab_t *tab,
    }
 }
 
+static void sem_find_generic_cb(tree_t t, void *ctx)
+{
+   tree_t *result = ctx;
+   if (*result == NULL && tree_has_ref(t)
+       && tree_kind(tree_ref(t)) == T_GENERIC_DECL)
+      *result = t;
+}
+
+static bool sem_check_attr_value(tree_t t, tree_t name, nametab_t *tab)
+{
+   // The generics of an entity only have a value inside an instance of it
+
+   if (tree_kind(name) != T_REF || !tree_has_ref(name))
+      return true;
+
+   tree_t entity = tree_ref(name);
+   if (tree_kind(entity) != T_ENTITY)
+      return true;
+
+   tree_t unit = find_enclosing(tab, S_DESIGN_UNIT);
+   if (unit == NULL || unit == entity)
+      return true;
+   else if (tree_kind(unit) == T_ARCH && tree_primary(unit) == entity)
+      return true;
+
+   tree_t generic = NULL;
+   tree_visit_only(tree_value(t), sem_find_generic_cb, &generic, T_REF);
+
+   if (generic != NULL)
+      sem_error(t, "value of attribute %pI of %pI depends on generic %pI "
+                "and is not known outside the entity", tree_ident(t),
+                tree_ident(entity), tree_ident(generic));
+
+   return true;
+}
+
 static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
 {
    // Attribute names are in LRM 93 section 6.6
@@ -4566,7 +4645,11 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
             if (tree_params(t) != 1)
                sem_error(t, "attribute 'VAL requires a parameter");
 
-            type_t ptype = tree_type(tree_value(tree_param(t, 0)));
+            tree_t value = tree_value(tree_param(t, 0));
+            if (!sem_check(value, tab))
+               return false;
+
+            type_t ptype = tree_type(value);
             if (!type_is_integer(ptype))
                sem_error(t, "parameter of attribute 'VAL must have an integer "
                          "type but found %pT", ptype);
@@ -4615,7 +4698,7 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
             sem_error(name, "invalid attribute reference");
       }
 
-      return true;
+      return sem_check_attr_value(t, name, tab);
 
    default:
       fatal_trace("unhandled attribute kind %d", predef);

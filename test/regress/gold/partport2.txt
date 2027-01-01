@@ -1,0 +1,4 @@
+Error: element of formal port V is associated more than once
+Warning: some elements of formal port W have no actual
+Warning: some elements of formal port Z have no actual
+Error: some elements of formal port V have no actual

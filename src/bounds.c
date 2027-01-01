@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "array.h"
 #include "common.h"
 #include "diag.h"
 #include "phase.h"
@@ -1592,6 +1593,241 @@ static void bounds_check_port_range(tree_t formal, tree_t actual)
    diag_emit(d);
 }
 
+typedef struct {
+   int64_t low;
+   int64_t high;
+   tree_t  where;
+} port_part_t;
+
+static bool bounds_count_elements(type_t type, int64_t *count)
+{
+   // Number of scalar elements, false if not known or too large
+
+   int64_t total = 1;
+   if (type_is_record(type)) {
+      total = 0;
+      const int nfields = type_fields(type);
+      for (int i = 0; i < nfields; i++) {
+         tree_t f = type_field(type, i);
+         tree_t cons = type_constraint_for_field(type, f);
+         int64_t n;
+         if (!bounds_count_elements(tree_type(cons ?: f), &n)
+             || __builtin_add_overflow(total, n, &total))
+            return false;
+      }
+   }
+   else if (type_is_array(type)) {
+      if (type_is_unconstrained(type)
+          || !bounds_count_elements(type_elem(type), &total))
+         return false;
+
+      const int ndims = dimension_of(type);
+      for (int i = 0; i < ndims; i++) {
+         int64_t length;
+         if (!folded_length(range_of(type, i), &length)
+             || __builtin_mul_overflow(total, length, &total))
+            return false;
+      }
+   }
+   else if (!type_is_scalar(type))
+      return false;
+
+   *count = total;
+   return true;
+}
+
+static bool bounds_port_part(tree_t name, int64_t *low, int64_t *high)
+{
+   // Calculate which scalar elements of a port are denoted by name. The
+   // elements are counted from index zero if the port is unconstrained.
+
+   type_t type = tree_type(name);
+   int64_t count, base, last;
+
+   switch (tree_kind(name)) {
+   case T_REF:
+      if (type_is_array(type) && type_is_unconstrained(type)) {
+         *low = 0;
+         *high = -1;
+         return true;
+      }
+      else if (!bounds_count_elements(type, &count))
+         return false;
+
+      *low = 0;
+      *high = count - 1;
+      return true;
+
+   case T_RECORD_REF:
+      {
+         tree_t prefix = tree_value(name);
+         if (!bounds_port_part(prefix, &base, &last))
+            return false;
+
+         type_t rec = tree_type(prefix);
+         const int pos = tree_pos(tree_ref(name));
+         for (int i = 0; i <= pos; i++) {
+            tree_t f = type_field(rec, i);
+            tree_t cons = type_constraint_for_field(rec, f);
+            if (!bounds_count_elements(tree_type(cons ?: f), &count))
+               return false;
+            else if (i < pos)
+               base += count;
+         }
+
+         *low = base;
+         *high = base + count - 1;
+         return true;
+      }
+
+   case T_ARRAY_REF:
+   case T_ARRAY_SLICE:
+      {
+         tree_t prefix = tree_value(name);
+         type_t array = tree_type(prefix);
+         if (!bounds_port_part(prefix, &base, &last))
+            return false;
+         else if (!bounds_count_elements(type_elem(array), &count))
+            return false;
+
+         const bool unconstrained = type_is_unconstrained(array);
+         const int ndims = dimension_of(array);
+         if (unconstrained && ndims > 1)
+            return false;
+
+         int64_t first = 0, length = 1, alow = 0, ahigh, ilow, ihigh;
+         for (int i = 0; i < ndims; i++) {
+            if (!unconstrained
+                && !folded_bounds(range_of(array, i), &alow, &ahigh))
+               return false;
+
+            if (tree_kind(name) == T_ARRAY_SLICE) {
+               if (!folded_bounds(tree_range(name, 0), &ilow, &ihigh))
+                  return false;
+            }
+            else if (!folded_int(tree_value(tree_param(name, i)), &ilow))
+               return false;
+            else
+               ihigh = ilow;
+
+            if (!unconstrained) {
+               if (ilow < alow || ihigh > ahigh)
+                  return false;   // Reported elsewhere
+
+               first *= ahigh - alow + 1;
+            }
+
+            first += ilow - alow;
+            length = ihigh - ilow + 1;
+         }
+
+         int64_t end;
+         if (__builtin_mul_overflow(first, count, &first)
+             || __builtin_mul_overflow(length, count, &length)
+             || __builtin_add_overflow(base, first, &base)
+             || __builtin_add_overflow(base, length, &end))
+            return false;
+
+         *low = base;
+         *high = end - 1;
+         return true;
+      }
+
+   default:
+      return false;
+   }
+}
+
+static int bounds_compare_parts(const void *a, const void *b)
+{
+   const port_part_t *pa = a, *pb = b;
+   if (pa->low != pb->low)
+      return pa->low < pb->low ? -1 : 1;
+   else
+      return 0;
+}
+
+static void bounds_check_port_parts(tree_t t, tree_t port)
+{
+   // LRM 08 section 6.5.7.1: if a formal is associated individually then
+   // every subelement must be associated exactly once
+
+   SCOPED_A(port_part_t) parts = AINIT;
+
+   const int nparams = tree_params(t);
+   for (int i = 0; i < nparams; i++) {
+      tree_t m = tree_param(t, i);
+      if (tree_subkind(m) != P_NAMED)
+         continue;
+
+      tree_t name = tree_name(m);
+      const tree_kind_t kind = tree_kind(name);
+      if (kind == T_CONV_FUNC || kind == T_TYPE_CONV)
+         name = tree_value(name);
+
+      tree_t ref = name_to_ref(name);
+      if (ref == NULL || !tree_has_ref(ref) || tree_ref(ref) != port)
+         continue;
+      else if (name == ref)
+         return;   // Associated as a whole
+
+      port_part_t part = { .where = name };
+      if (!bounds_port_part(name, &part.low, &part.high))
+         return;
+      else if (part.low <= part.high)
+         APUSH(parts, part);
+   }
+
+   if (parts.count == 0)
+      return;
+
+   qsort(parts.items, parts.count, sizeof(port_part_t), bounds_compare_parts);
+
+   type_t type = tree_type(port);
+   bool missing = false;
+
+   for (int i = 1; i < parts.count; i++) {
+      if (parts.items[i].low <= parts.items[i - 1].high) {
+         diag_t *d = diag_new(DIAG_ERROR, tree_loc(parts.items[i].where));
+         diag_printf(d, "element of formal port %pI is associated more "
+                     "than once", tree_ident(port));
+         diag_hint(d, tree_loc(parts.items[i - 1].where), "other association");
+         diag_hint(d, tree_loc(parts.items[i].where),
+                   "overlaps this association");
+         diag_lrm(d, STD_08, "6.5.7.1");
+         diag_emit(d);
+         return;
+      }
+      else if (parts.items[i].low > parts.items[i - 1].high + 1)
+         missing = true;
+   }
+
+   int64_t count;
+   if (!type_is_unconstrained(type)) {
+      if (!bounds_count_elements(type, &count))
+         return;
+      else if (parts.items[0].low > 0
+               || parts.items[parts.count - 1].high < count - 1)
+         missing = true;
+   }
+
+   if (missing) {
+      // Accept elements that have a known value or are not used
+      const bool error =
+         tree_subkind(port) == PORT_IN && !tree_has_value(port);
+
+      if (error && type_is_record(type) && relaxed_rules())
+         return;   // Reported by the semantic checker
+
+      diag_t *d = diag_new(error ? DIAG_ERROR : DIAG_WARN,
+                           tree_loc(parts.items[0].where));
+      diag_printf(d, "some elements of formal port %pI have no actual",
+                  tree_ident(port));
+      diag_lrm(d, STD_08, "6.5.7.1");
+      diag_emit(d);
+   }
+}
+
 static void bounds_check_port_map(tree_t t, tree_t unit)
 {
    const int nparams = tree_params(t);
@@ -1628,6 +1864,14 @@ static void bounds_check_port_map(tree_t t, tree_t unit)
          bounds_check_port_range(formal, value);
          break;
       }
+   }
+
+   const int nports = tree_ports(unit);
+   for (int i = 0; i < nports; i++) {
+      tree_t port = tree_port(unit, i);
+      type_t type = tree_type(port);
+      if (type_is_array(type) || type_is_record(type))
+         bounds_check_port_parts(t, port);
    }
 }
 
