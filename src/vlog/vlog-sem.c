@@ -1103,7 +1103,7 @@ static void vlog_check_port_decl(vlog_node_t v)
 
       vlog_check_consistent(v, ref);
 
-      if (!is_implicit_data_type(type)) {
+      if (!is_implicit_data_type(type) && type != vlog_type(ref)) {
          diag_t *d = diag_new(DIAG_ERROR, vlog_loc(ref));
          diag_printf(d, "completely declared port %pQ cannot be declared "
                      "again in a data type declaration", vlog_ident(v));

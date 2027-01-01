@@ -1110,6 +1110,13 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
             case V_NET_DECL:
             case V_LOCAL_DECL:
                vlog_set_ref(sym->node, v);
+               if (vlog_kind(sym->node) == V_TF_PORT_DECL) {
+                  // The members of the type may be used in the body
+                  vlog_node_t type = vlog_type(sym->node);
+                  if (is_implicit_data_type(type) && vlog_ranges(type) == 0
+                      && !(vlog_flags(type) & VLOG_F_SIGNED))
+                     vlog_set_type(sym->node, vlog_type(v));
+               }
                return;
             default:
                break;
