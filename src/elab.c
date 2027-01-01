@@ -147,6 +147,7 @@ typedef struct _elab_ctx {
    vlog_node_t       module;      // Library unit of a Verilog instance
    hash_t           *blockcache;
    bool              shared;      // Generate blocks can be shared
+   hset_t           *names;       // Dotted names of the Verilog scopes
 } elab_ctx_t;
 
 typedef struct {
@@ -2411,6 +2412,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->binds    = parent->binds;
    ctx->packages = parent->packages;
    ctx->blockcache = parent->blockcache;
+   ctx->names    = parent->names;
 }
 
 static bool elab_new_errors(const elab_ctx_t *ctx)
@@ -4386,6 +4388,20 @@ static void elab_verilog_packages(vlog_node_t v, const elab_ctx_t *ctx)
    vlog_visit(v, elab_verilog_package_cb, (void *)ctx);
 }
 
+static ident_t elab_verilog_dotted(ident_t label, const elab_ctx_t *ctx)
+{
+   // This name must be unique as the code of the scope is found with it
+   // but an escaped identifier can contain a dot
+
+   ident_t name = ident_prefix(ctx->dotted, label, '.');
+
+   if (hset_contains(ctx->names, name))
+      name = ident_uniq("%s@", istr(name));
+
+   hset_insert(ctx->names, name);
+   return name;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst, int nth,
                                 const elab_ctx_t *ctx)
@@ -4401,7 +4417,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       fatal_exit(EXIT_FAILURE);
    }
 
-   ident_t ndotted = ident_prefix(ctx->dotted, label, '.');
+   ident_t ndotted = elab_verilog_dotted(label, ctx);
 
    // A nested module can use the names in the enclosing module so it is
    // elaborated like a generate block
@@ -4728,7 +4744,7 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
 
    tree_add_stmt(ctx->out, b);
 
-   ident_t ndotted = ident_prefix(ctx->dotted, id, '.');
+   ident_t ndotted = elab_verilog_dotted(id, ctx);
 
    elab_ctx_t new_ctx = {
       .out    = b,
@@ -7233,6 +7249,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .mir       = mc,
       .modcache  = hash_new(16),
       .blockcache = hash_new(16),
+      .names     = hset_new(64),
       .mracache  = hash_new(16),
       .hrefs     = &hrefs,
       .dotted    = lib_name(work),
@@ -7287,6 +7304,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    hash_free(ctx.modcache);
    hash_free(ctx.blockcache);
+   hset_free(ctx.names);
    hash_free(ctx.mracache);
    pool_free(ctx.pool);
 

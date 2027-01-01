@@ -1044,9 +1044,18 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       model_thread_t *thread = model_thread(m);
       thread->active_scope = s;
 
-      jit_handle_t handle = jit_lazy_compile(m->jit, s->name);
+      // The names of two Verilog scopes can be the same if one of them is
+      // an escaped identifier, see elab_verilog_dotted
+      tree_t hier = tree_decl(block, 0);
+      assert(tree_kind(hier) == T_HIER);
+
+      ident_t sym = s->name;
+      if (tree_subkind(hier) == T_VERILOG)
+         sym = tree_ident(hier);
+
+      jit_handle_t handle = jit_lazy_compile(m->jit, sym);
       if (handle == JIT_HANDLE_INVALID)
-         fatal_trace("failed to compile %s", istr(s->name));
+         fatal_trace("failed to compile %s", istr(sym));
 
       jit_scalar_t result, context = { .pointer = NULL };
       jit_scalar_t p2 = { .integer = 0 };
