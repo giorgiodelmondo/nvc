@@ -17459,10 +17459,33 @@ static void p_polarity_operator(void)
    (void)one_of(tPLUS, tMINUS);
 }
 
+static void p_path_data_source(void)
+{
+   // [ polarity_operator ] : data_source_expression )
+
+   BEGIN("path data source");
+
+   if (scan(tPLUS, tMINUS)) {
+      (void)p_polarity_operator();
+      consume(tCOLON);
+   }
+   else if (scan(tINDEXPOS, tINDEXNEG))
+      consume(peek());  // Lexing ambiguity with +: and -:
+   else
+      consume(tCOLON);
+
+   (void)p_expression();
+
+   consume(tRPAREN);
+}
+
 static vlog_node_t p_parallel_path_description(vlog_node_t head)
 {
    // ( specify_input_terminal_descriptor [ polarity_operator ]
    //     => specify_output_terminal_descriptor )
+   //
+   // The edge identifier of an edge sensitive path is optional so there
+   // may be a data source too
 
    EXTEND("parallel path description");
 
@@ -17474,8 +17497,13 @@ static vlog_node_t p_parallel_path_description(vlog_node_t head)
 
    consume(tASSOC);
 
+   const bool has_source = optional(tLPAREN);
+
    vlog_add_param(v, path_input(head, NULL));
    vlog_add_stmt(v, p_specify_terminal_descriptor());
+
+   if (has_source)
+      p_path_data_source();
 
    consume(tRPAREN);
    return v;
@@ -17497,7 +17525,12 @@ static vlog_node_t p_full_path_description(vlog_node_t head)
 
    consume(tTIMESGT);
 
+   const bool has_source = optional(tLPAREN);
+
    p_list_of_path_outputs(v);
+
+   if (has_source)
+      p_path_data_source();
 
    consume(tRPAREN);
    return v;
@@ -17576,18 +17609,8 @@ static vlog_node_t p_parallel_edge_sensitive_path_description(vlog_node_t head,
    vlog_add_param(v, path_input(head, edge));
    vlog_add_stmt(v, p_specify_terminal_descriptor());
 
-   if (scan(tPLUS, tMINUS)) {
-      (void)p_polarity_operator();
-      consume(tCOLON);
-   }
-   else if (scan(tINDEXPOS, tINDEXNEG))
-      consume(peek());  // Lexing ambiguity with +: and -:
-   else
-      consume(tCOLON);
+   p_path_data_source();
 
-   (void)p_expression();
-
-   consume(tRPAREN);
    consume(tRPAREN);
    return v;
 }
@@ -17615,18 +17638,8 @@ static vlog_node_t p_full_edge_sensitive_path_description(vlog_node_t head,
 
    p_list_of_path_outputs(v);
 
-   if (scan(tPLUS, tMINUS)) {
-      (void)p_polarity_operator();
-      consume(tCOLON);
-   }
-   else if (scan(tINDEXPOS, tINDEXNEG))
-      consume(peek());  // Lexing ambiguity with +: and -:
-   else
-      consume(tCOLON);
+   p_path_data_source();
 
-   (void)p_expression();
-
-   consume(tRPAREN);
    consume(tRPAREN);
    return v;
 }
@@ -18243,6 +18256,22 @@ static void add_tcheck_threshold(vlog_node_t v, vlog_node_t threshold)
    vlog_add_param(v, threshold);
 }
 
+static vlog_node_t add_tcheck_condition(vlog_node_t event, vlog_node_t cond)
+{
+   if (cond == NULL)
+      return event;
+
+   if (vlog_params(event) > 1)
+      cond = make_binary(V_BINARY_LOG_AND, vlog_param(event, 1), cond,
+                         vlog_loc(cond));
+
+   vlog_node_t v = vlog_new(V_TCHECK_EVENT);
+   vlog_set_loc(v, vlog_loc(event));
+   vlog_add_param(v, vlog_param(event, 0));
+   vlog_add_param(v, cond);
+   return v;
+}
+
 static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 {
    // $setuphold ( reference_event , data_event , timing_check_limit ,
@@ -18269,18 +18298,18 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 
    vlog_node_t limit2 = p_timing_check_limit();
 
-   vlog_node_t notifier = NULL;
+   vlog_node_t notifier = NULL, stamp = NULL, check = NULL;
    if (optional(tCOMMA)) {
       if (peek() == tID)
          notifier = p_notifier();
 
       if (optional(tCOMMA)) {
          if (not_at_token(tCOMMA, tRPAREN))
-            (void)p_mintypmax_expression(NULL);  // timestamp_condition
+            stamp = p_mintypmax_expression(NULL);  // timestamp_condition
 
          if (optional(tCOMMA)) {
             if (not_at_token(tCOMMA, tRPAREN))
-               (void)p_mintypmax_expression(NULL);  // timecheck_condition
+               check = p_mintypmax_expression(NULL);  // timecheck_condition
 
             if (optional(tCOMMA)) {
                if (not_at_token(tCOMMA, tRPAREN))
@@ -18310,21 +18339,21 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 
    if (setuphold) {
       vlog_set_subkind(first, V_TCHECK_SETUP);
-      vlog_add_param(first, data);
-      vlog_add_param(first, ref);
+      vlog_add_param(first, add_tcheck_condition(data, stamp));
+      vlog_add_param(first, add_tcheck_condition(ref, check));
 
       vlog_set_subkind(second, V_TCHECK_HOLD);
-      vlog_add_param(second, ref);
-      vlog_add_param(second, data);
+      vlog_add_param(second, add_tcheck_condition(ref, stamp));
+      vlog_add_param(second, add_tcheck_condition(data, check));
    }
    else {
       vlog_set_subkind(first, V_TCHECK_RECOVERY);
-      vlog_add_param(first, ref);
-      vlog_add_param(first, data);
+      vlog_add_param(first, add_tcheck_condition(ref, stamp));
+      vlog_add_param(first, add_tcheck_condition(data, check));
 
       vlog_set_subkind(second, V_TCHECK_REMOVAL);
-      vlog_add_param(second, ref);
-      vlog_add_param(second, data);
+      vlog_add_param(second, add_tcheck_condition(ref, check));
+      vlog_add_param(second, add_tcheck_condition(data, stamp));
    }
 
    vlog_add_param(first, limit1);

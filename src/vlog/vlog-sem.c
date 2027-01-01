@@ -4639,6 +4639,16 @@ static void vlog_check_tcheck_event(vlog_node_t v)
       vlog_check_expr(cond);
 }
 
+static bool is_variable_port(vlog_node_t v)
+{
+   // True for a port such as "output reg x" which does not have a separate
+   // declaration
+
+   return vlog_kind(v) == V_PORT_DECL && !vlog_has_ref(v)
+      && vlog_subkind(v) == V_PORT_OUTPUT
+      && !is_implicit_data_type(vlog_type(v));
+}
+
 static void vlog_check_tcheck(vlog_node_t v)
 {
    vlog_tcheck_kind_t kind = vlog_subkind(v);
@@ -4646,7 +4656,8 @@ static void vlog_check_tcheck(vlog_node_t v)
    if (vlog_params(v) > 3) {
       vlog_node_t notifier = vlog_param(v, 3);
       if (vlog_kind(notifier) == V_REF && vlog_has_ref(notifier)
-          && vlog_is_net(notifier))
+          && vlog_is_net(notifier)
+          && !is_variable_port(vlog_ref(notifier)))
          error_at(vlog_loc(notifier), "notifier %pQ must be a variable",
                   vlog_ident(notifier));
    }
