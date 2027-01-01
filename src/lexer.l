@@ -718,7 +718,7 @@ PROTECT           ?i:protect
 <VLOG>"wor"              { return tWOR; }
 <VLOG>"trior"            { return tTRIOR; }
 <VLOG>"trireg"           { return tTRIREG; }
-<VLOG>"uwire"            { return KEYWORD_2005(tUWIRE); }
+<VLOG>"uwire"            { return verilog_keyword(tUWIRE, VLOG_1364_2005); }
 <VLOG>"assign"           { return tASSIGN; }
 <VLOG>"deassign"         { return tDEASSIGN; }
 <VLOG>"if"               { return tIF; }

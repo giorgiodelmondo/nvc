@@ -110,7 +110,11 @@ static prefix_t driven_bits(vlog_drivers_t *vd, vlog_node_t v,
          if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
             d = vlog_ref(d);
 
-         if (vlog_kind(d) != V_VAR_DECL)
+         // A net of type uwire has one driver only, see 1800-2023
+         // section 6.6.2
+         if (vlog_kind(d) == V_NET_DECL && vlog_subkind(d) == V_NET_UWIRE)
+            ;
+         else if (vlog_kind(d) != V_VAR_DECL)
             return PREFIX_UNKNOWN;
 
          const int64_t bits = vlog_bits(d);
@@ -273,8 +277,9 @@ static void report_drivers(vlog_node_t decl, const driver_t *a,
 
    diag_t *d = diag_new(is_certain(a, b) ? DIAG_ERROR : DIAG_WARN,
                         vlog_loc(b->where));
-   diag_printf(d, "variable %pQ is driven by %s and ", vlog_ident(decl),
-               driver_kind_str(a->kind));
+   diag_printf(d, "%s %pQ is driven by %s and ",
+               vlog_kind(decl) == V_NET_DECL ? "net" : "variable",
+               vlog_ident(decl), driver_kind_str(a->kind));
    if (a->partial || b->partial)
       diag_printf(d, "the same bits may also be driven by ");
    else
