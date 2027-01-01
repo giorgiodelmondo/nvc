@@ -11539,9 +11539,34 @@ static void vlog_lower_overlap(vlog_gen_t *g, vlog_node_t check,
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
 }
 
+static void vlog_find_object_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+
+   switch (vlog_kind(v)) {
+   case V_MEMBER_REF:
+      *found |= vlog_is_class_member(v);
+      break;
+   case V_BIT_SELECT:
+      *found |= vlog_has_assoc_select(v);
+      break;
+   case V_METHOD_CALL:
+   case V_ARRAY_METHOD:
+      *found = true;
+      break;
+   case V_USER_FCALL:
+      *found |= vlog_has_ref(v) && (vlog_flags(vlog_ref(v)) & VLOG_F_METHOD);
+      break;
+   default:
+      break;
+   }
+}
+
 static mir_value_t *vlog_lower_all_conds(vlog_gen_t *g, vlog_node_t v)
 {
-   // Evaluate all the conditions of a unique if before the first branch
+   // Evaluate all the conditions of a unique if before the first branch,
+   // see 1800-2023 section 12.4.2.  This is not done if an earlier
+   // condition may test that an object exists which a later one uses.
 
    const int nconds = vlog_conds(v);
 
@@ -11550,8 +11575,12 @@ static mir_value_t *vlog_lower_all_conds(vlog_gen_t *g, vlog_node_t v)
       vlog_node_t c = vlog_cond(v, i);
       if (!vlog_has_value(c))
          continue;
-      else if (vlog_has_side_effects(vlog_value(c)))
-         return NULL;
+      else if (vlog_has_side_effects(vlog_value(c))) {
+         bool found = false;
+         vlog_visit(vlog_value(c), vlog_find_object_cb, &found);
+         if (found)
+            return NULL;
+      }
 
       ntests++;
    }

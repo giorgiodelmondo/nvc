@@ -2240,3 +2240,4 @@ assignforce1    verilog
 delayedsig1     verilog
 enumneg1        verilog
 disall1         verilog
+uniqueif1       verilog,gold
