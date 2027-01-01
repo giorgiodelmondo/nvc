@@ -16,3 +16,4 @@ check 1993 partport2
 check 1993 idxcons2
 check 1993 wrongname1
 check 2019 view5chk
+check 1993 latearch2

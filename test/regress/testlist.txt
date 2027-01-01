@@ -2226,3 +2226,6 @@ portrange1      normal,gold
 partport1       normal,2008
 idxcons1        normal,fail,gold
 errchk1         shell
+latearch1       normal,2008
+paramcopy2      normal
+lenelem2        fail,gold,2008

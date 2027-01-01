@@ -1,0 +1,2 @@
+architecture MISSING of entity WORK.LATESUB2 has not been analysed yet
+architecture WORK.LATESUB2-MISSING not found in library WORK

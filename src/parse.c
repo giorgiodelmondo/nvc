@@ -425,6 +425,40 @@ static tree_t error_expr(void)
    return t;
 }
 
+static tree_t find_deferred_arch(tree_t inst, ident_t name)
+{
+   // LRM 08 section 7.3.2.2: the architecture given with an entity must
+   // exist when the design is elaborated but not necessarily now. Returns
+   // the entity if the architecture has not been analysed yet.
+
+   ident_t arch = ident_rfrom(name, '-');
+   if (arch == name || is_partial_extended_id(arch))
+      return NULL;   // Part of an extended identifier
+
+   tree_t unit = NULL;
+   query_name(nametab, ident_runtil(name, '-'), &unit);
+   if (unit == NULL || tree_kind(unit) != T_ENTITY)
+      return NULL;
+
+   ident_t qual = ident_prefix(tree_ident(unit), arch, '-');
+   lib_t lib = lib_require(ident_until(qual, '.'));
+   if (lib_is_dirty(lib, tree_ident(unit))) {
+      // Ignore an old architecture of an entity that was analysed again
+      if (lib_is_dirty(lib, qual))
+         return NULL;
+   }
+   else if (!lib_is_outdated(lib, qual) && lib_get_qualified(qual) != NULL)
+      return NULL;
+
+   tree_t cur = find_enclosing(nametab, S_DESIGN_UNIT);
+   if (cur == NULL || tree_kind(cur) != T_ARCH || tree_ident(cur) != arch
+       || !tree_has_primary(cur) || tree_primary(cur) != unit)
+      warn_at(tree_loc(inst), "architecture %pI of entity %pI has not been "
+              "analysed yet", arch, tree_ident(unit));
+
+   return unit;
+}
+
 static tree_t find_binding(tree_t inst)
 {
    ident_t name;
@@ -439,6 +473,9 @@ static tree_t find_binding(tree_t inst)
       if (tree_has_ref(inst))
          unit = tree_ref(inst);
    }
+
+   if (unit == NULL && tree_class(inst) == C_ENTITY)
+      unit = find_deferred_arch(inst, name);
 
    if (unit == NULL)
       unit = resolve_name(nametab, tree_loc(inst), name);

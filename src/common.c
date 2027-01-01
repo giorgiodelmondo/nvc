@@ -2087,6 +2087,15 @@ bool relaxed_rules(void)
    return opt_get_int(OPT_RELAXED);
 }
 
+bool is_partial_extended_id(ident_t id)
+{
+   // True for the tail of an extended identifier that was split at a
+   // character inside it
+   const size_t len = ident_len(id);
+   return len > 0 && ident_char(id, len - 1) == '\\'
+      && (len == 1 || ident_char(id, 0) != '\\');
+}
+
 bool is_type_attribute(attr_kind_t kind)
 {
    switch (kind) {

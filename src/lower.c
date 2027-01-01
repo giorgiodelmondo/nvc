@@ -131,6 +131,9 @@ static vcode_reg_t lower_default_value(lower_unit_t *lu, type_t type,
                                        vcode_reg_t hint_reg);
 static vcode_reg_t lower_array_total_len(lower_unit_t *lu, type_t type,
                                          vcode_reg_t reg);
+static void lower_check_element_sizes(lower_unit_t *lu, type_t ltype,
+                                      type_t rtype, vcode_reg_t lval,
+                                      vcode_reg_t rval, vcode_reg_t locus);
 static vcode_reg_t lower_var_constraints(lower_unit_t *lu, type_t var_type,
                                          type_t init_type, vcode_reg_t init_reg,
                                          vcode_reg_t mem_reg);
@@ -4539,6 +4542,8 @@ static vcode_reg_t lower_array_aggregate(lower_unit_t *lu, tree_t expr,
    const bool multidim = ndims > 1;
    const bool array_of_array = type_is_array(elem_type);
    const bool is_unconstrained = type_is_unconstrained(type);
+   const bool any_element_length =
+      is_unconstrained || (array_of_array && type_is_unconstrained(elem_type));
 
    vcode_reg_t *value_regs LOCAL = xmalloc_array(nassocs, sizeof(vcode_reg_t));
    for (int i = 0; i < nassocs; i++) {
@@ -4768,7 +4773,8 @@ static vcode_reg_t lower_array_aggregate(lower_unit_t *lu, tree_t expr,
 
       const assoc_kind_t akind = tree_subkind(a);
 
-      bool need_length_check = array_of_array && is_unconstrained && ndims == 1;
+      bool need_length_check =
+         array_of_array && any_element_length && ndims == 1;
 
       vcode_reg_t count_reg = VCODE_INVALID_REG;
       if (akind == A_CONCAT || akind == A_SLICE)
@@ -4941,7 +4947,25 @@ static vcode_reg_t lower_array_aggregate(lower_unit_t *lu, tree_t expr,
             vcode_reg_t locus = lower_debug_locus(a);
             emit_length_check(length0_reg, length_reg, locus,
                               emit_const(voffset, 0));
+
+            type_t type0 = tree_type(tree_value(tree_assoc(expr, 0)));
+            if (type_is_array(type_elem(value_type))
+                && type_is_array(type_elem(type0))
+                && value_regs[0] != VCODE_INVALID_REG)
+               lower_check_element_sizes(lu, type0, value_type, value_regs[0],
+                                         value_regs[i], locus);
          }
+      }
+
+      if (array_of_array && !any_element_length
+          && tree_kind(value) != T_AGGREGATE) {
+         vcode_reg_t locus = lower_debug_locus(a);
+         if (count_reg != VCODE_INVALID_REG)
+            lower_check_element_sizes(lu, type, value_type, bounds_reg,
+                                      value_regs[i], locus);
+         else if (ndims == 1)
+            lower_check_array_sizes(lu, elem_type, value_type,
+                                    VCODE_INVALID_REG, value_regs[i], locus);
       }
 
       if (count_reg != VCODE_INVALID_REG) {
@@ -7595,7 +7619,7 @@ static void lower_return(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
 
 static bool lower_need_scalar_copy(lower_unit_t *lu, tree_t pcall, int nth)
 {
-   // Scalar variable parameters are passed by copy according to LRM 08
+   // Variable parameters of scalar and access types are passed by copy, LRM 08
    // section 4.2.2.2. Passing a pointer to the actual instead is only
    // visible when there is another way to access the same variable or the
    // result must be checked against the subtype of the actual.
@@ -7606,14 +7630,14 @@ static bool lower_need_scalar_copy(lower_unit_t *lu, tree_t pcall, int nth)
       return false;
 
    type_t type = tree_type(port);
-   if (!type_is_scalar(type))
+   if (!type_is_scalar(type) && !type_is_access(type))
       return false;
 
    tree_t value = tree_value(tree_param(pcall, nth));
    tree_t ref = name_to_ref(value);
    if (ref == NULL || !tree_has_ref(ref))
       return false;
-   else if (!type_contains(tree_type(value), type))
+   else if (type_is_scalar(type) && !type_contains(tree_type(value), type))
       return true;
 
    tree_t var = tree_ref(ref);
@@ -7770,7 +7794,10 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
 
       tree_t value = tree_value(tree_param(pcall, i));
       vcode_reg_t value_reg = emit_load(c->tmp_var);
-      lower_check_scalar_bounds(lu, value_reg, tree_type(value), value, NULL);
+
+      type_t type = tree_type(value);
+      if (type_is_scalar(type))
+         lower_check_scalar_bounds(lu, value_reg, type, value, NULL);
 
       if (use_fcall) {
          emit_store_indirect(value_reg, c->ptr_reg);

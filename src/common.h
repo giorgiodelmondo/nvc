@@ -82,6 +82,7 @@ tree_t body_of(tree_t pack);
 tree_t find_generic_map(tree_t unit, int pos, tree_t g);
 bool relaxed_rules(void);
 bool is_type_attribute(attr_kind_t kind);
+bool is_partial_extended_id(ident_t id);
 type_t get_type_or_null(tree_t t);
 type_t subtype_for_string(tree_t str, type_t base);
 tree_t change_ref(tree_t name, tree_t new);

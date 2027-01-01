@@ -303,6 +303,33 @@ static tree_t elab_pick_arch(tree_t entity, lib_t lib, const loc_t *loc,
    return arch;
 }
 
+static tree_t elab_deferred_arch(tree_t inst, tree_t entity,
+                                 const elab_ctx_t *ctx)
+{
+   // The architecture given in the instantiation statement had not been
+   // analysed when the statement was
+
+   ident_t name = tree_ident2(inst), ename = tree_ident(entity);
+   if (tree_class(inst) != C_ENTITY)
+      return NULL;
+
+   ident_t simple = ident_rfrom(name, '-');
+   if (simple == name || is_partial_extended_id(simple))
+      return NULL;   // No architecture or part of an extended identifier
+
+   lib_t lib = elab_find_lib(ename, ctx);
+   ident_t qual =
+      ident_prefix(ident_prefix(lib_name(lib), ident_rfrom(ename, '.'), '.'),
+                   simple, '-');
+
+   tree_t arch = lib_get(lib, qual);
+   if (arch == NULL || tree_kind(arch) != T_ARCH)
+      fatal_at(tree_loc(inst), "architecture %pI not found in library %s",
+               qual, istr(lib_name(lib)));
+
+   return arch;
+}
+
 static uint32_t elab_hash_vhdl_generic(tree_t g, tree_t value)
 {
    uint32_t h = ident_hash(tree_ident(g));
@@ -5739,7 +5766,10 @@ static void elab_instance(tree_t t, const elab_ctx_t *ctx)
    switch (tree_kind(ref)) {
    case T_ENTITY:
       {
-         tree_t arch = elab_pick_arch(ref, NULL, tree_loc(new), ctx);
+         tree_t arch = elab_deferred_arch(t, ref, ctx);
+         if (arch == NULL)
+            arch = elab_pick_arch(ref, NULL, tree_loc(new), ctx);
+
          elab_architecture(new, arch, ctx);
       }
       break;

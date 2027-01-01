@@ -310,7 +310,11 @@ tree_t vhdl_component_instance(tree_t comp, tree_t inst, ident_t dotted)
       tree_set_ref(sub, cfg);
    }
    else {
-      tree_set_ident2(sub, tree_ident(bind));
+      ident_t name = tree_ident(bind);
+      if (tree_kind(unit) == T_ENTITY && tree_has_ident2(bind))
+         name = ident_prefix(tree_ident(unit), tree_ident2(bind), '-');
+
+      tree_set_ident2(sub, name);
       tree_set_class(sub, C_ENTITY);
       tree_set_ref(sub, unit);
    }
