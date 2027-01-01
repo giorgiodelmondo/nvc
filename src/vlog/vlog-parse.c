@@ -44,6 +44,11 @@ struct _with_clause {
    vlog_node_t    method;
 };
 
+typedef struct {
+   vlog_node_t source;
+   vlog_node_t limit;
+} tcheck_limit_t;
+
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
 static bool             untyped_pattern;
@@ -53,6 +58,7 @@ static bool             in_program;
 static vlog_net_kind_t  implicit_kind;
 static vlog_flags_t     unconnected_drive;
 static A(vlog_node_t)   delayed_nets;     // Assigned by timing checks
+static A(tcheck_limit_t) delayed_limits;  // May be negative
 static vlog_flags_t     lifetime;
 static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
@@ -17730,7 +17736,90 @@ static vlog_node_t negate_limit(vlog_node_t limit)
    return minus;
 }
 
-static void p_delayed_data_or_reference(vlog_node_t event, vlog_node_t limit)
+static bool same_terminal(vlog_node_t a, vlog_node_t b)
+{
+   const vlog_kind_t kind = vlog_kind(a);
+   if (kind != vlog_kind(b))
+      return false;
+
+   switch (kind) {
+   case V_BIT_SELECT:
+      return vlog_params(a) == 1 && vlog_params(b) == 1
+         && same_terminal(vlog_value(a), vlog_value(b))
+         && vlog_equal_node(vlog_param(a, 0), vlog_param(b, 0));
+   case V_PART_SELECT:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && same_terminal(vlog_value(a), vlog_value(b))
+         && vlog_equal_node(vlog_left(a), vlog_left(b))
+         && vlog_equal_node(vlog_right(a), vlog_right(b));
+   default:
+      return vlog_equal_node(a, b);
+   }
+}
+
+static bool same_limit(vlog_node_t a, vlog_node_t b)
+{
+   const vlog_kind_t kind = vlog_kind(a);
+   if (kind != vlog_kind(b))
+      return false;
+
+   switch (kind) {
+   case V_CAST:
+   case V_MIN_TYP_MAX:
+      return same_limit(vlog_value(a), vlog_value(b));
+   case V_UNARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && same_limit(vlog_value(a), vlog_value(b));
+   case V_BINARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && same_limit(vlog_left(a), vlog_left(b))
+         && same_limit(vlog_right(a), vlog_right(b));
+   default:
+      return vlog_equal_node(a, b);
+   }
+}
+
+static bool may_be_negative(vlog_node_t limit)
+{
+   switch (vlog_kind(limit)) {
+   case V_NUMBER:
+   case V_REAL:
+      return false;   // Without a sign
+   case V_CAST:
+   case V_MIN_TYP_MAX:
+      return may_be_negative(vlog_value(limit));
+   case V_BINARY:
+      return vlog_subkind(limit) != V_BINARY_TIMES
+         || may_be_negative(vlog_left(limit))
+         || may_be_negative(vlog_right(limit));
+   default:
+      return true;
+   }
+}
+
+static vlog_node_t tcheck_source(vlog_node_t event)
+{
+   vlog_node_t source = vlog_param(event, 0);
+   return vlog_kind(source) == V_EVENT ? vlog_value(source) : source;
+}
+
+static void add_delayed_limit(vlog_node_t event, vlog_node_t limit)
+{
+   if (!may_be_negative(limit))
+      return;
+
+   const tcheck_limit_t new = { tcheck_source(event), limit };
+
+   for (int i = 0; i < delayed_limits.count; i++) {
+      const tcheck_limit_t *it = &(delayed_limits.items[i]);
+      if (same_terminal(it->source, new.source) && same_limit(it->limit, limit))
+         return;
+   }
+
+   APUSH(delayed_limits, new);
+}
+
+static void p_delayed_data_or_reference(vlog_node_t event)
 {
    // terminal_identifier
    //   | terminal_identifier [ constant_mintypmax_expression ]
@@ -17742,50 +17831,70 @@ static void p_delayed_data_or_reference(vlog_node_t event, vlog_node_t limit)
    vlog_symtab_set_implicit(symtab, V_NET_NONE);
 
    for (int i = 0; i < delayed_nets.count; i++) {
-      if (vlog_equal_node(vlog_target(delayed_nets.items[i]), target))
+      if (same_terminal(vlog_target(delayed_nets.items[i]), target))
          return;   // Used in several timing checks
    }
-
-   vlog_node_t source = vlog_param(event, 0);
-   if (vlog_kind(source) == V_EVENT)
-      source = vlog_value(source);
 
    // The net has the value of the event with a delay that makes a
    // negative limit positive, see 1800-2023 section 31.9
    vlog_node_t v = vlog_new(V_ASSIGN);
    vlog_set_target(v, target);
    vlog_set_ident(v, default_label("assign"));
-   vlog_set_value(v, source);
-
-   if (vlog_kind(limit) != V_NUMBER) {
-      vlog_node_t zero = vlog_new(V_NUMBER);
-      vlog_set_number(zero, number_from_int(0));
-      vlog_set_loc(zero, vlog_loc(limit));
-
-      vlog_node_t negative = vlog_new(V_BINARY);
-      vlog_set_subkind(negative, V_BINARY_LT);
-      vlog_set_left(negative, limit);
-      vlog_set_right(negative, zero);
-      vlog_set_loc(negative, vlog_loc(limit));
-
-      vlog_node_t minus = negate_limit(limit);
-
-      vlog_node_t value = vlog_new(V_COND_EXPR);
-      vlog_set_value(value, negative);
-      vlog_set_left(value, minus);
-      vlog_set_right(value, zero);
-      vlog_set_loc(value, vlog_loc(limit));
-
-      vlog_node_t delay = vlog_new(V_DELAY_CONTROL);
-      vlog_set_value(delay, value);
-      vlog_set_loc(delay, vlog_loc(limit));
-
-      vlog_set_delay(v, delay);
-   }
-
+   vlog_set_value(v, tcheck_source(event));
    vlog_set_loc(v, CURRENT_LOC);
 
    APUSH(delayed_nets, v);
+}
+
+static void add_delayed_nets(vlog_node_t mod)
+{
+   // All the delayed nets of a signal have the same delay which is that
+   // of the most negative limit in any of the timing checks
+
+   for (int i = 0; i < delayed_nets.count; i++) {
+      vlog_node_t v = delayed_nets.items[i], source = vlog_value(v);
+
+      vlog_node_t zero = make_number(0, vlog_loc(v)), value = zero;
+      for (int j = delayed_limits.count - 1; j >= 0; j--) {
+         const tcheck_limit_t *it = &(delayed_limits.items[j]);
+         if (!same_terminal(it->source, source))
+            continue;
+
+         const loc_t *loc = vlog_loc(it->limit);
+
+         // Use this limit if none of those after it is smaller
+         vlog_node_t test = make_binary(V_BINARY_LT, it->limit, zero, loc);
+         for (int k = j + 1; k < delayed_limits.count; k++) {
+            const tcheck_limit_t *other = &(delayed_limits.items[k]);
+            if (same_terminal(other->source, source)) {
+               vlog_node_t leq =
+                  make_binary(V_BINARY_LEQ, it->limit, other->limit, loc);
+               test = make_binary(V_BINARY_LOG_AND, test, leq, loc);
+            }
+         }
+
+         vlog_node_t cond = vlog_new(V_COND_EXPR);
+         vlog_set_value(cond, test);
+         vlog_set_left(cond, negate_limit(it->limit));
+         vlog_set_right(cond, value);
+         vlog_set_loc(cond, loc);
+
+         value = cond;
+      }
+
+      if (value != zero) {
+         vlog_node_t delay = vlog_new(V_DELAY_CONTROL);
+         vlog_set_value(delay, value);
+         vlog_set_loc(delay, vlog_loc(value));
+
+         vlog_set_delay(v, delay);
+      }
+
+      vlog_add_stmt(mod, v);
+   }
+
+   ACLEAR(delayed_nets);
+   ACLEAR(delayed_limits);
 }
 
 static vlog_node_t p_period_timing_check(void)
@@ -17873,11 +17982,11 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 
             if (optional(tCOMMA)) {
                if (not_at_token(tCOMMA, tRPAREN))
-                  p_delayed_data_or_reference(ref, limit1);
+                  p_delayed_data_or_reference(ref);
 
                if (optional(tCOMMA)) {
                   if (not_at_token(tCOMMA, tRPAREN))
-                     p_delayed_data_or_reference(data, limit2);
+                     p_delayed_data_or_reference(data);
                }
             }
          }
@@ -17886,6 +17995,11 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(vlog_node_t parent)
 
    consume(tRPAREN);
    consume(tSEMI);
+
+   // The limits before and after the reference event are those of $setup
+   // and $hold or of $removal and $recovery
+   add_delayed_limit(ref, setuphold ? limit1 : limit2);
+   add_delayed_limit(data, setuphold ? limit2 : limit1);
 
    // Checked as $setup and $hold, or $recovery and $removal, with the
    // same events, see IEEE 1800-2023 section 31.3.3
@@ -19374,10 +19488,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tSPECIFY:
       vlog_add_stmt(mod, p_specify_block());
 
-      for (int i = 0; i < delayed_nets.count; i++)
-         vlog_add_stmt(mod, delayed_nets.items[i]);
-
-      ACLEAR(delayed_nets);
+      add_delayed_nets(mod);
       break;
    case tSPECPARAM:
       p_specparam_declaration(mod);
