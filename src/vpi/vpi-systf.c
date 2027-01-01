@@ -52,7 +52,7 @@
 
 #define MCD_STDOUT 1
 #define MCD_STDERR 2
-#define MCD_FIRST  2      // Number of the first bit used for files
+#define MCD_FIRST  1      // Number of the first bit used for files
 #define MCD_BITS   31
 
 typedef struct {
@@ -905,6 +905,7 @@ static void invalid_file(uint32_t fd)
    // of $fopen
 
    jit_msg(NULL, DIAG_WARN, "invalid file descriptor %d", (int)fd);
+   last_error = EBADF;
 }
 
 static FILE *get_file_stream(vpiHandle arg)
@@ -966,11 +967,15 @@ static uint32_t write_file(uint32_t fd, const char *buf, size_t len)
       return fd;
    }
 
+   uint32_t others = 0;
    if (fd & MCD_STDOUT)
       ostream_write(nvc_stdout(), buf, len);
 
-   if (fd & MCD_STDERR)
+   if ((fd & MCD_STDERR) && mcd_files[1] == NULL) {
       write_stderr(buf, len);
+      fd &= ~MCD_STDERR;
+      others = MCD_STDERR;
+   }
 
    uint32_t closed = 0;
    for (int i = MCD_FIRST; i < MCD_BITS; i++) {
@@ -985,7 +990,7 @@ static uint32_t write_file(uint32_t fd, const char *buf, size_t len)
    if (closed != 0)
       invalid_file(fd);
 
-   return fd & ~closed;
+   return (fd & ~closed) | others;
 }
 
 static void file_ostream_write(const char *buf, size_t len, void *ctx)
@@ -1014,10 +1019,12 @@ static uint32_t open_file(const char *name, const char *mode)
    }
 
    if (mode == NULL) {
+      // The bit of the standard error is used last
       for (int i = MCD_FIRST; i < MCD_BITS; i++) {
-         if (mcd_files[i] == NULL) {
-            mcd_files[i] = f;
-            return UINT32_C(1) << i;
+         const int bit = i + 1 < MCD_BITS ? i + 1 : MCD_FIRST;
+         if (mcd_files[bit] == NULL) {
+            mcd_files[bit] = f;
+            return UINT32_C(1) << bit;
          }
       }
 
@@ -1056,8 +1063,12 @@ static bool close_file(uint32_t fd)
    for (int i = MCD_FIRST; i < MCD_BITS; i++) {
       if (!(fd & (UINT32_C(1) << i)))
          continue;
-      else if (mcd_files[i] == NULL)
+      else if (mcd_files[i] == NULL) {
+         if (i == MCD_FIRST)
+            continue;   // The standard error
+
          return false;
+      }
 
       fclose(mcd_files[i]);
       mcd_files[i] = NULL;
@@ -1093,9 +1104,11 @@ static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
    if (scan_args(&fd_arg, 1)) {
       const PLI_INT32 fd = get_int_arg(fd_arg);
       vpi_close_monitors(fd);
-      if (!close_file(fd))
+      if (!close_file(fd)) {
          jit_msg(NULL, DIAG_WARN, "$fclose called with invalid file "
                  "descriptor %d", fd);
+         last_error = EBADF;
+      }
       vpi_release_handle(fd_arg);
    }
 
@@ -1130,10 +1143,16 @@ static PLI_INT32 ferror_tf(PLI_BYTE8 *userdata)
    scan_args(args, 2);
 
    int error = last_error;
-   if (args[0] != NULL && get_int_arg(args[0]) != 0) {
+   const uint32_t fd = args[0] != NULL ? get_int_arg(args[0]) : 0;
+   if (fd != 0) {
       // Any error in opening a file is reported for descriptor zero
-      open_file_t *of = find_file(get_int_arg(args[0]));
-      error = of != NULL && ferror(of->file) ? EIO : 0;
+      open_file_t *of = find_file(fd);
+      if (of != NULL)
+         error = ferror(of->file) ? EIO : 0;
+      else if ((fd & FD_FLAG) && (fd & ~FD_FLAG) >= 3)
+         error = EBADF;
+      else
+         error = 0;
    }
 
    if (args[1] != NULL)
@@ -1242,9 +1261,11 @@ static PLI_INT32 fdisplay_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
-static size_t read_word(FILE *f, unsigned width, uint64_t *abits)
+static size_t read_word(FILE *f, unsigned width, uint64_t *abits,
+                        uint64_t *bbits)
 {
-   // The first byte is the most significant
+   // The first byte is the most significant, the bits after the end of
+   // the file do not change
 
    const int nbytes = (width + 7) / 8;
    size_t nread = 0;
@@ -1256,6 +1277,7 @@ static size_t read_word(FILE *f, unsigned width, uint64_t *abits)
       const uint64_t mask = UINT64_C(0xff) << (i % 8 * 8);
       abits[i / 8] &= ~mask;
       abits[i / 8] |= (uint64_t)ch << (i % 8 * 8);
+      bbits[i / 8] &= ~mask;
    }
 
    return nread;
@@ -1295,11 +1317,11 @@ static PLI_INT32 fread_memory(FILE *f, vpi_memory_t *mem, vpiHandle argv)
       for (int i = 0; i < mem->per_addr; i++) {
          vpi_get_word(mem, addr, i, bits, bits + nwords);
 
-         const size_t nread = read_word(f, mem->width, bits);
+         const size_t nread =
+            read_word(f, mem->width, bits, bits + nwords);
          if (nread == 0)
             return result;
 
-         memset(bits + nwords, '\0', nwords * sizeof(uint64_t));
          vpi_put_word(mem, addr, i, bits, bits + nwords);
          result += nread;
       }
@@ -1339,17 +1361,26 @@ static PLI_INT32 fread_tf(PLI_BYTE8 *userdata)
                  "of $fread");
 
       const int nwords = (size + 63) / 64;
-      uint64_t *bits LOCAL = xcalloc_array(nwords, sizeof(uint64_t));
-      result = read_word(f, size, bits);
+      uint64_t *bits LOCAL = xcalloc_array(nwords * 2, sizeof(uint64_t));
+
+      s_vpi_value value = { .format = vpiVectorVal };
+      vpi_get_value(dest, &value);
+      if (!vpi_chk_error(NULL))
+         vpi_parse_number(&value, size, bits, bits + nwords);
+
+      result = read_word(f, size, bits, bits + nwords);
 
       if (result > 0) {
-         LOCAL_TEXT_BUF tb = tb_new();
-         for (int i = nwords - 1; i >= 0; i--)
-            tb_printf(tb, "%016"PRIx64, bits[i]);
+         s_vpi_vecval *vec LOCAL =
+            xcalloc_array(nwords * 2, sizeof(s_vpi_vecval));
+         for (int i = 0; i < nwords * 2; i++) {
+            vec[i].aval = bits[i / 2] >> (i % 2 * 32);
+            vec[i].bval = bits[nwords + i / 2] >> (i % 2 * 32);
+         }
 
-         s_vpi_value value = {
-            .format = vpiHexStrVal,
-            .value = { .str = (PLI_BYTE8 *)tb_get(tb) },
+         value = (s_vpi_value){
+            .format = vpiVectorVal,
+            .value = { .vector = vec },
          };
          vpi_put_value(dest, &value, NULL, vpiNoDelay);
       }
@@ -1494,9 +1525,40 @@ static bool scan_assign(vpiHandle arg, char conv, const char *tok)
    return !vpi_chk_error(NULL);
 }
 
-static bool scan_binary(scan_src_t *src, vpiHandle arg, char conv)
+static void scan_time(text_buf_t *tb)
 {
-   // Unformatted words of 32 bits as written by '%u' or '%z'
+   // Convert from the units of $timeformat to those of the calling module
+   // and round, see 1800-2023 section 21.3.4.3
+
+   int64_t unit, precision;
+   vpi_scope_timescale(vpi_calling_scope(), &unit, &precision);
+
+   char *end;
+   double value = strtod(tb_get(tb), &end);
+   if (unit == 0 || end == tb_get(tb))
+      return;
+
+   const int units = time_format.units != INT_MIN
+      ? time_format.units : vpi_get(vpiTimePrecision, NULL);
+   const int64_t scale = time_pow10(units + 15);
+
+   const double digits = pow(10.0, time_format.precision);
+   if (fabs(value * digits) < 0x1p53)
+      value = round(value * digits) / digits;
+
+   if (scale >= unit)
+      value *= scale / unit;
+   else
+      value /= unit / scale;
+
+   tb_rewind(tb);
+   tb_printf(tb, "%.17g", value);
+}
+
+static bool scan_binary(scan_src_t *src, vpiHandle arg, char conv, int width)
+{
+   // Unformatted words of 32 bits as written by '%u' or '%z', the width is
+   // a number of bits
 
    if (arg != NULL && vpi_is_real(arg)) {
       jit_msg(NULL, DIAG_WARN, "argument of format specifier '%%%c' cannot be "
@@ -1504,12 +1566,15 @@ static bool scan_binary(scan_src_t *src, vpiHandle arg, char conv)
       return false;
    }
 
-   const int nwords = arg == NULL ? 1 : (vpi_get(vpiSize, arg) + 31) / 32;
+   const int size = arg == NULL ? 32 : vpi_get(vpiSize, arg);
+   const int nbits = width == INT_MAX ? size : MAX(width, 1);
+   const int nwords = (size + 31) / 32;
    const int nbytes = conv == 'z' ? sizeof(s_vpi_vecval) : sizeof(PLI_UINT32);
    s_vpi_vecval *vec LOCAL = xcalloc_array(nwords, sizeof(s_vpi_vecval));
 
-   for (int i = 0; i < nwords; i++) {
-      unsigned char *bytes = (unsigned char *)&(vec[i]);
+   for (int i = 0; i < nbits; i += 32) {
+      s_vpi_vecval word = {};
+      unsigned char *bytes = (unsigned char *)&word;
       for (int j = 0; j < nbytes; j++) {
          const int ch = scan_getc(src);
          if (ch == EOF)
@@ -1517,6 +1582,15 @@ static bool scan_binary(scan_src_t *src, vpiHandle arg, char conv)
 
          bytes[j] = ch;
       }
+
+      if (nbits - i < 32) {
+         const PLI_UINT32 mask = (UINT32_C(1) << (nbits - i)) - 1;
+         word.aval &= mask;
+         word.bval &= mask;
+      }
+
+      if (i / 32 < nwords)
+         vec[i / 32] = word;
    }
 
    if (arg != NULL) {
@@ -1573,7 +1647,7 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
       if (conv == 'u' || conv == 'z') {
          vpiHandle arg =
             argv != NULL && !suppress ? vpi_scan(argv) : NULL;
-         const bool ok = scan_binary(src, arg, conv);
+         const bool ok = scan_binary(src, arg, conv, width);
 
          if (arg != NULL)
             vpi_release_handle(arg);
@@ -1617,9 +1691,24 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
       case 'e':
       case 'f':
       case 'g':
-      case 't':
          conv = 'f';
          ok = scan_number(src, true, width, tb);
+         break;
+      case 't':
+         conv = 'f';
+         if ((ok = scan_number(src, true, width, tb)))
+            scan_time(tb);
+         break;
+      case 'm':
+         {
+            // Does not read anything
+            rt_scope_t *scope = vpi_calling_scope();
+            if (scope != NULL)
+               vpi_format_scope(scope, tb);
+
+            conv = 's';
+            ok = true;
+         }
          break;
       case 's':
          ok = scan_token(src, NULL, width, tb);
@@ -1767,18 +1856,15 @@ static void assign_plusarg(vpiHandle var, char conv, const char *str)
 {
    if (conv != 's' && *str == '\0')
       str = "0";
-   else if (conv == 'f') {
-      char *end;
+
+   char *end = NULL;
+   if (conv == 'f')
       strtod(str, &end);
-      if (*end != '\0') {
-         jit_msg(NULL, DIAG_WARN, "invalid value %s for $value$plusargs",
-                 str);
-         return;
-      }
-   }
 
    if (str[strspn(str, "_")] == '\0' && conv != 's')
       ;   // There are no digits
+   else if (end != NULL && *end != '\0')
+      ;   // Not a real number
    else if (scan_assign(var, conv, str))
       return;
 

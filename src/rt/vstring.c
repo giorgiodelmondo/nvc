@@ -217,7 +217,7 @@ static double parse_real(const char *str)
    for (; *str != '\0'; str++) {
       if ((*str >= '0' && *str <= '9') || strchr("+-.eE", *str) != NULL)
          tb_append(tb, *str);
-      else if (*str != '_')
+      else if (*str != '_' || tb_len(tb) == 0)
          break;
    }
 
