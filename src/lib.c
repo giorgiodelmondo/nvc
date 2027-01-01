@@ -870,6 +870,8 @@ static void lib_encode_file_name(ident_t id, text_buf_t *tb)
       }
       else if (esc)
          tb_printf(tb, "%02x", *p);
+      else if (strchr("\"*/:<>?|", *p) != NULL)
+         tb_printf(tb, "+%02x+", *p);   // In an escaped Verilog identifier
       else if ((*p == '.' && strcmp(p, ".elab") == 0)
                || (*p == '-' && strcmp(p, "-body") == 0)) {
          // TODO: remove these special cases

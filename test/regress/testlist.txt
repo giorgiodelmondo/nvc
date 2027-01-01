@@ -2264,3 +2264,4 @@ tfredecl1       verilog
 stmtmisc1       verilog
 unitstar1       verilog
 keywords2       verilog
+escname1        verilog
