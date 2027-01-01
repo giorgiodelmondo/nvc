@@ -2218,3 +2218,8 @@ latesubr1       verilog
 unconn1         verilog
 badfile1        verilog,gold
 localinit1      verilog
+paramcopy1      normal,fail,gold
+lenelem1        fail,gold,2008
+transchk1       normal,fail,gold
+transchk2       normal,fail,gold
+portrange1      normal,gold

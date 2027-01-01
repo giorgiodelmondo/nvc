@@ -50,6 +50,7 @@ unsigned dimension_of(type_t type);
 type_t index_type_of(type_t type, unsigned dim);
 range_kind_t direction_of(type_t type, unsigned dim);
 tree_t range_of(type_t type, unsigned dim);
+bool type_contains(type_t to, type_t from);
 bool unit_needs_cgen(tree_t t);
 bool package_needs_body(tree_t pack);
 bool is_subprogram(tree_t t);

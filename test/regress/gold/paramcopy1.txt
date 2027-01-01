@@ -1,0 +1,2 @@
+Note: 2ns+0: the next call must fail
+Fatal: 2ns+0: value -1 outside of NATURAL range 0 to 2147483647 for variable N

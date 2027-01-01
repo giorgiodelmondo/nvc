@@ -1539,6 +1539,59 @@ static void bounds_check_generic_map(tree_t t, tree_t unit)
    }
 }
 
+static void bounds_check_port_range(tree_t formal, tree_t actual)
+{
+   // The nets of the actual and the formal are joined so the values that
+   // pass from one to the other are not checked during simulation
+
+   type_t ftype = tree_type(formal), atype = tree_type(actual);
+   if (!type_is_scalar(ftype) || !type_is_scalar(atype))
+      return;
+   else if (type_is_generic(ftype) || type_is_generic(atype))
+      return;
+   else if (!type_const_bounds(ftype) || !type_const_bounds(atype))
+      return;
+
+   tree_t ref = name_to_ref(actual), port = name_to_ref(formal);
+   if (ref == NULL || class_of(ref) != C_SIGNAL)
+      return;
+   else if (tree_kind(formal) == T_PORT_DECL)
+      port = formal;
+   else if (port == NULL)
+      return;
+   else
+      port = tree_ref(port);
+
+   type_t to, from;
+   switch (tree_subkind(port)) {
+   case PORT_IN:
+      to = ftype;
+      from = atype;
+      break;
+   case PORT_OUT:
+   case PORT_INOUT:
+   case PORT_BUFFER:
+      to = atype;
+      from = ftype;
+      break;
+   default:
+      return;
+   }
+
+   if (type_contains(to, from))
+      return;
+
+   diag_t *d = diag_new(DIAG_WARN, tree_loc(actual));
+   diag_printf(d, "subtype %pT of %s %pI has values outside the range of "
+               "subtype %pT of %s %pI", from,
+               to == ftype ? "signal" : "port",
+               tree_ident(to == ftype ? ref : port), to,
+               to == ftype ? "port" : "signal",
+               tree_ident(to == ftype ? port : ref));
+   diag_hint(d, NULL, "these values are not checked during simulation");
+   diag_emit(d);
+}
+
 static void bounds_check_port_map(tree_t t, tree_t unit)
 {
    const int nparams = tree_params(t);
@@ -1572,6 +1625,7 @@ static void bounds_check_port_map(tree_t t, tree_t unit)
          continue;   // Ignore for now
       default:
          bounds_check_assignment(formal, value);
+         bounds_check_port_range(formal, value);
          break;
       }
    }

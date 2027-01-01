@@ -6475,6 +6475,66 @@ static void lower_wait(lower_unit_t *lu, tree_t wait, gen_stack_t *gs)
    }
 }
 
+static vcode_reg_t lower_nested_len(lower_unit_t *lu, type_t type, type_t elem,
+                                    int edim, int dim, vcode_reg_t reg)
+{
+   // Length of dimension edim of the array elem which is nested inside
+   // type, dim is the position counted from the outermost dimension
+
+   if (type_const_bounds(elem))
+      return lower_array_len(lu, elem, edim, VCODE_INVALID_REG);
+   else if (reg != VCODE_INVALID_REG
+            && vcode_reg_kind(reg) == VCODE_TYPE_UARRAY)
+      ;
+   else if (type_is_unconstrained(type))
+      return VCODE_INVALID_REG;
+   else
+      reg = lower_get_type_bounds(lu, type);
+
+   if (dim >= vtype_dims(vcode_reg_type(reg)))
+      return VCODE_INVALID_REG;
+
+   return emit_uarray_len(reg, dim);
+}
+
+static void lower_check_element_sizes(lower_unit_t *lu, type_t ltype,
+                                      type_t rtype, vcode_reg_t lval,
+                                      vcode_reg_t rval, vcode_reg_t locus)
+{
+   vcode_type_t voffset = vtype_offset();
+   vcode_reg_t null_reg = VCODE_INVALID_REG;
+   type_t lelem = type_elem(ltype), relem = type_elem(rtype);
+
+   int dim = dimension_of(ltype);
+   while (type_is_array(lelem) && type_is_array(relem)) {
+      const int ndims = dimension_of(lelem);
+      for (int i = 0; i < ndims; i++, dim++) {
+         vcode_reg_t llen_reg =
+            lower_nested_len(lu, ltype, lelem, i, dim, lval);
+         vcode_reg_t rlen_reg =
+            lower_nested_len(lu, rtype, relem, i, dim, rval);
+
+         if (llen_reg == VCODE_INVALID_REG || rlen_reg == VCODE_INVALID_REG
+             || llen_reg == rlen_reg)
+            continue;
+
+         // There are no elements to compare in a null array
+         if (null_reg == VCODE_INVALID_REG)
+            null_reg = emit_cmp(VCODE_CMP_EQ,
+                                lower_array_total_len(lu, rtype, rval),
+                                emit_const(voffset, 0));
+
+         llen_reg = emit_select(null_reg, rlen_reg, llen_reg);
+
+         emit_length_check(llen_reg, rlen_reg, locus,
+                           emit_const(voffset, -1));
+      }
+
+      lelem = type_elem(lelem);
+      relem = type_elem(relem);
+   }
+}
+
 static void lower_check_array_sizes(lower_unit_t *lu, type_t ltype,
                                     type_t rtype, vcode_reg_t lval,
                                     vcode_reg_t rval, vcode_reg_t locus)
@@ -6490,6 +6550,9 @@ static void lower_check_array_sizes(lower_unit_t *lu, type_t ltype,
 
       emit_length_check(llen_reg, rlen_reg, locus, dim_reg);
    }
+
+   if (type_is_array(type_elem(ltype)) && type_is_array(type_elem(rtype)))
+      lower_check_element_sizes(lu, ltype, rtype, lval, rval, locus);
 }
 
 static void lower_find_matching_refs(tree_t ref, void *context)
@@ -7525,6 +7588,51 @@ static void lower_return(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
    emit_return(value_reg);
 }
 
+static bool lower_need_scalar_copy(lower_unit_t *lu, tree_t pcall, int nth)
+{
+   // Scalar variable parameters are passed by copy according to LRM 08
+   // section 4.2.2.2. Passing a pointer to the actual instead is only
+   // visible when there is another way to access the same variable or the
+   // result must be checked against the subtype of the actual.
+
+   tree_t decl = tree_ref(pcall);
+   tree_t port = tree_port(decl, nth);
+   if (tree_class(port) != C_VARIABLE || tree_subkind(port) == PORT_IN)
+      return false;
+
+   type_t type = tree_type(port);
+   if (!type_is_scalar(type))
+      return false;
+
+   tree_t value = tree_value(tree_param(pcall, nth));
+   tree_t ref = name_to_ref(value);
+   if (ref == NULL || !tree_has_ref(ref))
+      return false;
+   else if (!type_contains(tree_type(value), type))
+      return true;
+
+   tree_t var = tree_ref(ref);
+
+   const int nparams = tree_params(pcall);
+   for (int i = 0; i < nparams; i++) {
+      tree_t other = tree_port(decl, i);
+      if (i == nth || tree_class(other) != C_VARIABLE
+          || tree_subkind(other) == PORT_IN)
+         continue;
+
+      tree_t oref = name_to_ref(tree_value(tree_param(pcall, i)));
+      if (oref != NULL && tree_has_ref(oref) && tree_ref(oref) == var)
+         return true;
+   }
+
+   // The procedure may access the variable directly if it is declared in
+   // the same scope as the procedure or outside it
+   int var_hops, decl_hops;
+   return lower_search_vcode_obj(var, lu, &var_hops) != VCODE_INVALID_VAR
+      && lower_search_vcode_obj(decl, lu, &decl_hops) != VCODE_INVALID_VAR
+      && var_hops >= decl_hops;
+}
+
 static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
 {
    lower_stmt_coverage(lu, pcall, gs);
@@ -7564,6 +7672,14 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
    SCOPED_A(vcode_reg_t) args = AINIT;
    vcode_var_t *out_vars LOCAL = NULL;
 
+   typedef struct {
+      vcode_reg_t ptr_reg;
+      vcode_var_t ptr_var;
+      vcode_var_t tmp_var;
+   } scalar_copy_t;
+
+   scalar_copy_t *copies LOCAL = NULL;
+
    ident_t func = tree_ident2(decl);
 
    vcode_reg_t context_reg;
@@ -7578,6 +7694,34 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
    const int arg0 = args.count;
    for (int i = 0; i < nparams; i++) {
       vcode_reg_t arg_reg = lower_subprogram_arg(lu, pcall, i, context_reg);
+
+      if (lower_need_scalar_copy(lu, pcall, i)) {
+         if (copies == NULL) {
+            copies = xmalloc_array(nparams, sizeof(scalar_copy_t));
+            for (int j = 0; j < nparams; j++)
+               copies[j].tmp_var = VCODE_INVALID_VAR;
+         }
+
+         scalar_copy_t *c = &(copies[i]);
+         c->ptr_reg = arg_reg;
+
+         vcode_type_t vtype = vtype_pointed(vcode_reg_type(arg_reg));
+         if (use_fcall)
+            c->tmp_var = lower_temp_var(lu, "copy", vtype);
+         else {
+            // Temporaries are not preserved when the procedure waits
+            c->tmp_var = emit_var(vtype, VCODE_INVALID_STAMP,
+                                  ident_uniq("copy"), 0);
+            c->ptr_var = emit_var(vcode_reg_type(arg_reg), VCODE_INVALID_STAMP,
+                                  ident_uniq("copyptr"), 0);
+            emit_store(arg_reg, c->ptr_var);
+            vcode_heap_allocate(arg_reg);
+         }
+
+         emit_store(emit_load_indirect(arg_reg), c->tmp_var);
+         arg_reg = emit_index(c->tmp_var, VCODE_INVALID_REG);
+      }
+
       if (!use_fcall) {
          tree_t p = tree_port(decl, i);
          tree_t value = tree_value(tree_param(pcall, i));
@@ -7612,6 +7756,23 @@ static void lower_pcall(lower_unit_t *lu, tree_t pcall, gen_stack_t *gs)
       emit_pcall(func, args.items, args.count, resume_bb);
       vcode_select_block(resume_bb);
       emit_resume(func);
+   }
+
+   for (int i = 0; copies != NULL && i < nparams; i++) {
+      const scalar_copy_t *c = &(copies[i]);
+      if (c->tmp_var == VCODE_INVALID_VAR)
+         continue;
+
+      tree_t value = tree_value(tree_param(pcall, i));
+      vcode_reg_t value_reg = emit_load(c->tmp_var);
+      lower_check_scalar_bounds(lu, value_reg, tree_type(value), value, NULL);
+
+      if (use_fcall) {
+         emit_store_indirect(value_reg, c->ptr_reg);
+         lower_release_temp(lu, c->tmp_var);
+      }
+      else
+         emit_store_indirect(value_reg, emit_load(c->ptr_var));
    }
 
    // Copy any out parameters passed as aggregates
@@ -11778,6 +11939,10 @@ static bool can_use_transfer_signal(lower_unit_t *lu, tree_t proc,
    else if (value != longest_static_prefix(value))
       return false;
 
+   type_t type = tree_type(di->prefix);
+   if (type_is_scalar(type) && !type_contains(type, tree_type(value)))
+      return false;   // The value must be checked on each event
+
    tree_t s1 = tree_stmt(proc, 1);
    if (tree_kind(s1) != T_WAIT)
       return false;
@@ -11980,6 +12145,13 @@ static void lower_process(lower_unit_t *lu, object_t *obj)
 
       vcode_reg_t count_reg =
          lower_type_width(lu, tree_type(target), target_reg);
+
+      type_t target_type = tree_type(target);
+      if (type_is_array(target_type)) {
+         vcode_reg_t locus = lower_debug_locus(target);
+         lower_check_array_sizes(lu, target_type, tree_type(tree_value(w0)),
+                                 target_reg, source_reg, locus);
+      }
 
       vcode_reg_t delay_reg;
       if (tree_has_delay(w0))
@@ -12535,8 +12707,10 @@ static void lower_map_signal(lower_unit_t *lu, vcode_reg_t src_reg,
 
       if (lower_have_signal(src_reg))
          emit_map_signal(src_reg, dst_nets, count_reg);
-      else
+      else {
+         lower_check_scalar_bounds(lu, src_reg, dst_type, where, where);
          emit_map_const(src_reg, dst_nets, count_reg);
+      }
    }
 }
 

@@ -1034,6 +1034,32 @@ tree_t range_of(type_t type, unsigned dim)
    }
 }
 
+bool type_contains(type_t to, type_t from)
+{
+   // True if every value of scalar subtype from is known to belong to subtype to
+
+   while (type_kind(to) == T_SUBTYPE && !type_has_constraint(to))
+      to = type_base(to);
+
+   while (type_kind(from) == T_SUBTYPE && !type_has_constraint(from))
+      from = type_base(from);
+
+   if (type_kind(to) != T_SUBTYPE || type_strict_eq(to, from))
+      return true;
+   else if (type_is_real(to)) {
+      double tlow, thigh, flow, fhigh;
+      return folded_bounds_real(range_of(to, 0), &tlow, &thigh)
+         && folded_bounds_real(range_of(from, 0), &flow, &fhigh)
+         && flow >= tlow && fhigh <= thigh;
+   }
+   else {
+      int64_t tlow, thigh, flow, fhigh;
+      return folded_bounds(range_of(to, 0), &tlow, &thigh)
+         && folded_bounds(range_of(from, 0), &flow, &fhigh)
+         && flow >= tlow && fhigh <= thigh;
+   }
+}
+
 range_kind_t direction_of(type_t type, unsigned dim)
 {
    switch (type_kind(type)) {

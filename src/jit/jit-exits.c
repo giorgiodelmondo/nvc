@@ -96,6 +96,9 @@ void x_length_fail(int64_t left, int64_t right, int32_t dim, tree_t where)
       break;
    }
 
+   if (dim < 0)
+      tb_cat(tb, " element");
+
    tb_printf(tb, " length %"PRIi64, right);
    if (dim > 0)
       tb_printf(tb, " for dimension %d", dim);

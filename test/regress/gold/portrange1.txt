@@ -1,0 +1,2 @@
+Warning: subtype INTEGER of signal C has values outside the range of subtype NATURAL of port I
+Warning: subtype INTEGER of port O has values outside the range of subtype NATURAL of signal D
