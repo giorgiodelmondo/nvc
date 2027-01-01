@@ -2273,3 +2273,5 @@ sscanf3         verilog
 plusargs3       shell
 vtimeformat2    verilog
 vgatearr2       verilog
+hierstring1     verilog
+hierstring2     shell

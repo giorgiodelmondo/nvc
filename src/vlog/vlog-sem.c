@@ -2961,7 +2961,8 @@ static type_mask_t vlog_check_hier_ref(vlog_node_t v)
    if (vlog_has_ref(v))   // Declaration in an interface
       return vlog_check_ref(v);
 
-   return mask;
+   // The type is not known before the design is elaborated
+   return mask == TM_ERROR ? mask : mask | TM_STRING;
 }
 
 static type_mask_t vlog_check_member_ref(vlog_node_t v)

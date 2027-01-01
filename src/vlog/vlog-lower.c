@@ -9720,6 +9720,12 @@ static mir_value_t vlog_lower_string(vlog_gen_t *g, vlog_node_t v)
       }
    case V_MIN_TYP_MAX:
       return vlog_lower_string(g, vlog_value(v));
+   case V_HIER_REF:
+   case V_USER_FCALL:
+      if (!vlog_is_string(v))   // Not known when this was analysed
+         fatal_at(vlog_loc(v), "a cast is needed to convert this value to "
+                  "a string");
+      // Fall-through
    default:
       return vlog_lower_cast(g, t_string, vlog_lower_rvalue(g, v));
    }
@@ -10016,7 +10022,11 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
             type = mir_vec4_type(g->mu, width, issigned);
          }
 
-         mir_value_t cast = vlog_lower_as_type(g, vlog_value(v), type);
+         mir_value_t cast;
+         if (mir_is_string(g->mu, type) && !vlog_is_string(vlog_value(v)))
+            cast = vlog_lower_cast(g, type, vlog_lower_rvalue(g, vlog_value(v)));
+         else
+            cast = vlog_lower_as_type(g, vlog_value(v), type);
 
          if (vlog_subkind(v) == V_CAST_TYPE) {
             const type_info_t *ti = vlog_type_info(g, vlog_type(v));
