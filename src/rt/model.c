@@ -8420,6 +8420,9 @@ void x_queue_op(queue_op_t op, jit_scalar_t *args)
 
    case PROCESS_KILL:
       result = !kill_handle(m, get_handle(m, arg0));
+      if (result == 0 && arg1)
+         jit_msg(NULL, DIAG_FATAL, "sorry, a process cannot be terminated by "
+                 "a function that it calls");
       break;
 
    case PROCESS_AWAIT:

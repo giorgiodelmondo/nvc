@@ -2557,7 +2557,8 @@ static void vlog_find_timing(vlog_node_t v, bool func, vlog_found_fn_t fn,
       (*fn)(v, context);
       break;
    case V_VOID_CALL:
-      if (vlog_is_blocking_method(vlog_value(v)))
+      if (vlog_is_blocking_method(vlog_value(v))
+          && vlog_subkind(vlog_value(v)) != V_METHOD_PROCESS_KILL)
          (*fn)(v, context);
       break;
    case V_BASSIGN:
@@ -3505,9 +3506,9 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    case V_BINARY_LOG_OR:
    case V_BINARY_LOG_AND:
       // An object handle is true if it is not null
-      if (lmask & (TM_CLASS | TM_CHANDLE))
+      if (lmask & (TM_CLASS | TM_QUEUE))
          lmask |= TM_INTEGRAL;
-      if (rmask & (TM_CLASS | TM_CHANDLE))
+      if (rmask & (TM_CLASS | TM_QUEUE))
          rmask |= TM_INTEGRAL;
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
       result = TM(DT_LOGIC) | (lmask & rmask & TM_CONST);
@@ -3548,6 +3549,10 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    }
 
    if (lmask & rmask & allow) {
+      if (vlog_subkind(v) == V_BINARY_LOG_OR
+          || vlog_subkind(v) == V_BINARY_LOG_AND)
+         return result;   // The types can be different
+
       vlog_node_t ltype = (lmask & TM_CLASS & ~TM_CONST)
          && vlog_kind(left) != V_NULL ? vlog_value_type(left) : NULL;
       vlog_node_t rtype = (rmask & TM_CLASS & ~TM_CONST)
@@ -3636,8 +3641,8 @@ static type_mask_t vlog_check_unary(vlog_node_t v)
       allow = TM_INTEGRAL | TM_REAL | TM_CONST;
       break;
    case V_UNARY_NOT:
-      allow = TM_INTEGRAL | TM_REAL | TM_CLASS | TM_CHANDLE | TM_CONST;
-      if (tmask & (TM_REAL | TM_CLASS | TM_CHANDLE))
+      allow = TM_INTEGRAL | TM_REAL | TM_CLASS | TM_QUEUE | TM_CONST;
+      if (tmask & (TM_REAL | TM_CLASS | TM_QUEUE))
          result = TM(DT_LOGIC) | (tmask & TM_CONST);
       break;
    }

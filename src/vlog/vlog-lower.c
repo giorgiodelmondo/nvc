@@ -8781,9 +8781,6 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
    if (package || is_copy || variant != func)
       mir_defer(mir_get_context(g->mu), variant, scope, MIR_UNIT_FUNCTION,
                 vlog_lower_func_decl, vlog_to_object(decl));
-   else if (variant != func)
-      mir_defer(mir_get_context(g->mu), variant, vlog_scope_name(decl),
-                MIR_UNIT_FUNCTION, vlog_lower_func_decl, vlog_to_object(decl));
 
    const int nparams = vlog_params(v);
    mir_value_t *args LOCAL =
@@ -9375,7 +9372,8 @@ static mir_value_t vlog_lower_queue_method(vlog_gen_t *g, vlog_node_t v)
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    const vlog_method_t method = vlog_subkind(v);
-   const bool blocking = vlog_is_blocking_method(v);
+   const bool is_func = mir_get_kind(g->mu) == MIR_UNIT_FUNCTION;
+   const bool blocking = !is_func && vlog_is_blocking_method(v);
    vlog_node_t target = vlog_method_target(v);
 
    if (method == V_METHOD_PROCESS_SELF) {
@@ -9397,8 +9395,10 @@ static mir_value_t vlog_lower_queue_method(vlog_gen_t *g, vlog_node_t v)
       return mir_build_cast(g->mu, t_int, result);
 
    case V_METHOD_PROCESS_KILL:
-      // Suspended forever if the active process was terminated
-      result = vlog_string_op(g, PROCESS_KILL, t_word, 1, queue);
+      // Suspended forever if the active process was terminated, which is
+      // not possible inside a function
+      result = vlog_string_op(g, PROCESS_KILL, t_word, 2, queue,
+                              mir_const(g->mu, t_offset, is_func));
       break;
 
    case V_METHOD_PROCESS_AWAIT:

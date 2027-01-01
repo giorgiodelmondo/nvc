@@ -5672,6 +5672,11 @@ static bool scan_process_scope(void)
 {
    // The static members of the built-in process class
 
+   if (peek() == tID && icmp(peek_ident(1), "std") && peek_nth(2) == tSCOPE
+       && peek_nth(3) == tID && icmp(peek_ident(3), "process")
+       && peek_nth(4) == tSCOPE && peek_nth(5) == tID)
+      return find_package(peek_ident(1)) == NULL;
+
    return peek() == tID && peek_nth(2) == tSCOPE && peek_nth(3) == tID
       && icmp(peek_ident(1), "process")
       && vlog_symtab_query(symtab, peek_ident(1)) == NULL
@@ -5680,13 +5685,18 @@ static bool scan_process_scope(void)
 
 static vlog_node_t p_process_member(void)
 {
-   // process :: self [ ( ) ] | process :: state_name
+   // [ std :: ] process :: self [ ( ) ] | [ std :: ] process :: state_name
 
    BEGIN("member of process class");
 
    static const char *const states[] = {
       "FINISHED", "RUNNING", "WAITING", "SUSPENDED", "KILLED"
    };
+
+   if (icmp(peek_ident(1), "std") && peek_nth(4) == tSCOPE) {
+      consume(tID);
+      consume(tSCOPE);
+   }
 
    consume(tID);
    consume(tSCOPE);

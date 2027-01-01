@@ -1,2 +1,6 @@
 portdims
 :4:14: error: inconsistent dimensions for 'b'
+killself
+:4:7: fatal: 0ms+0: sorry, a process cannot be terminated by a function that it calls
+forkcall
+:3:7: fatal: 0ms+0: sorry, a fork cannot be used in a function which is called by another function of a package

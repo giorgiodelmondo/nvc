@@ -2287,3 +2287,4 @@ vport5          verilog
 syntax15        shell
 syntax14        shell
 fork30          verilog
+process15       verilog
