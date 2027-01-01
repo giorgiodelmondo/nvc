@@ -214,3 +214,24 @@ grep -F "an integer value should have a cast to be assigned to 'e'" warnings.log
 grep -F "a value of another enumerated type should have a cast" warnings.log
 grep -F "should not contain timing controls after the event control" warnings.log
 grep -F "should start with an event control" warnings.log
+
+# These are valid
+
+cat >nowarn.sv <<'EOF'
+module nowarn_sub (.p({a, b}));
+   output a;
+   output [1:0] b;
+   assign a = 1, b = 2;
+endmodule
+module nowarn;
+   wire [7:0] p;
+   wire [2:0] c;
+   assign p[$bits(c)-1:0] = 5;
+   assign p[$left(c)+1] = 0;
+   nowarn_sub u (.p(c));
+endmodule
+EOF
+
+nvc -a nowarn.sv -e nowarn -r nowarn >nowarn.log 2>&1
+cat nowarn.log
+if grep -q "Warning" nowarn.log; then exit 1; fi

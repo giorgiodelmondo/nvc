@@ -313,21 +313,43 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
    diag_emit(d);
 }
 
-static void vlog_find_variable_cb(vlog_node_t v, void *context)
+static bool vlog_has_variable(vlog_node_t v)
 {
-   bool *found = context;
+   // True if the value certainly depends on a variable or net, which is not
+   // so for an argument of a system function such as $bits
 
-   if (!vlog_has_ref(v))
-      return;
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      else {
+         const vlog_kind_t kind = vlog_kind(vlog_ref(v));
+         return kind == V_VAR_DECL || kind == V_NET_DECL
+            || kind == V_PORT_DECL;
+      }
+   case V_BINARY:
+      return vlog_has_variable(vlog_left(v))
+         || vlog_has_variable(vlog_right(v));
+   case V_UNARY:
+   case V_MEMBER_REF:
+   case V_PART_SELECT:
+      return vlog_has_variable(vlog_value(v));
+   case V_BIT_SELECT:
+      if (vlog_has_variable(vlog_value(v)))
+         return true;
+      // Fall-through
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_has_variable(vlog_param(v, i)))
+               return true;
+         }
 
-   switch (vlog_kind(vlog_ref(v))) {
-   case V_VAR_DECL:
-   case V_NET_DECL:
-   case V_PORT_DECL:
-      *found = true;
-      break;
+         return false;
+      }
    default:
-      break;
+      return false;
    }
 }
 
@@ -341,12 +363,11 @@ static void vlog_check_net_select(vlog_node_t v)
 
    bool found = false;
    if (vlog_kind(v) == V_PART_SELECT)
-      vlog_visit_only(vlog_left(v), vlog_find_variable_cb, &found, V_REF);
+      found = vlog_has_variable(vlog_left(v));
    else {
       const int nparams = vlog_params(v);
-      for (int i = 0; i < nparams; i++)
-         vlog_visit_only(vlog_param(v, i), vlog_find_variable_cb, &found,
-                         V_REF);
+      for (int i = 0; i < nparams && !found; i++)
+         found = vlog_has_variable(vlog_param(v, i));
    }
 
    if (found)
