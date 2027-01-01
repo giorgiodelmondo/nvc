@@ -47,7 +47,7 @@ begin
     u : component single;
 end architecture;
 EOT
-touch -d '+1 minute' src/c.v
+touch -t 203001010000 src/c.v
 nvc -a src/c.v -a src/d.vhd >out.txt 2>&1
 cat out.txt
 if grep "Warning" out.txt; then exit 1; fi
