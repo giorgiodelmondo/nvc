@@ -194,6 +194,9 @@ static fold_state_t get_size_state(vlog_node_t v, fold_ctx_t *ctx)
       return MAX(get_size_state(vlog_left(v), ctx),
                  get_size_state(vlog_right(v), ctx));
    case V_PART_SELECT:
+      if (vlog_subkind(v) != V_RANGE_CONST)
+         return MAX(get_size_state(vlog_value(v), ctx),
+                    get_fold_state(vlog_right(v), ctx));
       return MAX(get_fold_state(vlog_left(v), ctx),
                  get_fold_state(vlog_right(v), ctx));
    case V_ARRAY_METHOD:

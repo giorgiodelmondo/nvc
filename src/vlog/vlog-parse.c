@@ -6368,6 +6368,32 @@ static vlog_node_t scale_delay(vlog_node_t v)
    return scale_time(cast, prec);
 }
 
+static vlog_node_t split_joined_delay(void)
+{
+   // The lexer reads the delay and the based number in "#1 'h12" as one
+   // token but a delay without parentheses is an unsigned number
+
+   if (peek() != tNUMBER)
+      return NULL;
+
+   tokenq_t *t = &(state.tokenq[state.tokenq_tail]);
+   char *based = strchr(t->lval.str, '\'');
+   if (based == NULL || based == t->lval.str)
+      return NULL;
+
+   char *digits LOCAL = xstrndup(t->lval.str, based - t->lval.str);
+   memmove(t->lval.str, based, strlen(based) + 1);
+
+   size_t len = strlen(digits);
+   while (len > 0 && isspace_iso88591(digits[len - 1]))
+      digits[--len] = '\0';
+
+   vlog_node_t v = vlog_new(V_NUMBER);
+   vlog_set_number(v, number_new(digits, &(t->loc)));
+   vlog_set_loc(v, &(t->loc));
+   return v;
+}
+
 static vlog_node_t p_delay_value(void)
 {
    // unsigned_number | real_number | ps_identifier | time_literal | 1step
@@ -6430,7 +6456,13 @@ static vlog_node_t p_delay_value(void)
          return v;
       }
    default:
-      return p_unsigned_number();
+      {
+         vlog_node_t v = split_joined_delay();
+         if (v != NULL)
+            return scale_delay(v);
+
+         return p_unsigned_number();
+      }
    }
 }
 
@@ -10209,6 +10241,17 @@ static vlog_node_t p_statement_item(ident_t id)
                   v = p_method_call_statement(lhs);
                   break;
                }
+               else if (vlog_kind(lhs) == V_SYS_FCALL
+                        && vlog_subkind(lhs) == V_SYSTF_SIZE) {
+                  // The size method of an array is replaced by this
+                  warn_at(vlog_loc(lhs), "ignoring result of method 'size' "
+                          "called as a statement");
+
+                  v = vlog_new(V_VOID_CALL);
+                  vlog_set_loc(v, vlog_loc(lhs));
+                  vlog_set_value(v, lhs);
+                  break;
+               }
                else if (vlog_kind(lhs) == V_REF
                         && vlog_ident(lhs) == error_marker()) {
                   v = empty_statement();   // Was earlier error
@@ -10437,8 +10480,12 @@ static vlog_node_t p_statement_or_null(void)
 
    BEGIN("statement or null");
 
-   if (optional(tSEMI))
+   skip_over_attributes();
+
+   if (optional(tSEMI)) {
+      last_attr = NULL;
       return NULL;
+   }
    else
       return p_statement();
 }

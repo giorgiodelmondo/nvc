@@ -2261,3 +2261,4 @@ escmacro1       verilog
 udpinit1        verilog
 tchkcond1       verilog
 tfredecl1       verilog
+stmtmisc1       verilog
