@@ -20008,7 +20008,8 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    add_type_dimensions(v, *dt);
 
    if (optional(tEQ))
-      vlog_set_value(v, p_constant_expression());
+      vlog_set_value(v, peek() == tTICK ? p_pattern_or_expression(v)
+                     : p_constant_expression());
 
    vlog_add_decl(mod, v);
    vlog_symtab_put(symtab, v);
