@@ -1122,6 +1122,14 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
       report_duplicate(st, v, sym->node);
    }
 
+   else if (st->top->container != NULL
+            && vlog_kind(st->top->container) == V_FUNC_DECL
+            && vlog_ident(st->top->container) == name) {
+      // Assignments to the name of a function set its result, see
+      // 1800-2023 section 13.4.1
+      report_duplicate(st, v, st->top->container);
+   }
+
    sym->node = v;
 
    for (int i = 0; i < st->top->blocks.count; i++) {

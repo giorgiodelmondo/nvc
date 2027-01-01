@@ -1882,6 +1882,149 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    }
 }
 
+static bool seen_before(vlog_node_t v)
+{
+   // The same source is visited in many instances
+
+   static hash_t *seen = NULL;
+   if (seen == NULL)
+      seen = hash_new(64);
+
+   const loc_t *loc = vlog_loc(v);
+   const uintptr_t key = ((uintptr_t)loc->file_ref << 48)
+      ^ ((uintptr_t)loc->first_line << 16) ^ ((uintptr_t)loc->first_column << 1)
+      ^ 1;
+   if (hash_get(seen, (void *)key) != NULL)
+      return true;
+
+   hash_put(seen, (void *)key, seen);
+   return false;
+}
+
+typedef struct {
+   hset_t *operands;   // Concatenations inside another one
+   hset_t *guarded;
+} replication_ctx_t;
+
+static bool is_implicit_const(vlog_node_t decl)
+{
+   switch (vlog_kind(decl)) {
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_ENUM_NAME:
+   case V_GENVAR_DECL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void find_operands_cb(vlog_node_t v, void *context)
+{
+   hset_t *operands = context;
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_CONCAT)
+         hset_insert(operands, p);
+   }
+}
+
+static void find_variable_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   *found |= !vlog_has_ref(v) || !is_implicit_const(vlog_ref(v));
+}
+
+static void mark_concat_cb(vlog_node_t v, void *context)
+{
+   hset_insert((hset_t *)context, v);
+}
+
+static void find_const_condition_cb(vlog_node_t v, void *context)
+{
+   // The branches of a condition which depends only on parameters often
+   // contain a count that is valid only in the branch which is selected
+
+   if (!vlog_has_value(v))
+      return;
+
+   bool found = false;
+   vlog_visit_only(vlog_value(v), find_variable_cb, &found, V_REF);
+   if (!found)
+      vlog_visit_only(v, mark_concat_cb, context, V_CONCAT);
+}
+
+static void check_replication_cb(vlog_node_t v, void *context)
+{
+   // A count of zero is allowed only for an operand of a concatenation
+   // which has another one with a positive size, see 1800-2023 section
+   // 11.4.12.1
+
+   const replication_ctx_t *ctx = context;
+   if (hset_contains(ctx->guarded, v))
+      return;
+
+   int64_t count;
+   if (vlog_has_value(v) && vlog_get_const(vlog_value(v), &count)) {
+      if (count < 0 && !seen_before(v))
+         warn_at(vlog_loc(v), "the replication count %"PRIi64" is negative and "
+                 "gives an empty value", count);
+      else if (count == 0 && !hset_contains(ctx->operands, v) && !seen_before(v))
+         warn_at(vlog_loc(v), "a replication count of zero gives an empty "
+                 "value");
+      else if (count <= 0)
+         return;
+   }
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) != V_CONCAT || !vlog_has_value(p)
+          || !vlog_get_const(vlog_value(p), &count) || count != 0)
+         return;
+   }
+
+   if (nparams > 0 && !seen_before(v))
+      warn_at(vlog_loc(v), "all operands of the concatenation have a "
+              "replication count of zero");
+}
+
+static void check_enum_cb(vlog_node_t v, void *context)
+{
+   hset_t *seen = context;
+
+   vlog_node_t dt = vlog_type(v);
+   if (vlog_kind(dt) == V_ENUM_DECL && !hset_contains(seen, dt)) {
+      hset_insert(seen, dt);
+      vlog_check_enum_range(dt, true);
+   }
+}
+
+static void check_folded_values(vlog_node_t mod)
+{
+   // Checks which depend on the values of parameters
+
+   replication_ctx_t ctx = {
+      .operands = hset_new(64),
+      .guarded = hset_new(64),
+   };
+
+   vlog_visit_only(mod, find_operands_cb, ctx.operands, V_CONCAT);
+   vlog_visit_only(mod, find_const_condition_cb, ctx.guarded, V_COND_EXPR);
+   vlog_visit_only(mod, find_const_condition_cb, ctx.guarded, V_COND);
+   vlog_visit_only(mod, check_replication_cb, &ctx, V_CONCAT);
+
+   hset_free(ctx.operands);
+   hset_free(ctx.guarded);
+
+   hset_t *seen = hset_new(16);
+   vlog_visit_only(mod, check_enum_cb, seen, V_TYPE_DECL);
+   vlog_visit_only(mod, check_enum_cb, seen, V_VAR_DECL);
+   hset_free(seen);
+}
+
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
 {
    fold_ctx_t ctx = {
@@ -1905,6 +2048,9 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
       hset_free(ctx.funcdeps);
       hset_free(ctx.prefixes);
    } while (ctx.retry && error_count() == base_errors);
+
+   if (vlog_kind(mod) == V_INST_BODY && error_count() == base_errors)
+      check_folded_values(mod);
 }
 
 bool vlog_fold_value(vlog_node_t v, mir_context_t *mc, jit_t *j,

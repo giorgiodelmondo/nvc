@@ -28,6 +28,7 @@
 #include "vpi/vpi-model.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdlib.h>
 
 static unsigned repeat_depth;   // Inside a loop, subroutine or always
@@ -307,6 +308,47 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
    diag_emit(d);
 }
 
+static void vlog_find_variable_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+
+   if (!vlog_has_ref(v))
+      return;
+
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+      *found = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static void vlog_check_net_select(vlog_node_t v)
+{
+   // See 1800-2023 section 10.3.2.  The selected element is driven so this
+   // is only a warning.
+
+   if (!vlog_is_net(v))
+      return;
+
+   bool found = false;
+   if (vlog_kind(v) == V_PART_SELECT)
+      vlog_visit_only(vlog_left(v), vlog_find_variable_cb, &found, V_REF);
+   else {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         vlog_visit_only(vlog_param(v, i), vlog_find_variable_cb, &found,
+                         V_REF);
+   }
+
+   if (found)
+      warn_at(vlog_loc(v), "the index of a net which is the target of a "
+              "continuous assignment should be constant");
+}
+
 static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
 {
    switch (vlog_kind(v)) {
@@ -333,6 +375,8 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
       return;   // Target is resolved during elaboration
    case V_BIT_SELECT:
    case V_PART_SELECT:
+      vlog_check_net_select(v);
+      // Fall-through
    case V_MEMBER_REF:
       vlog_check_net_lvalue(vlog_value(v), v);
       return;
@@ -454,29 +498,48 @@ static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
    }
 }
 
-static vlog_node_t vlog_enum_variable(vlog_node_t v)
+static vlog_node_t vlog_enum_type(vlog_node_t v)
 {
-   // The enumerated type of a variable which is not an array or NULL
+   // The enumerated type of a declaration, an object or the element of an
+   // array or NULL
 
-   if ((vlog_kind(v) != V_REF && vlog_kind(v) != V_MEMBER_REF)
-       || !vlog_has_ref(v))
-      return NULL;
+   int nindex = 0;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      nindex = vlog_params(v);
+      v = vlog_value(v);
+   }
 
-   vlog_node_t d = vlog_ref(v);
-   switch (vlog_kind(d)) {
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v))
+         return NULL;
+      v = vlog_ref(v);
+      break;
+   default:
+      break;
+   }
+
+   switch (vlog_kind(v)) {
    case V_NET_DECL:
    case V_VAR_DECL:
    case V_LOCAL_DECL:
    case V_TF_PORT_DECL:
+      if (vlog_ranges(v) != nindex)
+         return NULL;
       break;
+   case V_FUNC_DECL:
+      if (!vlog_has_type(v) || nindex != 0)
+         return NULL;
+      break;
+   case V_ENUM_NAME:
+      return vlog_type(v);
    default:
       return NULL;
    }
 
-   if (vlog_ranges(d) > 0)
-      return NULL;
-
-   vlog_node_t dt = vlog_type(d);
+   vlog_node_t dt = vlog_type(v);
    while (vlog_kind(dt) == V_TYPE_DECL && vlog_ranges(dt) == 0)
       dt = vlog_type(dt);
 
@@ -487,6 +550,8 @@ static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
 {
    // See 1800-2023 section 6.19.3.  This is only a warning as many
    // programs do without the cast.
+
+   const char *what = "an integer value";
 
    switch (vlog_kind(value)) {
    case V_NUMBER:
@@ -503,14 +568,47 @@ static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
          return;
       }
       break;
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_BIT_SELECT:
+      {
+         vlog_node_t vtype = vlog_enum_type(value);
+         if (vtype == NULL || vtype == vlog_enum_type(target))
+            return;
+
+         what = "a value of another enumerated type";
+      }
+      break;
+   case V_USER_FCALL:
+      {
+         if (!vlog_has_ref(value) || vlog_kind(vlog_ref(value)) != V_FUNC_DECL
+             || !vlog_has_type(vlog_ref(value)))
+            return;
+
+         vlog_node_t dt = vlog_type(vlog_ref(value));
+         vlog_node_t vtype = vlog_enum_type(value);
+         if (vtype == NULL && vlog_kind(dt) != V_DATA_TYPE)
+            return;
+         else if (vtype != NULL && vtype == vlog_enum_type(target))
+            return;
+
+         what = vtype == NULL ? "an integer value"
+            : "a value of another enumerated type";
+      }
+      break;
    default:
       return;
    }
 
-   if (vlog_enum_variable(target) != NULL)
-      warn_at(vlog_loc(value), "an integer value should have a cast to be "
-              "assigned to %pQ which has an enumerated type",
-              vlog_ident(target));
+   if (vlog_enum_type(target) == NULL)
+      return;
+
+   while (vlog_kind(target) == V_BIT_SELECT)
+      target = vlog_value(target);
+
+   warn_at(vlog_loc(value), "%s should have a cast to be %s %pQ which has an "
+           "enumerated type", what, vlog_kind(target) == V_FUNC_DECL
+           ? "the result of" : "assigned to", vlog_ident(target));
 }
 
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
@@ -856,7 +954,7 @@ static void vlog_check_assign_op_target(vlog_node_t v)
    else if (vlog_is_chandle(target))
       error_at(vlog_loc(target), "a chandle cannot be the target of an "
                "assignment operator");
-   else if (vlog_enum_variable(target) != NULL)
+   else if (vlog_enum_type(target) != NULL)
       warn_at(vlog_loc(v), "the result of the operation should have a cast to "
               "be assigned to %pQ which has an enumerated type",
               vlog_ident(target));
@@ -964,6 +1062,8 @@ static void vlog_check_initial_value(vlog_node_t v)
    vlog_node_t value = vlog_value(v);
    type_mask_t rmask = vlog_check_expr_or_array(value);
 
+   vlog_check_enum_value(v, value);
+
    if (vlog_is_array(v) || vlog_is_array(value)
        || vlog_is_dynamic(v) || vlog_is_dynamic(value)
        || (get_type_mask(vlog_type(v)) & (TM_STRUCT | TM_QUEUE | TM_CLASS))
@@ -984,8 +1084,22 @@ static void vlog_check_port_decl(vlog_node_t v)
       else if (is_implicit_data_type(type) && vlog_is_signed(ref))
          vlog_set_flags(type, VLOG_F_SIGNED);
 
-      if (is_implicit_data_type(type) && vlog_ranges(type) == 0)
-         vlog_set_type(v, vlog_type(ref));
+      if (is_implicit_data_type(type) && vlog_ranges(type) == 0) {
+         vlog_node_t rtype = vlog_type(ref);
+         if (vlog_kind(rtype) == V_DATA_TYPE && vlog_ranges(rtype) > 0
+             && (vlog_subkind(rtype) == DT_LOGIC
+                 || vlog_subkind(rtype) == DT_BIT)) {
+            diag_t *d = diag_new(DIAG_WARN, vlog_loc(ref));
+            diag_printf(d, "the declaration of port %pQ does not have the "
+                        "range which is given here", vlog_ident(v));
+            diag_hint(d, vlog_loc(v), "declared as a scalar");
+            diag_hint(d, NULL, "the port has the range of the second "
+                      "declaration");
+            diag_emit(d);
+         }
+
+         vlog_set_type(v, rtype);
+      }
 
       vlog_check_consistent(v, ref);
 
@@ -1203,6 +1317,67 @@ static void vlog_find_unknown_cb(vlog_node_t v, void *context)
    *found |= !number_is_defined(vlog_number(v));
 }
 
+void vlog_check_enum_range(vlog_node_t v, bool elaborated)
+{
+   // Every value must fit in the base type, see 1800-2023 section 6.19.
+   // The values of parameters are known only after elaboration.
+
+   vlog_node_t base = vlog_type(v);
+   if (vlog_kind(base) != V_DATA_TYPE)
+      return;
+
+   const int nranges = vlog_ranges(base);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(base, i);
+      if (!elaborated && (vlog_kind(vlog_left(r)) != V_NUMBER
+                          || vlog_kind(vlog_right(r)) != V_NUMBER))
+         return;
+   }
+
+   const unsigned width = MIN(vlog_bits(base), 64);
+   if (width == 0 || width > 62)
+      return;
+
+   const int64_t limit = vlog_flags(base) & VLOG_F_SIGNED
+      ? INT64_C(1) << (width - 1) : INT64_C(1) << width;
+
+   bool known = true;
+   int64_t next = 0;
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_has_value(d)) {
+         vlog_node_t value = vlog_value(d);
+         known = (elaborated || vlog_kind(value) == V_NUMBER)
+            && vlog_get_const(value, &next);
+         if (!known)
+            continue;
+
+         // A negative number is also used for the bit pattern of an
+         // unsigned type
+         if (next >= (INT64_C(1) << width)
+             || next < -(INT64_C(1) << (width - 1))) {
+            error_at(vlog_loc(value), "value %"PRIi64" of enum name %pQ does "
+                     "not fit in the %u bit%s of the base type", next,
+                     vlog_ident(d), width, width == 1 ? "" : "s");
+            return;
+         }
+      }
+      else if (known && next == limit) {
+         error_at(vlog_loc(d), "enum name %pQ has no value as the value "
+                  "before it is the largest of the base type with %u bit%s",
+                  vlog_ident(d), width, width == 1 ? "" : "s");
+         return;
+      }
+
+      if (known && next < 0 && !(vlog_flags(base) & VLOG_F_SIGNED))
+         next += INT64_C(1) << width;
+
+      if (known)
+         next++;
+   }
+}
+
 static void vlog_check_enum_decl(vlog_node_t v)
 {
    vlog_check_decls(v);
@@ -1215,6 +1390,8 @@ static void vlog_check_enum_decl(vlog_node_t v)
                "integral type and not an array");
       return;
    }
+
+   vlog_check_enum_range(v, false);
 
    const bool two_state = vlog_is_two_state(vlog_type(v));
    vlog_node_t unknown = NULL;
@@ -1418,10 +1595,33 @@ static void vlog_check_dpi_call(vlog_node_t v)
    }
 }
 
+static void vlog_check_static_ref(vlog_node_t v)
+{
+   // See 1800-2023 section 13.5.2.  The argument works in the same way in
+   // both cases.
+
+   if (vlog_flags(v) & (VLOG_F_AUTOMATIC | VLOG_F_METHOD))
+      return;
+
+   const int nports = vlog_ports(v);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(v, i);
+      if (vlog_is_ref_port(p)) {
+         diag_t *d = diag_new(DIAG_WARN, vlog_loc(p));
+         diag_printf(d, "%pQ should be declared automatic as argument %pQ is "
+                     "passed by reference", vlog_ident(v), vlog_ident(p));
+         diag_emit(d);
+         break;
+      }
+   }
+}
+
 static void vlog_check_func_decl(vlog_node_t v)
 {
    if (!vlog_has_ident2(v))
       return;   // Let declaration in a package, checked where it is used
+
+   vlog_check_static_ref(v);
 
    vlog_set_flags(v, VLOG_F_CONST);
 
@@ -1443,6 +1643,8 @@ static void vlog_check_func_decl(vlog_node_t v)
 
 static void vlog_check_task_decl(vlog_node_t v)
 {
+   vlog_check_static_ref(v);
+
    const int nports = vlog_ports(v);
    for (int i = 0; i < nports; i++)
       vlog_check(vlog_port(v, i));
@@ -1827,6 +2029,8 @@ static void vlog_check_argument(vlog_node_t port, vlog_node_t arg,
                                 type_mask_t mask)
 {
    // Other types are converted
+
+   vlog_check_enum_value(port, arg);
 
    type_mask_t pmask = get_type_mask(port);
    if (vlog_is_array(port) || vlog_is_array(arg)
@@ -2428,6 +2632,24 @@ static void vlog_check_always(vlog_node_t v)
          hset_free(seen);
       }
       break;
+   case V_ALWAYS_FF:
+      // See 1800-2023 section 9.2.2.4
+      if (vlog_stmts(v) > 0) {
+         static const char *what = "an always_ff procedure";
+
+         vlog_node_t s = vlog_stmt(v, 0);
+         if (vlog_kind(s) != V_TIMING
+             || vlog_kind(vlog_value(s)) != V_EVENT_CONTROL) {
+            error_at(vlog_loc(v), "%s must start with an event control", what);
+            break;
+         }
+
+         const int nstmts = vlog_stmts(s);
+         for (int i = 0; i < nstmts; i++)
+            vlog_check_no_timing(vlog_stmt(s, i), "the statements of an "
+                                 "always_ff procedure", false);
+      }
+      break;
    default:
       break;
    }
@@ -3016,6 +3238,13 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
    if (vlog_has_value(v)) {
       vlog_node_t repeat = vlog_value(v);
       vlog_check_expr(repeat);
+
+      // A count which depends on parameters is checked later
+      int64_t count;
+      if (vlog_kind(repeat) == V_NUMBER && vlog_get_const(repeat, &count)
+          && count < 0)
+         error_at(vlog_loc(repeat), "the replication count cannot be "
+                  "negative");
    }
 
    type_mask_t mask = TM_CONST | TM_STRING;
@@ -3829,6 +4058,40 @@ static type_mask_t vlog_check_array_method(vlog_node_t v, bool is_stmt)
       return kmask & ~TM_CONST;
 }
 
+static void vlog_check_pattern_keys(vlog_node_t v)
+{
+   // Each key and the default can be given once, see 1800-2023 section
+   // 10.9.  The last one of several type keys is used.
+
+   const int nparams = vlog_params(v);
+   for (int i = 1; i < nparams && i < 1024; i++) {
+      vlog_node_t item = vlog_param(v, i), key = NULL;
+      if (vlog_has_left(item)) {
+         key = vlog_left(item);
+         if (vlog_kind(key) == V_EMPTY)
+            return;   // Without keys
+         else if (vlog_kind(key) != V_NUMBER
+                  && (vlog_kind(key) != V_REF || !vlog_has_ref(key)))
+            continue;
+      }
+
+      for (int j = 0; j < i; j++) {
+         vlog_node_t prev = vlog_param(v, j);
+         if (vlog_has_left(prev) != (key != NULL))
+            continue;
+         else if (key != NULL && !vlog_equal_node(key, vlog_left(prev)))
+            continue;
+
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(vlog_right(item)));
+         diag_printf(d, "assignment pattern has more than one value for %s",
+                     key == NULL ? "default" : "the same key");
+         diag_hint(d, vlog_loc(vlog_right(prev)), "the other value is here");
+         diag_emit(d);
+         return;
+      }
+   }
+}
+
 static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
 {
    if (!vlog_has_type(v))
@@ -3874,6 +4137,8 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
                "elements of this type are not supported");
       return TM_ERROR;
    }
+
+   vlog_check_pattern_keys(v);
 
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {

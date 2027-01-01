@@ -300,7 +300,7 @@ static bool is_subroutine(vlog_node_t v);
 static bool is_object_property(vlog_node_t v);
 static bool scan_extern_body(void);
 static bool is_constructor(vlog_node_t v);
-static void p_extern_body(bool is_task);
+static void p_extern_body(bool is_task, vlog_node_t dt);
 static void end_class_scope(void);
 static void check_visible(vlog_node_t d, vlog_node_t owner, ident_t id);
 static void check_inherited(vlog_node_t d, ident_t id);
@@ -13173,7 +13173,7 @@ static void p_task_body_declaration(vlog_node_t task)
    BEGIN("task body declaration");
 
    if (scan_extern_body()) {
-      p_extern_body(true);
+      p_extern_body(true, NULL);
       return;
    }
 
@@ -13347,7 +13347,7 @@ static void p_function_body_declaration(vlog_node_t func)
    vlog_node_t dt = p_function_data_type_or_implicit();
 
    if (scan_extern_body()) {
-      p_extern_body(false);
+      p_extern_body(false, dt);
       return;
    }
 
@@ -14976,8 +14976,10 @@ static void p_class_method(vlog_node_t class, class_qualifier_t qual)
 
    const bool is_task = one_of(tFUNCTION, tTASK) == tTASK;
 
-   if (scan(tSTATIC, tAUTOMATIC))
-      (void)p_lifetime();
+   if (scan(tSTATIC, tAUTOMATIC) && p_lifetime() != VLOG_F_AUTOMATIC)
+      parse_error(&state.last_loc, "a method of a class cannot have static "
+                  "lifetime; the keyword static before %s declares a static "
+                  "method", is_task ? "task" : "function");
 
    vlog_node_t dt = NULL;
    ident_t id;
@@ -15121,7 +15123,100 @@ static bool scan_extern_body(void)
               && (peek_nth(4) == tLPAREN || peek_nth(4) == tSEMI)));
 }
 
-static void p_extern_body(bool is_task)
+static bool have_same_type(vlog_node_t a, vlog_node_t b)
+{
+   // False if two data types are certainly different
+
+   while (vlog_kind(a) == V_TYPE_DECL && vlog_ranges(a) == 0)
+      a = vlog_type(a);
+   while (vlog_kind(b) == V_TYPE_DECL && vlog_ranges(b) == 0)
+      b = vlog_type(b);
+
+   if (a == b)
+      return true;
+   else if (is_class(a) || is_class(b))
+      return false;
+   else if (vlog_kind(a) == V_TYPE_DECL && vlog_kind(b) == V_TYPE_DECL) {
+      const int nranges = vlog_ranges(a);
+      if (nranges != vlog_ranges(b))
+         return false;
+
+      for (int i = 0; i < nranges; i++) {
+         if (vlog_subkind(vlog_range(a, i)) != vlog_subkind(vlog_range(b, i)))
+            return false;
+      }
+
+      return have_same_type(vlog_type(a), vlog_type(b));
+   }
+   else if (vlog_kind(a) != V_DATA_TYPE || vlog_kind(b) != V_DATA_TYPE)
+      return !vlog_has_dynamic_dims(a) && !vlog_has_dynamic_dims(b);
+
+   const data_type_t as = vlog_subkind(a), bs = vlog_subkind(b);
+   if (as == bs && vlog_ranges(a) == 0 && vlog_ranges(b) == 0)
+      return true;
+   else if (vlog_is_real(a) || vlog_is_real(b) || as == DT_STRING
+            || bs == DT_STRING)
+      return as == bs;
+
+   const vlog_node_t types[] = { a, b };
+   for (int i = 0; i < 2; i++) {
+      const int nranges = vlog_ranges(types[i]);
+      for (int j = 0; j < nranges; j++) {
+         vlog_node_t r = vlog_range(types[i], j);
+         if (!vlog_has_left(r) || vlog_kind(vlog_left(r)) != V_NUMBER
+             || vlog_kind(vlog_right(r)) != V_NUMBER)
+            return true;   // Depends on a parameter
+      }
+   }
+
+   return vlog_bits(a) == vlog_bits(b);
+}
+
+static void check_extern_signature(vlog_node_t v, vlog_node_t body, ident_t id,
+                                   bool has_ports)
+{
+   // See 1800-2023 section 8.24
+
+   const char *what = NULL;
+   const loc_t *loc = vlog_loc(body);
+
+   if (vlog_kind(v) == V_FUNC_DECL && id != ident_new("new")
+       && (vlog_has_type(v) != vlog_has_type(body)
+           || (vlog_has_type(v)
+               && !have_same_type(vlog_type(v), vlog_type(body)))))
+      what = "result";
+   else if (has_ports) {
+      const int first = !!(vlog_flags(v) & VLOG_F_METHOD);
+      const int nports = vlog_ports(body);
+      if (vlog_ports(v) - first != nports)
+         what = "number of arguments";
+
+      for (int i = 0; what == NULL && i < nports; i++) {
+         vlog_node_t p0 = vlog_port(v, first + i), p1 = vlog_port(body, i);
+         if (vlog_subkind(p0) != vlog_subkind(p1))
+            what = "direction of an argument";
+         else if (vlog_ranges(p0) != vlog_ranges(p1)
+                  || !have_same_type(vlog_type(p0), vlog_type(p1)))
+            what = "type of an argument";
+         else
+            continue;
+
+         loc = vlog_loc(p1);
+      }
+   }
+
+   if (what == NULL)
+      return;
+
+   diag_t *d = diag_new(DIAG_ERROR, loc);
+   diag_printf(d, "the %s is not the same as in the extern declaration of %pQ",
+               what, id);
+   diag_hint(d, vlog_loc(v), "extern declaration is here");
+   diag_hint(d, loc, "different declaration");
+   diag_emit(d);
+}
+
+static void p_extern_body(bool is_task, vlog_node_t dt)
 {
    // class_scope task_identifier | class_scope function_identifier
    //    | class_scope new
@@ -15153,11 +15248,46 @@ static void p_extern_body(bool is_task)
          vlog_clear_flags(v, VLOG_F_FORWARD);
    }
 
-   // The arguments must be the same as in the prototype
-   token_list_t args = AINIT;
-   if (peek() == tLPAREN)
+   if (v == NULL && peek() == tLPAREN) {
+      token_list_t args = AINIT;
       capture_arguments(&args);
-   free_tokens(&args, 0);
+      free_tokens(&args, 0);
+   }
+   else if (v != NULL) {
+      // The names of types are visible as in the class
+      vlog_node_t body = vlog_new(is_task ? V_TASK_DECL : V_FUNC_DECL);
+      vlog_set_loc(body, &state.last_loc);
+      vlog_set_ident(body, id);
+      vlog_set_ident2(body, vlog_ident2(class));
+      vlog_set_flags(body, VLOG_F_AUTOMATIC);
+      if (dt != NULL)
+         vlog_set_type(body, dt);
+
+      push_class_scope(class);
+      vlog_symtab_push(symtab, body);
+
+      const vlog_kind_t old_param_kind = param_kind;
+      param_kind = V_LOCALPARAM;
+
+      const bool has_ports = optional(tLPAREN);
+      if (has_ports) {
+         if (peek() != tRPAREN)
+            p_tf_port_list(body);
+         consume(tRPAREN);
+      }
+
+      param_kind = old_param_kind;
+      vlog_symtab_pop(symtab);
+      pop_class_scope(class);
+
+      // The declarations of the arguments can follow the semicolon
+      const token_t next = peek_nth(2);
+      const bool is_old_style = next == tINPUT || next == tOUTPUT
+         || next == tINOUT || next == tREF || next == tCONST;
+
+      check_extern_signature(v, body, id,
+                             has_ports || !is_old_style);
+   }
 
    consume(tSEMI);
 
@@ -18452,13 +18582,22 @@ static void p_list_of_port_connections(vlog_node_t inst)
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
+   int ordered = 0, named = 0;
    do {
       skip_over_attributes();
 
-      if (scan(tDOT, tDOTSTAR))
+      if (scan(tDOT, tDOTSTAR)) {
          vlog_add_param(inst, p_named_port_connection());
-      else
+         named++;
+      }
+      else {
          vlog_add_param(inst, p_ordered_port_connection());
+         ordered++;
+      }
+
+      if (named > 0 && ordered > 0 && (named == 1 || ordered == 1))
+         parse_error(&state.last_loc, "named and ordered port connections "
+                     "cannot be mixed");
    } while (optional(tCOMMA));
 
    vlog_symtab_set_implicit(symtab, V_NET_NONE);

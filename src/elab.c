@@ -2573,7 +2573,10 @@ static bool elab_can_drive_from_port(vlog_node_t v)
          if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
             d = vlog_ref(d);
 
-         return vlog_kind(d) == V_VAR_DECL || vlog_is_net(d);
+         if (vlog_kind(d) == V_VAR_DECL)
+            return !(vlog_flags(d) & VLOG_F_CONST);
+         else
+            return vlog_is_net(d);
       }
    case V_BIT_SELECT:
    case V_PART_SELECT:
