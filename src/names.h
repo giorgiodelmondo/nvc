@@ -68,6 +68,7 @@ tree_t find_enclosing(nametab_t *tab, scope_kind_t kind);
 bool is_enclosing(nametab_t *tab, tree_t container);
 bool is_same_region(nametab_t *tab, tree_t decl);
 tree_t get_container(nametab_t *tab, tree_t decl);
+bool is_declared_within(nametab_t *tab, tree_t decl, tree_t region);
 void suppress_errors(nametab_t *tab);
 bool have_name_errors(nametab_t *tab);
 

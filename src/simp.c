@@ -51,6 +51,48 @@ typedef struct {
    hset_t     *seen;
 } simp_all_ctx_t;
 
+static void simp_add_nested_assoc(tree_t agg, tree_t name, tree_t value)
+{
+   // Individual association of an element of a multidimensional array: add
+   // the value to the sub-aggregate for each index
+
+   const int nparams = tree_params(name);
+   for (int i = 0; i < nparams; i++) {
+      tree_t index = tree_value(tree_param(name, i));
+
+      tree_t sub = NULL;
+      int64_t ival, other;
+      if (i + 1 < nparams && folded_int(index, &ival)) {
+         const int nassocs = tree_assocs(agg);
+         for (int j = 0; j < nassocs && sub == NULL; j++) {
+            tree_t a = tree_assoc(agg, j);
+            if (folded_int(tree_name(a), &other) && other == ival)
+               sub = tree_value(a);
+         }
+      }
+
+      if (sub == NULL) {
+         if (i + 1 == nparams)
+            sub = value;
+         else {
+            sub = tree_new(T_AGGREGATE);
+            tree_set_loc(sub, tree_loc(name));
+            tree_set_type(sub, array_aggregate_type(tree_type(agg), 1));
+         }
+
+         tree_t a = tree_new(T_ASSOC);
+         tree_set_loc(a, tree_loc(name));
+         tree_set_subkind(a, A_NAMED);
+         tree_set_name(a, index);
+         tree_set_value(a, sub);
+
+         tree_add_assoc(agg, a);
+      }
+
+      agg = sub;
+   }
+}
+
 static tree_t simp_call_args(tree_t t)
 {
    tree_t decl = tree_ref(t);
@@ -120,6 +162,12 @@ static tree_t simp_call_args(tree_t t)
                   tree_set_type(agg, tree_type(port));
 
                   add_param(new, agg, P_POS, NULL);
+               }
+
+               if (name_kind == T_ARRAY_REF && tree_params(name) > 1) {
+                  simp_add_nested_assoc(agg, name, tree_value(p));
+                  found = true;
+                  continue;
                }
 
                tree_t a = tree_new(T_ASSOC);

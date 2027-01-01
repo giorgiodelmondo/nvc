@@ -2231,3 +2231,5 @@ paramcopy2      normal
 lenelem2        fail,gold,2008
 widebase1       fail,gold
 prefix1         normal,2008
+accept1         normal,2019
+crline1         gold

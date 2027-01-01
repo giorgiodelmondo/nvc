@@ -998,6 +998,28 @@ static bool sem_check_const_decl(tree_t t, nametab_t *tab)
    return true;
 }
 
+static bool sem_type_fully_resolved(type_t type)
+{
+   // LRM 08 section 6.4.2.3: a guarded signal may have a composite type if
+   // every scalar subelement is resolved
+
+   if (type_is_resolved(type))
+      return true;
+   else if (type_is_array(type))
+      return sem_type_fully_resolved(type_elem(type));
+   else if (type_is_record(type)) {
+      const int nfields = type_fields(type);
+      for (int i = 0; i < nfields; i++) {
+         if (!sem_type_fully_resolved(tree_type(type_field(type, i))))
+            return false;
+      }
+
+      return true;
+   }
+   else
+      return false;
+}
+
 static bool sem_check_signal_decl(tree_t t, nametab_t *tab)
 {
    type_t type = tree_type(t);
@@ -1033,7 +1055,7 @@ static bool sem_check_signal_decl(tree_t t, nametab_t *tab)
    if (!sem_no_access_file_or_protected(t, type, "signals"))
       return false;
 
-   if (is_guarded_signal(t) && !type_is_resolved(type))
+   if (is_guarded_signal(t) && !sem_type_fully_resolved(type))
       sem_error(t, "guarded signal must have resolved subtype");
 
    if (tree_has_value(t)) {
@@ -4040,7 +4062,8 @@ static bool sem_check_ref(tree_t t, nametab_t *tab)
          const class_t class = class_of(decl);
          if (class == C_VARIABLE || class == C_SIGNAL || class == C_FILE) {
             tree_t container = get_container(tab, decl);
-            if (container != NULL && container != sub) {
+            if (container != NULL && container != sub
+                && !is_declared_within(tab, decl, sub)) {
                diag_t *d = diag_new(DIAG_ERROR, tree_loc(t));
                diag_printf(d, "cannot reference %s %s in pure function %s",
                            class_str(class), istr(tree_ident(decl)),
@@ -6069,6 +6092,9 @@ static bool sem_globally_static(tree_t t)
       }
 
       tree_t name = tree_name(t);
+
+      if (tree_kind(name) == T_ATTR_REF && tree_subkind(name) == ATTR_USER)
+         return sem_globally_static(name);
 
       if (standard() >= STD_08 || relaxed_rules()) {
          // LRM 08 section 9.4.3: A prefix is appropriate for a globally

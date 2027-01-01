@@ -437,6 +437,18 @@ int get_next_char(char *b, int max_buffer)
    const int nchars = MIN(navail, max_buffer);
 
    memcpy(b, input_buf.read_ptr, nchars);
+
+   if (src_kind == SOURCE_VHDL) {
+      // LRM 08 section 15.3: a carriage return is a format effector that
+      // ends a line, do not count it twice before or after a line feed
+      const char *p = input_buf.read_ptr;
+      for (int i = 0; i < nchars; i++) {
+         if (p[i] == '\r' && (i + 1 == navail || p[i + 1] != '\n')
+             && (p + i == input_buf.file_start || p[i - 1] != '\n'))
+            b[i] = '\n';
+      }
+   }
+
    input_buf.read_ptr += nchars;
 
    return nchars;

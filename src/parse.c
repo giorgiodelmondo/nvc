@@ -1963,18 +1963,15 @@ static type_t get_subtype_for(tree_t expr)
    return sub;
 }
 
-static type_t get_element_subtype(tree_t expr)
+static tree_t get_element_object(tree_t expr)
 {
-   type_t type = tree_type(expr);
-   assert(type_is_array(type));
+   // Returns the name of an arbitrary element of the array
 
-   type_t elem = type_elem(type);
-   if (type_const_bounds(elem) || class_of(expr) == C_TYPE)
-      return elem;
+   type_t type = tree_type(expr);
 
    tree_t aref = tree_new(T_ARRAY_REF);
    tree_set_value(aref, expr);
-   tree_set_type(aref, elem);
+   tree_set_type(aref, type_elem(type));
    tree_set_loc(aref, tree_loc(expr));
 
    const int ndims = dimension_of(type);
@@ -1989,7 +1986,44 @@ static type_t get_element_subtype(tree_t expr)
       add_param(aref, left, P_POS, NULL);
    }
 
-   return get_subtype_for(aref);
+   return aref;
+}
+
+static tree_t get_attribute_object(tree_t name)
+{
+   // The object with the subtype given by a chain of 'SUBTYPE and 'ELEMENT
+   // attributes or NULL if the prefix is a type
+
+   if (tree_kind(name) != T_ATTR_REF)
+      return class_of(name) == C_TYPE ? NULL : name;
+
+   switch (tree_subkind(name)) {
+   case ATTR_SUBTYPE:
+      return get_attribute_object(tree_name(name));
+   case ATTR_ELEMENT:
+      {
+         tree_t object = get_attribute_object(tree_name(name));
+         return object ? get_element_object(object) : NULL;
+      }
+   default:
+      return is_type_attribute(tree_subkind(name)) ? NULL : name;
+   }
+}
+
+static type_t get_element_subtype(tree_t expr)
+{
+   type_t type = tree_type(expr);
+   assert(type_is_array(type));
+
+   type_t elem = type_elem(type);
+   if (type_const_bounds(elem))
+      return elem;
+
+   tree_t object = get_attribute_object(expr);
+   if (object == NULL)
+      return elem;
+
+   return get_subtype_for(get_element_object(object));
 }
 
 static type_t apply_subtype_attribute(tree_t aref)
@@ -2016,6 +2050,17 @@ static type_t apply_element_attribute(tree_t aref)
 
    tree_t prefix = tree_name(aref);
    type_t type = get_type_or_null(prefix);
+
+   if (type != NULL && type_is_access(type)
+       && !type_is_incomplete(type_designated(type))) {
+      // The attribute applies to the designated object
+      tree_t all = tree_new(T_ALL);
+      tree_set_loc(all, tree_loc(prefix));
+      tree_set_value(all, prefix);
+      tree_set_type(all, (type = type_designated(type)));
+
+      tree_set_name(aref, (prefix = all));
+   }
 
    if (type == NULL) {
       parse_error(tree_loc(aref), "prefix of 'ELEMENT attribute does not "
@@ -2067,6 +2112,9 @@ static type_t apply_base_attribute(tree_t aref)
       if (decl != NULL)
          type = tree_type(decl);
    }
+   else if (tree_kind(name) == T_ATTR_REF
+            && is_type_attribute(tree_subkind(name)))
+      type = tree_type(name);
 
    if (type == NULL) {
       parse_error(tree_loc(aref), "prefix of 'BASE attribute must be a type "
@@ -3654,6 +3702,11 @@ static tree_t p_attribute_name(tree_t prefix)
       require_std(STD_08, "subtype attribute");
       id = ident_new("SUBTYPE");
       kind = ATTR_SUBTYPE;
+      break;
+   case tSTABLE:
+      consume(tSTABLE);   // Reserved word inside PSL
+      id = ident_new("STABLE");
+      kind = ATTR_STABLE;
       break;
    case tRECORD:
       consume(tRECORD);
@@ -11960,6 +12013,14 @@ static psl_node_t p_hdl_expression(tree_t head, psl_type_t type)
       }
       else
          break;
+   }
+
+   if (type == PSL_TYPE_BOOLEAN && tree_kind(expr) == T_REF
+       && !tree_has_type(expr)
+       && (icmp(tree_ident(expr), "'0'") || icmp(tree_ident(expr), "'1'"))) {
+      // The literal would be ambiguous but the meaning is the same for
+      // every type that can be interpreted as a Boolean
+      expr = solve_types(nametab, expr, std_type(NULL, STD_BIT));
    }
 
    psl_node_t p = psl_new(P_HDL_EXPR);

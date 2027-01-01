@@ -1019,6 +1019,11 @@ static symbol_t *make_visible(scope_t *s, ident_t name, tree_t decl,
       else if (dd->kind == T_LIBRARY) {
          if (tkind == T_LIBRARY && tree_ident(decl) == name)
             return sym;   // Ignore redundant library declarations
+         else if (kind == POTENTIAL && name == well_known(W_WORK)) {
+            // LRM 08 section 12.4: a name made potentially visible by a
+            // use clause does not hide the implicit library WORK
+            kind = HIDDEN;
+         }
          else
             dd->visibility = HIDDEN;
       }
@@ -1516,6 +1521,32 @@ bool is_same_region(nametab_t *tab, tree_t decl)
       const decl_t *dd = get_decl(sym, i);
       if (dd->origin == tab->top_scope && dd->tree == decl)
          return true;
+   }
+
+   return false;
+}
+
+bool is_declared_within(nametab_t *tab, tree_t decl, tree_t region)
+{
+   // True if the declaration is in a declarative region nested in the given
+   // one which must enclose the current scope
+
+   const symbol_t *sym = symbol_for(tab->top_scope, tree_ident(decl));
+   if (sym == NULL)
+      return false;
+
+   const scope_t *origin = NULL;
+   for (int i = 0; i < sym->ndecls && origin == NULL; i++) {
+      const decl_t *dd = get_decl(sym, i);
+      if (dd->tree == decl)
+         origin = dd->origin;
+   }
+
+   for (const scope_t *s = tab->top_scope; s != NULL; s = s->parent) {
+      if (s == origin)
+         return true;
+      else if (s->container == region)
+         return false;
    }
 
    return false;
@@ -2974,10 +3005,12 @@ void insert_names_from_use(nametab_t *tab, tree_t use)
          // the literals and operators visible
          for (int i = 0; i < sym->ndecls; i++) {
             const decl_t *dd = get_decl(sym, i);
-            if (!(dd->mask & N_TYPE) || !is_type_decl(dd->tree))
+            tree_t td;
+            if (!(dd->mask & N_TYPE)
+                || (td = aliased_type_decl(dd->tree)) == NULL)
                continue;
 
-            type_t type = type_base_recur(tree_type(dd->tree));
+            type_t type = type_base_recur(tree_type(td));
             add_type_literals(tab->top_scope, type, make_potentially_visible);
 
             const int ndecls = tree_decls(unit);

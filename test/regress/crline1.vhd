@@ -1,0 +1,1 @@
+-- A lone carriage return ends a lineentity crline1 isend entity;-- Commentarchitecture test of crline1 isbegin    process is  -- Another comment    begin        assert false report "line 10" severity note;        wait;    end process;end architecture;

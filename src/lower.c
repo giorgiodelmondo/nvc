@@ -9301,6 +9301,30 @@ static void lower_resolution_var(lower_unit_t *lu, tree_t decl, type_t type)
    lower_put_vcode_obj(type, var, lu);
 }
 
+static void lower_anonymous_resolution(lower_unit_t *lu, tree_t decl,
+                                       type_t type)
+{
+   // Create the resolution function wrapper for a resolved subtype without
+   // a name, which may also be the element type of an array
+
+   for (;; type = type_elem(type)) {
+      for (type_t t = type; type_kind(t) == T_SUBTYPE; t = type_base(t)) {
+         if (!type_has_resolution(t))
+            continue;
+
+         int hops;
+         if (is_anonymous_subtype(t)
+             && lower_search_vcode_obj(t, lu, &hops) == VCODE_INVALID_VAR)
+            lower_resolution_var(lu, decl, t);
+
+         return;
+      }
+
+      if (!type_is_array(type))
+         return;
+   }
+}
+
 static vcode_reg_t lower_resolution_func(lower_unit_t *lu, type_t type,
                                          bool *is_array)
 {
@@ -9592,8 +9616,7 @@ static void lower_sub_signals(lower_unit_t *lu, type_t type, type_t var_type,
                fbounds_reg = emit_load_indirect(fbounds_reg);
          }
 
-         if (is_anonymous_subtype(ft) && type_has_resolution(ft))
-            lower_resolution_var(lu, f, ft);
+         lower_anonymous_resolution(lu, f, ft);
 
          vcode_reg_t ptr_reg = emit_record_ref(sig_ptr, i);
 
@@ -9635,8 +9658,7 @@ static void lower_signal_decl(lower_unit_t *lu, tree_t decl, gen_stack_t *gs)
    if (type_is_array(type) && !type_is_unconstrained(type))
       lower_check_index_constraint(lu, type, bounds_reg);
 
-   if (is_anonymous_subtype(type) && type_has_resolution(type))
-      lower_resolution_var(lu, decl, type);
+   lower_anonymous_resolution(lu, decl, type);
 
    sig_flags_t flags = 0;
    if (tree_flags(decl) & TREE_F_REGISTER)
