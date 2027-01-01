@@ -18582,22 +18582,31 @@ static void p_list_of_port_connections(vlog_node_t inst)
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   int ordered = 0, named = 0;
+   bool ordered = false, named = false, mixed = false;
    do {
       skip_over_attributes();
 
       if (scan(tDOT, tDOTSTAR)) {
          vlog_add_param(inst, p_named_port_connection());
-         named++;
+         named = true;
+
+         // The ports are still connected as written
+         if (ordered && !mixed) {
+            warn_at(CURRENT_LOC, "named and ordered port connections should "
+                    "not be mixed");
+            mixed = true;
+         }
       }
       else {
          vlog_add_param(inst, p_ordered_port_connection());
-         ordered++;
-      }
+         ordered = true;
 
-      if (named > 0 && ordered > 0 && (named == 1 || ordered == 1))
-         parse_error(&state.last_loc, "named and ordered port connections "
-                     "cannot be mixed");
+         if (named && !mixed) {
+            parse_error(CURRENT_LOC, "an ordered port connection cannot "
+                        "follow a named one");
+            mixed = true;
+         }
+      }
    } while (optional(tCOMMA));
 
    vlog_symtab_set_implicit(symtab, V_NET_NONE);

@@ -88,10 +88,12 @@ endmodule
 module mixconn;
    wire x, y, z;
    mixconn_sub u (.a(x), y, .c(z));         // Error
+   mixconn_sub v (x, .b(y), .c(z));         // Warning
 endmodule
 EOF
 
-check mixconn "named and ordered port connections cannot be mixed"
+check mixconn "an ordered port connection cannot follow a named one"
+grep -F "named and ordered port connections should not be mixed" mixconn.log
 
 cat >staticlife.sv <<'EOF'
 module staticlife;

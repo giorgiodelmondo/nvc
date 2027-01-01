@@ -1099,6 +1099,7 @@ START_TEST(test_attr1)
 
    const error_t expect[] = {
       { 11, "attribute instance is not allowed here" },
+      { 13, "named and ordered port connections should not be mixed" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -2979,6 +2980,8 @@ START_TEST(test_func6)
       {  8, "functions cannot contain timing controls" },
       {  3, "always_comb and always_latch procedures cannot contain timing "
          "controls" },
+      {  6, "an always_ff procedure should not contain timing controls after "
+         "the event control" },
       { -1, NULL }
    };
    expect_errors(expect);
