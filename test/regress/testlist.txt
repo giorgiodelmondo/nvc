@@ -2271,3 +2271,4 @@ printtimescale3 verilog,gold
 format2         verilog
 sscanf3         verilog
 plusargs3       shell
+vtimeformat2    verilog

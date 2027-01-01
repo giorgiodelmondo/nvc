@@ -204,46 +204,62 @@ static int64_t time_pow10(int n)
    return r;
 }
 
-static bool format_time_integer(text_buf_t *tb, uint64_t value, int64_t unit,
-                                int64_t scale, int precision)
+static void format_time_digits(text_buf_t *tb, const char *digits, int shift,
+                               int precision)
 {
-   // Print value * unit / scale rounded to precision decimal places
+   // Print the decimal number multiplied by ten to the power of shift and
+   // rounded to precision decimal places: it can have any number of digits
 
-   uint64_t num;
-   if (__builtin_mul_overflow(value, unit, &num))
-      return false;
+   LOCAL_TEXT_BUF num = tb_new();
+   tb_append(num, '0');    // For the carry
+   tb_repeat(num, '0', precision);
+   tb_cat(num, digits);
 
-   uint64_t whole = num / scale, rem = num % scale;
+   int len = tb_len(num);
+   shift += precision;
+   if (shift >= 0) {
+      tb_repeat(num, '0', shift);
+      len += shift;
+   }
+   else
+      len += shift;
 
-   char *frac LOCAL = xmalloc(precision + 1);
-   for (int i = 0; i < precision; i++) {
-      rem *= 10;
-      frac[i] = '0' + rem / scale;
-      rem %= scale;
+   char *str LOCAL = tb_claim(num);
+
+   if (len <= precision) {
+      // Too small for the last digit
+      tb_append(tb, '0');
+      if (precision > 0) {
+         tb_append(tb, '.');
+         tb_repeat(tb, '0', precision);
+      }
+      return;
    }
 
-   if (rem * 2 >= scale) {
-      int i = precision - 1;
-      for (; i >= 0 && frac[i] == '9'; i--)
-         frac[i] = '0';
-
-      if (i >= 0)
-         frac[i]++;
-      else
-         whole++;
+   if (shift < 0 && str[len] >= '5') {
+      int i = len - 1;
+      for (; i > 0 && str[i] == '9'; i--)
+         str[i] = '0';
+      str[i]++;
    }
 
-   tb_printf(tb, "%"PRIu64, whole);
+   str[len] = '\0';
+
+   const int point = len - precision;
+   int start = 0;
+   while (start + 1 < point && str[start] == '0')
+      start++;
+
+   tb_catn(tb, str + start, point - start);
 
    if (precision > 0) {
       tb_append(tb, '.');
-      tb_catn(tb, frac, precision);
+      tb_cat(tb, str + point);
    }
-
-   return true;
 }
 
-static void format_time(ostream_t *out, vpiHandle arg, int fwidth)
+static void format_time(ostream_t *out, vpiHandle arg,
+                        const format_spec_t *spec)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
    assert(call != NULL);
@@ -265,45 +281,42 @@ static void format_time(ostream_t *out, vpiHandle arg, int fwidth)
 
    text_buf_t *tb = tb_new();
 
-   const char *str = argval.value.str;
+   char *str LOCAL = xstrdup(argval.value.str);
    const bool neg = str[0] == '-';
-   char *end;
-   const uint64_t value = strtoull(str + neg, &end, 10);
+   const size_t ndigits = strspn(str + neg, "0123456789");
 
-   if (*end != '\0' || end == str + neg)
+   if (ndigits == 0 || str[neg + ndigits] != '\0')
       tb_cat(tb, str);   // Unknown value
    else {
-      // The decimal string is rounded if the argument is a real number
-      s_vpi_value realval = { .format = vpiRealVal };
-      vpi_get_value(arg, &realval);
+      double real = 0.0;
+      bool is_integer = true;
+      if (vpi_is_real(arg)) {
+         // The decimal string is rounded
+         s_vpi_value realval = { .format = vpiRealVal };
+         vpi_get_value(arg, &realval);
 
-      const double real = realval.value.real;
-      const double sign = neg ? -1.0 : 1.0;
+         real = realval.value.real;
+         is_integer = real == strtod(str, NULL);
+      }
 
-      if (real != sign * (double)value)
-         tb_printf(tb, "%.*f", time_format.precision, real * unit / scale);
-      else {
-         if (neg && value != 0)
+      if (is_integer) {
+         if (neg && strspn(str + neg, "0") != ndigits)
             tb_append(tb, '-');
 
-         if (!format_time_integer(tb, value, unit, scale,
-                                  time_format.precision)) {
-            tb_rewind(tb);
-            tb_printf(tb, "%.*f", time_format.precision,
-                      real * unit / scale);
-         }
+         format_time_digits(tb, str + neg, unit_exp - units,
+                            time_format.precision);
       }
+      else
+         tb_printf(tb, "%.*f", time_format.precision, real * unit / scale);
    }
 
    const char *suffix = time_format.suffix ?: "";
-   const int len = tb_len(tb) + strlen(suffix);
-   const int width = fwidth >= 0 ? fwidth : time_format.min_width;
+   tb_cat(tb, suffix);
 
-   for (int i = len; i < width; i++)
-      ostream_putc(out, ' ');
+   const int width = spec->width >= 0 ? spec->width : time_format.min_width;
+   const format_spec_t spaces = { .left = spec->left, .pad = ' ' };
 
-   ostream_write(out, tb_get(tb), tb_len(tb));
-   ostream_puts(out, suffix);
+   format_padded(out, tb_get(tb), tb_len(tb), width, &spaces);
 
    tb_free(tb);
 }
@@ -382,7 +395,7 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix,
 {
    switch (radix) {
    case 't':
-      format_time(out, arg, spec->width);
+      format_time(out, arg, spec);
       break;
    case 'd':
       {
