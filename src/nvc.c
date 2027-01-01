@@ -85,8 +85,10 @@ const char copy_string[] =
    "This program comes with ABSOLUTELY NO WARRANTY. This is free software, "
    "and\nyou are welcome to redistribute it under certain conditions. See "
    "the GNU\nGeneral Public Licence for details.";
+// Programs such as cocotb, OSVVM and VUnit read the version of NVC from the
+// first line, which has to begin with "nvc" and this version
 const char version_string[] =
-   "lvdsim-kernel " LVDSIM_VERSION " (based on NVC " NVC_BASE_VERSION ")"
+   PACKAGE_NAME " " NVC_BASE_VERSION " (lvdsim-kernel " LVDSIM_VERSION ")"
    GIT_SHA_ONLY(" (" GIT_SHA ")")
    LLVM_ONLY(" (Using LLVM " LLVM_VERSION ")") DEBUG_ONLY(" [debug]");
 
