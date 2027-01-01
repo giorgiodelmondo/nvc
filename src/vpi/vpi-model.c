@@ -2430,7 +2430,8 @@ void vpi_scope_timescale(rt_scope_t *s, int64_t *unit, int64_t *precision)
          vlog_visit(body, find_time_unit_cb, unit);
 
       ident_t name = vlog_ident(body);
-      if (ident_rfrom(name, '%') == name) {
+      if (ident_rfrom(name, '%') == name
+          || (vlog_flags(body) & VLOG_F_NESTED)) {
          *precision = vlog_ival(body);
          break;
       }
