@@ -123,7 +123,7 @@ module s #(parameter p = 1); endmodule module m; s #(1, 2) u(); endmodule
 module s #(parameter p = 1); endmodule module m; s #(.q(1)) u(); endmodule
 1: :1:54: error: (init): module s has no parameter 'q'
 module s #(parameter p = 1); endmodule module m; int x; s #(x) u(); endmodule
-1: :1:61: error: cannot reference variable 'x' in constant expression
+1: :1:61: error: (init): cannot reference variable 'x' in constant expression
 module s #(parameter p); endmodule module m; s u(); endmodule
 1: :1:46: error: (init): missing value for parameter p
 module s #(parameter type t); endmodule module m; s #(5) u(); endmodule
@@ -369,7 +369,7 @@ module m; localparam p = p; endmodule
 module m; localparam p; endmodule
 1: :1:22: error: local parameter declaration must have a default value
 module m; int x; localparam p = x; endmodule
-1: :1:29: error: cannot reference variable 'x' in constant expression
+1: :1:33: error: cannot reference variable 'x' in constant expression
 module m; function int f; int y; f = y / 0; endfunction localparam p = f(); wire [p:0] w; endmodule
 0: 
 module m; function int f; forever ; endfunction endmodule
@@ -581,17 +581,17 @@ module m; timeunit 3ns; endmodule
 `timescale foo
 1: :1:12: error: unexpected identifier while parsing timescale compiler directive, expecting one of unsigned number or time literal
 `define
-1: :1:8: error: unexpected newline while parsing text macro name, expecting one of white space or identifier
+1: :1:8: error: unexpected newline while parsing text macro name, expecting identifier
 `define f(x
 1: :1:12: error: unexpected end of file while parsing text macro name, expecting one of =, , or )
 `define f(x) x
 1: fatal: cannot find unit WORK.M in library WORK
 `undef
-1: :1:7: error: unexpected newline while parsing undef compiler directive, expecting one of white space or identifier
+1: :1:7: error: unexpected newline while parsing undef compiler directive, expecting identifier
 `include
 1: :1:9: error: unexpected newline while parsing include compiler directive, expecting one of white space or string
 `ifdef
-1: :1:7: error: unexpected newline while parsing ifdef condition, expecting one of white space, identifier or (
+1: :1:7: error: unexpected newline while parsing ifdef condition, expecting one of identifier or (
 `ifdef X
 1: :1:9: error: unexpected end of file while parsing conditional compilation directive, expecting one of `elsif, `else or `endif
 `else

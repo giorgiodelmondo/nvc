@@ -751,7 +751,7 @@ exit 1
   :1:43: error: cannot reference variable 'v' in constant expression
 module m; int v = 1; localparam P = v; endmodule
 exit 1
-  :1:33: error: cannot reference variable 'v' in constant expression
+  :1:37: error: cannot reference variable 'v' in constant expression
 module m; function int f(); $display("x"); return 1; endfunction localparam P = f(); initial $display(P); endmodule
 exit 0
 x
@@ -779,7 +779,7 @@ exit 0
 module m; int i = 1; localparam A = {i{4'h5}}; endmodule
 exit 1
   :1:38: error: cannot reference variable 'i' in constant expression
-  :1:33: error: cannot reference variable 'i' in constant expression
+  :1:38: error: cannot reference variable 'i' in constant expression
 module m; localparam type T = int; localparam W = $bits(T); T x = 5; initial $display(W, x, $typename(T), $typename(x), $typename(3.5)); endmodule
 exit 0
          32          5intintreal
@@ -1028,14 +1028,11 @@ module s(a, b); input a; output [1:0] b; reg [1:0] b; wire a; initial b = 2; end
 exit 0
 2
 module s(.x(a), .y({b, c})); input a, b, c; initial #1 $display(a, b, c); endmodule module m; s u(.x(1'b1), .y(2'b10)); endmodule
-exit 1
-  :1:10: error: unexpected . while parsing ANSI port declaration, expecting one of input, inout, output or identifier
-  :1:36: error: 'a' does not appear in module port list
-  :1:39: error: 'b' does not appear in module port list
-  :1:42: error: 'c' does not appear in module port list
+exit 0
+110
 module s(a[1:0], a[3:2]); input [3:0] a; initial #1 $display("%b", a); endmodule module m; s u(2'b10, 2'b01); endmodule
-exit 1
-  :1:11: error: unexpected [ while parsing list of ports, expecting one of , or )
+exit 0
+0110
 module s(input a, b, output reg c = 1, inout d); endmodule module m; wire x; s u(1, , x); s v(.a(1), .c(), .b(x), .d); wire d; endmodule
 exit 0
   :1:115: warning: 'd' is used before its declaration

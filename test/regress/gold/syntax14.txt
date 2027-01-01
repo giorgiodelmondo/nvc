@@ -1,0 +1,10 @@
+:6:31: error: (init): automatic variable 'n' cannot be referenced by a hierarchical name
+:6:40: error: (init): name 'b' not found in 'hiernone'
+:7:16: error: (init): cannot reference variable 'd' in constant expression
+:6:14: error: (init): missing port connection for 'value'
+:1:24: error: no port declaration for 'b'
+:1:24: error: duplicate port name 'p'
+:4:20: error: duplicate port name 'a'
+:7:26: error: duplicate port name 'a'
+:13:28: warning: port 'a' without a direction is treated as an input port
+:3:7: warning: sorry, this named event is shared by all the concurrent calls of the subroutine

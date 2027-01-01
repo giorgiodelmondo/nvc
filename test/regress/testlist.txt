@@ -2266,3 +2266,4 @@ unitstar1       verilog
 keywords2       verilog
 escname1        verilog
 printtimescale2 verilog,gold
+syntax14        shell

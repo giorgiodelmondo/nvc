@@ -94,7 +94,7 @@
 94: bad.sv:1:22: error: duplicate declaration of 'a'
 95: bad.sv:1:33: error: 'c' does not appear in module port list
 96: bad.sv:1:19: error: duplicate declaration of 'a'
-97: bad.sv:1:10: error: unexpected . while parsing ANSI port declaration, expecting one of input, inout, output or identifie
+97: bad.sv:1:13: error: no port declaration for 'b'
 98: bad.sv:1:21: error: sorry, dynamic arrays, queues and associative arrays are not supported here
 99: bad.sv:1:18: error: unexpected *) while parsing expression, expecting one of identifier, string, number, unsigned number
 100: bad.sv:1:16: error: unexpected wire while parsing attribute instance, expecting one of =, , or *)
