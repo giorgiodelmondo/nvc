@@ -1,5 +1,5 @@
 m4_define([nvc_base_version], [1.24])
-m4_define([lvdsim_version], [0.7.2])
+m4_define([lvdsim_version], [0.7.3])
 AC_INIT([nvc], m4_defn([nvc_base_version])[-lvdsim-]m4_defn([lvdsim_version]),
         [https://github.com/giorgiodelmondo/lvdSim/issues],
         [nvc],
