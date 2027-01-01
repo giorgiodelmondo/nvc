@@ -7966,7 +7966,7 @@ static mir_value_t vlog_lower_joined_pattern(vlog_gen_t *g, vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       vlog_node_t right = vlog_right(vlog_param(v, i));
-      if (vlog_kind(right) != V_PATTERN_EXPR
+      if ((vlog_kind(right) != V_PATTERN_EXPR || vlog_params(right) > 0)
           && vlog_is_spread(vlog_type(v), right)) {
          type.elem = vlog_array_type(right).elem;
          break;

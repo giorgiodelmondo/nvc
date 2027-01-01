@@ -585,6 +585,9 @@ int64_t vlog_bits(vlog_node_t v)
       default:
          return vlog_size(v);
       }
+   case V_STRING:
+      // The empty string is the same as 8'h00, see 1800-2023 section 11.10.3
+      return MAX(8, vlog_width(v));
    case V_CLASS_DECL:
       return 0;
    case V_ENUM_DECL:

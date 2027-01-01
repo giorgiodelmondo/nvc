@@ -803,8 +803,22 @@ static vlog_node_t fold_whole_array(vlog_node_t v, fold_ctx_t *ctx,
    vlog_node_t type = vlog_value_type(v);
    const int ndims = vlog_unpacked_dims(v);
    unsigned nelems = 1;
-   for (int i = 0; i < ndims; i++)
-      nelems *= vlog_size(vlog_range(type, i));
+   for (int i = 0; i < ndims; i++) {
+      int64_t left, right;
+      if (i == 0 && vlog_kind(v) == V_PART_SELECT) {
+         // Some of the elements of an array
+         if (!vlog_get_const(vlog_left(v), &left)
+             || !vlog_get_const(vlog_right(v), &right)) {
+            *state = FOLD_LATER;
+            return NULL;
+         }
+
+         nelems *= vlog_subkind(v) == V_RANGE_CONST
+            ? llabs(left - right) + 1 : right;
+      }
+      else
+         nelems *= vlog_size(vlog_range(type, i));
+   }
 
    vlog_node_t bits = fold_call_thunk(v, ctx);
    if (bits == NULL)
@@ -954,6 +968,71 @@ static vlog_node_t fold_other_elements(vlog_node_t v, vlog_node_t value,
 
 static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
                                         int dim, vlog_node_t flat,
+                                        fold_ctx_t *ctx);
+
+static bool is_array_item(vlog_node_t v, vlog_node_t item, int dim)
+{
+   // True if the item of an unpacked array concatenation is an array with
+   // elements for this dimension of the parameter
+
+   return vlog_kind(item) != V_PATTERN_EXPR && vlog_is_array(item)
+      && vlog_unpacked_dims(item) >= vlog_ranges(v) - dim;
+}
+
+static fold_state_t fold_array_concat(vlog_node_t v, vlog_node_t value,
+                                      int dim, vlog_node_t flat,
+                                      fold_ctx_t *ctx)
+{
+   // Some of the items are arrays, see 1800-2023 section 10.10
+
+   unsigned inner = 1, count = 0;
+   const int nranges = vlog_ranges(v);
+   for (int i = dim + 1; i < nranges; i++)
+      inner *= vlog_size(vlog_range(v, i));
+
+   const int nparams = vlog_params(value);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(value, i);
+      if (vlog_kind(value) == V_PATTERN_EXPR)
+         p = vlog_right(p);
+
+      if (!is_array_item(v, p, dim)) {
+         const fold_state_t state =
+            fold_array_elements(v, p, dim + 1, flat, ctx);
+         if (state != FOLD_CONST)
+            return state;
+
+         count++;
+         continue;
+      }
+
+      fold_state_t state;
+      vlog_node_t list = fold_whole_array(p, ctx, &state);
+      if (list == NULL)
+         return state;
+
+      const int nlist = vlog_params(list);
+      for (int j = 0; j < nlist; j++) {
+         state = fold_array_element(v, vlog_param(list, j), flat, ctx);
+         if (state != FOLD_CONST)
+            return state;
+      }
+
+      count += nlist / inner;
+   }
+
+   const unsigned nelems = vlog_size(vlog_range(v, dim));
+   if (count != nelems) {
+      error_at(vlog_loc(value), "expected %u elements for array parameter "
+               "%pQ but have %u", nelems, vlog_ident(v), count);
+      return FOLD_NON_CONST;
+   }
+
+   return FOLD_CONST;
+}
+
+static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
+                                        int dim, vlog_node_t flat,
                                         fold_ctx_t *ctx)
 {
    // Append the elements of an array parameter to a list in which each one
@@ -1001,6 +1080,19 @@ static fold_state_t fold_array_elements(vlog_node_t v, vlog_node_t value,
    vlog_node_t range = vlog_range(v, dim);
    const unsigned nelems = vlog_size(range);
    const int nparams = vlog_params(value);
+
+   for (int i = 0; !vlog_has_value(value) && i < nparams; i++) {
+      vlog_node_t p = vlog_param(value, i);
+      if (kind == V_PATTERN_EXPR) {
+         if (!is_position(p))
+            break;
+
+         p = vlog_right(p);
+      }
+
+      if (is_array_item(v, p, dim))
+         return fold_array_concat(v, value, dim, flat, ctx);
+   }
 
    vlog_node_t *elems LOCAL = xcalloc_array(nelems + 1, sizeof(vlog_node_t));
    vlog_node_t def = NULL;
@@ -1352,18 +1444,59 @@ static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static bool fold_param_concat(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // The items are the elements if the parameter is an unpacked array but
+   // this is not known here
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) != V_CONCAT || vlog_has_value(value)
+       || vlog_is_dynamic(value))
+      return false;
+
+   bool done = true;
+   const int nparams = vlog_params(value);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(value, i);
+      if (vlog_is_array(p) || vlog_is_string(p) || vlog_kind(p) == V_STRING)
+         return false;
+
+      done &= vlog_kind(p) == V_NUMBER;
+   }
+
+   if (done)
+      return true;
+
+   vlog_node_t new = vlog_new(V_CONCAT);
+   vlog_set_loc(new, vlog_loc(value));
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = fold_const_expr(vlog_param(value, i), ctx);
+      if (p == NULL)
+         return true;
+
+      vlog_add_param(new, p);
+   }
+
+   vlog_set_value(v, new);
+   return true;
+}
+
 static vlog_node_t fold_param_value(vlog_node_t v, fold_ctx_t *ctx)
 {
-   if (!vlog_has_value(v) || is_data_type(vlog_value(v))
-       || !vlog_is_array(vlog_value(v))) {
-      if (!vlog_has_ident(v) && vlog_has_value(v)
-          && !is_data_type(vlog_value(v))
+   if (vlog_has_value(v) && !is_data_type(vlog_value(v))) {
+      if (!vlog_has_ident(v) && !vlog_is_array(vlog_value(v))
           && get_fold_state(vlog_value(v), ctx) == FOLD_NON_CONST)
          return v;   // May be the delay of a primitive, otherwise reported
                      // when the module is elaborated
 
-      return fold_const_value(v, ctx);
+      if (fold_param_concat(v, ctx))
+         return v;
    }
+
+   if (!vlog_has_value(v) || is_data_type(vlog_value(v))
+       || !vlog_is_array(vlog_value(v)))
+      return fold_const_value(v, ctx);
 
    vlog_node_t value = vlog_value(v);
    if (vlog_kind(value) == V_REF && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
@@ -1847,6 +1980,34 @@ static vlog_node_t fold_sample(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static vlog_node_t fold_pattern_item(vlog_node_t v, fold_ctx_t *ctx)
+{
+   // The key for an element of an array is a constant expression
+
+   if (!vlog_has_left(v))
+      return v;
+
+   vlog_node_t key = vlog_left(v);
+   switch (vlog_kind(key)) {
+   case V_BINARY:
+   case V_UNARY:
+   case V_COND_EXPR:
+   case V_CAST:
+   case V_SYS_FCALL:
+   case V_USER_FCALL:
+      if (get_fold_state(key, ctx) == FOLD_POSSIBLE) {
+         vlog_node_t value = fold_call_thunk(key, ctx);
+         if (value != NULL)
+            vlog_set_left(v, value);
+      }
+      break;
+   default:
+      break;
+   }
+
+   return v;
+}
+
 static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
 {
    switch (vlog_kind(v)) {
@@ -1885,6 +2046,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_ref(v, context);
    case V_PROPERTY:
       return fold_property(v, context);
+   case V_PATTERN_ITEM:
+      return fold_pattern_item(v, context);
    case V_SAMPLE:
       return fold_sample(v, context);
    default:

@@ -2277,3 +2277,4 @@ hierstring1     verilog
 hierstring2     shell
 foreach5        verilog
 class17         verilog
+arrayconcat1    verilog
