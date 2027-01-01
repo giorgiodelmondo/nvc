@@ -173,6 +173,7 @@ typedef struct _rt_model {
    bool               can_create_delta;
    bool               next_is_delta;
    bool               force_stop;
+   bool               finish_reset;
    bool               break_request;
    bool               interrupted;
    bool               finished;
@@ -3475,6 +3476,9 @@ void model_reset(rt_model_t *m)
    m->activeq.count = 0;
 
    run_callbacks(m, END_OF_INITIALISATION);
+
+   if (m->finish_reset)
+      m->force_stop = true;
 }
 
 static void update_property(rt_model_t *m, rt_prop_t *prop)
@@ -5764,13 +5768,15 @@ static void check_liveness_properties(rt_model_t *m, rt_scope_t *s)
 
 static void run_final_procs(rt_model_t *m, rt_scope_t *s)
 {
-   for (int i = 0; i < s->procs.count; i++) {
+   // A call to $finish stops the other final procedures
+
+   for (int i = 0; i < s->procs.count && !m->force_stop; i++) {
       rt_proc_t *p = s->procs.items[i];
       if (is_final_proc(p))
          run_process(m, p);
    }
 
-   for (int i = 0; i < s->children.count; i++)
+   for (int i = 0; i < s->children.count && !m->force_stop; i++)
       run_final_procs(m, s->children.items[i]);
 }
 
@@ -5785,13 +5791,21 @@ void model_finish(rt_model_t *m)
    MODEL_ENTRY(m);
 
    m->finished = true;
+
+   const bool force_stop = m->force_stop;
+   m->force_stop = false;
    run_final_procs(m, m->root);
+   m->force_stop |= force_stop;
+
    report_covers(m);
 }
 
 void model_run(rt_model_t *m, uint64_t stop_time)
 {
    MODEL_ENTRY(m);
+
+   if (m->finish_reset)
+      model_finish(m);
 
    if (m->force_stop)
       return;   // Was error during intialisation
@@ -6567,6 +6581,17 @@ bool model_finished(rt_model_t *m)
 void model_stop(rt_model_t *m)
 {
    relaxed_store(&m->force_stop, true);
+}
+
+bool model_finish_reset(rt_model_t *m)
+{
+   // Called by $finish: an initialiser cannot be abandoned as the final
+   // procedures may use the variables of any instance
+
+   if (m == NULL || m->finish_reset || model_thread(m)->tlab != NULL)
+      return false;
+
+   return (m->finish_reset = true);
 }
 
 void model_set_run_limit(rt_model_t *m, uint64_t stop_time)

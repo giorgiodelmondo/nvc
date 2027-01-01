@@ -1957,7 +1957,11 @@ static PLI_INT32 finish_tf(PLI_BYTE8 *userdata)
    }
 
    notef("$finish called");
-   jit_abort();
+
+   if (!model_finish_reset(get_model_or_null()))
+      jit_abort();
+
+   return 0;
 }
 
 static PLI_INT32 stop_tf(PLI_BYTE8 *userdata)

@@ -2243,3 +2243,4 @@ disall1         verilog
 uniqueif1       verilog,gold
 ncrepeat1       verilog
 pathinout1      verilog
+finalstop1      verilog

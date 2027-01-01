@@ -56,6 +56,7 @@ int64_t model_stop_time(rt_model_t *m);
 int64_t model_next_time(rt_model_t *m);
 bool model_finished(rt_model_t *m);
 void model_stop(rt_model_t *m);
+bool model_finish_reset(rt_model_t *m);
 void model_set_run_limit(rt_model_t *m, uint64_t stop_time);
 void model_break(rt_model_t *m);
 bool model_interrupted(rt_model_t *m);
