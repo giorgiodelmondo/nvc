@@ -3589,7 +3589,6 @@ START_TEST(test_class8)
       { 20, "this can only be used in a method of a class which is not "
         "static" },
       { 21, "an object is needed to call method 'f' as it is not static" },
-      { 23, "sorry, method 'randomize' of an object is not supported" },
       { -1, NULL }
    };
    expect_errors(expect);

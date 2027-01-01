@@ -20,6 +20,6 @@ module class8;
     i = this.i;                                            // Error
     a_t::f();                                              // Error
     a_t::s = 1;                                            // OK
-    i = a.randomize();                                     // Error
+    i = a.randomize();                                     // OK
   end
 endmodule

@@ -197,6 +197,8 @@ static A(check_item_t)     check_items;
 static A(check_item_t)     package_items;
 static A(pending_check_t)  pending_checks;
 static A(pending_check_t)  ready_checks;
+static hset_t             *randomized;      // Classes with a randomize call
+static hset_t             *random_bases;    // Extended by a random class
 static A(open_check_t)     open_checks;    // No disable condition
 static A(ident_t)          check_names;
 static hash_t             *unique_names;   // Count of names from a location
@@ -312,6 +314,7 @@ static void p_extern_body(bool is_task, vlog_node_t dt);
 static void end_class_scope(void);
 static void check_visible(vlog_node_t d, vlog_node_t owner, ident_t id);
 static void check_inherited(vlog_node_t d, ident_t id);
+static void skip_braces(void);
 
 typedef struct {
    ident_t   name;
@@ -4449,6 +4452,101 @@ static bool scan_randomize(void)
          && peek_nth(2) == tLPAREN && peek_reference() == NULL;
 }
 
+static void mark_class(hset_t **set, vlog_node_t class)
+{
+   if (*set == NULL)
+      *set = hset_new(16);
+
+   hset_insert(*set, ident_prefix(vlog_ident2(class), vlog_ident(class), '.'));
+}
+
+static bool is_marked_class(hset_t *set, vlog_node_t class)
+{
+   return set != NULL
+      && hset_contains(set, ident_prefix(vlog_ident2(class),
+                                         vlog_ident(class), '.'));
+}
+
+static bool is_random_class(vlog_node_t class)
+{
+   if (is_marked_class(random_bases, class))
+      return true;
+
+   for (; class != NULL; class = vlog_base_class(class)) {
+      if (vlog_flags(class) & VLOG_F_RANDOM)
+         return true;
+   }
+
+   return false;
+}
+
+static void set_random_class(vlog_node_t class)
+{
+   // The randomize method is virtual: a base class can be used to call the
+   // one of a class with random members
+
+   if (vlog_flags(class) & VLOG_F_RANDOM)
+      return;
+
+   vlog_set_flags(class, VLOG_F_RANDOM);
+
+   bool called = is_marked_class(randomized, class);
+   for (vlog_node_t c = vlog_base_class(class); c; c = vlog_base_class(c)) {
+      called |= is_marked_class(randomized, c);
+      mark_class(&random_bases, c);
+   }
+
+   if (called)
+      parse_error(&state.last_loc, "sorry, method 'randomize' of an object is "
+                  "not supported");
+}
+
+static vlog_node_t p_randomize_method(vlog_node_t class, vlog_kind_t kind)
+{
+   // Built-in method of a class, see 1800-2023 section 18.6.1.  This only
+   // returns one if there are no random members and constraints.
+
+   EXTEND("randomize method");
+
+   const loc_t loc = state.last_loc;
+
+   bool have_args = false;
+   if (optional(tLPAREN)) {
+      for (int depth = 1; depth > 0 && peek() != tEOF; ) {
+         const token_t tok = peek();
+         skip_token();
+         depth += (tok == tLPAREN) - (tok == tRPAREN);
+         have_args |= depth > 0;
+      }
+   }
+
+   if (optional(tWITH)) {
+      have_args = true;
+      skip_braces();
+   }
+
+   if (have_args || is_random_class(class))
+      parse_error(&loc, "sorry, method 'randomize' of an object is "
+                  "not supported");
+
+   mark_class(&randomized, class);
+
+   vlog_node_t v = vlog_new(kind);
+   vlog_set_ident(v, ident_new("$nvc_randomize"));
+   vlog_set_subkind(v, V_SYSTF_NONE);
+   vlog_set_loc(v, CURRENT_LOC);
+   return v;
+}
+
+static vlog_node_t randomize_statement(vlog_node_t call)
+{
+   vlog_node_t v = vlog_new(V_SYS_TCALL);
+   vlog_set_ident(v, vlog_ident(call));
+   vlog_set_subkind(v, vlog_subkind(call));
+   vlog_set_loc(v, vlog_loc(call));
+   return v;
+}
+
 static vlog_node_t p_randomize_call(vlog_kind_t kind)
 {
    // [ std:: ] randomize ( [ variable_identifier_list ] )
@@ -4467,14 +4565,14 @@ static vlog_node_t p_randomize_call(vlog_kind_t kind)
 
    consume(tID);
 
-   if (!scoped && vlog_symtab_class(symtab, 0) != NULL) {
-      // Built-in method of the class, see 1800-2023 section 18.12
-      parse_error(&state.last_loc, "sorry, method 'randomize' of an object is "
-                  "not supported");
-   }
+   const vlog_kind_t sys_kind =
+      kind == V_USER_TCALL ? V_SYS_TCALL : V_SYS_FCALL;
 
-   vlog_node_t v =
-      vlog_new(kind == V_USER_TCALL ? V_SYS_TCALL : V_SYS_FCALL);
+   vlog_node_t class = scoped ? NULL : vlog_symtab_class(symtab, 0);
+   if (class != NULL)   // See 1800-2023 section 18.12
+      return p_randomize_method(class, sys_kind);
+
+   vlog_node_t v = vlog_new(sys_kind);
    vlog_set_ident(v, ident_new("$nvc_randomize"));
    vlog_set_subkind(v, V_SYSTF_NONE);
 
@@ -7568,6 +7666,8 @@ static vlog_node_t p_subroutine_call_statement(void)
          v = p_index_select(p_member_select(v));
          if (vlog_kind(v) == V_USER_FCALL)
             vlog_change_kind(v, V_USER_TCALL);
+         else if (vlog_kind(v) == V_SYS_FCALL)
+            v = randomize_statement(v);
          else if (vlog_kind(v) == V_ARRAY_METHOD
                   || vlog_kind(v) == V_METHOD_CALL)
             v = p_method_call_statement(v);
@@ -10297,6 +10397,10 @@ static vlog_node_t p_statement_item(ident_t id)
                         || vlog_kind(lhs) == V_USER_TCALL) {
                   vlog_change_kind(lhs, V_USER_TCALL);
                   v = lhs;
+                  break;
+               }
+               else if (vlog_kind(lhs) == V_SYS_FCALL) {
+                  v = randomize_statement(lhs);
                   break;
                }
                v = p_blocking_assignment(lhs);
@@ -14271,7 +14375,10 @@ static vlog_node_t p_class_member(vlog_node_t class, vlog_node_t object)
    ident_t id = p_identifier();
 
    vlog_node_t owner = NULL, d = vlog_class_member(class, id, &owner);
-   if (d == NULL) {
+   if (d == NULL && object != NULL && icmp(id, "randomize")
+       && !(vlog_flags(class) & VLOG_F_FORWARD))
+      return p_randomize_method(class, V_SYS_FCALL);
+   else if (d == NULL) {
       diag_t *diag = diag_new(DIAG_ERROR, &state.last_loc);
       if (vlog_flags(class) & VLOG_F_FORWARD)
          diag_printf(diag, "class %pQ must be declared before its members can "
@@ -15081,6 +15188,9 @@ static void p_class_property(vlog_node_t class, class_qualifier_t qual)
 
    BEGIN("class property");
 
+   if (qual & CQ_RAND)
+      set_random_class(class);
+
    vlog_flags_t flags = 0;
    if ((qual & CQ_CONST) && (qual & CQ_STATIC))
       flags |= VLOG_F_CONST;
@@ -15240,6 +15350,9 @@ static void p_class_method(vlog_node_t class, class_qualifier_t qual)
          dt = p_function_data_type_or_implicit();
 
       id = p_identifier();
+
+      if (icmp(id, "pre_randomize") || icmp(id, "post_randomize"))
+         set_random_class(class);   // These are not called
    }
 
    vlog_node_t v = new_method(class, is_task ? V_TASK_DECL : V_FUNC_DECL, id,
@@ -15628,6 +15741,7 @@ static void p_class_item(vlog_node_t class)
    case tID:
       if (icmp(peek_ident(1), "constraint")) {
          // Only has an effect on the randomize method, which reports an error
+         set_random_class(class);
          consume(tID);
          p_identifier();
          if (!optional(tSEMI))
