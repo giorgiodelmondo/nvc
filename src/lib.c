@@ -881,8 +881,6 @@ static void lib_encode_file_name(ident_t id, text_buf_t *tb)
          tb_cat(tb, p);
          break;
       }
-      else if (strchr("<>:\"/|?*", *p) != NULL)
-         tb_printf(tb, "+%02x+", *p);   // From an escaped Verilog name
       else
          tb_append(tb, toupper_iso88591(*p));
    }
