@@ -21176,6 +21176,9 @@ static void p_udp_output_declaration(vlog_node_t udp, bool *has_reg)
    else
       vlog_set_type(v, implicit_type());
 
+   if (isreg && optional(tEQ))
+      vlog_set_value(v, p_integral_number());
+
    vlog_add_decl(udp, v);
    vlog_symtab_put(symtab, v);
 }
@@ -21530,7 +21533,7 @@ static vlog_node_t p_udp_initial_statement(void)
    return v;
 }
 
-static vlog_node_t p_sequential_body(void)
+static vlog_node_t p_sequential_body(vlog_node_t udp)
 {
    // [ udp_initial_statement ] table sequential_entry
    //     { sequential_entry } endtable
@@ -21541,8 +21544,21 @@ static vlog_node_t p_sequential_body(void)
    vlog_set_subkind(v, V_UDP_SEQ);
    vlog_set_ident(v, ident_new("sequential"));
 
+   vlog_node_t out = vlog_decl(udp, 0);
    if (peek() == tINITIAL)
       vlog_add_stmt(v, p_udp_initial_statement());
+   else if (vlog_kind(out) == V_PORT_DECL && vlog_has_value(out)) {
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_ident(ref, vlog_ident(out));
+      vlog_set_ref(ref, out);
+      vlog_set_loc(ref, vlog_loc(out));
+
+      vlog_node_t init = vlog_new(V_BASSIGN);
+      vlog_set_target(init, ref);
+      vlog_set_value(init, vlog_value(out));
+      vlog_set_loc(init, vlog_loc(out));
+      vlog_add_stmt(v, init);
+   }
 
    consume(tTABLE);
 
@@ -21560,14 +21576,14 @@ static vlog_node_t p_sequential_body(void)
    return v;
 }
 
-static vlog_node_t p_udp_body(bool has_reg)
+static vlog_node_t p_udp_body(vlog_node_t udp, bool has_reg)
 {
    // combinational_body | sequential_body
 
    BEGIN("UDP body");
 
    if (has_reg)
-      return p_sequential_body();
+      return p_sequential_body(udp);
    else
       return p_combinational_body();
 }
@@ -21635,11 +21651,18 @@ static vlog_node_t p_udp_declaration(void)
    else
       udp = p_udp_ansi_declaration(&has_reg);
 
-   vlog_add_stmt(udp, p_udp_body(has_reg));
+   vlog_add_stmt(udp, p_udp_body(udp, has_reg));
 
    vlog_symtab_pop(symtab);
 
    consume(tENDPRIMITIVE);
+
+   if (optional(tCOLON)) {
+      ident_t name = p_identifier();
+      if (name != vlog_ident2(udp))
+         parse_error(&state.last_loc, "'%s' does not match primitive name "
+                     "'%s'", istr(name), istr(vlog_ident2(udp)));
+   }
 
    return udp;
 }

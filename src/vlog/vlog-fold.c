@@ -1139,7 +1139,7 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
    case FOLD_LATER:
       return v;
    case FOLD_NON_CONST:
-      fold_report_non_const(v, ctx);
+      fold_report_non_const(value, ctx);
       return v;
    }
 
@@ -1352,8 +1352,15 @@ static vlog_node_t fold_const_value(vlog_node_t v, fold_ctx_t *ctx)
 static vlog_node_t fold_param_value(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (!vlog_has_value(v) || is_data_type(vlog_value(v))
-       || !vlog_is_array(vlog_value(v)))
+       || !vlog_is_array(vlog_value(v))) {
+      if (!vlog_has_ident(v) && vlog_has_value(v)
+          && !is_data_type(vlog_value(v))
+          && get_fold_state(vlog_value(v), ctx) == FOLD_NON_CONST)
+         return v;   // May be the delay of a primitive, otherwise reported
+                     // when the module is elaborated
+
       return fold_const_value(v, ctx);
+   }
 
    vlog_node_t value = vlog_value(v);
    if (vlog_kind(value) == V_REF && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
