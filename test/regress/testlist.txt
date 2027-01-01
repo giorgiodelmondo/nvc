@@ -2253,3 +2253,4 @@ tfevent1        verilog
 stmtlabel1      verilog
 hierlocal1      verilog
 portexpr1       verilog
+constfunc8      verilog

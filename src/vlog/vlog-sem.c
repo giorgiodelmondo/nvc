@@ -1471,7 +1471,18 @@ static void vlog_const_calls_cb(vlog_node_t v, void *ctx)
 typedef struct {
    vlog_node_t  subr;
    hset_t      *keys;
+   hset_t      *statics;
 } const_func_t;
+
+static void vlog_static_decl_cb(vlog_node_t v, void *context)
+{
+   const_func_t *ctx = context;
+
+   if (ctx->statics == NULL)
+      ctx->statics = hset_new(4);
+
+   hset_insert(ctx->statics, v);
+}
 
 static void vlog_pattern_keys_cb(vlog_node_t v, void *context)
 {
@@ -1506,6 +1517,13 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
          case V_TF_PORT_DECL:
          case V_TYPE_DECL:
             break;
+         case V_VAR_DECL:
+            // A static variable is initialised each time a constant
+            // function is called, see 1800-2023 section 13.4.3
+            if (ctx->statics != NULL && hset_contains(ctx->statics, decl)
+                && get_type_mask(vlog_type(decl)) != TM(DT_EVENT))
+               break;
+            // Fall-through
          default:
             vlog_clear_flags(ctx->subr, VLOG_F_CONST);
             break;
@@ -1527,6 +1545,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
    case V_HIER_REF:
    case V_DPI_CALL:
    case V_CLASS_NEW:
+   case V_NBASSIGN:
       vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    default:
@@ -1559,10 +1578,14 @@ static void vlog_check_const_func(vlog_node_t v)
 
    const_func_t ctx = { .subr = v };
    vlog_visit_only(v, vlog_pattern_keys_cb, &ctx, V_PATTERN_ITEM);
+   if (vlog_kind(v) == V_FUNC_DECL)
+      vlog_visit_only(v, vlog_static_decl_cb, &ctx, V_VAR_DECL);
    vlog_visit(v, vlog_const_func_cb, &ctx);
 
    if (ctx.keys != NULL)
       hset_free(ctx.keys);
+   if (ctx.statics != NULL)
+      hset_free(ctx.statics);
 }
 
 static void vlog_check_dpi_call(vlog_node_t v)
