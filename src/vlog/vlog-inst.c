@@ -371,6 +371,7 @@ static void hier_names_cb(vlog_node_t v, void *ctx)
    case V_TASK_DECL:
    case V_CLASS_DECL:
    case V_CAST:
+   case V_PORT_DECL:
    case V_PATH_DECL:
    case V_PATH_DELAY:
       if (bc->nested || is_class_or_method(v))
@@ -417,6 +418,12 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
    case V_TASK_DECL:
    case V_CLASS_DECL:
       return !bc->nested || hset_contains(bc->names, v);
+   case V_PORT_DECL:
+      // An inout port may be at the start and at the end of a path
+      if (!vlog_has_ref(v) || vlog_kind(vlog_ref(v)) != V_NET_DECL
+          || !vlog_has_delay(vlog_ref(v)))
+         return false;
+      return bc->names == NULL || hset_contains(bc->names, v);
    case V_NET_DECL:
       if (!vlog_has_delay(v))
          return false;
