@@ -230,7 +230,7 @@ begin
             variable d : integer;
         begin
             d := "+".d;                 -- OK
-            d := "+".x;                 -- Error
+            d := "+".z;                 -- Error
             return a;
         end function;
     begin
