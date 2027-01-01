@@ -2275,3 +2275,4 @@ vtimeformat2    verilog
 vgatearr2       verilog
 hierstring1     verilog
 hierstring2     shell
+foreach5        verilog

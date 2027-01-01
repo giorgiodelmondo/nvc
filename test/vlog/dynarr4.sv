@@ -34,7 +34,7 @@ module dynarr4;
     force d[0] = 1;                     // Error
     @(q);                               // Error
     y = q == s;                         // Error
-    foreach (q[i, j]) ;                 // Error
+    foreach (q[i, j, k]) ;              // Error
     y = q.size() inside {q, [1:3]};     // OK
     y = {>>{q}};                        // Error
     {>>{q}} = y;                        // Error

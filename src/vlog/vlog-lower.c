@@ -12056,7 +12056,15 @@ static void vlog_lower_foreach_dim(vlog_gen_t *g, vlog_node_t v, int nth,
 
    int64_t left, right;
    if (dim == NULL) {   // Packed structure
-      left = vlog_width(value) - 1;
+      vlog_node_t type = vlog_get_type(value);
+      while (type != NULL && vlog_has_dynamic_dims(type))
+         type = vlog_type(type);
+
+      while (type != NULL && vlog_kind(type) == V_DATA_TYPE
+             && vlog_has_type(type))
+         type = vlog_type(type);
+
+      left = (type != NULL ? vlog_bits(type) : vlog_width(value)) - 1;
       right = 0;
    }
    else if (!vlog_bounds(dim, &left, &right))

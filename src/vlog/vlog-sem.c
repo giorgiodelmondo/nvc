@@ -1934,16 +1934,21 @@ static void vlog_check_foreach(vlog_node_t v)
    vlog_node_t dt = vlog_get_type(decl);
    const int nunpacked =
       vlog_kind(decl) == V_FUNC_DECL ? 0 : vlog_ranges(decl);
-   const int npacked =
-      dt == NULL || vlog_kind(dt) != V_DATA_TYPE ? 1 : vlog_ranges(dt);
+   int npacked = 1;    // The bits of a packed structure
+   if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE)
+      npacked = vlog_ranges(dt) + vlog_has_type(dt);
    const int nvars = vlog_decls(v);
 
    if (vlog_has_dynamic_dims(decl)) {
       const int ndims = vlog_shape_unpacked(vlog_shape_of(vlog_value(v)));
-      if (nvars > ndims)
+      const bool is_packed = dt != NULL
+         && (vlog_kind(dt) == V_DATA_TYPE
+             || (vlog_kind(dt) == V_STRUCT_DECL
+                 && (vlog_flags(dt) & VLOG_F_PACKED)));
+      if (nvars > ndims + (is_packed ? npacked : 0))
          error_at(vlog_loc(value), "foreach loop has %d variables but %pQ "
-                  "only has %d unpacked dimensions", nvars, vlog_ident(value),
-                  ndims);
+                  "only has %d dimensions", nvars, vlog_ident(value),
+                  ndims + (is_packed ? npacked : 0));
 
       const vlog_shape_t shape = vlog_shape_of(vlog_value(v));
       for (int i = 0; i < MIN(nvars, ndims); i++) {
