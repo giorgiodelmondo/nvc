@@ -37,6 +37,9 @@ cat > c.txt <<'EOF'
 begin
 EOF
 
+# A process for each piece takes long so there are several jobs
+job () {
+mkdir $1
 while IFS= read -r line; do
     text=${line#? }
     case $line in
@@ -47,13 +50,16 @@ while IFS= read -r line; do
         C*) { cat head.txt c.txt; printf '%s\n' "$text"
               echo 'end architecture;'; } ;;
         E*) printf '%s\n' "$text" ;;
-    esac > bad.vhd
+    esac > $1/bad.vhd
     rc=0
-    nvc --std=2008 --messages=compact -a bad.vhd 2> err.txt || rc=$?
+    (cd $1 && nvc --std=2008 --messages=compact -a bad.vhd 2> err.txt) || rc=$?
     printf '%s\n  %s ' "$line" $rc
     sed -n -E -e 's/^bad.vhd:[0-9:]* //' -e '/^(error|warning):/{p;q;}' \
-        err.txt | tr -d '\r' | cut -c1-110 | grep . || echo
-done > out.txt <<'EOF'
+        $1/err.txt | tr -d '\r' | cut -c1-110 | grep . || echo
+done < $1.txt > $1.out
+}
+
+cat > cases.txt <<'EOF'
 D constant c : bit_vector := 8y"00";
 D constant c : bit_vector := q"00";
 D type t is range 1 to integer'record;
@@ -428,5 +434,12 @@ E entity e is end; architecture a of e is begin b : block is begin end block; en
 E entity e is end; architecture a of e is begin g : for i in 1 to 2 generate end generate; end; configuration c of e is for a for g(1 to 5) end for; end for; end;
 E entity e is end; architecture a of e is begin g : for i in 1 to 2 generate end generate; end; configuration c of e is for a for g(true) end for; end for; end;
 EOF
+
+for i in 0 1 2 3 4 5; do
+    awk -v i=$i 'NR > i * 63 && NR <= (i + 1) * 63' cases.txt > job$i.txt
+    job job$i &
+done
+wait
+cat job0.out job1.out job2.out job3.out job4.out job5.out > out.txt
 
 diff -u $TESTDIR/regress/gold/syntax5.txt out.txt
