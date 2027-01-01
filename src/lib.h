@@ -50,6 +50,7 @@ ident_t lib_name(lib_t lib);
 void lib_save(lib_t lib);
 void lib_add_search_path(const char *path);
 void lib_add_map(const char *name, const char *path);
+void lib_add_lazy_map(const char *name, const char *path);
 void lib_print_search_paths(text_buf_t *tb);
 void lib_search_paths_to_diag(diag_t *d);
 

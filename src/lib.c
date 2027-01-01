@@ -43,6 +43,7 @@
 #include <sys/time.h>
 
 typedef struct _search_path search_path_t;
+typedef struct _lazy_map    lazy_map_t;
 typedef struct _lib_index   lib_index_t;
 typedef struct _lib_list    lib_list_t;
 typedef struct _lib_unit    lib_unit_t;
@@ -61,6 +62,12 @@ struct _lib_unit {
    bool          dirty;
    bool          analysed;    // In this run
    bool          error;
+};
+
+struct _lazy_map {
+   ident_t     name;
+   char       *path;
+   lazy_map_t *next;
 };
 
 struct _lib_index {
@@ -98,6 +105,7 @@ struct _search_path {
 static lib_t          work = NULL;
 static lib_list_t    *loaded = NULL;
 static search_path_t *search_paths = NULL;
+static lazy_map_t    *lazy_maps = NULL;
 
 static text_buf_t *lib_file_path(lib_t lib, const char *name);
 
@@ -766,6 +774,18 @@ void lib_add_map(const char *name, const char *path)
       warnf("library %s not found at %s", name, path);
 }
 
+void lib_add_lazy_map(const char *name, const char *path)
+{
+   // Unlike lib_add_map the library is only opened when its name is used
+   // so its units are not candidates for binding otherwise
+   lazy_map_t *m = xcalloc(sizeof(lazy_map_t));
+   m->name = upcase_name(name);
+   m->path = xstrdup(path);
+   m->next = lazy_maps;
+
+   lazy_maps = m;
+}
+
 void lib_print_search_paths(text_buf_t *tb)
 {
    lib_default_search_paths();
@@ -795,9 +815,15 @@ lib_t lib_find(ident_t name_i)
    if (lib != NULL)
       return lib;
 
+   const char *name_str = istr(name_i);
+   for (lazy_map_t *it = lazy_maps; it != NULL; it = it->next) {
+      if (ident_casecmp(it->name, name_i)
+          && (lib = lib_open_at(name_str, it->path)) != NULL)
+         return lib;
+   }
+
    lib_default_search_paths();
 
-   const char *name_str = istr(name_i);
    for (search_path_t *it = search_paths; it != NULL; it = it->next) {
       if ((lib = lib_find_at(name_str, it->path)))
          break;

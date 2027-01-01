@@ -2295,3 +2295,4 @@ genblk_bare2    verilog
 namecase1       verilog
 namecase2       shell
 callindex2      normal,2008
+lazymap1        shell

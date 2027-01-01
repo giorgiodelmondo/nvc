@@ -179,6 +179,14 @@ parameter takes an optional k, m, or g suffix to indicate kilobytes,
 megabytes, and gigabytes respectively.  For example
 .Fl M\ 64m
 for 64 megabytes.
+.\" --lazy-map
+.It Fl \-lazy-map Ns = Ns Ar name Ns : Ns Ar path
+Like
+.Fl \-map
+but the library is only opened when its name appears in a library clause,
+in a configuration or on the command line.
+Until then its units are not considered for the default binding of
+components and Verilog instances.
 .\" --map
 .It Fl \-map Ns = Ns Ar name Ns : Ns Ar path
 Specify exactly the location of the logical library

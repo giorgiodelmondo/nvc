@@ -2877,6 +2877,7 @@ static void usage(void)
            { "--load=PLUGIN", "Load VHPI plugin at startup" },
            { "-L PATH", "Add PATH to library search paths" },
            { "-M SIZE", "Limit design unit heap space to SIZE bytes" },
+           { "--lazy-map=LIB:PATH", "As --map but only if LIB is used" },
            { "--map=LIB:PATH", "Map library LIB to PATH" },
            { "--messages={full,compact}",
              "Diagnostic message style, compact is less verbose" },
@@ -3126,7 +3127,7 @@ static size_t parse_size(const char *str)
          "or g suffix)", str);
 }
 
-static void parse_library_map(char *str)
+static void parse_library_map(char *str, bool lazy)
 {
 #ifdef __MINGW32__
    char *split = strpbrk(str, ";:");
@@ -3142,7 +3143,10 @@ static void parse_library_map(char *str)
    if (strcasecmp(str, "work") == 0)
       fatal("use --work option to specify work library name and path");
 
-   lib_add_map(str, split + 1);
+   if (lazy)
+      lib_add_lazy_map(str, split + 1);
+   else
+      lib_add_map(str, split + 1);
 }
 
 static int process_command(int argc, char **argv, cmd_state_t *state)
@@ -3229,6 +3233,7 @@ int main(int argc, char **argv)
       { "std",           required_argument, 0, 's' },
       { "messages",      required_argument, 0, 'I' },
       { "map",           required_argument, 0, 'p' },
+      { "lazy-map",      required_argument, 0, 'z' },
       { "ieee-warnings", required_argument, 0, 'W' },
       { "ignore-time",   no_argument,       0, 'i' },
       { "force-init",    no_argument,       0, 'f' }, // DEPRECATED 1.7
@@ -3274,7 +3279,10 @@ int main(int argc, char **argv)
          set_message_style(parse_message_style(optarg));
          break;
       case 'p':
-         parse_library_map(optarg);
+         parse_library_map(optarg, false);
+         break;
+      case 'z':
+         parse_library_map(optarg, true);
          break;
       case 'i':
          opt_set_int(OPT_IGNORE_TIME, 1);
