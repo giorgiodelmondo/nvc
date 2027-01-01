@@ -14073,7 +14073,8 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
          vlog_set_value(v, p_array_param_pattern(datatype, vlog_ranges(v)));
       else if (vlog_ranges(v) > 0)
          vlog_set_value(v, p_pattern_or_expression(v));
-      else if (!is_implicit_data_type(datatype))
+      else if (!is_implicit_data_type(datatype)
+               || (peek() == tTICK && vlog_ranges(datatype) > 0))
          vlog_set_value(v, p_mintypmax_expression(datatype));
       else {
          vlog_node_t value = p_constant_param_expression();
