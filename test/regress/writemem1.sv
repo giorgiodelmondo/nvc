@@ -14,7 +14,7 @@ module writemem1;
     check("assoc 100", far[100], 12'habc); check("assoc 101", far[101], 12'h00x);
     check("assoc 102", far[102], 12'hxxx); check("assoc 103", far[103], 12'h123);
     $writememb("writemem1.txt", aa, 103, 100);
-    $readmemb("writemem1.txt", far2);
+    $readmemb("writemem1.txt", far2, 103, 100);
     check("down 103", far2[103], 12'h123); check("down 100", far2[100], 12'habc);
     dyn = '{1, 2, 3, 4};
     $writememh("writemem1.txt", dyn);
