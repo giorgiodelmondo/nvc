@@ -3906,6 +3906,11 @@ static type_mask_t vlog_check_pattern_expr(vlog_node_t v)
          elem = vlog_element_type(dt, 0);
       else if (vlog_kind(vlog_left(item)) == V_REF)
          elem = vlog_has_ref(vlog_left(item)) ? vlog_ref(vlog_left(item)) : NULL;
+      else if (vlog_kind(vlog_left(item)) != V_EMPTY) {
+         error_at(vlog_loc(vlog_left(item)), "key of an assignment pattern "
+                  "for a structure must be the name of a member or a type");
+         continue;
+      }
       else if (!vlog_has_value(v))
          elem = vlog_element_type(dt, i);
 

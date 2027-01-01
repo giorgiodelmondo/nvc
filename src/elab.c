@@ -4690,6 +4690,13 @@ static void elab_verilog_instance_list(vlog_node_t v, const elab_ctx_t *ctx)
                tree_ident(tree_from_object(obj)));
       return;
    }
+   else if (vlog_kind(mod) == V_PACKAGE) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+      diag_printf(d, "%pQ is a package and not a module", modname);
+      diag_hint(d, vlog_loc(mod), "declared here");
+      diag_emit(d);
+      return;
+   }
    else if (vlog_ident2(mod) != modname) {
       diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
       diag_printf(d, "name of Verilog module %pQ in library unit %pI "
@@ -6353,6 +6360,9 @@ static void elab_vhdl_root(tree_t t, const elab_ctx_t *ctx)
 
 static void elab_verilog_root(vlog_node_t v, const elab_ctx_t *ctx)
 {
+   if (vlog_kind(v) == V_PACKAGE)
+      fatal("%pI is not a suitable top-level unit", vlog_ident(v));
+
     ident_t label = vlog_ident2(v);
 
    vlog_node_t stmt = vlog_new(V_MOD_INST);

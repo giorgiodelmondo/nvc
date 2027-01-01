@@ -1,0 +1,9 @@
+:4:1: error: sorry, a package and a module with the same name WORK.SAMENAME are not supported in one library
+:5:4: error: (init): 'packinst1' is a package and not a module
+fatal: (init): WORK.PACKINST1 is not a suitable top-level unit
+:3:18: error: key of an assignment pattern for a structure must be the name of a member or a type
+:4:14: error: sorry, method 'randomize' of an object is not supported
+:2:4: fatal: (init): sorry, this type is larger than the maximum supported 805306368 bits
+:2:14: fatal: (init): sorry, 'm' is larger than the maximum supported 805306368 bits
+:3:21: fatal: (init): sorry, 'm' has more than the maximum supported 2147483647 elements
+:6:19: fatal: 0ms+1: member of a null object handle used

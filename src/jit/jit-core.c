@@ -659,8 +659,13 @@ static void jit_emit_trace(diag_t *d, const loc_t *loc, object_t *enclosing,
          diag_trace(d, loc, "Timing check");
          break;
       default:
-         if (vlog_has_ident(v))
-            diag_trace(d, loc, "%pQ", vlog_ident(v));
+         {
+            // May be any statement in a fork
+            ident_t name = object_ident(enclosing);
+            if (name != NULL)
+               diag_trace(d, loc, "%pQ", name);
+         }
+         break;
       }
    }
 }

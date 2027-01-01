@@ -318,10 +318,28 @@ static void lib_obsolete_cb(object_t *obj, void *ctx)
    diag_emit(d);
 }
 
+static bool lib_is_vlog_package(object_t *object)
+{
+   vlog_node_t v = vlog_from_object(object);
+   return v != NULL && vlog_kind(v) == V_PACKAGE;
+}
+
 static void lib_mark_obsolete(lib_t lib, lib_unit_t *lu, object_t *new)
 {
    if (lu->object == new)
       return;
+   else if (lu->dirty && vlog_from_object(lu->object) != NULL
+            && vlog_from_object(new) != NULL
+            && lib_is_vlog_package(lu->object) != lib_is_vlog_package(new)) {
+      // The names of Verilog packages are in a separate name space, see
+      // 1800-2023 section 3.13
+      diag_t *d = diag_new(DIAG_ERROR, &new->loc);
+      diag_printf(d, "sorry, a package and a module with the same name %s are "
+                  "not supported in one library", istr(lu->name));
+      diag_hint(d, &new->loc, "latest definition is here");
+      diag_hint(d, &(lu->object->loc), "previous definition is here");
+      diag_emit(d);
+   }
    else if (lu->dirty) {
       diag_t *d = diag_new(DIAG_WARN, &new->loc);
       diag_printf(d, "design unit %s replaces a previously analysed unit "

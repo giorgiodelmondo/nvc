@@ -4364,12 +4364,19 @@ static vlog_node_t p_randomize_call(vlog_kind_t kind)
 
    BEGIN("randomize call");
 
-   if (peek_scope()) {
+   const bool scoped = peek_scope();
+   if (scoped) {
       consume(tID);
       consume(tSCOPE);
    }
 
    consume(tID);
+
+   if (!scoped && vlog_symtab_class(symtab, 0) != NULL) {
+      // Built-in method of the class, see 1800-2023 section 18.12
+      parse_error(&state.last_loc, "sorry, method 'randomize' of an object is "
+                  "not supported");
+   }
 
    vlog_node_t v =
       vlog_new(kind == V_USER_TCALL ? V_SYS_TCALL : V_SYS_FCALL);
