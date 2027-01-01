@@ -2239,6 +2239,20 @@ vlog_node_t vlog_array_elem_type(vlog_node_t v)
 {
    // Type of the elements of the value of an expression
 
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      switch (vlog_kind(d)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_NET_DECL:
+         if (vlog_ranges(d) == 1 && vlog_unpacked_dims(d) == 1)
+            return vlog_type(d);   // Has the name from the declaration
+         break;
+      default:
+         break;
+      }
+   }
+
    vlog_node_t dt = vlog_value_type(v), elem = vlog_element_type(dt, 0);
    if (elem != NULL || dt == NULL || vlog_kind(dt) != V_DATA_TYPE
        || vlog_ranges(dt) != 1 || !is_unpacked_dim(vlog_range(dt, 0)))

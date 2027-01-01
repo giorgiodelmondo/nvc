@@ -777,7 +777,7 @@ bool number_equal(number_t a, number_t b)
             || a.big->isfill != b.big->isfill)
       return false;
 
-   const int nwords = bignum_words(a.big);
+   const int nwords = bignum_words(a.big) * 2;   // Includes the X bits
    for (int i = 0; i < nwords; i++) {
       if (a.big->words[i] != b.big->words[i])
          return false;
