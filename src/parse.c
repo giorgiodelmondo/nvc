@@ -9336,11 +9336,12 @@ static ident_list_t *p_component_specification(ident_t *comp_name,
    }
    else {
       *comp_name = p_identifier();
-      *comp = resolve_name(nametab, CURRENT_LOC, *comp_name);
+      *comp = resolve_name(nametab, &state.last_loc, *comp_name);
    }
 
    if (*comp != NULL && tree_kind(*comp) != T_COMPONENT) {
-      parse_error(CURRENT_LOC, "%pI does not name a component", *comp_name);
+      parse_error(&state.last_loc, "%pI does not name a component",
+                  *comp_name);
       *comp = NULL;
    }
 

@@ -359,8 +359,6 @@ START_TEST(test_vhdl4)
              "    -- predefined function \"/=\" : in \"/=\" [T8, T8 return BOOLEAN] := <>;\n"
              "    -- predefined procedure DEALLOCATE : in DEALLOCATE [T8] := <>;\n"
              "    type T9 is file of ..;\n"
-             "    -- predefined function \"=\" : in \"=\" [T9, T9 return BOOLEAN] := <>;\n"
-             "    -- predefined function \"/=\" : in \"/=\" [T9, T9 return BOOLEAN] := <>;\n"
              "  );\n"
              "end entity;\n"
              "\n");

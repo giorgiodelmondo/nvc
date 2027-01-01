@@ -646,7 +646,7 @@ exit 1
   :1:68: error: signal name S in disconnection specification must denote a guarded signal
 entity t is end; architecture a of t is for all : nosuch use open; begin  end;
 exit 1
-  :1:41: error: no visible declaration for NOSUCH
+  :1:51: error: no visible declaration for NOSUCH
 entity t is end; architecture a of t is component c is end component; for u : c use entity work.nosuch; begin u: c; end;
 exit 1
   :1:81: error: design unit NOSUCH not found in library WORK
@@ -884,7 +884,7 @@ exit 1
   :1:76: error: cannot find architecture B of entity WORK.T
 entity t is end; architecture a of t is begin end; configuration c of t is for a for x : y end for; end for; end;
 exit 1
-  :1:82: error: no visible declaration for Y
+  :1:90: error: no visible declaration for Y
   :1:86: error: instance X not found
 entity s is end; architecture a of s is begin end; entity t is end; architecture a of t is component s is end component; begin u: s; end; configuration c of t is attribute at : integer; group g is (label); for a for u : s use entity work.s(a); end for; end for; end;
 exit 1
