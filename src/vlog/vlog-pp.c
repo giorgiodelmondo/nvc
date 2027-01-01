@@ -201,6 +201,17 @@ static token_t lex_directive(scan_buf_t buf)
    return make_token(tMACROUSAGE, buf, (yylval_t){ .span = buf });
 }
 
+static token_t lex_escaped_identifier(token_t tok, scan_buf_t buf)
+{
+   // Any printable characters up to the next white space
+
+   char ch;
+   while (scan_peek(buf, &ch) && ch > ' ' && ch <= '~')
+      scan_advance(&buf);
+
+   return make_token(tok, buf, (yylval_t){ .span = buf });
+}
+
 static token_t lex_macro_escape(scan_buf_t buf)
 {
    // Macro string-construction escapes (IEEE 1800-2017 22.5.1)
@@ -227,7 +238,7 @@ static token_t lex_macro_escape(scan_buf_t buf)
             }
          }
 
-         return make_token(tTEXT, buf, (yylval_t){ .span = buf });
+         return lex_escaped_identifier(tMACROUSAGE, buf);
       }
    default:
       should_not_reach_here();
@@ -527,10 +538,57 @@ static bool at_joined_identifier(scan_buf_t buf)
    return scan_peek(buf, &ch) && (isalnum_iso88591(ch) || ch == '_');
 }
 
+static bool at_escaped_identifier(void)
+{
+   // The next character is not part of the white space before it: must
+   // not look at any token as the start of the name is lexed as text
+
+   char ch, next;
+   scan_buf_t buf = get_input_buffer();
+   return state.tokenq_head == state.tokenq_tail
+      && scan_next(&buf, &ch) && ch == '\\'
+      && scan_peek(buf, &next) && next > ' ' && next <= '~';
+}
+
+static ident_t p_escaped_macro_identifier(void)
+{
+   // The backslash is not part of the name and the white space at the end
+   // belongs to the identifier, see 1800-2023 section 5.6.1
+
+   lex_escaped_identifier(tID, get_input_buffer());
+
+   const scan_buf_t name = yylval.span;
+   state.last_loc = yylloc;
+
+   char ch;
+   scan_buf_t buf = get_input_buffer();
+   if (scan_next(&buf, &ch) && (ch == ' ' || ch == '\t'))
+      make_token(tWHITESPACE, buf, (yylval_t){ .span = buf });
+
+   return ident_new_n(name.ptr + 1, name.len - 1);
+}
+
+static void p_macro_name_space(void)
+{
+   // White space before the name of a macro in a directive
+
+   char ch;
+   scan_buf_t buf = get_input_buffer();
+   if (state.tokenq_head != state.tokenq_tail)
+      optional(tWHITESPACE);
+   else if (scan_peek(buf, &ch) && (ch == ' ' || ch == '\t'))
+      consume(tWHITESPACE);
+}
+
 static ident_t p_joined_macro_identifier(void)
 {
    // The name in a directive which is part of the text of a macro may be
    // made of several parts such as PREFIX_``ARG
+
+   p_macro_name_space();
+
+   if (at_escaped_identifier())
+      return p_escaped_macro_identifier();
 
    ident_t name = p_macro_identifier();
 
@@ -626,8 +684,6 @@ static macro_t *p_text_macro_name(void)
    // text_macro_identifier [ ( list_of_formal_arguments ) ]
 
    BEGIN("text macro name");
-
-   optional(tWHITESPACE);
 
    macro_t *m = xcalloc(sizeof(macro_t));
    m->name = p_joined_macro_identifier();
@@ -1094,7 +1150,8 @@ static void p_text_macro_usage(void)
       return;
    }
 
-   ident_t name = ident_new_n(span.ptr + 1, span.len - 1);
+   const int skip = span.len > 2 && span.ptr[1] == '\\' ? 2 : 1;
+   ident_t name = ident_new_n(span.ptr + skip, span.len - skip);
 
    if (macro_args != NULL && hash_get(macros, name) == NULL) {
       // The name of the macro may be an argument of the enclosing macro
@@ -1300,7 +1357,10 @@ static bool p_ifdef_condition(void)
 
    BEGIN("ifdef condition");
 
-   optional(tWHITESPACE);
+   p_macro_name_space();
+
+   if (at_escaped_identifier())
+      return hash_get(macros, p_escaped_macro_identifier()) != NULL;
 
    bool cond = true;
    switch (peek()) {
@@ -1422,6 +1482,8 @@ static void p_include_compiler_directive(void)
    if (loc_invalid_p(&loc))
       loc = state.last_loc;
 
+   // A comment may continue on the next lines
+   int newlines = 0;
    bool saw_newline = false;
    while (!saw_newline && not_at_token(tEOF)) {
       const token_t tok = peek();
@@ -1429,7 +1491,10 @@ static void p_include_compiler_directive(void)
 
       switch (tok) {
       case tNEWLINE:
-         saw_newline = true;
+         if (mode == PP_C_COMMENT)
+            newlines++;
+         else
+            saw_newline = true;
          break;
       case tCOMMENT:
       case tWHITESPACE:
@@ -1475,6 +1540,9 @@ static void p_include_compiler_directive(void)
 
    if (emit_locs)
       tb_printf(output, "\n`__nvc_pop\n");
+
+   for (; newlines > 0; newlines--)
+      tb_append(output, '\n');
 }
 
 static void p_undef_compiler_directive(void)
@@ -1484,8 +1552,6 @@ static void p_undef_compiler_directive(void)
    BEGIN("undef compiler directive");
 
    consume(tUNDEF);
-
-   optional(tWHITESPACE);
 
    ident_t id = p_joined_macro_identifier();
 
