@@ -897,6 +897,8 @@ static bool scan_type_declaration(void)
    case tID:
       if (scan_queue_type())
          return true;
+      else if (peek_nth(2) == tCOLON || peek_nth(2) == tDOT)
+         return false;   // Label or block with the same name as a type
       else {
          vlog_node_t dt = peek_reference();
          return dt != NULL && is_data_type(dt);
@@ -10274,6 +10276,54 @@ static vlog_node_t p_statement_item(ident_t id)
    }
 }
 
+static void find_block_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+
+   switch (vlog_kind(v)) {
+   case V_SEQ_BLOCK:
+   case V_FORK:
+   case V_DISABLE:
+      *found = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static vlog_node_t p_labelled_statement(ident_t id)
+{
+   // The label is the name of a block around the statement, see 1800-2023
+   // section 9.3.5
+
+   EXTEND("statement");
+
+   vlog_node_t b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_ident(b, id);
+   vlog_set_loc(b, &state.last_loc);
+
+   vlog_symtab_push(symtab, b);
+   vlog_symtab_put(symtab, b);
+
+   vlog_node_t s = p_statement_item(id);
+   vlog_add_stmt(b, s);
+
+   vlog_symtab_pop(symtab);
+
+   if (vlog_kind(s) == V_ASSERT) {
+      // Usually only the name of the assertion
+      bool found = false;
+      vlog_visit(s, find_block_cb, &found);
+
+      if (!found)
+         return s;
+   }
+
+   vlog_symtab_put_block(symtab, b, b);
+
+   return b;
+}
+
 static vlog_node_t p_statement(void)
 {
    // [ block_identifier : ] { attribute_instance } statement_item
@@ -10288,7 +10338,23 @@ static vlog_node_t p_statement(void)
 
    optional_attributes();
 
-   return p_statement_item(id);
+   if (id == NULL)
+      return p_statement_item(NULL);
+
+   switch (peek()) {
+   case tBEGIN:
+   case tFORK:
+      return p_statement_item(id);
+   case tASSERT:
+   case tASSUME:
+   case tCOVER:
+   case tRESTRICT:
+      if (peek_nth(2) == tPROPERTY || peek_nth(2) == tSEQUENCE)
+         return p_statement_item(id);
+      // Fall-through
+   default:
+      return p_labelled_statement(id);
+   }
 }
 
 static vlog_node_t p_statement_or_null(void)
