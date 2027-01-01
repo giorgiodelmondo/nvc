@@ -1524,6 +1524,10 @@ void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)
 
    vlog_node_t pack = vlog_ref(v);
    if (!vlog_has_ident(v)) {
+      // The names of a package can be used in the package without an import
+      if (vlog_symtab_own_package(st, vlog_ident2(pack)) == pack)
+         return;
+
       vlog_scope_t *s = scope_for_package(st, pack);
       APUSH(st->top->imports, s);
       return;
