@@ -2292,3 +2292,4 @@ longname1       shell
 enum9           verilog
 package41       verilog
 writemem2       verilog
+genblk_bare2    verilog

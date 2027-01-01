@@ -16265,9 +16265,23 @@ static void p_generate_item(vlog_node_t parent)
       // A bare "begin [ : name ] ... end" directly inside a generate
       // block or region is a generate block in IEEE 1364-2001 (removed in
       // 1364-2005); Xilinx simulation models use it and other simulators
-      // accept it
-      begin_generate_construct();
-      vlog_add_stmt(parent, p_generate_block(false));
+      // accept it.  There is no new scope without a name.
+      if (peek_nth(2) == tCOLON)
+         vlog_add_stmt(parent, p_generate_block(false));
+      else {
+         consume(tBEGIN);
+
+         while (not_at_token(tEND))
+            p_generate_item(parent);
+
+         consume(tEND);
+
+         if (optional(tCOLON)) {
+            p_identifier();
+            parse_error(&state.last_loc, "block does not have a label");
+         }
+      }
+
       return;
    }
 
@@ -19925,37 +19939,8 @@ static void p_generate_region(vlog_node_t mod)
 
    consume(tGENERATE);
 
-   if (peek() == tBEGIN && peek_nth(2) == tCOLON) {
-      consume(tBEGIN);
-      // This is non-standard but seen in some legacy code
-      consume(tCOLON);
-
-      ident_t label = p_identifier();
-
-      vlog_node_t b = vlog_new(V_GEN_BLOCK);
-      vlog_set_ident(b, label);
-
-      while (not_at_token(tEND))
-         p_generate_item(b);
-
-      consume(tEND);
-
-      if (optional(tCOLON)) {
-         ident_t name = p_identifier();
-         if (label == NULL)
-            parse_error(&state.last_loc, "block does not have a label");
-         else if (name != label)
-            parse_error(&state.last_loc, "%pQ does not match label %pQ",
-                        name, label);
-      }
-
-      vlog_set_loc(b, CURRENT_LOC);
-      vlog_add_stmt(mod, b);
-   }
-   else {
-      while (not_at_token(tENDGENERATE))
-         p_generate_item(mod);
-   }
+   while (not_at_token(tENDGENERATE))
+      p_generate_item(mod);
 
    consume(tENDGENERATE);
 }
