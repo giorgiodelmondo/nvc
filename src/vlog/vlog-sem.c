@@ -1570,6 +1570,7 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
    case V_DPI_CALL:
    case V_CLASS_NEW:
    case V_NBASSIGN:
+   case V_FORK:   // See 1800-2023 section 13.4.3
       vlog_clear_flags(ctx->subr, VLOG_F_CONST);
       break;
    default:

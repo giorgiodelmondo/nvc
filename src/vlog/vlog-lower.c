@@ -8722,6 +8722,19 @@ static void vlog_no_signal_refs(vlog_gen_t *g, vlog_node_t decl,
    }
 }
 
+static void vlog_has_forks_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   *found = true;
+}
+
+static bool vlog_has_forks(vlog_node_t v)
+{
+   bool found = false;
+   vlog_visit_only(v, vlog_has_forks_cb, &found, V_FORK);
+   return found;
+}
+
 static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
                                         const ref_arg_t *refs)
 {
@@ -8730,7 +8743,17 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
 
    // Functions in packages do not reference any object in an instance
    const bool is_method = vlog_flags(decl) & VLOG_F_METHOD;
-   const bool package = !is_method && (vlog_flags(decl) & VLOG_F_PACKAGE);
+   bool package = !is_method && (vlog_flags(decl) & VLOG_F_PACKAGE);
+
+   ident_t scope = package ? NULL : vlog_scope_name(decl);
+   if (package && !(vlog_flags(decl) & VLOG_F_CONST)
+       && mir_get_parent(g->mu) != NULL && vlog_has_forks(decl)) {
+      // The processes need an instance so generate a copy of the function in
+      // each one which calls it
+      scope = mir_get_parent(g->mu);
+      func = ident_sprintf("%s.%s", istr(scope), istr(func));
+      package = false;
+   }
 
    if (mir_get_kind(g->mu) == MIR_UNIT_THUNK || g->constfunc) {
       func = ident_sprintf("%s@const", istr(func));
@@ -8752,8 +8775,11 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
    if (refs != NULL)
       variant = vlog_ref_variant(g, decl, func, refs);
 
-   if (package)
-      mir_defer(mir_get_context(g->mu), variant, NULL, MIR_UNIT_FUNCTION,
+   const bool is_copy = scope != NULL && !is_method
+      && (vlog_flags(decl) & VLOG_F_PACKAGE);
+
+   if (package || is_copy || variant != func)
+      mir_defer(mir_get_context(g->mu), variant, scope, MIR_UNIT_FUNCTION,
                 vlog_lower_func_decl, vlog_to_object(decl));
    else if (variant != func)
       mir_defer(mir_get_context(g->mu), variant, vlog_scope_name(decl),
@@ -13763,8 +13789,8 @@ static void vlog_lower_fork_process(fork_info_t *info, vlog_node_t s)
       return;
    }
    else if (inst == NULL)
-      fatal_at(vlog_loc(info->node), "a fork cannot be used in a constant "
-               "function");
+      fatal_at(vlog_loc(info->node), "sorry, a fork cannot be used in a "
+               "function which is called by another function of a package");
 
    find_shared_t fs = { .g = parent };
    vlog_visit_only(s, vlog_find_captures_cb, &fs, V_REF);
