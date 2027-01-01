@@ -2489,7 +2489,10 @@ static void vlog_check_inst_list(vlog_node_t v)
    vlog_check_stmts(v);
 }
 
-static void vlog_check_no_timing(vlog_node_t v, const char *where, bool func)
+typedef void (*vlog_found_fn_t)(vlog_node_t, void *);
+
+static void vlog_find_timing(vlog_node_t v, bool func, vlog_found_fn_t fn,
+                             void *context)
 {
    switch (vlog_kind(v)) {
    case V_FORK:
@@ -2498,21 +2501,21 @@ static void vlog_check_no_timing(vlog_node_t v, const char *where, bool func)
       // Fall-through
    case V_TIMING:
    case V_WAIT:
-      error_at(vlog_loc(v), "%s cannot contain timing controls", where);
+      (*fn)(v, context);
       break;
    case V_VOID_CALL:
       if (vlog_is_blocking_method(vlog_value(v)))
-         error_at(vlog_loc(v), "%s cannot contain timing controls", where);
+         (*fn)(v, context);
       break;
    case V_BASSIGN:
       if (vlog_has_delay(v))
-         error_at(vlog_loc(v), "%s cannot contain timing controls", where);
+         (*fn)(v, context);
       break;
    case V_IF:
       {
          const int nconds = vlog_conds(v);
          for (int i = 0; i < nconds; i++)
-            vlog_check_no_timing(vlog_cond(v, i), where, func);
+            vlog_find_timing(vlog_cond(v, i), func, fn, context);
       }
       break;
    case V_COND:
@@ -2528,11 +2531,59 @@ static void vlog_check_no_timing(vlog_node_t v, const char *where, bool func)
       {
          const int nstmts = vlog_stmts(v);
          for (int i = 0; i < nstmts; i++)
-            vlog_check_no_timing(vlog_stmt(v, i), where, func);
+            vlog_find_timing(vlog_stmt(v, i), func, fn, context);
       }
       break;
    default:
       break;
+   }
+}
+
+static void vlog_report_timing_cb(vlog_node_t v, void *context)
+{
+   error_at(vlog_loc(v), "%s cannot contain timing controls",
+            (const char *)context);
+}
+
+static void vlog_first_timing_cb(vlog_node_t v, void *context)
+{
+   vlog_node_t *first = context;
+   if (*first == NULL)
+      *first = v;
+}
+
+static void vlog_check_no_timing(vlog_node_t v, const char *where, bool func)
+{
+   vlog_find_timing(v, func, vlog_report_timing_cb, (void *)where);
+}
+
+static void vlog_check_always_ff(vlog_node_t v)
+{
+   // See 1800-2023 section 9.2.2.4.  The simulation is the same as that of
+   // an always procedure so only one which never waits is an error.
+
+   if (vlog_stmts(v) == 0)
+      return;
+
+   vlog_node_t s = vlog_stmt(v, 0), found = NULL;
+   if (vlog_kind(s) == V_TIMING && vlog_kind(vlog_value(s)) == V_EVENT_CONTROL) {
+      const int nstmts = vlog_stmts(s);
+      for (int i = 0; i < nstmts; i++)
+         vlog_find_timing(vlog_stmt(s, i), false, vlog_first_timing_cb, &found);
+
+      if (found != NULL)
+         warn_at(vlog_loc(found), "an always_ff procedure should not contain "
+                 "timing controls after the event control");
+   }
+   else {
+      vlog_find_timing(s, false, vlog_first_timing_cb, &found);
+
+      if (found != NULL)
+         warn_at(vlog_loc(found), "an always_ff procedure should start with "
+                 "an event control");
+      else
+         error_at(vlog_loc(v), "an always_ff procedure must have an event "
+                  "control");
    }
 }
 
@@ -2633,22 +2684,7 @@ static void vlog_check_always(vlog_node_t v)
       }
       break;
    case V_ALWAYS_FF:
-      // See 1800-2023 section 9.2.2.4
-      if (vlog_stmts(v) > 0) {
-         static const char *what = "an always_ff procedure";
-
-         vlog_node_t s = vlog_stmt(v, 0);
-         if (vlog_kind(s) != V_TIMING
-             || vlog_kind(vlog_value(s)) != V_EVENT_CONTROL) {
-            error_at(vlog_loc(v), "%s must start with an event control", what);
-            break;
-         }
-
-         const int nstmts = vlog_stmts(s);
-         for (int i = 0; i < nstmts; i++)
-            vlog_check_no_timing(vlog_stmt(s, i), "the statements of an "
-                                 "always_ff procedure", false);
-      }
+      vlog_check_always_ff(v);
       break;
    default:
       break;

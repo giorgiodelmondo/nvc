@@ -20,28 +20,16 @@ EOF
 
 check uwire2 "net 'c' is driven by a continuous assignment"
 
-cat >ffstart.sv <<'EOF'
-module ffstart;
-   logic q, clk, d;
+cat >ffnone.sv <<'EOF'
+module ffnone;
+   logic y;
    always_ff begin                          // Error
-      q <= d;
-      @(posedge clk);
+      y = 1'b0;
    end
 endmodule
 EOF
 
-check ffstart "an always_ff procedure must start with an event control"
-
-cat >fftiming.sv <<'EOF'
-module fftiming;
-   logic q, clk, d;
-   always_ff @(posedge clk) begin
-      #1 q <= d;                            // Error
-   end
-endmodule
-EOF
-
-check fftiming "always_ff procedure cannot contain timing controls"
+check ffnone "an always_ff procedure must have an event control"
 
 cat >dupkey.sv <<'EOF'
 module dupkey;
@@ -188,6 +176,14 @@ module warnings;
    wire [15:0] r;
    e_t e[2];
    int v = 1;
+   logic q1, q2, clk;
+   always_ff begin
+      q1 <= 1;
+      @(posedge clk);                       // Warning
+   end
+   always_ff @(posedge clk) begin
+      #1 q2 <= 1;                           // Warning
+   end
    warnings_sub u (x, 2'd1, 1'b1);
    assign r = {(W-16){8'b0}};               // Warning
    wire [7:0] z = W > 16 ? {(W-16){1'b0}} : x;   // OK
@@ -214,3 +210,5 @@ grep -F "an integer value should have a cast to be the result of 'f'" warnings.l
 grep -F "'t' should be declared automatic" warnings.log
 grep -F "an integer value should have a cast to be assigned to 'e'" warnings.log
 grep -F "a value of another enumerated type should have a cast" warnings.log
+grep -F "should not contain timing controls after the event control" warnings.log
+grep -F "should start with an event control" warnings.log
