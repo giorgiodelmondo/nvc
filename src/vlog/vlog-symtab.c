@@ -575,7 +575,8 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
          // Search upwards for the name in the enclosing instances
          ident_t name = vlog_ident(v);
          warn_at(vlog_loc(v), "no visible declaration for %pQ, it must be "
-                 "declared in an enclosing instance", name);
+                 "declared later in this file or in an enclosing instance",
+                 name);
 
          vlog_node_t mr = vlog_new(V_MOD_REF);
          vlog_set_ident(mr, ident_sprintf("%s()", istr(name)));

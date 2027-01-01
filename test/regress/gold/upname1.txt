@@ -1,4 +1,4 @@
-** Warning: no visible declaration for 'hit', it must be declared in an enclosing instance
+** Warning: no visible declaration for 'hit', it must be declared later in this file or in an enclosing instance
 8 6
 8 7
 show 6

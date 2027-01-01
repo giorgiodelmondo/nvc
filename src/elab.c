@@ -225,6 +225,7 @@ static void elab_vhdl_processes(tree_t t, const elab_ctx_t *ctx);
 static void elab_vhdl_sub_blocks(tree_t t, const elab_ctx_t *ctx);
 static void elab_verilog_sub_blocks(vlog_node_t v, const elab_ctx_t *ctx);
 static void elab_split_gate_arrays(vlog_node_t body);
+static void elab_unit_calls(vlog_node_t body, const elab_ctx_t *ctx);
 static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx);
 static void elab_decls(tree_t t, const elab_ctx_t *ctx);
 static void elab_push_scope(tree_t t, elab_ctx_t *ctx);
@@ -4753,6 +4754,9 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
       elab_override_params(mod, ei->body, list, label, ctx);
 
+      if (upward)
+         elab_unit_calls(ei->body, &new_ctx);
+
       ei->wrap = tree_new(T_VERILOG);
       tree_set_loc(ei->wrap, vlog_loc(mod));
       tree_set_ident(ei->wrap, vlog_ident(mod));
@@ -6942,6 +6946,98 @@ static vlog_node_t elab_split_hier_ref(vlog_node_t v)
    vlog_set_ident(m, vlog_ident(v));
    vlog_set_value(m, value);
    return m;
+}
+
+static vlog_node_t elab_find_subroutine(vlog_node_t scope, ident_t name)
+{
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      switch (vlog_kind(d)) {
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         if (vlog_ident(d) == name)
+            return d;
+         break;
+      case V_IMPORT_DECL:
+         if (vlog_has_ref(d)
+             && (!vlog_has_ident(d) || vlog_ident(d) == name)) {
+            vlog_node_t s = elab_find_subroutine(vlog_ref(d), name);
+            if (s != NULL)
+               return s;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return NULL;
+}
+
+static vlog_node_t elab_unit_call_cb(vlog_node_t v, void *arg)
+{
+   const elab_ctx_t *ctx = arg;
+
+   switch (vlog_kind(v)) {
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      break;
+   default:
+      return v;
+   }
+
+   if (vlog_has_ref(v) || !vlog_has_value(v))
+      return v;
+
+   vlog_node_t href = vlog_value(v);
+   if (vlog_kind(href) != V_HIER_REF || vlog_has_ref(href)
+       || !vlog_is_upward_call(vlog_value(href)))
+      return v;
+
+   // The name of the unit is chosen by the parser
+   char hash[SHA_HEX_LEN];
+   get_hex_hash(loc_file_str(vlog_loc(ctx->module)) ?: "", hash);
+
+   vlog_node_t d = NULL;
+   for (int i = 1; d == NULL; i++) {
+      ident_t name = ident_sprintf("%s.%s$%d", istr(lib_name(ctx->library)),
+                                   hash, i);
+      object_t *obj = lib_get_generic(ctx->library, name, NULL);
+      if (obj == NULL)
+         return v;
+
+      vlog_node_t unit = vlog_from_object(obj);
+      if (unit != NULL && vlog_kind(unit) == V_NAMESPACE)
+         d = elab_find_subroutine(unit, vlog_ident(href));
+   }
+
+   vlog_node_t call = vlog_new(vlog_kind(v));
+   vlog_set_ident(call, vlog_ident(d));
+   vlog_set_loc(call, vlog_loc(v));
+   vlog_set_value(call, href);
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++)
+      vlog_add_param(call, vlog_param(v, i));
+
+   vlog_set_ref(href, d);
+   elab_bind_hier_call(call);
+   vlog_set_value(call, NULL);
+
+   if (vlog_has_ref(call))
+      elab_verilog_package(vlog_package_of(d), ctx);
+
+   return call;
+}
+
+static void elab_unit_calls(vlog_node_t body, const elab_ctx_t *ctx)
+{
+   // A subroutine in the compilation unit scope may be declared after the
+   // module which calls it and hides one in an enclosing instance, see
+   // 1800-2023 section 23.8.1
+
+   vlog_rewrite(body, NULL, elab_unit_call_cb, (void *)ctx);
 }
 
 static tree_t elab_first_scope(vlog_node_t prefix, const elab_rewrite_t *rw)

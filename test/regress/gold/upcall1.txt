@@ -1,4 +1,4 @@
-no visible declaration for 'set', it must be declared in an enclosing instance
-no visible declaration for 'fn', it must be declared in an enclosing instance
+no visible declaration for 'set', it must be declared later in this file or in an enclosing instance
+no visible declaration for 'fn', it must be declared later in this file or in an enclosing instance
 01 02 a1 0d 65 (01 02 a1 0d 65)
 02 03 b2 17 66 (02 03 b2 17 66)

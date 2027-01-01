@@ -265,9 +265,9 @@ module m; nosuch x; endmodule
 module m; int x = nosuch; endmodule
 1: :1:19: error: no visible declaration for 'nosuch'
 module m; initial nosuch; endmodule
-1: :1:19: warning: no visible declaration for 'nosuch', it must be declared in an enclosing instance
+1: :1:19: warning: no visible declaration for 'nosuch', it must be declared later in this file or in an enclosing instance
 module m; initial $display(nosuch(1)); endmodule
-1: :1:28: warning: no visible declaration for 'nosuch', it must be declared in an enclosing instance
+1: :1:28: warning: no visible declaration for 'nosuch', it must be declared later in this file or in an enclosing instance
 module m; initial $nosuch; endmodule
 1: :1:19: warning: system task or function '$nosuch' is not supported unless it is provided by a VPI plugin
 module m; int x; initial x = $nosuch(1); endmodule
@@ -409,7 +409,7 @@ module m; initial case (1) endcase endmodule
 module m; initial case (1) default: ; default: ; endcase endmodule
 1: :1:39: error: multiple default statements within a single case statement
 module m; initial unique if (1) ; else nosuch; endmodule
-1: :1:40: warning: no visible declaration for 'nosuch', it must be declared in an enclosing instance
+1: :1:40: warning: no visible declaration for 'nosuch', it must be declared later in this file or in an enclosing instance
 module m; initial @(posedge 1.5) ; endmodule
 1: :1:29: error: a real value does not have edges
 module m; initial @nosuch ; endmodule

@@ -193,13 +193,13 @@ exit 1
   :1:49: warning: sorry, 1 concurrent assertion in this file is not checked: no visible declaration for x
 module m; reg a = 1; initial begin wait_order (a, a); end endmodule
 exit 1
-  :1:36: warning: no visible declaration for 'wait_order', it must be declared in an enclosing instance
+  :1:36: warning: no visible declaration for 'wait_order', it must be declared later in this file or in an enclosing instance
   :1:36: error: (init): no visible declaration for 'wait_order'
 module m; initial begin randsequence (main) main : a; a : { $display("a"); }; endsequence end endmodule
 exit 1
   :1:45: error: unexpected identifier while parsing subroutine call statement, expecting ;
   :1:39: error: no visible declaration for 'main'
-  :1:25: warning: no visible declaration for 'randsequence', it must be declared in an enclosing instance
+  :1:25: warning: no visible declaration for 'randsequence', it must be declared later in this file or in an enclosing instance
 module m; covergroup g; endgroup initial $display("cg"); endmodule
 exit 1
   :1:23: error: unexpected ; while parsing hierarchical instance, expecting (
