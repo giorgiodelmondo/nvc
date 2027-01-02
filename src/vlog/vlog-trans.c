@@ -135,6 +135,7 @@ static type_t trans_type(trans_gen_t *g, vlog_node_t decl,
    case V_ENUM_DECL:
       return trans_type(g, vlog_type(decl), scalar_type, packed_type);
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return NULL;
    case V_STRUCT_DECL:
    case V_UNION_DECL:
@@ -297,6 +298,16 @@ static void trans_generic(trans_gen_t *g, vlog_node_t decl)
    tree_add_decl(g->out, wrap);
 }
 
+static void trans_process(vlog_node_t v, tree_t out)
+{
+   tree_t wrap = tree_new(T_VERILOG);
+   tree_set_ident(wrap, vlog_ident(v));
+   tree_set_vlog(wrap, v);
+   tree_set_loc(wrap, vlog_loc(v));
+
+   tree_add_stmt(out, wrap);
+}
+
 void vlog_trans(vlog_node_t mod, tree_t out)
 {
    trans_gen_t gen = {
@@ -351,6 +362,15 @@ void vlog_trans(vlog_node_t mod, tree_t out)
    }
 
    const int nstmts = vlog_stmts(mod);
+
+   // The initial values of virtual interfaces are assigned before the other
+   // processes run
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_is_virtual_init(s))
+         trans_process(s, out);
+   }
+
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(mod, i);
       switch (vlog_kind(s)) {
@@ -363,14 +383,8 @@ void vlog_trans(vlog_node_t mod, tree_t out)
       case V_ASSIGN:
       case V_GATE_INST:
       case V_UDP_TABLE:
-         {
-            tree_t wrap = tree_new(T_VERILOG);
-            tree_set_ident(wrap, vlog_ident(s));
-            tree_set_vlog(wrap, s);
-            tree_set_loc(wrap, vlog_loc(s));
-
-            tree_add_stmt(out, wrap);
-         }
+         if (!vlog_is_virtual_init(s))
+            trans_process(s, out);
          break;
       case V_SPECIFY:
          {

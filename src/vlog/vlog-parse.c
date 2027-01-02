@@ -58,6 +58,7 @@ typedef struct {
 static parse_state_t    state;
 static vlog_kind_t      param_kind;
 static bool             untyped_pattern;
+static bool             plain_instance;
 static vlog_node_t      index_prefix;     // Array for $ in an index
 static with_clause_t   *with_clause;      // Innermost iterator
 static bool             in_program;
@@ -253,6 +254,7 @@ typedef struct {
    with_clause_t *with_clause;
    vlog_node_t    index_prefix;
    bool           untyped;
+   bool           plain;
 } class_state_t;
 
 #define MAX_SPEC_DEPTH 50
@@ -323,6 +325,7 @@ static bool scan_let_declaration(void);
 static bool is_let(vlog_node_t d);
 static void skip_token(void);
 static vlog_node_t p_nonbinary_expression(void);
+static bool peek_binary_operator(int *prec);
 static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
                                        vlog_node_t dt);
 static vlog_node_t p_parenthesised_expression(vlog_node_t dt);
@@ -391,6 +394,7 @@ static vlog_node_t this_reference(const char *name);
 static vlog_node_t own_constructor(vlog_node_t class);
 static void declare_forward_class(ident_t id);
 static bool is_class(vlog_node_t v);
+static void p_parameter_value_assignment(vlog_node_t inst);
 static void replace_class_name(void);
 static vlog_node_t default_class(vlog_node_t d);
 static vlog_node_t unadorned_class(vlog_node_t d, ident_t id);
@@ -1055,7 +1059,7 @@ static bool scan_type_declaration(void)
    case tENUM:      case tSVINT:    case tINTEGER: case tSVREAL:
    case tSHORTREAL: case tREALTIME: case tBIT:     case tLOGIC:
    case tSHORTINT:  case tTIME:     case tLONGINT: case tBYTE:
-   case tSTRINGK:   case tTYPE:     case tCHANDLE:
+   case tSTRINGK:   case tTYPE:     case tCHANDLE: case tVIRTUAL:
       return true;
    case tID:
       if (scan_queue_type())
@@ -1979,6 +1983,152 @@ static vlog_node_t p_type_comparison(void)
    return make_type_match(left, right, negate);
 }
 
+static vlog_node_t virtual_member_decl(vlog_node_t d)
+{
+   // Copy of a declaration in an interface without the initial value or the
+   // statements
+
+   const vlog_kind_t kind = vlog_kind(d);
+
+   vlog_node_t v = vlog_new(kind);
+   vlog_set_loc(v, vlog_loc(d));
+   vlog_set_ident(v, vlog_ident(d));
+
+   if (kind != V_TASK_DECL && vlog_has_type(d))
+      vlog_set_type(v, vlog_type(d));
+
+   if (kind == V_NET_DECL)
+      vlog_set_subkind(v, vlog_subkind(d));
+   else
+      vlog_set_flags(v, vlog_flags(d));
+
+   if (kind == V_FUNC_DECL || kind == V_TASK_DECL) {
+      if (vlog_has_ident2(d))
+         vlog_set_ident2(v, vlog_ident2(d));
+
+      const int nports = vlog_ports(d);
+      for (int i = 0; i < nports; i++)
+         vlog_add_port(v, vlog_port(d, i));
+   }
+   else {
+      const int nranges = vlog_ranges(d);
+      for (int i = 0; i < nranges; i++)
+         vlog_add_range(v, vlog_range(d, i));
+   }
+
+   return v;
+}
+
+static void fold_type_bounds(vlog_node_t type)
+{
+   // The default value of a type parameter may depend on other parameters
+
+   if (vlog_kind(type) != V_DATA_TYPE)
+      return;
+
+   const int nranges = vlog_ranges(type);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(type, i);
+      const vlog_dimension_kind_t kind = vlog_subkind(r);
+      if ((kind != V_DIM_PACKED && kind != V_DIM_UNPACKED)
+          || !vlog_is_writable(r))
+         continue;
+
+      vlog_node_t bounds[2] = { vlog_left(r), vlog_right(r) };
+      for (int j = 0; j < 2; j++) {
+         int64_t unused;
+         if (vlog_get_const(bounds[j], &unused))
+            continue;
+
+         vlog_node_t dt = make_integer_atom_type(DT_INT);
+         vlog_set_flags(dt, VLOG_F_SIGNED);
+
+         vlog_node_t p = vlog_new(V_LOCALPARAM);
+         vlog_set_loc(p, vlog_loc(bounds[j]));
+         vlog_set_ident(p, ident_new("bound"));
+         vlog_set_type(p, dt);
+         vlog_set_value(p, bounds[j]);
+
+         if (vlog_fold_param(p) != VLOG_PARAM_CONST)
+            continue;
+         else if (j == 0)
+            vlog_set_left(r, vlog_value(p));
+         else
+            vlog_set_right(r, vlog_value(p));
+      }
+   }
+}
+
+static void specialise_virtual_type(vlog_node_t v, vlog_node_t list)
+{
+   // The type has its own copies of the declarations in an interface with
+   // parameters as their types depend on the values of these
+
+   vlog_node_t iface = vlog_ref(v), mod = iface;
+
+   if (list == NULL) {
+      list = vlog_new(V_INST_LIST);
+      vlog_set_loc(list, vlog_loc(v));
+      vlog_set_ident(list, vlog_ident2(iface));
+   }
+
+   const int base_errors = error_count();
+
+   if (vlog_has_type_params(mod))
+      mod = vlog_specialise(mod, &list);
+
+   if (error_count() != base_errors)
+      return;
+
+   vlog_node_t body = vlog_new_instance(mod, list, vlog_ident(iface));
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls && error_count() == base_errors; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      switch (vlog_kind(d)) {
+      case V_LOCALPARAM:
+         {
+            vlog_node_t p = interface_member(iface, vlog_ident(d));
+            if (p != NULL && vlog_kind(p) == V_PARAM_DECL
+                && vlog_ranges(d) == 0)
+               (void)vlog_fold_param(d);
+            vlog_add_decl(v, d);
+         }
+         break;
+      case V_TYPE_DECL:
+         {
+            vlog_node_t p = interface_member(iface, vlog_ident(d));
+            if (p != NULL && vlog_kind(p) == V_TYPE_DECL
+                && (vlog_flags(p) & VLOG_F_TYPE_PARAM)) {
+               fold_type_bounds(vlog_type(d));
+               vlog_add_decl(v, d);
+            }
+         }
+         break;
+      case V_NET_DECL:
+      case V_VAR_DECL:
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         if (vlog_virtual_slot(body, vlog_ident(d)) >= 0)
+            vlog_add_decl(v, virtual_member_decl(d));
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static bool has_parameters(vlog_node_t mod)
+{
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      if (vlog_kind(vlog_decl(mod, i)) == V_PARAM_DECL)
+         return true;
+   }
+
+   return vlog_has_type_params(mod);
+}
+
 static vlog_node_t p_virtual_interface_type(void)
 {
    // virtual [ interface ] interface_identifier
@@ -1988,22 +2138,188 @@ static vlog_node_t p_virtual_interface_type(void)
 
    consume(tVIRTUAL);
    optional(tINTERFACE);
-   (void)p_identifier();
 
-   if (optional(tHASH)) {
-      consume(tLPAREN);
-      for (int depth = 1; depth > 0 && peek() != tEOF; ) {
-         const token_t tok = peek();
-         drop_token(&state);
-         depth += (tok == tLPAREN) - (tok == tRPAREN);
+   ident_t id = p_identifier();
+
+   vlog_node_t iface = find_unit(id, true);
+   if (iface == NULL) {
+      diag_t *d = diag_new(DIAG_ERROR, &state.last_loc);
+      diag_printf(d, "interface %pQ not found", id);
+      diag_hint(d, NULL, "an interface must be analysed before it can be used "
+                "in the type of a virtual interface");
+      diag_suppress(d, id == error_marker());
+      diag_emit(d);
+   }
+
+   vlog_node_t list = NULL;
+   if (peek() == tHASH) {
+      list = vlog_new(V_INST_LIST);
+      vlog_set_ident(list, id);
+      p_parameter_value_assignment(list);
+      vlog_set_loc(list, CURRENT_LOC);
+   }
+
+   vlog_node_t v = vlog_new(V_VIRTUAL_TYPE);
+   vlog_set_ident(v, iface != NULL ? vlog_ident(iface) : id);
+
+   if (optional(tDOT)) {
+      ident_t name = p_identifier();
+      vlog_set_ident2(v, name);
+
+      if (iface != NULL) {
+         vlog_node_t mp = interface_member(iface, name);
+         if (mp == NULL || vlog_kind(mp) != V_MODPORT)
+            parse_error(&state.last_loc, "%pQ is not a modport of interface "
+                        "%pQ", name, id);
       }
    }
 
-   if (optional(tDOT))
-      (void)p_identifier();
+   vlog_set_loc(v, CURRENT_LOC);
 
-   parse_error(CURRENT_LOC, "sorry, virtual interfaces are not supported");
-   return logic_type();
+   if (iface != NULL) {
+      vlog_set_ref(v, iface);
+
+      if (list != NULL || has_parameters(iface))
+         specialise_virtual_type(v, list);
+   }
+
+   return v;
+}
+
+static bool is_virtual(vlog_node_t v)
+{
+   return v != NULL && vlog_kind(v) == V_VIRTUAL_TYPE;
+}
+
+static vlog_node_t instance_value(vlog_node_t mr, vlog_node_t iface,
+                                  vlog_node_t modport)
+{
+   // The name of an instance of an interface where its value is assigned to
+   // a virtual interface
+
+   vlog_node_t type = vlog_new(V_VIRTUAL_TYPE);
+   vlog_set_loc(type, vlog_loc(mr));
+
+   if (iface != NULL) {
+      vlog_set_ident(type, vlog_ident(iface));
+      vlog_set_ref(type, iface);
+   }
+   else
+      vlog_set_ident(type, ident_new("interface"));
+
+   if (modport != NULL)
+      vlog_set_ident2(type, vlog_ident(modport));
+
+   vlog_node_t d = vlog_new(V_VAR_DECL);
+   vlog_set_loc(d, vlog_loc(mr));
+   vlog_set_ident(d, vlog_instance_value_name());
+   vlog_set_type(d, type);
+   vlog_set_flags(d, VLOG_F_CONST);
+
+   vlog_node_t v = vlog_new(V_HIER_REF);
+   vlog_set_loc(v, vlog_loc(mr));
+   vlog_set_ident(v, vlog_instance_value_name());
+   vlog_set_value(v, mr);
+   vlog_set_ref(v, d);
+   vlog_set_global_flags(v, VLOG_GF_HIER_REF);
+   return v;
+}
+
+static vlog_node_t p_virtual_member(vlog_node_t type, vlog_node_t prefix)
+{
+   // identifier [ ( list_of_arguments ) ]
+
+   EXTEND("virtual interface member");
+
+   ident_t id = p_identifier();
+   vlog_node_t iface = vlog_has_ref(type) ? vlog_ref(type) : NULL;
+   vlog_node_t d = NULL;
+
+   if (iface != NULL) {
+      vlog_node_t modport = NULL, entry = NULL;
+      if (vlog_has_ident2(type))
+         entry = vlog_modport_entry(type, id, &modport);
+
+      ident_t name = id;
+      if (entry != NULL && vlog_kind(entry) == V_PORT_DECL
+          && vlog_has_value(entry)) {
+         vlog_node_t value = vlog_value(entry);
+         if (vlog_kind(value) == V_REF)
+            name = vlog_ident(value);
+         else
+            parse_error(&state.last_loc, "sorry, an expression in a modport "
+                        "cannot be used with a virtual interface");
+      }
+
+      vlog_node_t m = interface_member(iface, name);
+      d = vlog_virtual_member(type, name);
+
+      if (d == NULL && m != NULL && vlog_kind(m) == V_ENUM_NAME) {
+         vlog_node_t v = vlog_new(V_REF);
+         vlog_set_ident(v, id);
+         vlog_set_ref(v, m);
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+      else if (d == NULL) {
+         diag_t *diag = diag_new(DIAG_ERROR, &state.last_loc);
+         if (m != NULL)
+            diag_printf(diag, "sorry, %pQ cannot be used with a virtual "
+                        "interface", id);
+         else
+            diag_printf(diag, "interface %pQ has no member named %pQ",
+                        vlog_ident2(iface), id);
+         diag_hint(diag, vlog_loc(m ?: iface), "%pQ declared here",
+                   m != NULL ? id : vlog_ident2(iface));
+         diag_suppress(diag, id == error_marker());
+         diag_emit(diag);
+      }
+      else if (modport != NULL && entry == NULL
+               && vlog_kind(d) != V_LOCALPARAM) {
+         diag_t *diag = diag_new(DIAG_ERROR, &state.last_loc);
+         diag_printf(diag, "%pQ cannot be used here as it is not in modport "
+                     "%pQ of interface %pQ", id, vlog_ident(modport),
+                     vlog_ident2(iface));
+         diag_hint(diag, vlog_loc(modport), "modport declared here");
+         diag_emit(diag);
+      }
+   }
+
+   if (d == NULL) {
+      if (optional(tLPAREN)) {
+         for (int depth = 1; depth > 0 && peek() != tEOF; ) {
+            const token_t tok = peek();
+            skip_token();
+            depth += (tok == tLPAREN) - (tok == tRPAREN);
+         }
+      }
+
+      vlog_node_t v = vlog_new(V_REF);
+      vlog_set_ident(v, error_marker());
+      vlog_set_loc(v, &state.last_loc);
+      vlog_symtab_lookup(symtab, v);
+      return v;
+   }
+   else if (vlog_kind(d) == V_LOCALPARAM) {
+      vlog_node_t v = vlog_new(V_REF);
+      vlog_set_ident(v, id);
+      vlog_set_ref(v, d);
+      vlog_set_loc(v, CURRENT_LOC);
+      return v;
+   }
+
+   vlog_node_t v = vlog_new(V_HIER_REF);
+   vlog_set_ident(v, vlog_ident(d));
+   vlog_set_value(v, prefix);
+   vlog_set_ref(v, d);
+   vlog_set_loc(v, CURRENT_LOC);
+
+   if (vlog_kind(d) != V_FUNC_DECL && vlog_kind(d) != V_TASK_DECL)
+      return v;
+
+   vlog_node_t call = p_method_arguments(d, NULL, id);
+   vlog_set_value(call, v);
+   return call;
 }
 
 static void declare_enum_names(vlog_node_t dt)
@@ -3399,6 +3715,11 @@ static vlog_node_t p_member_select(vlog_node_t prefix)
          continue;
       }
 
+      if (is_virtual(type)) {
+         prefix = p_virtual_member(type, prefix);
+         continue;
+      }
+
       const bool is_event = type != NULL && vlog_kind(type) == V_DATA_TYPE
          && vlog_subkind(type) == DT_EVENT;
 
@@ -3551,10 +3872,32 @@ static vlog_node_t p_select(ident_t id)
 
    vlog_node_t d = vlog_symtab_query(symtab, id), prefix;
    if (is_instance(d)) {
-      if (peek() != tDOT && (peek() != tLSQUARE || !scan_hier_select()))
-         return p_instance_reference(id);
+      vlog_node_t iface = plain_instance ? NULL : interface_of(d);
+
+      if (peek() != tDOT && (peek() != tLSQUARE || !scan_hier_select())) {
+         vlog_node_t mr = p_instance_reference(id);
+
+         int prec;
+         const bool plain = plain_instance && !peek_binary_operator(&prec);
+         if (!plain)
+            iface = interface_of(d);
+
+         if (vlog_params(mr) < 2
+             && (iface != NULL || (!plain
+                                   && vlog_kind(d) == V_INTERFACE_PORT)))
+            return instance_value(mr, iface, NULL);
+         return mr;
+      }
 
       prefix = p_hierarchical_identifier(id);
+
+      if (iface != NULL && vlog_kind(prefix) == V_HIER_REF
+          && !vlog_has_ref(prefix) && !vlog_has_value(vlog_value(prefix))) {
+         vlog_node_t m = interface_member(iface, vlog_ident(prefix));
+         if (m != NULL && vlog_kind(m) == V_MODPORT)
+            return instance_value(vlog_value(prefix), iface, m);
+      }
+
       if (vlog_kind(prefix) == V_HIER_REF && vlog_has_ref(prefix))
          prefix = p_member_select(prefix);
    }
@@ -3691,6 +4034,11 @@ static void p_list_of_arguments(vlog_node_t call)
       && has_format_string(vlog_ident(call));
    int nspec = 0;
 
+   // The name of an instance is not a value in a call like $dumpvars
+   const bool save_plain = plain_instance;
+   plain_instance = (kind == V_SYS_TCALL || kind == V_SYS_FCALL)
+      && !icmp(vlog_ident(call), "$cast");
+
    do {
       if (peek() == tCOMMA || peek() == tRPAREN) {
          vlog_node_t v = vlog_new(V_EMPTY);
@@ -3744,6 +4092,8 @@ static void p_list_of_arguments(vlog_node_t call)
          vlog_add_param(call, v);
       }
    } while (optional(tCOMMA));
+
+   plain_instance = save_plain;
 }
 
 static vlog_node_t p_scope_name(void)
@@ -3832,6 +4182,7 @@ static bool scan_type_argument(void)
    case tSTRINGK:
    case tCHANDLE:
       return peek_nth(2) != tTICK;
+   case tVIRTUAL:
    case tSTRUCT:
    case tUNION:
    case tENUM:
@@ -6395,6 +6746,9 @@ static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
    // Precedence climbing method, see
    //    https://en.wikipedia.org/wiki/Operator-precedence_parser
 
+   const bool save_plain = plain_instance;
+   plain_instance = false;
+
    int prec1;
    while (peek_binary_operator(&prec1) && prec1 >= min_prec) {
       if (peek() == tQUESTION)
@@ -6422,6 +6776,7 @@ static vlog_node_t p_binary_expression(vlog_node_t lhs, int min_prec,
       }
    }
 
+   plain_instance = save_plain;
    return lhs;
 }
 
@@ -13788,6 +14143,7 @@ static vlog_node_t p_function_data_type_or_implicit(void)
    case tCHANDLE:
    case tTYPE:
    case tEVENT:
+   case tVIRTUAL:
    case tVOID:
       return p_data_type_or_void();
    case tID:
@@ -15886,10 +16242,8 @@ static void p_class_item(vlog_node_t class)
    case tVIRTUAL:
       if (peek_nth(2) == tCLASS)
          p_class_declaration(class);
-      else {
-         (void)p_virtual_interface_type();
-         drop_tokens_until(&state, tSEMI);
-      }
+      else
+         p_class_property(class, qual);
       break;
    case tCLASS:
       p_class_declaration(class);
@@ -16324,6 +16678,22 @@ static class_template_t *find_template(vlog_node_t v)
    return ct;
 }
 
+static bool canonical_value(vlog_node_t v, text_buf_t *tb)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+   case V_STRING:
+      tb_printf(tb, "%d'", number_width(vlog_number(v)));
+      number_print(vlog_number(v), tb);
+      return true;
+   case V_REAL:
+      tb_printf(tb, "%.17g", vlog_dval(v));
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool canonical_type(vlog_node_t v, text_buf_t *tb)
 {
    // Text which is the same for matching types in every design unit.
@@ -16334,6 +16704,35 @@ static bool canonical_type(vlog_node_t v, text_buf_t *tb)
       v = vlog_type(v);
 
    switch (vlog_kind(v)) {
+   case V_VIRTUAL_TYPE:
+      {
+         tb_printf(tb, "|%s.%s", istr(vlog_ident(v)),
+                   vlog_has_ident2(v) ? istr(vlog_ident2(v)) : "");
+
+         vlog_node_t iface = vlog_has_ref(v) ? vlog_ref(v) : NULL;
+         const int ndecls = vlog_decls(v);
+         for (int i = 0; i < ndecls && iface != NULL; i++) {
+            vlog_node_t d = vlog_decl(v, i);
+            if (vlog_kind(d) == V_TYPE_DECL) {
+               tb_append(tb, '@');
+               if (!canonical_type(vlog_type(d), tb))
+                  return false;
+               continue;
+            }
+            else if (vlog_kind(d) != V_LOCALPARAM)
+               continue;
+
+            vlog_node_t p = interface_member(iface, vlog_ident(d));
+            if (p == NULL || vlog_kind(p) != V_PARAM_DECL)
+               continue;
+
+            tb_append(tb, ',');
+            if (!canonical_value(vlog_value(d), tb))
+               return false;
+         }
+         tb_append(tb, '|');
+      }
+      return true;
    case V_TYPE_DECL:
       if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
          return false;
@@ -16411,19 +16810,8 @@ static ident_t name_spec_unit(class_template_t *ct, vlog_node_t class,
          continue;
       }
 
-      vlog_node_t value = vlog_value(d);
-      switch (vlog_kind(value)) {
-      case V_NUMBER:
-      case V_STRING:
-         tb_printf(tb, "%d'", number_width(vlog_number(value)));
-         number_print(vlog_number(value), tb);
-         break;
-      case V_REAL:
-         tb_printf(tb, "%.17g", vlog_dval(value));
-         break;
-      default:
+      if (!canonical_value(vlog_value(d), tb))
          return NULL;
-      }
    }
 
    char hash[SHA_HEX_LEN];
@@ -16590,6 +16978,13 @@ static bool is_matching_type(vlog_node_t a, vlog_node_t b)
               && !is_matching_type(vlog_value(a), vlog_value(b))))
          return false;
       break;
+   case V_VIRTUAL_TYPE:
+      {
+         LOCAL_TEXT_BUF atext = tb_new();
+         LOCAL_TEXT_BUF btext = tb_new();
+         return canonical_type(a, atext) && canonical_type(b, btext)
+            && strcmp(tb_get(atext), tb_get(btext)) == 0;
+      }
    default:
       return false;
    }
@@ -17286,6 +17681,7 @@ static vlog_node_t bind_class(class_template_t *ct, class_actuals_t *actuals,
       .with_clause  = with_clause,
       .index_prefix = index_prefix,
       .untyped      = untyped_pattern,
+      .plain        = plain_instance,
    };
 
    lifetime = 0;
@@ -17295,6 +17691,7 @@ static vlog_node_t bind_class(class_template_t *ct, class_actuals_t *actuals,
    check_reason = NULL;
    with_clause = NULL;
    index_prefix = NULL;
+   plain_instance = false;
    untyped_pattern = false;
    spec_depth++;
 
@@ -17340,6 +17737,7 @@ static vlog_node_t bind_class(class_template_t *ct, class_actuals_t *actuals,
    with_clause = save.with_clause;
    index_prefix = save.index_prefix;
    untyped_pattern = save.untyped;
+   plain_instance = save.plain;
 
    if (cb.create)
       return create_spec_unit(&cb);
@@ -17787,6 +18185,7 @@ static void p_block_item_declaration(vlog_node_t parent)
    case tIMPORT:
    case tID:
    case tEVENT:
+   case tVIRTUAL:
       p_data_declaration(parent, V_LOCAL_DECL);
       break;
    case tLOCALPARAM:
@@ -17891,8 +18290,13 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       p_parameter_declaration(parent);
       consume(tSEMI);
       break;
-   case tCLASS:
    case tVIRTUAL:
+      if (peek_nth(2) != tCLASS) {
+         p_data_declaration(parent, V_VAR_DECL);
+         break;
+      }
+      // Fall-through
+   case tCLASS:
       p_class_declaration(parent);
       break;
    case tSEMI:
@@ -20649,8 +21053,14 @@ static vlog_node_t p_connection_expression(void)
    // The type of an assignment pattern is that of the port which is known
    // when the module is elaborated
 
-   if (peek() != tTICK || peek_nth(2) != tLBRACE)
-      return p_expression();
+   if (peek() != tTICK || peek_nth(2) != tLBRACE) {
+      // Connected to an interface port
+      const bool save_plain = plain_instance;
+      plain_instance = true;
+      vlog_node_t v = p_expression();
+      plain_instance = save_plain;
+      return v;
+   }
 
    untyped_pattern = true;
    vlog_node_t v = p_assignment_pattern_expression(NULL);
@@ -21854,6 +22264,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tCLOCKING:
    case tSYSTASK:
    case tSEMI:
+   case tVIRTUAL:
       p_module_or_generate_item(mod);
       break;
    case tSPECIFY:
@@ -22962,14 +23373,6 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
                         "an interface");
          p_modport_declaration(mod);
          break;
-      case tVIRTUAL:
-         if (peek_nth(2) == tCLASS)
-            p_class_declaration(mod);
-         else {
-            (void)p_virtual_interface_type();
-            drop_tokens_until(&state, tSEMI);
-         }
-         break;
       default:
          p_module_item(mod);
          break;
@@ -23772,11 +24175,8 @@ static bool scan_package_item(void)
          || (ref != NULL && is_data_type(ref));
    }
 
-   if (peek() == tVIRTUAL)
-      return peek_nth(2) == tCLASS;
-
-   return scan(tCLASS, tTYPEDEF, tIMPORT, tEXPORT, tCHANDLE, tPARAMETER,
-               tLOCALPARAM, tFUNCTION,
+   return scan(tCLASS, tVIRTUAL, tTYPEDEF, tIMPORT, tEXPORT, tCHANDLE,
+               tPARAMETER, tLOCALPARAM, tFUNCTION,
                tTASK, tPROPERTY, tSEQUENCE, tSEMI, tREG, tSTRUCT, tUNION,
                tENUM, tSVINT, tINTEGER, tSVREAL, tSHORTREAL, tREALTIME, tTIME,
                tEVENT, tVAR, tCONST, tSTATIC, tAUTOMATIC, tLOGIC, tBIT,

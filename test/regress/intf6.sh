@@ -83,8 +83,7 @@ check "a modport can only be declared in an interface" "input a" \
       "modport m(input a);" ""
 check "a generic interface port can only be declared in the list of ports" \
       "b" "interface b;" ""
-check "sorry, virtual interfaces are not supported" "input a" "" \
-      "virtual bus v;"
+check "interface 'nope' not found" "input a" "" "virtual nope v;"
 check "sorry, clocking block 'cb' can only be used in a concurrent assertion" \
       "input a" "clocking cb @(posedge a); endclocking initial @(cb);" ""
 

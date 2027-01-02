@@ -35,6 +35,7 @@
 typedef struct {
    vlog_node_t    mod;
    A(vlog_node_t) pending;    // Statements to add to the enclosing scope
+   bool           late;       // Initial value depends on one of those
    A(unsigned)    scopes;     // Start of each scope in the above
    unsigned       nforces;
    unsigned       in_class;
@@ -881,7 +882,7 @@ static vlog_node_t simp_default_arg(vlog_node_t sub, int nth)
 
 static vlog_node_t simp_call_args(vlog_node_t v)
 {
-   if (vlog_has_value(v))
+   if (vlog_has_value(v) && !vlog_is_virtual_ref(vlog_value(v)))
       return v;   // Hierarchical name is resolved during elaboration
 
    vlog_node_t sub = vlog_ref(v);
@@ -1887,6 +1888,10 @@ static void find_child_object_cb(vlog_node_t v, void *context)
 
    if (vlog_kind(v) != V_HIER_REF)
       return;
+   else if (vlog_is_instance_value(v) || vlog_is_virtual_ref(v)) {
+      *(vlog_node_t *)context = NULL;
+      return;
+   }
    else if (vlog_has_ref(v)) {
       switch (vlog_kind(vlog_ref(v))) {
       case V_VAR_DECL:
@@ -1921,6 +1926,23 @@ static void find_child_object_cb(vlog_node_t v, void *context)
       *mod = NULL;
 }
 
+static void find_pending_cb(vlog_node_t v, void *context)
+{
+   // Does an expression depend on a virtual interface or an object which is
+   // also assigned at the start of the simulation?
+
+   simp_ctx_t *ctx = context;
+
+   if (ctx->late || !vlog_has_ref(v) || vlog_kind(vlog_ref(v)) != V_VAR_DECL)
+      return;
+
+   for (int i = 0; i < ctx->pending.count && !ctx->late; i++) {
+      vlog_node_t p = ctx->pending.items[i];
+      ctx->late = vlog_is_virtual_init(p)
+         && vlog_ref(vlog_target(vlog_stmt(p, 0))) == vlog_ref(v);
+   }
+}
+
 static vlog_node_t simp_var_decl(vlog_node_t v, simp_ctx_t *ctx)
 {
    // The instances inside a module do not exist when its variables are
@@ -1934,7 +1956,11 @@ static vlog_node_t simp_var_decl(vlog_node_t v, simp_ctx_t *ctx)
    vlog_node_t mod = ctx->mod;
    vlog_visit(vlog_value(v), find_child_object_cb, &mod);
 
-   if (mod != NULL)
+   ctx->late = false;
+   if (mod != NULL && ctx->pending.count > 0)
+      vlog_visit_only(vlog_value(v), find_pending_cb, ctx, V_REF);
+
+   if (mod != NULL && !ctx->late)
       return v;
 
    const loc_t *loc = vlog_loc(v);

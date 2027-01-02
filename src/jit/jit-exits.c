@@ -253,6 +253,9 @@ void x_null_deref(object_t *where)
    if (v != NULL && vlog_kind(v) == V_FUNC_DECL)
       jit_msg(&where->loc, DIAG_FATAL, "sorry, an object of a derived class "
               "cannot be copied with a handle of its base class");
+   else if (v != NULL && vlog_kind(v) == V_HIER_REF)
+      jit_msg(&where->loc, DIAG_FATAL, "%pQ cannot be used as the virtual "
+              "interface is null", vlog_ident(v));
    else if (v != NULL)
       jit_msg(&where->loc, DIAG_FATAL, "member of a null object handle used");
    else

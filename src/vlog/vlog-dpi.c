@@ -43,6 +43,8 @@ static const char *get_element_type(vlog_node_t v, dpi_type_t *dt)
          return NULL;
       case V_CLASS_DECL:
          return "objects of a class do not have a representation in C";
+      case V_VIRTUAL_TYPE:
+         return "virtual interfaces do not have a representation in C";
       case V_DATA_TYPE:
          if (!vlog_has_type(v))
             goto known_type;

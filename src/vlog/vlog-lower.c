@@ -334,6 +334,7 @@ static bool vlog_is_vector_type(vlog_node_t v)
    case V_UNION_DECL:
    case V_ENUM_DECL:
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return true;   // Members are checked separately
    case V_DATA_TYPE:
       if (vlog_has_type(type))
@@ -455,6 +456,7 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
          return ti;
       }
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       {
          // Address of the object
          ti->type     = mir_vec2_type(g->mu, 64, false);
@@ -2087,7 +2089,7 @@ static mir_value_t vlog_lower_index(vlog_gen_t *g, vlog_node_t dim,
       if (vlog_is_fill(v))
          return vlog_lower_with_context(g, v, ti->type);
       else if (mir_is_null(ti->real) && !mir_is_null(ti->signal)
-               && vlog_kind(vlog_get_type(vlog_type(dim))) != V_CLASS_DECL)
+               && !vlog_has_objects(vlog_type(dim)))
          return vlog_lower_with_context(g, v,
                                         vlog_assign_context(g, ti->type, v));
    }
@@ -2570,11 +2572,13 @@ static ident_t vlog_property_name(vlog_node_t d, unsigned depth)
       return ident_sprintf("%s#%u", istr(vlog_ident(d)), depth);
 }
 
-static mir_value_t vlog_class_pointer(vlog_gen_t *g, vlog_node_t class,
-                                      mir_value_t handle, vlog_node_t where)
+static mir_value_t vlog_table_entry(vlog_gen_t *g, mir_value_t table,
+                                    unsigned pos);
+
+static mir_value_t vlog_checked_handle(vlog_gen_t *g, mir_type_t t_context,
+                                       mir_value_t handle, vlog_node_t where)
 {
-   mir_value_t context =
-      mir_build_cast(g->mu, vlog_class_context(g, class), handle);
+   mir_value_t context = mir_build_cast(g->mu, t_context, handle);
 
    if (where != NULL && !mir_is_null(g->null_bb)) {
       // The object of an event control was removed during the wait
@@ -2595,6 +2599,12 @@ static mir_value_t vlog_class_pointer(vlog_gen_t *g, vlog_node_t class,
    }
 
    return context;
+}
+
+static mir_value_t vlog_class_pointer(vlog_gen_t *g, vlog_node_t class,
+                                      mir_value_t handle, vlog_node_t where)
+{
+   return vlog_checked_handle(g, vlog_class_context(g, class), handle, where);
 }
 
 static mir_value_t vlog_lower_object(vlog_gen_t *g, vlog_node_t v)
@@ -2674,10 +2684,45 @@ static void vlog_warn_reversed(const loc_t *loc, int64_t left, int64_t right)
            "to the declaration and does not select any bits", left, right);
 }
 
+static mir_value_t vlog_lower_virtual_entry(vlog_gen_t *g, vlog_node_t v,
+                                            mir_value_t *context)
+{
+   // Entry in the table of an interface instance for the object or
+   // subroutine, see vlog_lower_virtual_table
+
+   assert(vlog_is_virtual_ref(v));
+
+   vlog_node_t type = vlog_value_type(vlog_value(v));
+   vlog_node_t scope = vlog_virtual_scope(type);
+   const int slot = vlog_virtual_slot(scope, vlog_ident(v));
+   assert(slot >= 0);
+
+   mir_value_t handle = vlog_lower_object(g, vlog_value(v));
+   mir_type_t t_context =
+      mir_context_type(g->mu, vlog_instance_value_name());
+   vlog_checked_handle(g, t_context, handle, v);
+
+   if (context != NULL)
+      *context = vlog_table_entry(g, handle, 2 * slot + 1);
+
+   return vlog_table_entry(g, handle, 2 * slot);
+}
+
 static mir_value_t vlog_bind_hier_ref(vlog_gen_t *g, vlog_node_t v,
                                       mir_type_t type, mir_stamp_t stamp)
 {
    assert(vlog_kind(v) == V_HIER_REF);
+
+   if (vlog_is_virtual_ref(v)) {
+      mir_value_t entry = vlog_lower_virtual_entry(g, v, NULL);
+      mir_type_t pointer = mir_get_class(g->mu, type) == MIR_TYPE_CARRAY
+         ? mir_get_pointer(g->mu, type) : mir_pointer_type(g->mu, type);
+      return mir_build_cast(g->mu, pointer, entry);
+   }
+   else if (vlog_ident(vlog_ref(v)) == vlog_instance_value_name()
+            && !vlog_is_instance_value(v))
+      fatal_at(vlog_loc(v), "sorry, %pQ in another instance cannot be used "
+               "here", vlog_ident(v));
 
    // A subroutine may be called from another instance but its names are
    // relative to the instance which contains it
@@ -5090,6 +5135,102 @@ static bool vlog_is_whole_store(vlog_gen_t *g, const vlog_select_t *lvalue,
                     type);
 }
 
+static vlog_node_t vlog_leaf_type(vlog_node_t v)
+{
+   // The type of a value or of the elements of an array without the
+   // dimensions or NULL.  This never makes new nodes.
+
+   while (v != NULL) {
+      switch (vlog_kind(v)) {
+      case V_VIRTUAL_TYPE:
+      case V_CLASS_DECL:
+         return v;
+      case V_REF:
+      case V_HIER_REF:
+      case V_MEMBER_REF:
+      case V_USER_FCALL:
+         v = vlog_has_ref(v) ? vlog_ref(v) : NULL;
+         break;
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         v = vlog_value(v);
+         break;
+      case V_COND_EXPR:
+         v = vlog_leaf_type(vlog_left(v)) ?: vlog_right(v);
+         break;
+      case V_DATA_TYPE:
+         if (!vlog_has_type(v))
+            return v;
+         v = vlog_type(v);
+         break;
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+      case V_TF_PORT_DECL:
+      case V_FUNC_DECL:
+      case V_TYPE_DECL:
+      case V_CLASS_NEW:
+      case V_ARRAY_METHOD:
+      case V_NULL:
+         v = vlog_has_type(v) ? vlog_type(v) : NULL;
+         break;
+      default:
+         return NULL;
+      }
+   }
+
+   return NULL;
+}
+
+static bool vlog_is_handle(vlog_node_t v)
+{
+   // True if the value is the address of an object
+
+   switch (vlog_kind(v)) {
+   case V_NULL:
+      return true;
+   case V_COND_EXPR:
+      return vlog_is_handle(vlog_left(v)) && vlog_is_handle(vlog_right(v));
+   default:
+      break;
+   }
+
+   vlog_node_t type = vlog_leaf_type(v);
+   if (type == NULL)
+      return false;
+   else if (vlog_kind(type) != V_DATA_TYPE)
+      return true;
+
+   switch (vlog_subkind(type)) {
+   case DT_CHANDLE:
+   case DT_MAILBOX:
+   case DT_SEMAPHORE:
+   case DT_PROCESS:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void vlog_check_virtual_value(vlog_node_t target, vlog_node_t value)
+{
+   // The values of the parameters of an interface may not have been known
+   // when this was analysed
+
+   vlog_node_t ttype = vlog_leaf_type(target);
+   if (!vlog_is_virtual_type(ttype))
+      return;
+
+   vlog_node_t vtype = vlog_leaf_type(value);
+   if (!vlog_is_virtual_type(vtype))
+      return;
+
+   vlog_node_t param = NULL;
+   if (!vlog_same_interface(ttype, vtype, &param))
+      fatal_at(vlog_loc(value), "value is not compatible with the target as "
+               "parameter %pQ of interface %pQ is different",
+               vlog_ident(param), vlog_ident2(vlog_ref(ttype)));
+}
+
 static void vlog_assign_parts(vlog_gen_t *g, vlog_node_t target,
                               mir_value_t value)
 {
@@ -5115,6 +5256,9 @@ static void vlog_assign_parts(vlog_gen_t *g, vlog_node_t target,
 static mir_value_t vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
                                         mir_value_t value, vlog_node_t rhs)
 {
+   if (rhs != NULL)
+      vlog_check_virtual_value(target, rhs);
+
    // Returns the value after conversion to the type of the target
 
    if (mir_is_null(value) && vlog_is_array_copy(target, rhs)) {
@@ -8616,6 +8760,68 @@ static void vlog_store_table(vlog_gen_t *g, mir_value_t var, unsigned pos,
                    mir_build_cast(g->mu, vlog_handle_type(g), value));
 }
 
+static void vlog_lower_virtual_table(vlog_gen_t *g, vlog_node_t body)
+{
+   // The value of a virtual interface is the address of a table with two
+   // entries for each net, variable and subroutine of the instance
+
+   const int nslots = vlog_virtual_slot(body, NULL);
+   mir_type_t t_handle = vlog_handle_type(g);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t null = mir_const_vec(g->mu, t_handle, 0, 0);
+
+   mir_type_t t_table = mir_carray_type(g->mu, MAX(2, 2 * nslots), t_handle);
+   mir_value_t table = mir_add_var(g->mu, t_table, MIR_NULL_STAMP,
+                                   ident_new("$vif$table"), 0);
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      int slot;
+
+      mir_value_t entry = null, context = null;
+      switch (vlog_kind(d)) {
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         {
+            int hops;
+            mir_value_t var = mir_search_object(g->mu, d, &hops);
+            if ((slot = vlog_virtual_slot(body, vlog_ident(d))) < 0
+                || mir_is_null(var))
+               continue;
+            else if (mir_get_class(g->mu, mir_get_var_type(g->mu, var))
+                     == MIR_TYPE_CARRAY)
+               var = mir_build_array_ref(g->mu, var,
+                                         mir_const(g->mu, t_offset, 0));
+            entry = var;
+         }
+         break;
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         {
+            if ((slot = vlog_virtual_slot(body, vlog_ident(d))) < 0)
+               continue;
+
+            ident_t name = ident_prefix(vlog_ident2(d), vlog_ident(d), '.');
+            entry = mir_build_subprogram(g->mu, name, t_handle);
+            context = mir_build_context_upref(g->mu, 0);
+         }
+         break;
+      default:
+         continue;
+      }
+
+      vlog_store_table(g, table, 2 * slot, entry);
+      vlog_store_table(g, table, 2 * slot + 1, context);
+   }
+
+   mir_value_t var = mir_add_var(g->mu, t_handle, MIR_NULL_STAMP,
+                                 vlog_instance_value_name(), 0);
+   mir_value_t first =
+      mir_build_array_ref(g->mu, table, mir_const(g->mu, t_offset, 0));
+   mir_build_store(g->mu, var, mir_build_cast(g->mu, t_handle, first));
+}
+
 static void vlog_init_class_table(vlog_gen_t *g, vlog_node_t class)
 {
    int hops;
@@ -8650,8 +8856,36 @@ static void vlog_init_class_table(vlog_gen_t *g, vlog_node_t class)
    ACLEAR(methods);
 }
 
+static bool vlog_is_interface_call(vlog_node_t v)
+{
+   // True for a call of a subroutine in a virtual interface
+
+   return vlog_has_value(v) && vlog_is_virtual_ref(vlog_value(v));
+}
+
+static mir_value_t vlog_lower_interface_call(vlog_gen_t *g, vlog_node_t v,
+                                             mir_value_t *context)
+{
+   // Returns the variable with the address of the code
+
+   mir_value_t scope;
+   mir_value_t code = vlog_lower_virtual_entry(g, vlog_value(v), &scope);
+
+   ident_t name = vlog_has_ident2(vlog_ref(v))
+      ? vlog_ident2(vlog_ref(v)) : vlog_instance_value_name();
+   *context = mir_build_cast(g->mu, mir_context_type(g->mu, name), scope);
+
+   mir_value_t var = mir_add_var(g->mu, vlog_handle_type(g), MIR_NULL_STAMP,
+                                 ident_uniq("method"), 0);
+   mir_build_store(g->mu, var, code);
+   return var;
+}
+
 static bool vlog_is_virtual_call(vlog_node_t v)
 {
+   if (vlog_is_interface_call(v))
+      return true;
+
    vlog_node_t d = vlog_ref(v);
    if (!(vlog_flags(d) & VLOG_F_VIRTUAL))
       return false;
@@ -8771,14 +9005,18 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
       }
    }
 
+   const bool is_virtual = vlog_is_interface_call(v);
+
    ident_t variant = func;
-   if (refs != NULL)
+   if (refs != NULL && !is_virtual)
       variant = vlog_ref_variant(g, decl, func, refs);
 
    const bool is_copy = scope != NULL && !is_method
       && (vlog_flags(decl) & VLOG_F_PACKAGE);
 
-   if (package || is_copy || variant != func)
+   if (is_virtual)
+      ;
+   else if (package || is_copy || variant != func)
       mir_defer(mir_get_context(g->mu), variant, scope, MIR_UNIT_FUNCTION,
                 vlog_lower_func_decl, vlog_to_object(decl));
 
@@ -8786,8 +9024,10 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
    mir_value_t *args LOCAL =
       xmalloc_array(nparams + 1, sizeof(mir_value_t));
 
-   mir_value_t context = MIR_NULL_VALUE;
-   if (!package)
+   mir_value_t context = MIR_NULL_VALUE, code = MIR_NULL_VALUE;
+   if (is_virtual)
+      code = vlog_lower_interface_call(g, v, &context);
+   else if (!package)
       context = vlog_context_for_call(g, v);
 
    int pos = 0;
@@ -8799,6 +9039,7 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
    for (int i = 0; i < nparams; i++) {
       vlog_node_t port = vlog_port(decl, i);
       vlog_check_array_size(port, vlog_param(v, i));
+      vlog_check_virtual_value(port, vlog_param(v, i));
 
       if (vlog_subkind(port) == V_PORT_INPUT) {
          const type_info_t *ti = vlog_decl_info(g, port);
@@ -8830,7 +9071,10 @@ static mir_value_t vlog_lower_func_args(vlog_gen_t *g, vlog_node_t v,
       vlog_check_method_object(g, v, args[first]);
 
    mir_value_t result;
-   if (is_method && vlog_is_virtual_call(v)) {
+   if (is_virtual)
+      result = mir_build_indirect_fcall(g->mu, code, type, MIR_NULL_STAMP,
+                                        args, pos);
+   else if (is_method && vlog_is_virtual_call(v)) {
       mir_value_t var = vlog_lower_virtual(g, v, args);
       result = mir_build_indirect_fcall(g->mu, var, type, MIR_NULL_STAMP,
                                         args, pos);
@@ -9988,6 +10232,12 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
                type = context;
          }
 
+         // The bits of an address are never merged
+         const bool is_handle =
+            vlog_is_handle(left_expr) && vlog_is_handle(right_expr);
+         if (is_handle)
+            type = vlog_handle_type(g);
+
          const mir_class_t class = mir_get_class(g->mu, type);
          const bool merge_x = !has_arrays && mir_is(g->mu, value, MIR_TYPE_VEC4)
             && (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4);
@@ -10006,7 +10256,22 @@ static mir_value_t vlog_lower_expr(vlog_gen_t *g, vlog_node_t v,
          mir_value_t right =
             vlog_lower_cond_arm(g, right_expr, type, is_signed, cmp, false);
 
-         if (merge_x)
+         if (merge_x && is_handle) {
+            mir_type_t t_cmp = mir_get_type(g->mu, cmp);
+            mir_value_t x = mir_const_vec(g->mu, t_cmp, 1, 1);
+            mir_value_t is_x = vlog_lower_test(g,
+               mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_cmp, cmp, x));
+            mir_value_t same = vlog_lower_test(g,
+               mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, left, right));
+            mir_value_t other =
+               mir_build_select(g->mu, type, same, left,
+                                mir_const_vec(g->mu, type, 0, 0));
+            mir_value_t result =
+               mir_build_select(g->mu, type, vlog_lower_test(g, cmp),
+                                left, right);
+            return mir_build_select(g->mu, type, is_x, other, result);
+         }
+         else if (merge_x)
             return mir_build_ternary(g->mu, type, cmp, left, right);
          else
             return mir_build_select(g->mu, type, cmp, left, right);
@@ -10236,6 +10501,7 @@ static bool is_select(vlog_node_t v)
 typedef struct {
    vlog_gen_t *g;
    bool        result;
+   hset_t     *prefixes;
 } uses_shared_t;
 
 static void vlog_uses_shared_cb(vlog_node_t v, void *context)
@@ -10244,6 +10510,8 @@ static void vlog_uses_shared_cb(vlog_node_t v, void *context)
 
    if (us->result || !vlog_has_ref(v))
       return;
+   else if (us->prefixes != NULL && hset_contains(us->prefixes, v))
+      return;   // Only used when the wait starts
 
    vlog_node_t d = vlog_ref(v);
    if (vlog_kind(d) != V_LOCAL_DECL && vlog_kind(d) != V_TF_PORT_DECL)
@@ -10266,8 +10534,12 @@ static bool vlog_waits_by_test(vlog_gen_t *g, vlog_node_t v)
    if (vlog_waits_for_objects(v))
       return true;
 
-   uses_shared_t us = { .g = g };
+   uses_shared_t us = { .g = g, .prefixes = vlog_virtual_prefixes(v) };
    vlog_visit_only(v, vlog_uses_shared_cb, &us, V_REF);
+
+   if (us.prefixes != NULL)
+      hset_free(us.prefixes);
+
    return us.result;
 }
 
@@ -10355,7 +10627,8 @@ static mir_value_t vlog_watched_event(vlog_gen_t *g, vlog_node_t decl)
 
 static void vlog_check_watch(vlog_node_t v)
 {
-   if (vlog_kind(v) == V_HIER_REF && vlog_is_handle_object(vlog_ref(v)))
+   if (vlog_kind(v) == V_HIER_REF && vlog_is_handle_object(vlog_ref(v))
+       && !vlog_is_virtual_ref(v))
       fatal_at(vlog_loc(v), "sorry, a process cannot wait for a change of a "
                "dynamic array in another instance");
 }
@@ -10515,6 +10788,7 @@ static mir_value_t vlog_lower_trigger(vlog_gen_t *g, vlog_node_t v)
    case V_NUMBER:
    case V_REAL:
    case V_STRING:
+   case V_NULL:
       return MIR_NULL_VALUE;
    case V_BINARY:
       {
@@ -11432,6 +11706,8 @@ static mir_value_t vlog_lower_after(vlog_gen_t *g, vlog_node_t delay)
 static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
+
+   vlog_check_virtual_value(target, vlog_value(v));
 
    mir_type_t type;
    mir_class_t class = MIR_TYPE_VEC4;
@@ -13315,8 +13591,11 @@ static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
 
    const bool is_method = vlog_flags(decl) & VLOG_F_METHOD;
    const bool package = !is_method && (vlog_flags(decl) & VLOG_F_PACKAGE);
+   const bool is_virtual = vlog_is_interface_call(v);
 
-   if (package) {
+   if (is_virtual)
+      ;
+   else if (package) {
       // Generate a copy of the task in each instance which calls it
       ident_t parent = mir_get_parent(g->mu);
       func = ident_sprintf("%s.%s", istr(parent), istr(func));
@@ -13345,10 +13624,17 @@ static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
 
    const int nsaved = g->saved.count;
 
-   args[0] = vlog_context_for_call(g, v);
+   mir_value_t code = MIR_NULL_VALUE;
+   if (is_virtual)
+      code = vlog_lower_interface_call(g, v, &(args[0]));
+   else
+      args[0] = vlog_context_for_call(g, v);
+
    for (int i = 0; i < nparams; i++) {
       vlog_node_t port = vlog_port(decl, i);
       const type_info_t *ti = vlog_decl_info(g, port);
+
+      vlog_check_virtual_value(port, vlog_param(v, i));
 
       if (refs != NULL && refs[i].by_ref)
          args[i + 1] = refs[i].value;
@@ -13375,8 +13661,8 @@ static void vlog_lower_task_args(vlog_gen_t *g, vlog_node_t v,
    if (is_method)
       vlog_check_method_object(g, v, args[1]);
 
-   if (is_method && vlog_is_virtual_call(v)) {
-      mir_value_t var = vlog_lower_virtual(g, v, args);
+   if (is_virtual || (is_method && vlog_is_virtual_call(v))) {
+      mir_value_t var = is_virtual ? code : vlog_lower_virtual(g, v, args);
       mir_block_t resume_bb = mir_add_block(g->mu);
       mir_build_indirect_pcall(g->mu, var, resume_bb, args, nparams + 1);
 
@@ -14477,6 +14763,16 @@ static bool vlog_runs_at_start(vlog_node_t v)
    return changes;
 }
 
+static bool vlog_has_virtual_refs(vlog_node_t v)
+{
+   hset_t *set = vlog_virtual_prefixes(v);
+   if (set == NULL)
+      return false;
+
+   hset_free(set);
+   return true;
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    vlog_find_shared(g, v);
@@ -14501,7 +14797,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       vlog_node_t ctrl = vlog_value(s0);
       if (vlog_kind(ctrl) == V_EVENT_CONTROL
           && vlog_params(ctrl) > 0
-          && vlog_variable_event(ctrl) == NULL) {
+          && vlog_variable_event(ctrl) == NULL
+          && !vlog_has_virtual_refs(ctrl)) {
          mir_value_t trigger_var = vlog_lower_trigger_var(g, ctrl);
 
          if (!mir_is_null(trigger_var)
@@ -14674,6 +14971,7 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
    case V_NUMBER:
    case V_STRING:
    case V_REAL:
+   case V_NULL:
       break;
    case V_BINARY:
       vlog_lower_sensitivity(g, vlog_left(v));
@@ -17853,6 +18151,9 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          CANNOT_HANDLE(d);
       }
    }
+
+   if (vlog_is_interface(body))
+      vlog_lower_virtual_table(&g, body);
 
    mir_value_t self = mir_build_context_upref(mu, 0);
 

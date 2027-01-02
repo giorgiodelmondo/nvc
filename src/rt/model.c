@@ -1217,7 +1217,7 @@ static bool is_active_proc(rt_proc_t *proc)
    vlog_node_t v = tree_vlog(proc->where);
    switch (vlog_kind(v)) {
    case V_INITIAL:
-      return true;
+      return !vlog_is_virtual_init(v);
    case V_ALWAYS:
       {
          if (vlog_stmts(v) == 0)

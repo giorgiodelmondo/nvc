@@ -141,6 +141,20 @@ bool vlog_is_derived(vlog_node_t class, vlog_node_t base);
 vlog_node_t vlog_class_member(vlog_node_t class, ident_t id,
                               vlog_node_t *owner);
 bool vlog_has_objects(vlog_node_t v);
+ident_t vlog_instance_value_name(void);
+bool vlog_is_instance_value(vlog_node_t v);
+bool vlog_is_virtual_ref(vlog_node_t v);
+bool vlog_is_virtual_init(vlog_node_t v);
+bool vlog_is_virtual_type(vlog_node_t v);
+hset_t *vlog_virtual_prefixes(vlog_node_t v);
+vlog_node_t vlog_virtual_scope(vlog_node_t type);
+vlog_node_t vlog_virtual_member(vlog_node_t type, ident_t id);
+vlog_node_t vlog_modport_entry(vlog_node_t type, ident_t id,
+                               vlog_node_t *modport);
+int vlog_virtual_slot(vlog_node_t scope, ident_t id);
+bool vlog_same_interface(vlog_node_t type, vlog_node_t scope,
+                         vlog_node_t *diff);
+bool vlog_virtual_match(vlog_node_t a, vlog_node_t b);
 bool vlog_is_package_block(tree_t block);
 int64_t vlog_pack_time_scale(uint64_t unit, uint64_t precision);
 void vlog_unpack_time_scale(int64_t value, int64_t *unit, int64_t *precision);

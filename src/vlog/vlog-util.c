@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "hash.h"
 #include "ident.h"
 #include "object.h"
 #include "vpi/vpi-model.h"
@@ -305,6 +306,7 @@ unsigned vlog_size(vlog_node_t v)
          return MIN(width, VLOG_SIZE_MAX);
       }
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return HANDLE_SIZE;   // Address of the object
    default:
       CANNOT_HANDLE(v);
@@ -335,6 +337,7 @@ unsigned vlog_width(vlog_node_t v)
    case V_STRING:
       return number_width(vlog_number(v));
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return HANDLE_SIZE;
    case V_REAL:
    case V_NULL:
@@ -589,6 +592,7 @@ int64_t vlog_bits(vlog_node_t v)
       // The empty string is the same as 8'h00, see 1800-2023 section 11.10.3
       return MAX(8, vlog_width(v));
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return 0;
    case V_ENUM_DECL:
       return vlog_bits(vlog_type(v));
@@ -778,6 +782,7 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
          q->leaf = vlog_size(v);
       return true;
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return false;
    case V_TYPE_DECL:
    case V_VAR_DECL:
@@ -1756,6 +1761,7 @@ bool vlog_has_objects(vlog_node_t v)
          v = vlog_type(v);
          break;
       case V_CLASS_DECL:
+      case V_VIRTUAL_TYPE:
          return true;
       case V_STRUCT_DECL:
          {
@@ -1997,6 +2003,7 @@ unsigned vlog_shape_width(vlog_shape_t s)
    case V_UNION_DECL:
       return part ? 1 : mul_size(width, vlog_size(base));
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return mul_size(width, HANDLE_SIZE);
    default:
       return 0;
@@ -2035,6 +2042,7 @@ bool is_data_type(vlog_node_t v)
    case V_UNION_DECL:
    case V_TYPE_DECL:
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return true;
    default:
       return false;
@@ -2663,6 +2671,7 @@ vlog_node_t vlog_value_type(vlog_node_t v)
    case V_UNION_DECL:
    case V_ENUM_DECL:
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
    case V_DATA_TYPE:
    case V_TF_PORT_DECL:
    case V_FUNC_DECL:
@@ -2964,9 +2973,19 @@ bool vlog_is_event_member(vlog_node_t v)
    return vlog_kind(d) == V_VAR_DECL && (vlog_flags(d) & VLOG_F_EVENT);
 }
 
+typedef struct {
+   hset_t *prefixes;
+   bool    result;
+} uses_objects_t;
+
 static void uses_objects_cb(vlog_node_t v, void *context)
 {
-   bool *result = context;
+   uses_objects_t *uo = context;
+   bool *result = &(uo->result);
+
+   // The instance is selected when the wait starts
+   if (uo->prefixes != NULL && hset_contains(uo->prefixes, v))
+      return;
 
    switch (vlog_kind(v)) {
    case V_REF:
@@ -2989,10 +3008,14 @@ static void uses_objects_cb(vlog_node_t v, void *context)
    case V_USER_FCALL:
       *result |= vlog_has_ref(v)
          && vlog_kind(vlog_ref(v)) == V_FUNC_DECL
-         && (vlog_flags(vlog_ref(v)) & VLOG_F_METHOD);
+         && ((vlog_flags(vlog_ref(v)) & VLOG_F_METHOD)
+             || (vlog_has_value(v) && vlog_is_virtual_ref(vlog_value(v))));
       break;
    case V_METHOD_CALL:
       *result |= vlog_is_queue_method(v);
+      break;
+   case V_HIER_REF:
+      *result |= vlog_is_virtual_ref(v) && vlog_is_handle_object(vlog_ref(v));
       break;
    default:
       break;
@@ -3004,9 +3027,13 @@ bool vlog_waits_for_objects(vlog_node_t v)
    // True if the value of the expression depends on dynamic arrays or
    // objects of a class which cannot resume a process when they change
 
-   bool result = false;
-   vlog_visit(v, uses_objects_cb, &result);
-   return result;
+   uses_objects_t uo = { .prefixes = vlog_virtual_prefixes(v) };
+   vlog_visit(v, uses_objects_cb, &uo);
+
+   if (uo.prefixes != NULL)
+      hset_free(uo.prefixes);
+
+   return uo.result;
 }
 
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b)
@@ -3166,6 +3193,7 @@ vlog_node_t vlog_get_type(vlog_node_t v)
    case V_ENUM_DECL:
    case V_DATA_TYPE:
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return v;
    case V_TYPE_DECL:
       if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
@@ -4050,6 +4078,9 @@ bool vlog_type_match(vlog_node_t a, vlog_node_t b)
 
    if (a == b)
       return true;
+   else if (a != NULL && b != NULL && vlog_kind(a) == V_VIRTUAL_TYPE
+            && vlog_kind(b) == V_VIRTUAL_TYPE)
+      return vlog_virtual_match(a, b);
    else if (a == NULL || b == NULL || vlog_kind(a) != vlog_kind(b)
             || vlog_kind(a) != V_DATA_TYPE)
       return false;
@@ -4239,6 +4270,10 @@ static bool type_part_match(vlog_node_t dt, int skip, vlog_node_t type)
 
    if (abase == bbase)
       return true;
+   else if (abase != NULL && bbase != NULL
+            && vlog_kind(abase) == V_VIRTUAL_TYPE
+            && vlog_kind(bbase) == V_VIRTUAL_TYPE)
+      return vlog_virtual_match(abase, bbase);
    else if (abase == NULL || bbase == NULL
             || vlog_kind(abase) != V_DATA_TYPE
             || vlog_kind(bbase) != V_DATA_TYPE)
@@ -4381,6 +4416,13 @@ static void format_packed_type(vlog_node_t v, text_buf_t *tb)
       break;
    case V_CLASS_DECL:
       tb_printf(tb, "class %s", istr(vlog_ident(v)));
+      break;
+   case V_VIRTUAL_TYPE:
+      tb_printf(tb, "virtual %s", istr(vlog_has_ref(v)
+                                       ? vlog_ident2(vlog_ref(v))
+                                       : vlog_ident(v)));
+      if (vlog_has_ident2(v))
+         tb_printf(tb, ".%s", istr(vlog_ident2(v)));
       break;
    case V_DATA_TYPE:
       {
@@ -5211,6 +5253,345 @@ bool vlog_is_derived(vlog_node_t class, vlog_node_t base)
    }
 
    return false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Virtual interfaces
+//
+// The value is the address of a table in the instance which has two words for
+// each net, variable, function and task: the address of the object or of the
+// code and its context.  The type has copies of the declarations if the
+// interface has parameters, otherwise those in the interface are used.  The
+// name of an instance used as a value is a reference to an object in it.
+
+ident_t vlog_instance_value_name(void)
+{
+   return ident_new("$vif");
+}
+
+bool vlog_is_instance_value(vlog_node_t v)
+{
+   // True for the name of an instance of an interface used as a value
+
+   return vlog_kind(v) == V_HIER_REF
+      && vlog_ident(v) == vlog_instance_value_name();
+}
+
+bool vlog_is_virtual_ref(vlog_node_t v)
+{
+   // True for the name of an object selected from a virtual interface
+
+   return vlog_kind(v) == V_HIER_REF && vlog_kind(vlog_value(v)) != V_MOD_REF;
+}
+
+bool vlog_is_virtual_init(vlog_node_t v)
+{
+   // True for the procedure made from the initial value of a variable which
+   // depends on a virtual interface, see simp_var_decl.  This must run
+   // before the procedures which use the variable.
+
+   if (vlog_kind(v) != V_INITIAL || vlog_stmts(v) != 1)
+      return false;
+
+   const char *name = istr(vlog_ident(v));
+   const size_t len = strlen(name);
+   if (len <= 5 || strcmp(name + len - 5, "#init") != 0)
+      return false;
+
+   vlog_node_t s = vlog_stmt(v, 0);
+   return vlog_kind(s) == V_BASSIGN
+      && vlog_kind(vlog_target(s)) == V_REF
+      && vlog_has_objects(vlog_ref(vlog_target(s)));
+}
+
+bool vlog_is_virtual_type(vlog_node_t v)
+{
+   return v != NULL && vlog_kind(v) == V_VIRTUAL_TYPE;
+}
+
+static void add_prefix_cb(vlog_node_t v, void *context)
+{
+   hset_insert(context, v);
+}
+
+static void find_prefix_cb(vlog_node_t v, void *context)
+{
+   if (vlog_is_virtual_ref(v)) {
+      hset_t **set = context;
+      if (*set == NULL)
+         *set = hset_new(16);
+
+      vlog_visit(vlog_value(v), add_prefix_cb, *set);
+   }
+}
+
+hset_t *vlog_virtual_prefixes(vlog_node_t v)
+{
+   // The parts of an expression that select the instance for the objects of
+   // virtual interfaces or NULL if there are none
+
+   hset_t *set = NULL;
+   vlog_visit_only(v, find_prefix_cb, &set, V_HIER_REF);
+   return set;
+}
+
+vlog_node_t vlog_virtual_scope(vlog_node_t type)
+{
+   // The node with the declarations or NULL if these are not known
+
+   assert(vlog_kind(type) == V_VIRTUAL_TYPE);
+
+   if (vlog_decls(type) > 0)
+      return type;
+   else
+      return vlog_has_ref(type) ? vlog_ref(type) : NULL;
+}
+
+static bool is_virtual_member(vlog_node_t d)
+{
+   switch (vlog_kind(d)) {
+   case V_FUNC_DECL:
+      if (!vlog_has_ident2(d))
+         return false;   // Let declaration
+      // Fall-through
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_TASK_DECL:
+      // Not the methods of a class or a variable moved from a subroutine
+      return strpbrk(istr(vlog_ident(d)), "#:") == NULL;
+   default:
+      return false;
+   }
+}
+
+vlog_node_t vlog_virtual_member(vlog_node_t type, ident_t id)
+{
+   vlog_node_t scope = vlog_virtual_scope(type);
+   if (scope == NULL)
+      return NULL;
+
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      switch (vlog_kind(d)) {
+      case V_LOCALPARAM:
+      case V_PARAM_DECL:
+         if (vlog_ident(d) == id)
+            return d;
+         break;
+      default:
+         if (is_virtual_member(d) && vlog_ident(d) == id)
+            return d;
+         break;
+      }
+   }
+
+   return NULL;
+}
+
+vlog_node_t vlog_modport_entry(vlog_node_t type, ident_t id,
+                               vlog_node_t *modport)
+{
+   // Find a name in the modport of a virtual interface.  The modport is set
+   // to NULL if the type does not have one.
+
+   *modport = NULL;
+
+   if (!vlog_has_ident2(type) || !vlog_has_ref(type))
+      return NULL;
+
+   vlog_node_t iface = vlog_ref(type);
+   const int ndecls = vlog_decls(iface);
+   for (int i = 0; i < ndecls && *modport == NULL; i++) {
+      vlog_node_t d = vlog_decl(iface, i);
+      if (vlog_kind(d) == V_MODPORT && vlog_ident(d) == vlog_ident2(type))
+         *modport = d;
+   }
+
+   if (*modport == NULL)
+      return NULL;
+
+   const int nparams = vlog_params(*modport);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(*modport, i);
+      if (vlog_ident(p) == id)
+         return p;
+   }
+
+   return NULL;
+}
+
+int vlog_virtual_slot(vlog_node_t scope, ident_t id)
+{
+   // Position of a member in the table of an instance or the number of these
+   // if the name is NULL.  Returns -1 if there is no such member.
+
+   int pos = 0;
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (!is_virtual_member(d))
+         continue;
+      else if (id != NULL && vlog_ident(d) == id)
+         return pos;
+
+      pos++;
+   }
+
+   return id == NULL ? pos : -1;
+}
+
+static vlog_node_t find_parameter(vlog_node_t scope, vlog_node_t param)
+{
+   const vlog_kind_t want =
+      vlog_kind(param) == V_TYPE_DECL ? V_TYPE_DECL : V_LOCALPARAM;
+
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_kind(d) == want && vlog_ident(d) == vlog_ident(param))
+         return d;
+   }
+
+   return NULL;
+}
+
+static bool same_parameter(vlog_node_t a, vlog_node_t b);
+
+static bool same_param_expr(vlog_node_t a, vlog_node_t b)
+{
+   // Compare expressions which may depend on other parameters of the same
+   // interface
+
+   if (vlog_kind(a) != vlog_kind(b))
+      return false;
+
+   switch (vlog_kind(a)) {
+   case V_REF:
+      {
+         if (!vlog_has_ref(a) || !vlog_has_ref(b))
+            return false;
+
+         vlog_node_t ad = vlog_ref(a), bd = vlog_ref(b);
+         if (ad == bd)
+            return true;
+         else if (vlog_ident(ad) != vlog_ident(bd)
+                  || vlog_kind(ad) != vlog_kind(bd))
+            return false;
+         else if (vlog_kind(ad) == V_PARAM_DECL)
+            return true;   // The values are compared separately
+         else if (vlog_kind(ad) == V_LOCALPARAM || vlog_kind(ad) == V_TYPE_DECL)
+            return same_parameter(ad, bd);
+         else
+            return false;
+      }
+   case V_UNARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && same_param_expr(vlog_value(a), vlog_value(b));
+   case V_BINARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && same_param_expr(vlog_left(a), vlog_left(b))
+         && same_param_expr(vlog_right(a), vlog_right(b));
+   default:
+      return vlog_equal_node(a, b);
+   }
+}
+
+static bool same_param_type(vlog_node_t a, vlog_node_t b)
+{
+   if (vlog_type_match(a, b))
+      return true;
+   else if (vlog_kind(a) != V_DATA_TYPE || vlog_kind(b) != V_DATA_TYPE)
+      return false;
+
+   const int nranges = vlog_ranges(a);
+   if (vlog_subkind(a) != vlog_subkind(b) || vlog_flags(a) != vlog_flags(b)
+       || vlog_ranges(b) != nranges || vlog_has_type(a) != vlog_has_type(b))
+      return false;
+   else if (vlog_has_type(a) && !same_param_type(vlog_type(a), vlog_type(b)))
+      return false;
+
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t ar = vlog_range(a, i), br = vlog_range(b, i);
+      if (vlog_subkind(ar) != vlog_subkind(br)
+          || !same_param_expr(vlog_left(ar), vlog_left(br))
+          || !same_param_expr(vlog_right(ar), vlog_right(br)))
+         return false;
+   }
+
+   return true;
+}
+
+static bool same_parameter(vlog_node_t a, vlog_node_t b)
+{
+   if (vlog_kind(a) == V_TYPE_DECL)
+      return same_param_type(vlog_type(a), vlog_type(b));
+
+   while (vlog_kind(a) == V_LOCALPARAM || vlog_kind(a) == V_REF)
+      a = vlog_kind(a) == V_REF ? vlog_ref(a) : vlog_value(a);
+
+   while (vlog_kind(b) == V_LOCALPARAM || vlog_kind(b) == V_REF)
+      b = vlog_kind(b) == V_REF ? vlog_ref(b) : vlog_value(b);
+
+   int64_t aval, bval;
+   if (vlog_get_const(a, &aval) && vlog_get_const(b, &bval))
+      return aval == bval;
+   else if (vlog_kind(a) == V_REAL && vlog_kind(b) == V_REAL)
+      return vlog_dval(a) == vlog_dval(b);
+   else if (vlog_kind(a) != vlog_kind(b))
+      return true;   // Not known yet: checked again during elaboration
+
+   switch (vlog_kind(a)) {
+   case V_NUMBER:
+   case V_STRING:
+      return number_equal(vlog_number(a), vlog_number(b));
+   default:
+      return true;
+   }
+}
+
+bool vlog_same_interface(vlog_node_t type, vlog_node_t scope,
+                         vlog_node_t *diff)
+{
+   // True if the parameters of a virtual interface have the same values as
+   // in another one or in an instance
+
+   if (!vlog_has_ref(type) || vlog_decls(type) == 0)
+      return true;
+
+   vlog_node_t iface = vlog_ref(type);
+   const int ndecls = vlog_decls(iface);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t p = vlog_decl(iface, i);
+      switch (vlog_kind(p)) {
+      case V_PARAM_DECL:
+         break;
+      case V_TYPE_DECL:
+         if (vlog_flags(p) & VLOG_F_TYPE_PARAM)
+            break;
+         continue;
+      default:
+         continue;
+      }
+
+      vlog_node_t a = find_parameter(type, p), b = find_parameter(scope, p);
+      if (a != NULL && b != NULL && !same_parameter(a, b)) {
+         if (diff != NULL)
+            *diff = b;
+         return false;
+      }
+   }
+
+   return true;
+}
+
+bool vlog_virtual_match(vlog_node_t a, vlog_node_t b)
+{
+   ident_t am = vlog_has_ident2(a) ? vlog_ident2(a) : NULL;
+   ident_t bm = vlog_has_ident2(b) ? vlog_ident2(b) : NULL;
+
+   return vlog_ident(a) == vlog_ident(b) && am == bm
+      && vlog_same_interface(a, b, NULL);
 }
 
 static vlog_node_t find_enum_name(vlog_node_t type, ident_t id)

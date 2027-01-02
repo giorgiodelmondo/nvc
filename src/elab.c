@@ -3890,6 +3890,9 @@ static void elab_gen_block_name_cb(vlog_node_t v, void *arg)
 
    elab_local_t *local = arg;
 
+   if (vlog_is_virtual_ref(v))
+      return;
+
    vlog_node_t prefix = vlog_value(v);
    if (vlog_has_ref(v) || vlog_has_value(prefix) || vlog_params(prefix) > 0)
       return;
@@ -3923,7 +3926,7 @@ static vlog_node_t elab_local_names_cb(vlog_node_t v, void *arg)
       vlog_visit_only(v, elab_gen_block_name_cb, local, V_HIER_REF);
       return v;
    case V_HIER_REF:
-      if (v == local->defparam)
+      if (v == local->defparam || vlog_is_virtual_ref(v))
          return v;
       break;
    default:
@@ -4302,6 +4305,9 @@ static void elab_collect_paths_cb(vlog_node_t v, void *arg)
    // blocks and variables
 
    elab_ctx_t *ctx = arg;
+
+   if (vlog_is_virtual_ref(v))
+      return;
 
    for (; vlog_has_value(v); v = vlog_value(v)) {
       vlog_node_t prefix = vlog_value(v);
@@ -5389,9 +5395,27 @@ static void elab_split_gate_arrays(vlog_node_t body)
    }
 }
 
+static void elab_verilog_process(vlog_node_t v, const elab_ctx_t *ctx)
+{
+   tree_t w = tree_new(T_VERILOG);
+   tree_set_ident(w, vlog_ident(v));
+   tree_set_loc(w, vlog_loc(v));
+   tree_set_vlog(w, v);
+
+   tree_add_stmt(ctx->out, w);
+}
+
 static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
 {
    const int nstmts = vlog_stmts(v);
+
+   // In the same order as in vlog_trans
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      if (vlog_is_virtual_init(s))
+         elab_verilog_process(s, ctx);
+   }
+
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(v, i);
 
@@ -5405,14 +5429,8 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
       case V_ASSIGN:
       case V_UDP_TABLE:
       case V_GATE_INST:
-         {
-            tree_t w = tree_new(T_VERILOG);
-            tree_set_ident(w, vlog_ident(s));
-            tree_set_loc(w, vlog_loc(s));
-            tree_set_vlog(w, s);
-
-            tree_add_stmt(ctx->out, w);
-         }
+         if (!vlog_is_virtual_init(s))
+            elab_verilog_process(s, ctx);
          break;
       case V_SPECIFY:
          {
@@ -6847,6 +6865,50 @@ static vlog_node_t elab_find_member(vlog_node_t v)
    }
 }
 
+static vlog_node_t elab_virtual_member(vlog_node_t v)
+{
+   // The prefix is a virtual interface in another instance
+
+   vlog_node_t type = vlog_get_type(vlog_value(v));
+   if (!vlog_is_virtual_type(type) || !vlog_has_ref(type))
+      return NULL;
+
+   vlog_node_t modport = NULL, entry = NULL;
+   if (vlog_has_ident2(type))
+      entry = vlog_modport_entry(type, vlog_ident(v), &modport);
+
+   if (modport != NULL
+       && (entry == NULL || (vlog_kind(entry) == V_PORT_DECL
+                             && vlog_has_value(entry)))) {
+      error_at(vlog_loc(v), "sorry, %pQ cannot be used here with modport %pQ "
+               "of a virtual interface in another instance", vlog_ident(v),
+               vlog_ident(modport));
+      return v;
+   }
+
+   vlog_node_t d = vlog_virtual_member(type, vlog_ident(v));
+   if (d == NULL) {
+      error_at(vlog_loc(v), "interface %pQ has no member named %pQ",
+               vlog_ident2(vlog_ref(type)), vlog_ident(v));
+      return v;
+   }
+
+   if (vlog_kind(d) == V_LOCALPARAM) {
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_loc(ref, vlog_loc(v));
+      vlog_set_ident(ref, vlog_ident(d));
+      vlog_set_ref(ref, d);
+      return ref;
+   }
+
+   vlog_node_t h = vlog_new(V_HIER_REF);
+   vlog_set_loc(h, vlog_loc(v));
+   vlog_set_ident(h, vlog_ident(d));
+   vlog_set_value(h, vlog_value(v));
+   vlog_set_ref(h, d);
+   return h;
+}
+
 static vlog_node_t elab_array_size(vlog_node_t v)
 {
    // The name A.B.size is the number of elements if A.B is a dynamic array
@@ -7334,10 +7396,119 @@ static vlog_node_t elab_fold_index_cb(vlog_node_t v, void *arg)
    return new;
 }
 
+static bool elab_is_interface_name(vlog_node_t v, const elab_rewrite_t *rw)
+{
+   // True if the last part of the name is an instance and not an object in
+   // one
+
+   vlog_node_t prefix = vlog_value(v);
+   tree_t where = elab_first_scope(prefix, rw);
+   if (where == NULL || !elab_is_block_path(prefix, where))
+      return false;
+
+   tree_t b = vlog_walk_mod_refs(prefix, where);
+   return b != NULL && elab_find_decl(b, vlog_ident(v)) == NULL;
+}
+
+static void elab_bind_instance_value(vlog_node_t v, const elab_rewrite_t *rw)
+{
+   // The name of an instance is assigned to a virtual interface
+
+   vlog_node_t type = vlog_type(vlog_ref(v)), mr;
+   if (vlog_is_instance_value(v))
+      mr = vlog_value(v);
+   else {
+      mr = vlog_new(V_MOD_REF);
+      vlog_set_loc(mr, vlog_loc(v));
+      vlog_set_ident(mr, vlog_ident(v));
+      vlog_set_value(mr, vlog_value(v));
+   }
+
+   tree_t where = elab_first_scope(mr, rw), b = NULL;
+   if (where != NULL)
+      b = vlog_walk_mod_refs(mr, where);
+
+   if (b == NULL) {
+      if (where == NULL)
+         error_at(vlog_loc(v), "instance %pQ not found", vlog_ident(mr));
+      return;
+   }
+
+   vlog_node_t body = vlog_block_body(b);
+   if (body == NULL || !vlog_is_interface(body)) {
+      error_at(vlog_loc(v), "%pQ is not an instance of an interface",
+               vlog_ident(mr));
+      return;
+   }
+   else if (vlog_has_ref(type)) {
+      vlog_node_t iface = vlog_ref(type), param = NULL;
+      if (vlog_ident2(iface) != vlog_ident2(body)) {
+         error_at(vlog_loc(v), "instance %pQ of interface %pQ is not "
+                  "compatible with virtual interface %pQ", vlog_ident(mr),
+                  vlog_ident2(body), vlog_ident2(iface));
+         return;
+      }
+      else if (!vlog_same_interface(type, body, &param)) {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+         diag_printf(d, "instance %pQ is not compatible with the virtual "
+                     "interface as parameter %pQ of interface %pQ has another "
+                     "value", vlog_ident(mr), vlog_ident(param),
+                     vlog_ident2(iface));
+         diag_hint(d, vlog_loc(type), "type of the virtual interface");
+         diag_emit(d);
+         return;
+      }
+
+      vlog_node_t scope = vlog_virtual_scope(type);
+      const int ndecls = vlog_decls(scope);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(scope, i);
+         if (!vlog_has_ident(d))
+            continue;   // Import of a package
+
+         ident_t id = vlog_ident(d);
+         const int slot = vlog_virtual_slot(scope, id);
+         if (slot >= 0 && vlog_virtual_slot(body, id) != slot) {
+            error_at(vlog_loc(v), "sorry, the declarations in instance %pQ are "
+                     "different from those in the virtual interface",
+                     vlog_ident(mr));
+            return;
+         }
+      }
+   }
+
+   vlog_set_ident(v, vlog_instance_value_name());
+   vlog_set_value(v, mr);
+}
+
+static void elab_bind_handle(vlog_node_t v, const elab_rewrite_t *rw)
+{
+   // Assignment of the name of an instance to a virtual interface in another
+   // instance: the type was not known before
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) != V_HIER_REF || vlog_has_ref(value))
+      return;
+
+   vlog_node_t type = vlog_get_type(vlog_target(v));
+   if (!vlog_is_virtual_type(type) || !elab_is_interface_name(value, rw))
+      return;
+
+   vlog_node_t d = vlog_new(V_VAR_DECL);
+   vlog_set_loc(d, vlog_loc(value));
+   vlog_set_ident(d, vlog_instance_value_name());
+   vlog_set_type(d, type);
+   vlog_set_flags(d, VLOG_F_CONST);
+
+   vlog_set_ref(value, d);
+   elab_bind_instance_value(value, rw);
+}
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 {
    const elab_rewrite_t *rw = arg;
    const bool early = rw->ctx != NULL;
+   vlog_node_t vtype = NULL;
 
    switch (vlog_kind(v)) {
    case V_USER_FCALL:
@@ -7356,8 +7527,11 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    case V_SYS_TCALL:
       return vlog_simp_readmem(v);
    case V_BASSIGN:
-   case V_OP_ASSIGN:
    case V_NBASSIGN:
+      if (!early)
+         elab_bind_handle(v, rw);
+      // Fall-through
+   case V_OP_ASSIGN:
    case V_ASSIGN:
    case V_FORCE:
       if (!early)
@@ -7396,6 +7570,20 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          return v;
       else if (rw->bound != NULL && hset_contains(rw->bound, v))
          return v;   // Not the name of an item in the modport
+      else if (vlog_is_virtual_ref(v))
+         return v;
+      else if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_VAR_DECL
+               && vlog_ident(vlog_ref(v)) == vlog_instance_value_name()) {
+         if (early)
+            return v;
+         else if (vlog_is_instance_value(v) || elab_is_interface_name(v, rw)) {
+            elab_bind_instance_value(v, rw);
+            return v;
+         }
+
+         // Variable in another instance
+         vtype = vlog_type(vlog_ref(v));
+      }
       break;
    default:
       return v;
@@ -7442,6 +7630,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
                vlog_set_ref(m, d);
                return m;
             }
+
+            vlog_node_t vm = early ? NULL : elab_virtual_member(m);
+            if (vm != NULL)
+               return vm;
 
             vlog_node_t size = elab_array_size(m);
             if (size != NULL)
@@ -7516,6 +7708,16 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          return v;
       case V_NET_DECL:
       case V_VAR_DECL:
+         if (vtype != NULL) {
+            vlog_node_t type = vlog_value_type(vd);
+            if (!vlog_is_virtual_type(type)
+                || vlog_ident(type) != vlog_ident(vtype)
+                || !vlog_same_interface(vtype, type, NULL)) {
+               error_at(vlog_loc(v), "%pQ is not compatible with virtual "
+                        "interface %pQ", id, vlog_ident(vtype));
+               return v;
+            }
+         }
          vlog_set_ref(v, vd);
          return v;
       case V_LOCALPARAM:
@@ -7597,6 +7799,8 @@ static void elab_check_modport_target(vlog_node_t v, const elab_rewrite_t *rw)
       }
       return;
    case V_HIER_REF:
+      if (vlog_is_virtual_ref(v))
+         return;
       break;
    default:
       return;

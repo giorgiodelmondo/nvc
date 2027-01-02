@@ -2302,3 +2302,8 @@ sdf3            shell
 class19         verilog
 class20         shell
 class_err4      shell
+vif1            verilog
+vif2            verilog
+vif3            shell
+vif_err1        shell
+class21         verilog

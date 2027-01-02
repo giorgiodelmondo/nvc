@@ -30,6 +30,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned repeat_depth;   // Inside a loop, subroutine or always
 
@@ -72,6 +73,8 @@ static type_mask_t vlog_check_array_method(vlog_node_t v, bool is_stmt);
 static void vlog_check_inside_operand(vlog_node_t v, bool is_string,
                                       bool is_item);
 static void vlog_check_inside_items(vlog_node_t v, bool is_string);
+static void vlog_no_virtual_cb(vlog_node_t v, void *context);
+static bool vlog_is_unbound(vlog_node_t v);
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
 {
@@ -99,6 +102,7 @@ static type_mask_t get_type_mask(vlog_node_t v)
    case V_UNION_DECL:
       return (vlog_flags(v) & VLOG_F_PACKED) ? TM_INTEGRAL : TM_UNION;
    case V_CLASS_DECL:
+   case V_VIRTUAL_TYPE:
       return TM_CLASS;
    case V_ENUM_DECL:
       return TM_ENUM;
@@ -229,6 +233,27 @@ static void vlog_check_no_heap_objects(vlog_node_t v, const char *what)
    vlog_visit_only(v, heap_object_wait_cb, (void *)what, V_REF);
 }
 
+static void vlog_check_modport_lvalue(vlog_node_t v)
+{
+   // An input of a modport cannot be the target of an assignment
+
+   vlog_node_t type = vlog_value_type(vlog_value(v)), modport;
+   if (!vlog_is_virtual_type(type))
+      return;
+
+   vlog_node_t entry = vlog_modport_entry(type, vlog_ident(v), &modport);
+   if (entry == NULL || vlog_kind(entry) != V_PORT_DECL
+       || vlog_subkind(entry) != V_PORT_INPUT)
+      return;
+
+   diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+   diag_printf(d, "%pQ cannot be assigned as it is an input of modport %pQ",
+               vlog_ident(v), vlog_ident(modport));
+   diag_hint(d, vlog_loc(entry), "input of the modport");
+   diag_hint(d, vlog_loc(v), "assigned here");
+   diag_emit(d);
+}
+
 static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
 {
    switch (vlog_kind(v)) {
@@ -302,7 +327,17 @@ static void vlog_check_variable_lvalue(vlog_node_t v, vlog_node_t where)
          return;
       break;
    case V_HIER_REF:
-      return;   // Cannot check now
+      if (vlog_is_instance_value(v)) {
+         error_at(vlog_loc(v), "%pQ is an instance and cannot be the target "
+                  "of an assignment", vlog_ident(vlog_value(v)));
+         return;
+      }
+      else if (!vlog_is_virtual_ref(v))
+         return;   // Cannot check now
+
+      vlog_check_modport_lvalue(v);
+      vlog_check_variable_lvalue(vlog_ref(v), v);
+      return;
    default:
       break;
    }
@@ -514,7 +549,10 @@ static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
    const type_mask_t lmask = get_type_mask(lelem);
    const type_mask_t rmask = get_type_mask(relem);
 
-   if (((lmask | rmask) & TM_STRICT) || only_string(lmask)
+   if (vlog_is_virtual_type(lelem) && vlog_is_virtual_type(relem)
+       && vlog_virtual_match(lelem, relem))
+      ;
+   else if (((lmask | rmask) & TM_STRICT) || only_string(lmask)
        || only_string(rmask) || ((lmask | rmask) & TM_REAL)) {
       if (lmask != rmask
           || ((lmask & TM_STRICT)
@@ -649,9 +687,126 @@ static void vlog_set_null_type(vlog_node_t v, vlog_node_t target)
       vlog_set_type(v, vlog_get_type(target));
 }
 
+static void vlog_bind_instance(vlog_node_t v, vlog_node_t type)
+{
+   // The name of an instance is assigned to a virtual interface: this is
+   // checked with the type during elaboration
+
+   switch (vlog_kind(v)) {
+   case V_COND_EXPR:
+      vlog_bind_instance(vlog_left(v), type);
+      vlog_bind_instance(vlog_right(v), type);
+      break;
+   case V_HIER_REF:
+      if (vlog_is_instance_value(v))
+         vlog_set_type(vlog_ref(v), type);
+      else if (!vlog_has_ref(v)) {
+         // May also be a variable in another instance
+         vlog_node_t d = vlog_new(V_VAR_DECL);
+         vlog_set_loc(d, vlog_loc(v));
+         vlog_set_ident(d, vlog_instance_value_name());
+         vlog_set_type(d, type);
+         vlog_set_flags(d, VLOG_F_CONST);
+
+         vlog_set_ref(v, d);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static bool vlog_is_null(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_COND_EXPR)
+      return vlog_is_null(vlog_left(v)) && vlog_is_null(vlog_right(v));
+   else
+      return vlog_kind(v) == V_NULL;
+}
+
+static bool vlog_bind_unbound(vlog_node_t v, vlog_node_t type)
+{
+   // The name of an object in another instance which is not known until
+   // elaboration is used with a virtual interface of this type
+
+   if (vlog_kind(v) != V_HIER_REF || vlog_has_ref(v)
+       || !vlog_is_virtual_type(type))
+      return false;
+   else if (!vlog_has_ref(type))
+      error_at(vlog_loc(v), "sorry, the interface must be analysed before "
+               "%pQ is used here", vlog_ident(v));
+   else
+      vlog_bind_instance(v, type);
+
+   return true;
+}
+
+static void vlog_check_virtual_types(vlog_node_t left, vlog_node_t right)
+{
+   // See 1800-2023 section 25.9
+
+   vlog_node_t ltype = vlog_value_type(left), rtype = vlog_value_type(right);
+   if (!vlog_is_virtual_type(ltype)) {
+      vlog_node_t tmp = left;
+      left = right, right = tmp;
+
+      tmp = ltype;
+      ltype = rtype, rtype = tmp;
+   }
+
+   if (!vlog_is_virtual_type(rtype)) {
+      if (rtype != NULL && vlog_kind(rtype) == V_CLASS_DECL)
+         error_at(vlog_loc(right), "an object of class %pQ is not compatible "
+                  "with a virtual interface", vlog_ident(rtype));
+      return;
+   }
+   else if (!vlog_has_ref(ltype))
+      return;   // Was an earlier error
+
+   ident_t lport = vlog_has_ident2(ltype) ? vlog_ident2(ltype) : NULL;
+   ident_t rport = vlog_has_ident2(rtype) ? vlog_ident2(rtype) : NULL;
+
+   vlog_node_t param = NULL;
+   if (vlog_has_ref(rtype) && vlog_ident(ltype) != vlog_ident(rtype))
+      error_at(vlog_loc(right), "interface %pQ is not compatible with virtual "
+               "interface %pQ", vlog_ident2(vlog_ref(rtype)),
+               vlog_ident2(vlog_ref(ltype)));
+   else if (!vlog_same_interface(ltype, rtype, &param))
+      error_at(vlog_loc(right), "value is not compatible with the target as "
+               "parameter %pQ of interface %pQ is different",
+               vlog_ident(param), vlog_ident2(vlog_ref(ltype)));
+   else if (rport != NULL && lport != NULL && rport != lport)
+      error_at(vlog_loc(right), "modport %pQ is not compatible with modport "
+               "%pQ of interface %pQ", rport, lport,
+               vlog_ident2(vlog_ref(ltype)));
+   else if (rport != NULL && lport == NULL)
+      warn_at(vlog_loc(right), "a virtual interface with modport %pQ is used "
+              "as one without a modport", rport);
+
+   if (vlog_has_ref(ltype))
+      vlog_bind_instance(right, ltype);
+   if (vlog_has_ref(rtype))
+      vlog_bind_instance(left, rtype);
+}
+
+static const char *vlog_type_str(vlog_node_t v, type_mask_t mask)
+{
+   if ((mask & TM_CLASS) && vlog_is_virtual_type(vlog_value_type(v)))
+      return "virtual interface";
+   else
+      return type_mask_str(mask);
+}
+
 static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
                                  vlog_node_t right, type_mask_t rmask)
 {
+   if ((lmask & TM_CLASS) && lmask != TM_ERROR
+       && vlog_bind_unbound(right, vlog_value_type(left)))
+      return;
+   else if ((rmask & TM_CLASS) && rmask != TM_ERROR
+            && vlog_bind_unbound(left, vlog_value_type(right)))
+      return;
+
    if (lmask == TM_ERROR || rmask == TM_ERROR)
       return;   // Suppress cascading errors
    else if (vlog_kind(left) == V_NULL && vlog_kind(right) == V_NULL)
@@ -691,6 +846,8 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
          vlog_set_type(right, vlog_get_type(left));
       else if (rtype == NULL && vlog_kind(right) == V_COND_EXPR)
          vlog_set_null_type(right, left);
+      else if (vlog_is_virtual_type(ltype) || vlog_is_virtual_type(rtype))
+         vlog_check_virtual_types(left, right);
       else if (ltype == NULL || rtype == NULL
                || vlog_kind(ltype) != V_CLASS_DECL
                || vlog_kind(rtype) != V_CLASS_DECL
@@ -728,7 +885,7 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
    }
    else
       error_at(vlog_loc(right), "value of type '%s' is not compatible with "
-               "'%s'", type_mask_str(rmask), type_mask_str(lmask));
+               "'%s'", vlog_type_str(right, rmask), vlog_type_str(left, lmask));
 }
 
 static void vlog_param_ref_cb(vlog_node_t v, void *ctx)
@@ -767,7 +924,12 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
    const int ldims = vlog_unpacked_dims(left);
    const int rdims = vlog_unpacked_dims(right);
 
-   if (ldims == 0 || rdims == 0) {
+   if (vlog_kind(right) == V_HIER_REF && vlog_is_instance_value(right)) {
+      error_at(loc, "sorry, an array of instances cannot be assigned as a "
+               "whole");
+      return;
+   }
+   else if (ldims == 0 || rdims == 0) {
       error_at(loc, "an unpacked array is not compatible with a value which "
                "is not an array");
       return;
@@ -1002,8 +1164,19 @@ static void vlog_check_assign_op_target(vlog_node_t v)
               vlog_ident(target));
 }
 
+static void vlog_no_virtual_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 25.9
+
+   if (vlog_is_virtual_ref(v))
+      error_at(vlog_loc(v), "%pQ cannot be used in a continuous assignment as "
+               "it is selected with a virtual interface", vlog_ident(v));
+}
+
 static void vlog_check_assign(vlog_node_t v)
 {
+   vlog_visit_only(v, vlog_no_virtual_cb, NULL, V_HIER_REF);
+
    vlog_node_t target = vlog_target(v);
    type_mask_t lmask = vlog_check_expr_or_array(target);
 
@@ -1049,6 +1222,14 @@ static void vlog_check_type(vlog_node_t v)
    switch (vlog_kind(type)) {
    case V_CLASS_DECL:
       return;   // Checked at original declaration
+   case V_VIRTUAL_TYPE:
+      if (vlog_kind(v) == V_PORT_DECL)
+         error_at(vlog_loc(v), "port %pQ cannot have a virtual interface type",
+                  vlog_ident(v));
+      else if (vlog_kind(v) == V_NET_DECL)
+         error_at(vlog_loc(v), "net %pQ cannot have a virtual interface type",
+                  vlog_ident(v));
+      return;
    default:
       break;
    }
@@ -1190,6 +1371,7 @@ static void vlog_check_net_decl(vlog_node_t v)
    vlog_check_initial_value(v);
 
    if (vlog_has_value(v)) {
+      vlog_visit_only(vlog_value(v), vlog_no_virtual_cb, NULL, V_HIER_REF);
       vlog_check_no_inc_dec(vlog_value(v));
       vlog_check_no_heap_objects(vlog_value(v),
                                  "a net declaration which waits");
@@ -1496,6 +1678,14 @@ static void vlog_check_struct_decl(vlog_node_t v)
 static void vlog_check_union_decl(vlog_node_t v)
 {
    vlog_check_decls(v);
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      if (vlog_is_virtual_type(vlog_get_type(vlog_type(d))))
+         error_at(vlog_loc(d), "member %pQ of a union cannot be a virtual "
+                  "interface", vlog_ident(d));
+   }
 }
 
 static void vlog_const_calls_cb(vlog_node_t v, void *ctx)
@@ -2273,7 +2463,11 @@ static void vlog_check_hier_args(vlog_node_t v)
 
 static void vlog_check_user_tcall(vlog_node_t v)
 {
-   if (vlog_has_value(v)) {
+   if (vlog_has_value(v) && vlog_is_virtual_ref(vlog_value(v))) {
+      if (vlog_check_expr(vlog_value(vlog_value(v))) == TM_ERROR)
+         return;
+   }
+   else if (vlog_has_value(v)) {
       // Hierarchical task name is resolved during elaboration
       vlog_check_expr(vlog_value(v));
       vlog_check_hier_args(v);
@@ -2344,8 +2538,11 @@ static void implicit_event_cb(vlog_node_t v, void *context)
        || vlog_kind(vlog_ref(v)) != V_VAR_DECL || vlog_watch_array(v))
       return;
 
+   const bool is_virtual = vlog_is_virtual_type(vlog_get_type(v));
    warn_at(vlog_loc(v), "the procedure is not resumed by a change of %pQ as "
-           "it is a dynamic array or an object of a class", vlog_ident(v));
+           "it is a %s", vlog_ident(v),
+           is_virtual ? "virtual interface"
+           : "dynamic array or an object of a class");
    *found = true;
 }
 
@@ -2550,6 +2747,18 @@ static void vlog_check_module(vlog_node_t v)
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
+
+   if (vlog_is_interface(v)) {
+      const int ndecls = vlog_decls(v);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(v, i);
+         if (vlog_kind(d) == V_VAR_DECL && vlog_has_type(d)
+             && vlog_is_virtual_type(vlog_get_type(d))
+             && strpbrk(istr(vlog_ident(d)), "#:") == NULL)
+            error_at(vlog_loc(d), "virtual interface %pQ cannot be declared "
+                     "in an interface", vlog_ident(d));
+      }
+   }
 }
 
 static void vlog_check_gate_inst(vlog_node_t v)
@@ -3018,6 +3227,11 @@ static type_mask_t vlog_check_mod_ref(vlog_node_t v)
 
 static type_mask_t vlog_check_hier_ref(vlog_node_t v)
 {
+   if (vlog_is_virtual_ref(v)) {
+      const type_mask_t pmask = vlog_check_expr(vlog_value(v));
+      return pmask == TM_ERROR ? pmask : vlog_check_ref(v);
+   }
+
    const type_mask_t mask = vlog_check_mod_ref(vlog_value(v));
 
    if (vlog_has_ref(v))   // Declaration in an interface
@@ -3297,7 +3511,14 @@ static type_mask_t vlog_check_part_select(vlog_node_t v)
 
 static type_mask_t vlog_check_user_fcall(vlog_node_t v)
 {
-   if (vlog_has_value(v)) {
+   const bool is_virtual =
+      vlog_has_value(v) && vlog_is_virtual_ref(vlog_value(v));
+
+   if (is_virtual) {
+      if (vlog_check_expr(vlog_value(vlog_value(v))) == TM_ERROR)
+         return TM_ERROR;
+   }
+   else if (vlog_has_value(v)) {
       // Hierarchical function name is resolved during elaboration
       vlog_check_hier_args(v);
       return vlog_check_expr(vlog_value(v));
@@ -3330,7 +3551,7 @@ static type_mask_t vlog_check_user_fcall(vlog_node_t v)
    // constant expression when all its arguments are constant expressions.
    // Check if every actual parameter is constant.
    const int nparams = vlog_params(v);
-   bool all_const = nparams > 0;
+   bool all_const = nparams > 0 && !is_virtual;
    for (int i = 0; i < nparams && all_const; i++) {
       type_mask_t pmask = vlog_check_expr_or_array(vlog_param(v, i));
       if (!(pmask & TM_CONST))
@@ -3483,6 +3704,32 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
                   "this operator");
          return TM_ERROR;
       }
+   }
+
+   switch (vlog_subkind(v)) {
+   case V_BINARY_LOG_EQ:
+   case V_BINARY_LOG_NEQ:
+   case V_BINARY_CASE_EQ:
+   case V_BINARY_CASE_NEQ:
+      if ((lmask & TM_CLASS) && lmask != TM_ERROR
+          && vlog_bind_unbound(right, vlog_value_type(left)))
+         return TM(DT_LOGIC);
+      else if ((rmask & TM_CLASS) && rmask != TM_ERROR
+               && vlog_bind_unbound(left, vlog_value_type(right)))
+         return TM(DT_LOGIC);
+      else if (vlog_is_null(left) && vlog_is_null(right)) {
+         // Any type will do
+         vlog_node_t type = vlog_new(V_DATA_TYPE);
+         vlog_set_loc(type, vlog_loc(v));
+         vlog_set_subkind(type, DT_CHANDLE);
+
+         vlog_set_null_type(left, type);
+         vlog_set_null_type(right, type);
+         return TM(DT_LOGIC);
+      }
+      break;
+   default:
+      break;
    }
 
    if (only_string(lmask) || only_string(rmask)) {
@@ -3823,6 +4070,11 @@ static type_mask_t vlog_check_cast_call(vlog_node_t v)
 
       if (vlog_kind(value) == V_NULL && is_object)
          vlog_set_type(value, type);
+      else if (vlog_is_virtual_type(type) || vlog_is_virtual_type(from)) {
+         error_at(vlog_loc(v), "sorry, $cast is not supported with a virtual "
+                  "interface");
+         return TM_ERROR;
+      }
       else if (!is_object || from == NULL || vlog_kind(from) != V_CLASS_DECL) {
          error_at(vlog_loc(v), "$cast between an object of a class and "
                   "another type is not possible");
@@ -4809,6 +5061,8 @@ void vlog_check(vlog_node_t v)
       break;
    case V_CLASS_DECL:
       vlog_check_class_decl(v);
+      break;
+   case V_VIRTUAL_TYPE:
       break;
    case V_NET_DECL:
       vlog_check_net_decl(v);

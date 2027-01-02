@@ -413,6 +413,9 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_TOKEN
    (I_IDENT | I_SUBKIND),
+
+   // V_VIRTUAL_TYPE
+   (I_IDENT | I_IDENT2 | I_REF | I_DECLS),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -449,6 +452,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_NESTED",        "V_PATH_DECL",    "V_PATH_DELAY",    "V_ARRAY_METHOD",
    "V_DPI_CALL",
    "V_PROPERTY",      "V_CHECK",        "V_SAMPLE",        "V_TOKEN",
+   "V_VIRTUAL_TYPE",
 };
 
 static const change_allowed_t change_allowed[] = {

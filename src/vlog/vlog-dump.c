@@ -2166,6 +2166,11 @@ void vlog_dump(vlog_node_t v, int indent)
    case V_DIMENSION:
       vlog_dump_dimension(v, indent);
       break;
+   case V_VIRTUAL_TYPE:
+      print_syntax("#virtual %s", istr(vlog_ident(v)));
+      if (vlog_has_ident2(v))
+         print_syntax(".%s", istr(vlog_ident2(v)));
+      break;
    case V_MIN_TYP_MAX:
       print_syntax("(");
       vlog_dump(vlog_left(v), 0);

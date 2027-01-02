@@ -235,6 +235,7 @@ typedef enum {
    V_CHECK,
    V_SAMPLE,
    V_TOKEN,
+   V_VIRTUAL_TYPE,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;

@@ -1,13 +1,12 @@
 set -xe
 
-# Virtual interfaces in a class are an error and not a crash
+# An unknown virtual interface in a class is an error and not a crash
 
 check() {
-   printf 'interface bus; logic d; endinterface\nmodule t;\n%s\nendmodule\n' \
-      "$1" > t.sv
+   printf 'module t;\n%s\nendmodule\n' "$1" > t.sv
    nvc -a t.sv > out 2>&1 && exit 1
    cat out
-   [ $(grep -c "sorry, virtual interfaces are not supported" out) -eq 1 ]
+   [ $(grep -c "interface 'bus' not found" out) -eq 1 ]
    if grep "Caught\|Fatal\|unexpected" out; then exit 1; fi
 }
 
