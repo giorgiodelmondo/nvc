@@ -333,7 +333,10 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
       else {
          // May be a parameter if the prefix is an interface
          vlog_node_t prefix = vlog_value(v);
-         if (!vlog_has_value(prefix) && vlog_has_ref(prefix)
+         while (vlog_has_value(prefix))
+            prefix = vlog_value(prefix);
+
+         if (vlog_has_ref(prefix)
              && (vlog_kind(vlog_ref(prefix)) == V_INTERFACE_PORT
                  || vlog_kind(vlog_ref(prefix)) == V_MOD_INST)) {
             ctx->later++;

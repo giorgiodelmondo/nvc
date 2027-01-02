@@ -2307,3 +2307,6 @@ vif2            verilog
 vif3            shell
 vif_err1        shell
 class21         verilog
+intf11          verilog
+intf12          verilog
+intf_err1       shell

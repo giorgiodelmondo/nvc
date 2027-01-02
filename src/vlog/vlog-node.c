@@ -127,7 +127,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_SUBKIND | I_RANGES | I_FLAGS | I_TYPE | I_VALUE),
 
    // V_TYPE_DECL
-   (I_IDENT | I_TYPE | I_RANGES | I_FLAGS),
+   (I_IDENT | I_TYPE | I_RANGES | I_FLAGS | I_VALUE),
 
    // V_ENUM_DECL
    (I_IDENT | I_TYPE | I_RANGES | I_DECLS),

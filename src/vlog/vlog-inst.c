@@ -988,6 +988,7 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
    mask_init(&used, nparams);
 
    int pos = 0;
+   bool partial = false;
    const int ndecls = vlog_decls(copy);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(copy, i);
@@ -999,7 +1000,9 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
       else if (kind != V_TYPE_DECL || !(vlog_flags(d) & VLOG_F_TYPE_PARAM))
          continue;
 
-      const int nth = pos++;
+      // The type is taken from an interface and not from the instance
+      const bool is_iface = vlog_has_value(d);
+      const int nth = is_iface ? -1 : pos++;
 
       vlog_node_t value = NULL;
       for (int j = 0; j < nparams; j++) {
@@ -1015,13 +1018,20 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
          }
       }
 
-      if (value != NULL && !is_data_type(value)) {
+      if (value == NULL && is_iface) {
+         partial = true;
+         continue;
+      }
+      else if (value != NULL && !is_data_type(value)) {
          diag_t *e = diag_new(DIAG_ERROR, vlog_loc(value));
          diag_printf(e, "the value of parameter %pQ must be a data type",
                      vlog_ident(d));
          diag_hint(e, vlog_loc(d), "parameter declared here");
          diag_emit(e);
       }
+      else if (is_iface && vlog_has_unpacked_dims(value))
+         error_at(vlog_loc(d), "sorry, an unpacked array type cannot be "
+                  "taken from an interface");
       else if (value != NULL && vlog_has_unpacked_dims(value))
          error_at(vlog_loc(*inst), "sorry, unpacked array types are not "
                   "supported for parameters");
@@ -1035,6 +1045,14 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
       }
 
       vlog_clear_flags(d, VLOG_F_TYPE_PARAM);
+
+      if (is_iface) {
+         // The hierarchical name would be copied for each generate block
+         // together with every object of this type
+         vlog_node_t empty = vlog_new(V_EMPTY);
+         vlog_set_loc(empty, vlog_loc(d));
+         vlog_set_value(d, empty);
+      }
    }
 
    for (int i = 0; i < nparams; i++) {
@@ -1058,6 +1076,9 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
    }
 
    *inst = list;
+
+   if (partial)
+      return copy;   // See elab_interface_types
 
    return resolve_types(copy);
 }

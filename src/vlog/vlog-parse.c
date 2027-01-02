@@ -80,6 +80,7 @@ static A(vlog_node_t)   namespaces;
 static A(port_expr_t)   port_exprs;      // Ports with an expression
 static unsigned         first_port_expr;
 static vlog_node_t      unit_node;
+static vlog_node_t      module_node;      // Innermost module
 static bool             unit_open;
 static unsigned         loop_depth;
 static unsigned         fork_depth;
@@ -376,7 +377,10 @@ static vlog_node_t p_tf_port_item(v_port_kind_t *kind, vlog_node_t *dt,
 static void p_list_of_arguments(vlog_node_t call);
 static void p_tf_port_list(vlog_node_t tf);
 static void p_tf_port_declaration(vlog_node_t tf);
-static vlog_node_t p_type_declaration(void);
+static vlog_node_t p_type_declaration(vlog_node_t parent);
+static bool scan_interface_type(void);
+static void p_interface_typedef(vlog_node_t v);
+static vlog_node_t hoist_interface_type(vlog_node_t v);
 static vlog_node_t p_function_data_type_or_implicit(void);
 static vlog_node_t p_virtual_interface_type(void);
 static vlog_node_t p_dynamic_array_new(vlog_node_t dt);
@@ -2225,6 +2229,25 @@ static vlog_node_t instance_value(vlog_node_t mr, vlog_node_t iface,
    return v;
 }
 
+static bool has_interface_type(vlog_node_t d)
+{
+   // True if an object has a type taken from another interface which is
+   // only known during elaboration
+
+   if (vlog_kind(d) == V_TASK_DECL || !vlog_has_type(d))
+      return false;
+
+   for (vlog_node_t t = vlog_type(d); t != NULL;
+        t = vlog_has_type(t) ? vlog_type(t) : NULL) {
+      if (vlog_is_interface_type(t))
+         return true;
+      else if (vlog_kind(t) != V_TYPE_DECL && vlog_kind(t) != V_DATA_TYPE)
+         break;
+   }
+
+   return false;
+}
+
 static vlog_node_t p_virtual_member(vlog_node_t type, vlog_node_t prefix)
 {
    // identifier [ ( list_of_arguments ) ]
@@ -2273,6 +2296,14 @@ static vlog_node_t p_virtual_member(vlog_node_t type, vlog_node_t prefix)
                    m != NULL ? id : vlog_ident2(iface));
          diag_suppress(diag, id == error_marker());
          diag_emit(diag);
+      }
+      else if (has_interface_type(d)) {
+         diag_t *diag = diag_new(DIAG_ERROR, &state.last_loc);
+         diag_printf(diag, "sorry, %pQ cannot be used with a virtual interface "
+                     "as its type is taken from another interface", id);
+         diag_hint(diag, vlog_loc(m ?: d), "%pQ declared here", id);
+         diag_emit(diag);
+         d = NULL;
       }
       else if (modport != NULL && entry == NULL
                && vlog_kind(d) != V_LOCALPARAM) {
@@ -13502,7 +13533,174 @@ static void p_list_of_variable_decl_assignments(vlog_node_t parent,
    } while (optional(tCOMMA));
 }
 
-static vlog_node_t p_type_declaration(void)
+static bool scan_interface_type(void)
+{
+   // True if the next tokens are the name of a type in an interface
+
+   if (peek() != tID)
+      return false;
+   else if (peek_nth(2) == tDOT)
+      return true;
+   else if (peek_nth(2) != tLSQUARE)
+      return false;
+
+   return is_instance(vlog_symtab_query(symtab, peek_ident(1)));
+}
+
+static bool is_module_level(vlog_node_t v)
+{
+   // True for an interface port or an instance outside of generate blocks
+
+   if (vlog_kind(v) == V_INTERFACE_PORT)
+      return true;
+
+   const int nstmts = vlog_stmts(module_node);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(module_node, i);
+      if (vlog_kind(s) != V_INST_LIST)
+         continue;
+
+      const int ninsts = vlog_stmts(s);
+      for (int j = 0; j < ninsts; j++) {
+         if (vlog_stmt(s, j) == v)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static vlog_node_t nested_interface(vlog_node_t iface, ident_t id)
+{
+   // The declaration of an interface instantiated in another one if it was
+   // analysed before.  Returns NULL if this is not known.
+
+   const int nstmts = vlog_stmts(iface);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(iface, i);
+      if (vlog_kind(s) != V_INST_LIST)
+         continue;
+
+      const int ninsts = vlog_stmts(s);
+      for (int j = 0; j < ninsts; j++) {
+         if (vlog_ident(vlog_stmt(s, j)) == id)
+            return find_unit(vlog_ident(s), true);
+      }
+   }
+
+   return interface_of(interface_member(iface, id));
+}
+
+static vlog_node_t p_interface_type(void)
+{
+   // interface_instance_identifier constant_bit_select . type_identifier
+   //
+   // The interface can also be in another one.  The result is the path to
+   // the type which is only found during elaboration.
+
+   BEGIN("interface type");
+
+   vlog_node_t path = NULL, iface = NULL, first = NULL;
+   for (;;) {
+      ident_t id = p_identifier();
+
+      vlog_node_t mr = vlog_new(V_MOD_REF);
+      vlog_set_ident(mr, id);
+
+      vlog_node_t d = NULL;
+      if (path != NULL) {
+         vlog_set_value(mr, path);
+
+         if (iface != NULL)
+            d = interface_member(iface, id);
+      }
+      else
+         d = first = vlog_symtab_query(symtab, id);
+
+      const bool is_last = peek() != tDOT && peek() != tLSQUARE;
+
+      if (path == NULL && !is_instance(d)) {
+         parse_error(&state.last_loc, "%pQ is not an instance of an interface "
+                     "or an interface port", id);
+         first = NULL;
+      }
+      else if (iface != NULL && is_last && (d == NULL || !is_data_type(d))) {
+         diag_t *e = diag_new(DIAG_ERROR, &state.last_loc);
+         diag_printf(e, "interface %pQ has no type named %pQ",
+                     vlog_ident2(iface), id);
+         diag_hint(e, vlog_loc(iface), "interface declared here");
+         diag_emit(e);
+         first = NULL;
+      }
+      else if (iface != NULL && !is_last && d != NULL && !is_instance(d)) {
+         parse_error(&state.last_loc, "%pQ is not an interface in interface "
+                     "%pQ", id, vlog_ident2(iface));
+         first = NULL;
+      }
+
+      if (optional(tLSQUARE)) {
+         vlog_add_param(mr, p_constant_expression());
+         consume(tRSQUARE);
+      }
+
+      vlog_set_loc(mr, CURRENT_LOC);
+      path = mr;
+
+      if (is_last)
+         break;
+
+      iface = iface != NULL ? nested_interface(iface, id) : interface_of(d);
+
+      consume(tDOT);
+   }
+
+   if (first == NULL)
+      return NULL;
+   else if (module_node == NULL || (vlog_flags(module_node) & VLOG_F_NESTED)) {
+      parse_error(CURRENT_LOC, "sorry, a type from an interface cannot be "
+                  "used in a nested module");
+      return NULL;
+   }
+   else if (!is_module_level(first)) {
+      parse_error(CURRENT_LOC, "sorry, a type cannot be taken from an "
+                  "interface which is declared in a generate block");
+      return NULL;
+   }
+
+   return path;
+}
+
+static void p_interface_typedef(vlog_node_t v)
+{
+   // Sets the type of a declaration before its name is known
+
+   vlog_node_t path = p_interface_type();
+   vlog_set_type(v, implicit_type());
+   vlog_set_flags(v, VLOG_F_TYPE_PARAM);
+
+   // Without a value this only suppresses other errors
+   if (path != NULL)
+      vlog_set_value(v, path);
+}
+
+static vlog_node_t hoist_interface_type(vlog_node_t v)
+{
+   // The types of a module are all found before the rest of it is elaborated
+   // so the one in a block is the name of another in the module
+
+   if (!vlog_has_value(v))
+      return v;
+
+   vlog_set_ident(v, unique_name(istr(vlog_ident(v)), vlog_loc(v)));
+   vlog_add_decl(module_node, v);
+
+   vlog_node_t alias = vlog_new(V_TYPE_DECL);
+   vlog_set_loc(alias, vlog_loc(v));
+   vlog_set_type(alias, v);
+   return alias;
+}
+
+static vlog_node_t p_type_declaration(vlog_node_t parent)
 {
    // typedef data_type type_identifier { variable_dimension } ;
    //   | typedef interface_instance_identifier constant_bit_select .
@@ -13531,8 +13729,20 @@ static vlog_node_t p_type_declaration(void)
    }
 
    vlog_node_t v = vlog_new(V_TYPE_DECL);
-   vlog_set_type(v, p_data_type());
-   vlog_set_ident(v, p_identifier());
+   const bool is_iface = scan_interface_type();
+   if (is_iface)
+      p_interface_typedef(v);
+   else
+      vlog_set_type(v, p_data_type());
+
+   ident_t id = p_identifier();
+   vlog_set_ident(v, id);
+
+   if (is_iface && (parent != module_node || peek() == tLSQUARE)) {
+      vlog_set_loc(v, CURRENT_LOC);
+      v = hoist_interface_type(v);
+      vlog_set_ident(v, id);
+   }
 
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_variable_dimension());
@@ -13689,7 +13899,7 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
    switch (peek()) {
    case tTYPEDEF:
       {
-         vlog_node_t v = p_type_declaration();
+         vlog_node_t v = p_type_declaration(parent);
          if (v != NULL)
             vlog_add_decl(parent, v);
       }
@@ -14632,9 +14842,23 @@ static void p_list_of_type_assignments(vlog_node_t parent, bool is_param)
          vlog_set_flags(v, VLOG_F_TYPE_PARAM);
 
       if (optional(tEQ)) {
-         vlog_node_t dt = p_data_type();
-         check_no_unpacked_dims(dt, "parameters");
-         vlog_set_type(v, dt);
+         if (!is_param && scan_interface_type()) {
+            // This is a common extension as 1800-2023 section 6.18 only
+            // has a typedef
+            ident_t id = vlog_ident(v);
+            p_interface_typedef(v);
+
+            if (parent != module_node) {
+               vlog_set_loc(v, CURRENT_LOC);
+               v = hoist_interface_type(v);
+               vlog_set_ident(v, id);
+            }
+         }
+         else {
+            vlog_node_t dt = p_data_type();
+            check_no_unpacked_dims(dt, "parameters");
+            vlog_set_type(v, dt);
+         }
       }
       else {
          vlog_set_type(v, implicit_type());   // No default
@@ -16254,7 +16478,7 @@ static void p_class_item(vlog_node_t class)
       break;
    case tTYPEDEF:
       {
-         vlog_node_t v = p_type_declaration();
+         vlog_node_t v = p_type_declaration(class);
          if (v != NULL)
             vlog_add_decl(class, v);
       }
@@ -23335,6 +23559,9 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    if (module_depth++ == 0)
       module_names = hset_new(16);
 
+   vlog_node_t save_module = module_node;
+   module_node = mod;
+
    vlog_symtab_push(symtab, mod);
 
    const unsigned first_item = check_items.count;
@@ -23428,6 +23655,7 @@ static vlog_node_t p_module_or_interface(token_t start, token_t end)
    }
 
    in_program = false;
+   module_node = save_module;
 
    add_implicit_instances(mod);
 

@@ -2108,6 +2108,14 @@ bool vlog_has_type_params(vlog_node_t v)
    return false;
 }
 
+bool vlog_is_interface_type(vlog_node_t v)
+{
+   // A type taken from an interface which is not known yet.  This is like a
+   // type parameter with a value found during elaboration.
+   return vlog_kind(v) == V_TYPE_DECL && (vlog_flags(v) & VLOG_F_TYPE_PARAM)
+      && vlog_has_value(v);
+}
+
 bool is_twostate_type(vlog_node_t dt)
 {
    switch (vlog_kind(dt)) {
@@ -3630,6 +3638,11 @@ vlog_node_t vlog_find_interface_port(tree_t where, ident_t id, int *nth)
    if (body == NULL || vlog_kind(body) != V_INST_BODY)
       return NULL;
 
+   return vlog_body_interface_port(body, id, nth);
+}
+
+vlog_node_t vlog_body_interface_port(vlog_node_t body, ident_t id, int *nth)
+{
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
@@ -4207,6 +4220,71 @@ static vlog_node_t type_dimension(vlog_node_t v, int nth, vlog_node_t *base)
    }
 
    return NULL;
+}
+
+bool vlog_same_declaration(vlog_node_t a, vlog_node_t b)
+{
+   // Each instance of an interface has its own copy of the structures
+   // declared in it.  True if A and B are copies of the same declaration
+   // and have the same size as far as this is known.
+
+   if (a == b)
+      return true;
+   else if (is_dependent_type(a) || is_dependent_type(b))
+      return true;   // Checked again when the type is known
+
+   const vlog_kind_t kind = vlog_kind(a);
+   if (kind != vlog_kind(b))
+      return false;
+
+   switch (kind) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         const int ndecls = vlog_decls(a);
+         if (ndecls != vlog_decls(b) || !loc_eq(vlog_loc(a), vlog_loc(b)))
+            return false;
+
+         for (int i = 0; i < ndecls; i++) {
+            if (!vlog_same_declaration(vlog_decl(a, i), vlog_decl(b, i)))
+               return false;
+         }
+
+         return true;
+      }
+   case V_ENUM_DECL:
+      return loc_eq(vlog_loc(a), vlog_loc(b));
+   case V_VAR_DECL:
+   case V_TYPE_DECL:
+   case V_DATA_TYPE:
+      break;
+   default:
+      return false;
+   }
+
+   if (kind == V_DATA_TYPE ? vlog_subkind(a) != vlog_subkind(b)
+       : vlog_ident(a) != vlog_ident(b))
+      return false;
+
+   const int nranges = vlog_ranges(a);
+   if (nranges != vlog_ranges(b) || vlog_has_type(a) != vlog_has_type(b))
+      return false;
+
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t ar = vlog_range(a, i), br = vlog_range(b, i);
+      if (vlog_subkind(ar) != vlog_subkind(br))
+         return false;
+      else if (vlog_is_dynamic_dim(ar))
+         continue;
+
+      int64_t aleft, aright, bleft, bright;
+      if (vlog_bounds(ar, &aleft, &aright) && vlog_bounds(br, &bleft, &bright)
+          && (aleft != bleft || aright != bright))
+         return false;
+   }
+
+   return !vlog_has_type(a) || vlog_same_declaration(vlog_type(a),
+                                                     vlog_type(b));
 }
 
 static bool type_part_signed(vlog_node_t v, int skip, vlog_node_t base)
@@ -5567,7 +5645,7 @@ bool vlog_same_interface(vlog_node_t type, vlog_node_t scope,
       case V_PARAM_DECL:
          break;
       case V_TYPE_DECL:
-         if (vlog_flags(p) & VLOG_F_TYPE_PARAM)
+         if ((vlog_flags(p) & VLOG_F_TYPE_PARAM) && !vlog_has_value(p))
             break;
          continue;
       default:

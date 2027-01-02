@@ -556,7 +556,8 @@ static void vlog_check_dynamic_types(vlog_node_t left, vlog_node_t right)
        || only_string(rmask) || ((lmask | rmask) & TM_REAL)) {
       if (lmask != rmask
           || ((lmask & TM_STRICT)
-              && vlog_get_type(lelem) != vlog_get_type(relem)))
+              && !vlog_same_declaration(vlog_get_type(lelem),
+                                        vlog_get_type(relem))))
          error_at(vlog_loc(right), "the elements of the arrays have "
                   "different types");
    }
@@ -872,7 +873,8 @@ static void vlog_check_same_type(vlog_node_t left, type_mask_t lmask,
          vlog_node_t ltype = vlog_value_type(left);
          vlog_node_t rtype = vlog_value_type(right);
 
-         if (ltype == rtype || ltype == NULL || rtype == NULL)
+         if (ltype == NULL || rtype == NULL
+             || vlog_same_declaration(ltype, rtype))
             ;
          else if (vlog_kind(ltype) == V_STRUCT_DECL
                   || vlog_kind(rtype) == V_STRUCT_DECL)
@@ -977,7 +979,8 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
       error_at(loc, "sorry, an unpacked array with elements of this type "
                "cannot be used as a whole here");
    else if (((lmask | rmask) & TM_STRUCT) != 0) {
-      if (lelem != relem)
+      if (lelem == NULL || relem == NULL
+          || !vlog_same_declaration(lelem, relem))
          error_at(loc, "the elements of the arrays have different types");
    }
    else if (lelem == NULL && relem == NULL) {
