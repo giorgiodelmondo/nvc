@@ -72,6 +72,7 @@ static vlog_symtab_t   *symtab;
 static vlog_node_t      last_attr;
 static hash_t          *instances;
 static hset_t          *module_names;
+static hset_t          *unsized_numbers;
 static unsigned         module_depth;
 static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
@@ -409,6 +410,7 @@ static bool p_template_method(void);
 static vlog_node_t p_constant_param_expression(void);
 static vlog_node_t scope_class(vlog_node_t d);
 static bool is_subroutine(vlog_node_t v);
+static void check_export(vlog_node_t parent, vlog_node_t pack, ident_t id);
 static bool is_object_property(vlog_node_t v);
 static bool scan_extern_body(void);
 static bool is_constructor(vlog_node_t v);
@@ -1129,6 +1131,22 @@ static ident_t p_system_tf_identifier(void)
       return error_marker();
 }
 
+static void attribute_value_cb(vlog_node_t v, void *context)
+{
+   if (!vlog_has_ref(v))
+      return;
+
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+      rule_at(vlog_loc(v), "the value of an attribute should be constant");
+      break;
+   default:
+      break;
+   }
+}
+
 static void p_attr_spec(void)
 {
    // attr_name [ = constant_expression ]
@@ -1138,7 +1156,8 @@ static void p_attr_spec(void)
    (void)p_identifier();
 
    if (optional(tEQ))
-      (void)p_constant_expression();
+      vlog_visit_only(p_constant_expression(), attribute_value_cb, NULL,
+                      V_REF);
 }
 
 static vlog_node_t p_attribute_instance(void)
@@ -1724,6 +1743,28 @@ static void p_struct_union_member(vlog_node_t v)
    consume(tSEMI);
 }
 
+static void check_enum_literal(vlog_node_t base, vlog_node_t value)
+{
+   // See 1800-2023 section 6.19
+
+   if (vlog_kind(base) != V_DATA_TYPE || vlog_has_type(base))
+      return;
+
+   const int nranges = vlog_ranges(base);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(base, i);
+      if (vlog_kind(vlog_left(r)) != V_NUMBER
+          || vlog_kind(vlog_right(r)) != V_NUMBER)
+         return;   // Not known here
+   }
+
+   const unsigned expect = vlog_bits(base);
+   const unsigned have = number_width(vlog_number(value));
+   if (have != expect)
+      rule_at(vlog_loc(value), "the number has %u bits but the base type of "
+              "the enumeration has %u", have, expect);
+}
+
 static void p_enum_name_declaration(vlog_node_t parent)
 {
    // enum_identifier [ [ integral_number [ : integral_number ] ] ]
@@ -1760,8 +1801,19 @@ static void p_enum_name_declaration(vlog_node_t parent)
    }
 
    vlog_node_t value = NULL;
-   if (optional(tEQ))
+   if (optional(tEQ)) {
+      bool sized = false;
+      if (peek() == tNUMBER) {
+         const token_t next = peek_nth(2);
+         sized = (next == tCOMMA || next == tRBRACE)
+            && state.tokenq[state.tokenq_tail].lval.str[0] != '\'';
+      }
+
       value = p_constant_expression();
+
+      if (sized)
+         check_enum_literal(vlog_type(parent), value);
+   }
 
    const int step = left <= right ? 1 : -1;
    for (int64_t i = left; i != right + step; i += step) {
@@ -1778,6 +1830,20 @@ static void p_enum_name_declaration(vlog_node_t parent)
          vlog_set_value(v, value);
 
       vlog_add_decl(parent, v);
+
+      vlog_node_t class = vlog_symtab_scope_class(symtab), owner;
+      if (class != NULL) {
+         vlog_node_t prev = vlog_class_member(class, vlog_ident(v), &owner);
+         if (prev != NULL && owner == class && vlog_kind(prev) != V_ENUM_NAME) {
+            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+            diag_printf(d, "duplicate declaration of %pQ", vlog_ident(v));
+            diag_hint(d, vlog_loc(prev), "%pQ was previously declared here",
+                      vlog_ident(v));
+            diag_hint(d, vlog_loc(v), "duplicate declaration");
+            diag_emit(d);
+         }
+      }
+
       vlog_symtab_put(symtab, v);
    }
 }
@@ -1913,7 +1979,7 @@ static vlog_node_t p_enum_base_type(void)
 
    case tLSQUARE:
       {
-         warn_at(&yylloc, "the base type of an enumeration needs a data type "
+         rule_at(&yylloc, "the base type of an enumeration needs a data type "
                  "before the range, logic is used");
 
          vlog_node_t v = logic_type();
@@ -3185,10 +3251,11 @@ static vlog_node_t p_instance_reference(ident_t id)
             vlog_set_left(last, end);
             vlog_set_right(last, one);
 
-            right = last;
+            vlog_add_param(mr, last);
+            vlog_add_param(mr, one);   // In the order of the declaration
          }
-
-         vlog_add_param(mr, right);
+         else
+            vlog_add_param(mr, right);
       }
 
       consume(tRSQUARE);
@@ -4638,6 +4705,33 @@ static bool is_global_clock(ident_t name)
    return len > 5 && strcmp(str + len - 5, "_gclk") == 0;
 }
 
+static void check_concat_sizes(vlog_node_t target, vlog_node_t value)
+{
+   // Called where the value must be a vector: the operands of a
+   // concatenation can be the elements of an unpacked array, queue or
+   // dynamic array
+
+   if (unsized_numbers == NULL || vlog_kind(value) != V_CONCAT)
+      return;
+   else if (target != NULL) {
+      if (vlog_kind(target) == V_CONCAT || vlog_kind(target) == V_STREAM
+          || vlog_is_unresolved_name(target) || vlog_is_array(target)
+          || vlog_is_dynamic(target) || vlog_is_string(target))
+         return;
+   }
+
+   const int nparams = vlog_params(value);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(value, i);
+      if (vlog_kind(p) == V_CONCAT)
+         check_concat_sizes(NULL, p);
+      else if (vlog_kind(p) == V_NUMBER && hset_contains(unsized_numbers, p))
+         rule_at(vlog_loc(p), "a number in a concatenation should have a "
+                 "size: this one is taken with %u bits",
+                 number_width(vlog_number(p)));
+   }
+}
+
 static vlog_node_t p_system_tf_call(vlog_kind_t kind)
 {
    // system_tf_identifier [ ( list_of_arguments ) ]
@@ -4736,6 +4830,13 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
       else
          p_list_of_arguments(v);
       consume(tRPAREN);
+   }
+
+   if (has_format_string(id) || subk == V_SYSTF_SIGNED
+       || subk == V_SYSTF_UNSIGNED) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         check_concat_sizes(NULL, vlog_param(v, i));
    }
 
    if (icmp(id, "$printtimescale") && vlog_params(v) == 0
@@ -5257,6 +5358,32 @@ static vlog_node_t p_mintypmax_expression(vlog_node_t dt)
    return e;
 }
 
+static vlog_node_t p_concatenation_operand(void)
+{
+   // expression
+
+   // The size of every operand must be known, see 1800-2023 section 11.4.12
+   bool unsized = false;
+   if (scan(tUNSNUM, tNUMBER)) {
+      const token_t next = peek_nth(2);
+      if (next == tCOMMA || next == tRBRACE) {
+         const char *str = state.tokenq[state.tokenq_tail].lval.str;
+         unsized = peek() == tUNSNUM || str[0] == '\'';
+      }
+   }
+
+   vlog_node_t v = p_expression();
+
+   if (unsized) {
+      if (unsized_numbers == NULL)
+         unsized_numbers = hset_new(16);
+
+      hset_insert(unsized_numbers, v);   // See check_concat_sizes
+   }
+
+   return v;
+}
+
 static vlog_node_t p_concatenation(vlog_node_t head)
 {
    // { expression { , expression } }
@@ -5265,14 +5392,14 @@ static vlog_node_t p_concatenation(vlog_node_t head)
 
    if (head == NULL) {
       consume(tLBRACE);
-      head = p_expression();
+      head = p_concatenation_operand();
    }
 
    vlog_node_t v = vlog_new(V_CONCAT);
    vlog_add_param(v, head);
 
    while (optional(tCOMMA))
-      vlog_add_param(v, p_expression());
+      vlog_add_param(v, p_concatenation_operand());
 
    consume(tRBRACE);
 
@@ -5445,6 +5572,7 @@ static vlog_node_t p_package_scope(void)
 
 static vlog_node_t p_assignment_pattern_expression(vlog_node_t dt);
 static vlog_node_t p_dynamic_array_new(vlog_node_t dt);
+static bool is_template(vlog_node_t v);
 
 static vlog_node_t p_class_scope(vlog_node_t v)
 {
@@ -5457,6 +5585,11 @@ static vlog_node_t p_class_scope(vlog_node_t v)
          drop_tokens_until(&state, tID);
          return NULL;
       }
+
+      // See 1800-2023 section 8.25.1
+      if (is_template(v))
+         rule_at(&state.last_loc, "class %pQ has parameters and should be "
+                 "followed by #() before ::", vlog_ident(v));
 
       consume(tSCOPE);
 
@@ -5528,6 +5661,7 @@ static vlog_node_t p_type_identifier(void)
 
    if (peek_scope() == 0) {
       ident_t id = p_identifier();
+      vlog_symtab_used(symtab, id, &state.last_loc);
       return unadorned_class(get_data_type(id), id);
    }
 
@@ -6326,6 +6460,7 @@ static vlog_node_t p_primary(void)
          break;
       }
       else if (peek_scope() && peek_nth(peek_scope() + 1) == tNEW) {
+         vlog_symtab_used(symtab, peek_ident(1), &state.last_loc);
          // Object of a class derived from that of the target
          head = p_typed_new();
          break;
@@ -6530,8 +6665,12 @@ static vlog_binary_t p_binary_operator(void)
    case tPOWER:      return V_BINARY_EXP;
    case tCARET:      return V_BINARY_XOR;
    case tTILDECARET: return V_BINARY_XNOR;
-   case tTILDEAMP:   return V_BINARY_NAND;
-   case tTILDEBAR:   return V_BINARY_NOR;
+   case tTILDEAMP:
+      rule_at(&state.last_loc, "the ~& operator should have only one operand");
+      return V_BINARY_NAND;
+   case tTILDEBAR:
+      rule_at(&state.last_loc, "the ~| operator should have only one operand");
+      return V_BINARY_NOR;
    case tPLUS:
    default:          return V_BINARY_PLUS;
    }
@@ -7756,6 +7895,7 @@ static vlog_node_t p_blocking_assignment(vlog_node_t lhs)
       // Fall-through
    default:
       vlog_set_value(v, p_pattern_or_expression(lhs));
+      check_concat_sizes(lhs, vlog_value(v));
       break;
    }
 
@@ -7833,6 +7973,20 @@ static void mark_nonblocking_target(vlog_node_t v)
    }
 }
 
+static void automatic_event_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 6.21
+
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) == V_LOCAL_DECL && !(vlog_flags(d) & VLOG_F_STATIC)
+       && !vlog_has_objects(d))
+      rule_at(vlog_loc(v), "automatic variable %pQ should not be used in the "
+              "event control of a non-blocking assignment", vlog_ident(v));
+}
+
 static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
 {
    // variable_lvalue <= [ delay_or_event_control ] expression
@@ -7851,6 +8005,7 @@ static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
       ctrl = p_delay_or_event_control();
 
    vlog_set_value(v, p_pattern_or_expression(lhs));
+   check_concat_sizes(lhs, vlog_value(v));
 
    vlog_set_loc(v, CURRENT_LOC);
 
@@ -7860,6 +8015,8 @@ static vlog_node_t p_nonblocking_assignment(vlog_node_t lhs)
       vlog_set_delay(v, ctrl);
       return v;
    }
+
+   vlog_visit_only(ctrl, automatic_event_cb, NULL, V_REF);
 
    vlog_node_t b = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(b, CURRENT_LOC);
@@ -9035,7 +9192,15 @@ static vlog_node_t p_procedural_continuous_assignment(void)
    switch (one_of(tASSIGN, tDEASSIGN, tFORCE, tRELEASE)) {
    case tASSIGN:
    default:
-      return p_variable_assignment(V_ASSIGN);
+      {
+         // See 1800-2023 section 10.6.1
+         vlog_node_t v = p_variable_assignment(V_ASSIGN);
+         const vlog_kind_t kind = vlog_kind(vlog_target(v));
+         if (kind == V_BIT_SELECT || kind == V_PART_SELECT)
+            rule_at(vlog_loc(vlog_target(v)), "the target of a procedural "
+                    "continuous assignment should be a whole variable");
+         return v;
+      }
    case tDEASSIGN:
       {
          vlog_node_t v = vlog_new(V_DEASSIGN);
@@ -11196,8 +11361,10 @@ static vlog_node_t p_labelled_statement(ident_t id)
       bool found = false;
       vlog_visit(s, find_block_cb, &found);
 
-      if (!found)
+      if (!found) {
+         vlog_symtab_put_label(symtab, b);
          return s;
+      }
    }
 
    vlog_symtab_put_block(symtab, b, b);
@@ -13064,6 +13231,7 @@ static vlog_node_t p_net_assignment(vlog_node_t delay, vlog_node_t strength)
    consume(tEQ);
 
    vlog_set_value(v, p_pattern_or_expression(vlog_target(v)));
+   check_concat_sizes(vlog_target(v), vlog_value(v));
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -13148,6 +13316,7 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
 
    if (optional(tEQ)) {
       vlog_node_t e = p_pattern_or_expression(v);
+      check_concat_sizes(v, e);
       if (value != NULL)
          *value = e;
       else
@@ -13869,6 +14038,24 @@ static vlog_node_t p_package_import_item(void)
    return v;
 }
 
+static void check_export(vlog_node_t parent, vlog_node_t pack, ident_t id)
+{
+   // See 1800-2023 section 26.6
+
+   bool imported = false;
+   const int ndecls = vlog_decls(parent);
+   for (int i = 0; i < ndecls && !imported; i++) {
+      vlog_node_t d = vlog_decl(parent, i);
+      if (vlog_kind(d) == V_IMPORT_DECL && vlog_has_ref(d)
+          && vlog_ref(d) == pack)
+         imported = !vlog_has_ident(d) || vlog_ident(d) == id;
+   }
+
+   if (!imported)
+      rule_at(&state.last_loc, "%pQ is exported but was not imported from "
+              "package %pQ", id, vlog_ident2(pack));
+}
+
 static void p_package_export_declaration(vlog_node_t parent)
 {
    // export *::* ;
@@ -13900,6 +14087,8 @@ static void p_package_export_declaration(vlog_node_t parent)
                 && vlog_symtab_query_package(symtab, pack, id) == NULL)
                parse_error(&state.last_loc, "package %pQ does not contain a "
                            "declaration of %pQ", vlog_ident2(pack), id);
+            else if (pack != NULL)
+               check_export(parent, pack, id);
          }
          else
             one_of(tTIMES, tID);
@@ -14900,7 +15089,7 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
 
 static void p_list_of_param_assignments(vlog_node_t parent,
                                         vlog_node_t datatype,
-                                        vlog_kind_t kind)
+                                        vlog_kind_t kind, bool in_header)
 {
    // param_assignment { , param_assignment }
 
@@ -14909,6 +15098,12 @@ static void p_list_of_param_assignments(vlog_node_t parent,
    do {
       vlog_node_t v = p_param_assignment(datatype, kind);
       vlog_symtab_put(symtab, v);
+
+      // See 1800-2023 section 6.20.1
+      if (kind == V_PARAM_DECL && !vlog_has_value(v) && !in_header)
+         strict_at(vlog_loc(v), "parameter %pQ which is not in the parameter "
+                 "port list should have a default value", vlog_ident(v));
+
       vlog_add_decl(parent, v);
 
       // In the header the next name may be the type of another parameter
@@ -14980,7 +15175,7 @@ static void p_list_of_type_assignments(vlog_node_t parent, bool is_param)
    } while (peek_nth(2) == tID && peek_nth(3) != tID && optional(tCOMMA));
 }
 
-static void p_parameter_declaration(vlog_node_t mod)
+static void p_parameter_declaration(vlog_node_t mod, bool in_header)
 {
    // parameter data_type_or_implicit list_of_param_assignments
    //   | parameter type list_of_type_assignments
@@ -14995,7 +15190,7 @@ static void p_parameter_declaration(vlog_node_t mod)
    }
 
    vlog_node_t dt = p_data_type_or_implicit();
-   p_list_of_param_assignments(mod, dt, param_kind);
+   p_list_of_param_assignments(mod, dt, param_kind, in_header);
 }
 
 static void p_local_parameter_declaration(vlog_node_t parent)
@@ -15013,7 +15208,7 @@ static void p_local_parameter_declaration(vlog_node_t parent)
    }
 
    vlog_node_t dt = p_data_type_or_implicit();
-   p_list_of_param_assignments(parent, dt, V_LOCALPARAM);
+   p_list_of_param_assignments(parent, dt, V_LOCALPARAM, false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -15330,6 +15525,10 @@ static vlog_node_t class_container(void)
 static void add_class_member(vlog_node_t class, vlog_node_t d, ident_t id)
 {
    // Add a reference to a method or static member
+
+   if (vlog_symtab_scope_class(symtab) == class)
+      vlog_symtab_check_use(symtab, id, vlog_loc(d), is_subroutine(d),
+                            is_subroutine(d));
 
    vlog_node_t owner, prev = vlog_class_member(class, id, &owner);
    if (prev != NULL && owner == class) {
@@ -16102,8 +16301,10 @@ static void p_class_property(vlog_node_t class, class_qualifier_t qual)
          vlog_node_t owner, prev = vlog_class_member(class, id, &owner);
          if (prev != NULL && owner == class)
             add_class_member(class, v, id);   // Reports the error
-         else
+         else {
+            vlog_symtab_check_use(symtab, id, vlog_loc(v), false, false);
             vlog_add_decl(class, v);
+         }
       }
 
       if (optional(tEQ)) {
@@ -16459,6 +16660,11 @@ static void p_extern_body(bool is_task, vlog_node_t dt)
    if (!is_class(class))
       parse_error(&state.last_loc, "%pQ is not a class", cname);
    else {
+      // See 1800-2023 section 8.24
+      if (vlog_symtab_in_outer_scope(symtab, class))
+         rule_at(&state.last_loc, "the body of a method of class %pQ should "
+                 "be in the same scope as the class", cname);
+
       vlog_node_t owner = NULL;
       v = vlog_class_member(class, id, &owner);
       if (v == NULL || owner != class || !is_subroutine(v)
@@ -16622,7 +16828,7 @@ static void p_class_item(vlog_node_t class)
       consume(tSEMI);
       break;
    case tPARAMETER:
-      p_parameter_declaration(class);
+      p_parameter_declaration(class, false);
       check_member_names(class, ndecls);
       consume(tSEMI);
       break;
@@ -18552,7 +18758,7 @@ static void p_block_item_declaration(vlog_node_t parent)
       consume(tSEMI);
       break;
    case tPARAMETER:
-      p_parameter_declaration(parent);
+      p_parameter_declaration(parent, false);
       consume(tSEMI);
       break;
    default:
@@ -18646,7 +18852,7 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       consume(tSEMI);
       break;
    case tPARAMETER:
-      p_parameter_declaration(parent);
+      p_parameter_declaration(parent, false);
       consume(tSEMI);
       break;
    case tVIRTUAL:
@@ -19252,6 +19458,12 @@ static void p_loop_generate_construct(vlog_node_t parent)
    consume(tSEMI);
 
    vlog_set_right(v, p_genvar_iteration());
+
+   vlog_node_t step = vlog_target(vlog_stmt(vlog_right(v), 0));
+   if (this.decl != NULL && vlog_has_ref(step)
+       && vlog_ref(step) != this.decl)
+      parse_error(vlog_loc(step), "the iteration of a loop generate construct "
+                  "must change genvar %pQ", vlog_ident(this.decl));
 
    consume(tRPAREN);
 
@@ -20901,6 +21113,10 @@ static void p_delayed_data_or_reference(vlog_node_t event)
    vlog_node_t target = p_net_lvalue();
    vlog_symtab_set_implicit(symtab, V_NET_NONE);
 
+   if (vlog_kind(target) != V_CONCAT && !vlog_is_net(target))
+      rule_at(vlog_loc(target), "a delayed signal of a timing check should be "
+              "a net");
+
    for (int i = 0; i < delayed_nets.count; i++) {
       if (same_terminal(vlog_target(delayed_nets.items[i]), target))
          return;   // Used in several timing checks
@@ -21008,6 +21224,12 @@ static vlog_node_t p_period_timing_check(void)
 
    vlog_node_t v = vlog_new(V_TCHECK);
    vlog_set_subkind(v, V_TCHECK_PERIOD);
+
+   if (!scan(tPOSEDGE, tNEGEDGE, tEDGE)) {
+      (void)peek();
+      rule_at(&state.last_loc, "the reference event of $period should have an "
+              "edge: every change of the signal is used");
+   }
 
    vlog_node_t ref = p_controlled_timing_check_event();
    vlog_add_param(v, ref);
@@ -21621,7 +21843,7 @@ static void p_list_of_port_connections(vlog_node_t inst)
 
          // The ports are still connected as written
          if (ordered && !mixed) {
-            warn_at(CURRENT_LOC, "named and ordered port connections should "
+            rule_at(CURRENT_LOC, "named and ordered port connections should "
                     "not be mixed");
             mixed = true;
          }
@@ -22714,6 +22936,7 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tMODULE:
    case tPROGRAM:
    case tINTERFACE:
+      check_program_item("another module, interface or program");
       p_nested_module(mod);
       break;
    default:
@@ -22940,7 +23163,7 @@ static void p_ansi_port_declaration(vlog_node_t mod, v_port_kind_t *kind,
    }
    else {
       // The same rule applies here but this is more often a mistake
-      warn_at(&state.last_loc, "port %pQ without a direction is treated as "
+      rule_at(&state.last_loc, "port %pQ without a direction is treated as "
               "an input port", id);
       *kind = V_PORT_INPUT;
    }
@@ -23014,7 +23237,7 @@ static void p_parameter_port_declaration(vlog_node_t mod, vlog_kind_t kind)
 
    switch (peek()) {
    case tPARAMETER:
-      p_parameter_declaration(mod);
+      p_parameter_declaration(mod, true);
       break;
    case tLOCALPARAM:
       p_local_parameter_declaration(mod);
@@ -23026,7 +23249,7 @@ static void p_parameter_port_declaration(vlog_node_t mod, vlog_kind_t kind)
    default:
       {
          vlog_node_t datatype = p_data_type();
-         p_list_of_param_assignments(mod, datatype, kind);
+         p_list_of_param_assignments(mod, datatype, kind, true);
       }
       break;
    }
@@ -23053,7 +23276,7 @@ static void p_parameter_port_list(vlog_node_t mod)
             kind = V_LOCALPARAM;
 
          if (peek() == tID && !scan_type_identifier())
-            p_list_of_param_assignments(mod, implicit_type(), kind);
+            p_list_of_param_assignments(mod, implicit_type(), kind, true);
          else
             p_parameter_port_declaration(mod, kind);
       } while(optional(tCOMMA));

@@ -236,6 +236,17 @@ Valid levels are
 .Cm failure ,
 and
 .Cm none .
+.\" --strict
+.It Fl \-strict
+Treat broken rules of the language as errors.  Without this option a
+broken rule is only a warning when the simulation does what was most
+likely meant, for example an integer assigned to a SystemVerilog
+enumeration without a cast, and some rules which are often broken without
+any harm are not reported at all.  Give the option before
+.Fl a
+and
+.Fl e
+as some rules are checked when the design is elaborated.
 .\" --version
 .It Fl v , -version
 Display version and copyright information.

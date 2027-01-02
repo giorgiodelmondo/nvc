@@ -122,6 +122,10 @@ void wrapped_vprintf(const char *fmt, va_list ap);
 
 diag_t *_pedantic_diag(const loc_t *loc, int *warned, bool *error);
 
+// A rule of the language is broken but the simulation does what was most
+// likely intended: an error only with the --strict option
+diag_t *rule_diag(const loc_t *loc);
+
 // Accessors for use in unit tests
 diag_level_t diag_get_level(diag_t *d);
 const char *diag_get_text(diag_t *d);

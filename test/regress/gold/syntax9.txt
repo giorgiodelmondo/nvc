@@ -810,6 +810,7 @@ exit 0
           3          0         24
 module m; initial $display($bits(5), $bits(8'h1), $bits("ab"), $bits(1.5), $bits({4'h1, 3'b0})); endmodule
 exit 0
+  :1:70: warning: the argument of $bits should not be a real value
          32          8         16         64          7
 module m; logic [3:0] a = 5; initial begin $display($countones(a), $onehot(a), $onehot0(a), $isunknown(a), $countbits(a, '1, 'x)); $display($signed(a), $unsigned(-1)); $display(signed'(a), unsigned'(a), 8'(a), int'(2.7), real'(3), string'("a"), logic'(3)); end endmodule
 exit 0

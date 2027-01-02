@@ -200,9 +200,10 @@ static void analyse_file(const char *file, cmd_state_t *state)
    case SOURCE_VHDL:
       {
          lib_t work = lib_work();
-         int base_errors = 0;
+         int base_errors = 0, nunits = 0;
          tree_t unit;
          while (base_errors = error_count(), (unit = parse())) {
+            nunits++;
             if (error_count() == base_errors) {
                lib_put(work, unit);
 
@@ -211,6 +212,11 @@ static void analyse_file(const char *file, cmd_state_t *state)
             }
             else
                lib_put_error(work, unit);
+         }
+
+         if (nunits == 0 && error_count() == 0) {
+            const loc_t loc = get_loc(1, 0, 1, 0, loc_file_ref(file, NULL));
+            rule_at(&loc, "file %s does not contain any design unit", file);
          }
       }
       break;
@@ -2914,6 +2920,8 @@ static void usage(void)
            { "--std={1993,..,2019}", "VHDL standard revision to use" },
            { "--stderr={note,warning,error,failure,none}",
              "Print messages of this severity level or higher to stderr" },
+           { "--strict",
+             "Report broken language rules as errors and not as warnings" },
            { "-v, --version", "Display version and copyright information" },
            { "--vhpi-debug", "Report VHPI errors as diagnostic messages" },
            { "--vhpi-trace", "Trace VHPI calls and events" },
@@ -3274,6 +3282,7 @@ int main(int argc, char **argv)
       { "vhpi-debug",    no_argument,       0, 'D' },
       { "vhpi-trace",    no_argument,       0, 'T' },
       { "seed",          required_argument, 0, 'S' },
+      { "strict",        no_argument,       0, 'R' },
       { 0, 0, 0, 0 }
    };
 
@@ -3351,6 +3360,9 @@ int main(int argc, char **argv)
          break;
       case 'W':
          opt_set_int(OPT_IEEE_WARNINGS, parse_ieee_warnings(optarg));
+         break;
+      case 'R':
+         opt_set_int(OPT_STRICT, 1);
          break;
       case 'S':
          opt_set_int(OPT_RANDOM_SEED, parse_int(optarg));

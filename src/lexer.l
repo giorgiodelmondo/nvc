@@ -405,6 +405,9 @@ PROTECT           ?i:protect
 
 <PSTRING>"%%"            { string_append("%"); }
 <PSTRING>"%"             { return string_end(); }
+<PSTRING>"\""           { rule_at(&yylloc, "a string between %% characters "
+                                   "may not contain a quotation mark");
+                           string_append(yytext); }
 <PSTRING>"\n"            { return report_unterminated_string(); }
 <PSTRING>.               { string_append(yytext); }
 
@@ -1085,6 +1088,7 @@ PROTECT           ?i:protect
 <C_COMMENT><<EOF>>       { error_at(&yylloc, "unterminated block comment");
                            BEGIN(comment_caller);
                            return 0; }
+<STRING,PSTRING><<EOF>>   { return report_unterminated_string(); }
 <*><<EOF>>               { return 0; }
 <*>.                     { TOKEN(tERROR); }
 

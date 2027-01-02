@@ -1177,6 +1177,8 @@ static tree_t simp_case(tree_t t)
 
       // This choice is always executed
 
+      bounds_check_choices(t);
+
       tree_list_t drivers = AINIT;
       for (int k = 0; k < nstmts; k++) {
          if (i != k && !simp_find_drivers(tree_stmt(t, k), &drivers)) {

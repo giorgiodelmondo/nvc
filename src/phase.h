@@ -36,6 +36,7 @@ void simplify_global(tree_t top, hash_t *generics, jit_t *jit,
                      unit_registry_t *ur, mir_context_t *mc);
 
 // Perform static bounds checking
+void bounds_check_choices(tree_t t);
 void bounds_check(tree_t top);
 
 // Elaborate top level design units

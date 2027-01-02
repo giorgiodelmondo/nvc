@@ -412,6 +412,37 @@ void warn_at(const loc_t *loc, const char *fmt, ...)
    diag_emit(d);
 }
 
+void rule_at(const loc_t *loc, const char *fmt, ...)
+{
+   diag_t *d = rule_diag(loc);
+
+   va_list ap;
+   va_start(ap, fmt);
+   diag_vprintf(d, fmt, ap);
+   va_end(ap);
+
+   diag_emit(d);
+}
+
+void strict_at(const loc_t *loc, const char *fmt, ...)
+{
+   // For rules which are often broken without any harm
+
+   if (!opt_get_int(OPT_STRICT))
+      return;
+
+   diag_t *d = diag_new(DIAG_ERROR, loc);
+
+   va_list ap;
+   va_start(ap, fmt);
+   diag_vprintf(d, fmt, ap);
+   va_end(ap);
+
+   diag_hint(d, NULL, "this is only reported with the $bold$--strict$$ "
+             "option");
+   diag_emit(d);
+}
+
 void note_at(const loc_t *loc, const char *fmt, ...)
 {
    diag_t *d = diag_new(DIAG_NOTE, loc);

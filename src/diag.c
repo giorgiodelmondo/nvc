@@ -1269,3 +1269,14 @@ diag_t *_pedantic_diag(const loc_t *loc, int *warned, bool *error)
    else
       return NULL;
 }
+
+diag_t *rule_diag(const loc_t *loc)
+{
+   if (!opt_get_int(OPT_STRICT))
+      return diag_new(DIAG_WARN, loc);
+
+   diag_t *d = diag_new(DIAG_ERROR, loc);
+   diag_hint(d, NULL, "this is only a warning without the "
+             "$bold$--strict$$ option");
+   return d;
+}

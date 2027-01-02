@@ -49,6 +49,15 @@ typedef struct {
    const char *skipped;   // Declaration without a node in the syntax tree
 } vlog_symbol_t;
 
+typedef struct {
+   const vlog_scope_t *found;      // Scope with the declaration
+   vlog_node_t         decl;
+   loc_t               loc;
+   unsigned            when;
+   bool                imported;   // By a wildcard import of this scope
+   bool                is_call;
+} vlog_use_t;
+
 typedef struct _vlog_symtab {
    vlog_scope_t    *top;
    hash_t          *scopes;
@@ -59,6 +68,10 @@ typedef struct _vlog_symtab {
    unsigned         ndisable;
    vlog_symbol_t    member;     // Last member of a class that was found
    vlog_missing_t  *missing;    // Members missing in a generate block
+   hash_t          *uses;       // Last use of a name from an outer scope
+   unsigned         clock;
+   vlog_scope_t    *found;      // Result of the last search
+   bool             imported;
 } vlog_symtab_t;
 
 typedef struct _vlog_scope {
@@ -72,6 +85,8 @@ typedef struct _vlog_scope {
    scope_list_t   imports;
    block_list_t   blocks;
    node_list_t    nested;    // Named blocks inside blocks without a name
+   block_list_t   labels;    // Names of immediate assertions
+   unsigned       opened;    // Value of the clock
    bool           suppress;
 } vlog_scope_t;
 
@@ -86,6 +101,7 @@ vlog_symtab_t *vlog_symtab_new(void)
    vlog_symtab_t *st = xcalloc(sizeof(vlog_symtab_t));
    st->pool     = pool_new();
    st->scopes   = hash_new(16);
+   st->uses     = hash_new(64);
    st->implicit = V_NET_NONE;
 
    return st;
@@ -96,6 +112,7 @@ void vlog_symtab_free(vlog_symtab_t *st)
    assert(st->top == NULL);
    pool_free(st->pool);
    hash_free(st->scopes);
+   hash_free(st->uses);
    ghash_free(st->builtins);
    free(st);
 }
@@ -160,8 +177,11 @@ static const vlog_symbol_t *scope_find(const vlog_scope_t *s, ident_t name)
 static const vlog_symbol_t *symbol_for(vlog_symtab_t *st, ident_t name)
 {
    st->ambiguous = NULL;
+   st->imported = false;
 
    for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      st->found = s;
+
       const vlog_symbol_t *sym = scope_find(s, name);
       if (sym != NULL)
          return sym;
@@ -185,11 +205,78 @@ static const vlog_symbol_t *symbol_for(vlog_symtab_t *st, ident_t name)
             st->ambiguous = it->node;
       }
 
-      if (sym != NULL)
+      if (sym != NULL) {
+         st->imported = true;
          return sym;
+      }
    }
 
    return NULL;
+}
+
+static void record_use(vlog_symtab_t *st, ident_t name, vlog_node_t decl,
+                       const loc_t *loc, bool is_call)
+{
+   // Remember the last use of a name from an outer scope or a wildcard
+   // import: it cannot be declared again in the scopes around the use
+
+   if (st->found == st->top && !st->imported)
+      return;
+
+   vlog_use_t *u = hash_get(st->uses, name);
+   if (u == NULL) {
+      u = pool_calloc(st->pool, sizeof(vlog_use_t));
+      hash_put(st->uses, name, u);
+   }
+
+   u->found    = st->found;
+   u->decl     = decl;
+   u->loc      = *loc;
+   u->when     = ++(st->clock);
+   u->imported = st->imported;
+   u->is_call  = is_call;
+}
+
+void vlog_symtab_used(vlog_symtab_t *st, ident_t name, const loc_t *loc)
+{
+   const vlog_symbol_t *sym = symbol_for(st, name);
+   if (sym != NULL && sym->node != NULL && sym->node != POISON_NODE)
+      record_use(st, name, sym->node, loc, false);
+}
+
+void vlog_symtab_check_use(vlog_symtab_t *st, ident_t name, const loc_t *loc,
+                           bool is_subr, bool whole_scope)
+{
+   // See 1800-2023 sections 23.9 and 26.3.  The names used before the
+   // declaration still have the earlier meaning.  This is only wrong for
+   // a name from a wildcard import, for a call, and if the name declared
+   // later is visible in the whole scope.
+
+   const vlog_use_t *u = hash_get(st->uses, name);
+   if (u == NULL || u->when <= st->top->opened)
+      return;
+   else if (is_subr && u->is_call)
+      return;   // The declaration may follow the call
+   else if (!u->imported && (u->found == st->top
+                             || (!u->is_call && !whole_scope)))
+      return;
+
+   const vlog_scope_t *s = st->top;
+   while (s != NULL && s != u->found)
+      s = s->parent;
+
+   if (s == NULL || loc_eq(&(u->loc), loc) || st->top->suppress)
+      return;
+
+   diag_t *d = rule_diag(loc);
+   diag_printf(d, "%pQ is declared after it was used in this scope with "
+               "another meaning", name);
+   diag_hint(d, &(u->loc), "used here");
+   diag_hint(d, vlog_loc(u->decl), "this declaration was used");
+   diag_hint(d, loc, "later declaration");
+   diag_emit(d);
+
+   hash_delete(st->uses, name);
 }
 
 void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v)
@@ -197,6 +284,7 @@ void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v)
    vlog_scope_t *s = pool_calloc(st->pool, sizeof(vlog_scope_t));
    s->parent    = st->top;
    s->container = v;
+   s->opened    = ++(st->clock);
 
    st->top = s;
 }
@@ -600,7 +688,7 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
       vlog_node_t d = vlog_symtab_query(st, vlog_ident(v));
       if (d != NULL && vlog_kind(v) == V_REF) {
          if (can_declare_later(st, d) && !depends_on_itself(v, d)) {
-            diag_t *w = diag_new(DIAG_WARN, vlog_loc(v));
+            diag_t *w = rule_diag(vlog_loc(v));
             diag_printf(w, "%pQ is used before its declaration", vlog_ident(v));
             diag_hint(w, vlog_loc(v), "used here");
             diag_hint(w, vlog_loc(d), "declared here");
@@ -698,6 +786,7 @@ void vlog_symtab_pop(vlog_symtab_t *st)
 
    ACLEAR(s->imports);
    ACLEAR(s->blocks);
+   ACLEAR(s->labels);
    ACLEAR(s->nested);
 
    st->top = s->parent;
@@ -1136,6 +1225,12 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
    else if (sym->node != POISON_NODE) {
       vlog_set_ref(v, sym->node);
 
+      if (sym != &(st->member)) {
+         const vlog_kind_t kind = vlog_kind(v);
+         record_use(st, name, sym->node, vlog_loc(v),
+                    kind == V_USER_FCALL || kind == V_USER_TCALL);
+      }
+
       switch (vlog_kind(v)) {
       case V_USER_FCALL:
       case V_USER_TCALL:
@@ -1217,6 +1312,38 @@ void vlog_symtab_put_block(vlog_symtab_t *st, vlog_node_t b, vlog_node_t group)
 
    const vlog_block_t new = { .node = b, .group = group };
    APUSH(s->blocks, new);
+
+   if (st->top->container != NULL
+       && vlog_kind(st->top->container) == V_FUNC_DECL
+       && vlog_ident(st->top->container) == name)
+      rule_at(vlog_loc(b), "the block has the same name as function %pQ which "
+              "contains it", name);
+}
+
+void vlog_symtab_put_label(vlog_symtab_t *st, vlog_node_t b)
+{
+   // The name of an immediate assertion is that of a block around it, see
+   // 1800-2023 section 16.3, but nothing can refer to it
+
+   ident_t name = vlog_ident(b);
+   vlog_scope_t *s = st->top;
+
+   for (int i = 0; i < s->labels.count; i++) {
+      vlog_node_t prev = s->labels.items[i].node;
+      if (vlog_ident(prev) == name) {
+         diag_t *d = rule_diag(vlog_loc(b));
+         diag_printf(d, "duplicate assertion label %pQ", name);
+         diag_hint(d, vlog_loc(prev), "%pQ was previously declared here", name);
+         diag_hint(d, vlog_loc(b), "duplicate label");
+         diag_emit(d);
+         return;
+      }
+   }
+
+   const vlog_block_t new = { .node = b };
+   APUSH(s->labels, new);
+
+   vlog_symtab_check_use(st, name, vlog_loc(b), false, true);
 }
 
 void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
@@ -1259,8 +1386,17 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
                   // The members of the type may be used in the body
                   vlog_node_t type = vlog_type(sym->node);
                   if (is_implicit_data_type(type) && vlog_ranges(type) == 0
-                      && !(vlog_flags(type) & VLOG_F_SIGNED))
-                     vlog_set_type(sym->node, vlog_type(v));
+                      && !(vlog_flags(type) & VLOG_F_SIGNED)) {
+                     vlog_node_t dt = vlog_type(v);
+                     if (vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) > 0
+                         && (vlog_subkind(dt) == DT_LOGIC
+                             || vlog_subkind(dt) == DT_BIT))
+                        rule_at(vlog_loc(v), "the declaration of argument %pQ "
+                                "does not have the range which is given here",
+                                name);
+
+                     vlog_set_type(sym->node, dt);
+                  }
                }
                return;
             default:
@@ -1281,6 +1417,9 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
       // 1800-2023 section 13.4.1
       report_duplicate(st, v, st->top->container);
    }
+   else
+      vlog_symtab_check_use(st, name, vlog_loc(v), is_subroutine(v),
+                            is_subroutine(v));
 
    sym->node = v;
 
@@ -1502,6 +1641,14 @@ ident_t vlog_symtab_static_name(vlog_symtab_t *st)
    return qual;
 }
 
+vlog_node_t vlog_symtab_scope_class(vlog_symtab_t *st)
+{
+   // The class if the current scope is that of its members
+
+   vlog_node_t c = st->top->container;
+   return c != NULL && vlog_kind(c) == V_CLASS_DECL ? c : NULL;
+}
+
 vlog_node_t vlog_symtab_class(vlog_symtab_t *st, unsigned nth)
 {
    // Class which contains the current scope counting from the innermost
@@ -1610,8 +1757,12 @@ static vlog_scope_t *scope_for_package(vlog_symtab_t *st, vlog_node_t pack)
    st->top = s;
 
    const int ndecls = vlog_decls(pack);
-   for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(pack, i);
+   for (int i = 0; i < ndecls * 2; i++) {
+      // The declarations of the package hide those which are exported
+      vlog_node_t d = vlog_decl(pack, i % ndecls);
+      if ((vlog_kind(d) == V_EXPORT_DECL) != (i >= ndecls))
+         continue;
+
       switch (vlog_kind(d)) {
       case V_IMPORT_DECL:
          break;   // Not visible unless exported

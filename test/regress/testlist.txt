@@ -2328,3 +2328,8 @@ elemattr1       normal,2008
 vlogerr1        shell
 aggerr2         shell
 objfmt1         verilog
+rule1           shell
+rule2           shell
+vlogerr2        shell
+ifslice2        verilog
+portrng1        fail,gold

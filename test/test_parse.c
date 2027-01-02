@@ -1969,6 +1969,7 @@ START_TEST(test_procedure)
    input_from_file(TESTDIR "/parse/procedure.vhd");
 
    const error_t expect[] = {
+      { 21, "incomplete type FOO does not have a full declaration" },
       { 34, "unexpected procedure while parsing subprogram specification" },
       { 41, "unexpected ( while parsing procedure call statement" },
       { 41, "missing actual for formal parameter Y without default value" },
@@ -2409,7 +2410,7 @@ START_TEST(test_bitstring_2008)
 
    const error_t expect[] = {
       { 13, "replacement character \% is not permitted in VHDL-2008" },
-      { 22, "invalid character '9' in string literal of type BIT_VECTOR" },
+      { 22, "invalid digit '9' in bit string" },
       { 24, "a bit string literal may not start or end with an underscore" },
       { 25, "a bit string literal may not start or end with an underscore" },
       { 26, "a bit string literal may not contain multiple consecutive "

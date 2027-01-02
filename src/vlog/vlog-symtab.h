@@ -44,6 +44,10 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v);
 void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v);
 void vlog_symtab_put_specparam(vlog_symtab_t *st, vlog_node_t v);
 ident_t vlog_symtab_block_name(vlog_symtab_t *st, unsigned nth);
+void vlog_symtab_used(vlog_symtab_t *st, ident_t name, const loc_t *loc);
+void vlog_symtab_check_use(vlog_symtab_t *st, ident_t name, const loc_t *loc,
+                           bool is_subr, bool whole_scope);
+void vlog_symtab_put_label(vlog_symtab_t *st, vlog_node_t b);
 void vlog_symtab_put_block(vlog_symtab_t *st, vlog_node_t b, vlog_node_t group);
 void vlog_symtab_poison(vlog_symtab_t *st, ident_t name);
 void vlog_symtab_put_skipped(vlog_symtab_t *st, ident_t name, const char *what);
@@ -78,6 +82,7 @@ vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st);
 vlog_node_t vlog_symtab_declaring_scope(vlog_symtab_t *st, vlog_node_t v);
 ident_t vlog_symtab_qualified(vlog_symtab_t *st);
 ident_t vlog_symtab_static_name(vlog_symtab_t *st);
+vlog_node_t vlog_symtab_scope_class(vlog_symtab_t *st);
 vlog_node_t vlog_symtab_class(vlog_symtab_t *st, unsigned nth);
 
 #endif  // _VLOG_SYMTAB

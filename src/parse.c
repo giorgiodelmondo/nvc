@@ -125,6 +125,7 @@ static psl_node_t p_psl_builtin_function_call(void);
 static psl_node_t p_psl_union(tree_t head);
 
 static type_t get_element_subtype(tree_t expr);
+static void missing_package_body_cb(tree_t t, tree_t parent, nametab_t *tab);
 
 ////////////////////////////////////////////////////////////////////////////////
 // Shared parser functions
@@ -474,6 +475,15 @@ static tree_t find_binding(tree_t inst)
          unit = tree_ref(inst);
    }
 
+   if (unit == NULL && tree_class(inst) == C_ENTITY
+       && opt_get_int(OPT_STRICT)) {
+      tree_t direct = NULL;
+      query_name(nametab, ident_runtil(name, '-'), &direct);
+      if (direct != NULL && tree_kind(direct) == T_COMPONENT)
+         strict_at(tree_loc(inst), "%pI denotes the component declaration "
+                   "and not the entity", ident_runtil(name, '-'));
+   }
+
    if (unit == NULL && tree_class(inst) == C_ENTITY)
       unit = find_deferred_arch(inst, name);
 
@@ -663,7 +673,8 @@ static tree_t bit_string_to_literal(const char *str, const loc_t *loc)
       tree_t digit = NULL;
 
       if (!extended) {
-         if (standard() < STD_08 || !isprint_iso88591(*p)) {
+         if (standard() < STD_08 || !isprint_iso88591(*p)
+             || isdigit_iso88591(*p)) {
             parse_error(loc, "invalid digit '%c' in bit string", *p);
             return t;
          }
@@ -706,6 +717,9 @@ static tree_t bit_string_to_literal(const char *str, const loc_t *loc)
    else if (pad == NULL && nbits < length)
       parse_error(CURRENT_LOC, "signed bit string literal cannot be an "
                   "empty string");
+   else if (mode == SIGNED && length == 0 && pad != NULL)
+      parse_error(CURRENT_LOC, "signed bit string literal with length zero "
+                  "must be an empty string");
    else if (length >= 0) {
       // Left-pad with sign bit or zero
       int pos = 0;
@@ -2614,6 +2628,15 @@ static void convert_universal_bounds(tree_t r)
    if (!type_eq(ltype, uint) || !type_eq(rtype, uint))
       return;
 
+   if (standard() < STD_00 && !relaxed_rules()) {
+      // LRM 93 section 3.2.1.1
+      const tree_kind_t lkind = tree_kind(left), rkind = tree_kind(right);
+      if ((lkind != T_LITERAL && lkind != T_ATTR_REF)
+          || (rkind != T_LITERAL && rkind != T_ATTR_REF))
+         strict_at(tree_loc(r), "universal integer bound must be numeric "
+                   "literal or attribute");
+   }
+
    type_t std_int = std_type(NULL, STD_INTEGER);
    tree_set_type(r, std_int);
 
@@ -3120,6 +3143,17 @@ static tree_t p_range_constraint(type_t constraint)
 
    tree_t expr1 = p_expression();
 
+   if (standard() < STD_19 && tree_kind(expr1) == T_ATTR_REF
+       && tree_subkind(expr1) == ATTR_RANGE) {
+      tree_t name = tree_name(expr1), decl = NULL;
+      if (tree_kind(name) == T_REF && tree_has_ref(name))
+         decl = aliased_type_decl(tree_ref(name));
+
+      if (decl != NULL && type_is_scalar(tree_type(decl)))
+         strict_at(tree_loc(expr1), "prefix of attribute 'RANGE must be an "
+                   "array before VHDL-2019");
+   }
+
    switch (peek()) {
    case tTO:
    case tDOWNTO:
@@ -3178,6 +3212,7 @@ static tree_t p_discrete_range(tree_t head)
          tree_t left = p_expression();
          tree_t r = solve_types(nametab, p_range(left), constraint);
          tree_set_type(r, constraint);
+
          return r;
       }
 
@@ -4875,6 +4910,10 @@ static tree_t p_allocator(void)
    else {
       type_t type = p_subtype_indication();
 
+      if (is_anonymous_subtype(type) && type_has_resolution(type))
+         rule_at(CURRENT_LOC, "the subtype of an allocator may not have a "
+                 "resolution function");
+
       value = tree_new(T_QUALIFIED);
       tree_set_type(value, type);
       tree_set_loc(value, CURRENT_LOC);
@@ -6425,6 +6464,45 @@ static class_t p_entity_specification(tree_list_t *list)
    return p_entity_class();
 }
 
+static void check_attribute_order(tree_t parent, tree_t spec, ident_t attr,
+                                  class_t class)
+{
+   // LRM 08 section 7.2: a specification with others or all must be the
+   // last one for an attribute and class in a declarative part
+
+   switch (tree_kind(parent)) {
+   case T_ENTITY:
+   case T_ARCH:
+   case T_BLOCK:
+   case T_PACKAGE:
+   case T_PACK_BODY:
+   case T_PROCESS:
+      break;
+   default:
+      return;
+   }
+
+   for (int i = tree_decls(parent) - 1; i >= 0; i--) {
+      tree_t d = tree_decl(parent, i);
+      if (tree_kind(d) != T_ATTR_SPEC || tree_subkind(d) == SPEC_EXACT)
+         continue;
+      else if (tree_ident(d) != attr || tree_class(d) != class)
+         continue;
+      else if (loc_eq(tree_loc(d), tree_loc(spec)))
+         continue;
+
+      diag_t *diag = rule_diag(tree_loc(spec));
+      diag_printf(diag, "a specification of attribute %pI for %s must come "
+                  "before the one with %s", attr, class_str(class),
+                  tree_subkind(d) == SPEC_OTHERS ? "others" : "all");
+      diag_hint(diag, tree_loc(d), "this must be the last one");
+      diag_hint(diag, tree_loc(spec), "not allowed here");
+      diag_lrm(diag, STD_08, "7.2");
+      diag_emit(diag);
+      return;
+   }
+}
+
 static void p_attribute_specification(tree_t parent)
 {
    // attribute attribute_designator of entity_specification is expression ;
@@ -6464,10 +6542,20 @@ static void p_attribute_specification(tree_t parent)
       tree_t t = specs.items[i];
       assert(tree_kind(t) == T_ATTR_SPEC);
 
+      if (attr_decl != NULL)
+         check_attribute_order(parent, t, head, class);
+
       if (class == C_LITERAL || class == C_LABEL)
          ;   // Cannot check name now
       else if (tree_subkind(t) == SPEC_EXACT && !tree_has_ref(t))
          tree_set_ref(t, resolve_name(nametab, loc, tree_ident2(t)));
+
+      if ((class == C_ENTITY || class == C_ARCHITECTURE
+           || class == C_CONFIGURATION)
+          && tree_has_ref(t) && tree_ref(t) != parent)
+         strict_at(tree_loc(t), "the attribute specification for %pI must be "
+                   "in the declarative part of that design unit",
+                   tree_ident2(t));
 
       tree_set_class(t, class);
       tree_set_ident(t, head);
@@ -6804,6 +6892,25 @@ static type_t p_unconstrained_array_definition(type_t base, tree_t head)
    return base;
 }
 
+static void check_range_bounds(tree_t r)
+{
+   // The bounds in T range L to R must have type T
+
+   const range_kind_t kind = tree_subkind(r);
+   if ((kind != RANGE_TO && kind != RANGE_DOWNTO) || !tree_has_type(r))
+      return;
+
+   type_t type = tree_type(r), left = tree_type(tree_left(r));
+   if (type_is_none(type) || type_is_none(left) || type_eq(left, type))
+      return;
+   else if (type_is_universal(left) && type_is_integer(left)
+            && type_is_integer(type))
+      return;
+
+   parse_error(tree_loc(tree_left(r)), "expected type of range bounds to be "
+               "%pT but have %pT", type, left);
+}
+
 static type_t p_constrained_array_definition(type_t base, tree_t head)
 {
    // array index_constraint of element_subtype_indication
@@ -6821,7 +6928,10 @@ static type_t p_constrained_array_definition(type_t base, tree_t head)
    mangle_type(nametab, sub);
 
    do {
-      tree_t r = solve_types(nametab, p_discrete_range(head), NULL);
+      tree_t r = p_discrete_range(head);
+      check_range_bounds(r);
+
+      solve_types(nametab, r, NULL);
       convert_universal_bounds(r);
 
       tree_add_range(constraint, r);
@@ -7799,6 +7909,10 @@ static void p_alias_declaration(tree_t parent)
    }
    else
       tree_set_value(t, (value = solve_types(nametab, value, NULL)));
+
+   if (tree_kind(value) == T_ATTR_REF && tree_subkind(value) == ATTR_BASE)
+      strict_at(tree_loc(value), "BASE attribute is allowed only as the prefix "
+              "of the name of another attribute");
 
    if (tree_kind(value) == T_REF && tree_has_ref(value)) {
       tree_t decl = tree_ref(value);
@@ -9033,6 +9147,14 @@ static void p_entity_declaration(tree_t unit)
 
    sem_check(unit, nametab);
 
+   const int ndecls = tree_decls(unit);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(unit, i);
+      if (tree_kind(d) == T_PACKAGE && !is_uninstantiated_package(d)
+          && package_needs_body(d))
+         missing_package_body_cb(d, unit, nametab);
+   }
+
    pop_scope(nametab);
    pop_scope(nametab);
 }
@@ -9217,6 +9339,38 @@ static void p_package_header(tree_t unit)
    }
 }
 
+static void missing_package_body_cb(tree_t t, tree_t parent, nametab_t *tab)
+{
+   if (parent == NULL || !opt_get_int(OPT_MISSING_BODY)
+       || have_name_errors(tab))
+      return;
+
+   switch (tree_kind(parent)) {
+   case T_PACKAGE:
+      return;   // Should be in the body of the outer package
+   case T_PACK_BODY:
+   case T_ENTITY:
+   case T_ARCH:
+   case T_BLOCK:
+   case T_PROCESS:
+   case T_FUNC_BODY:
+   case T_PROC_BODY:
+      break;
+   default:
+      return;
+   }
+
+   const int ndecls = tree_decls(parent);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(parent, i);
+      if (tree_kind(d) == T_PACK_BODY && tree_has_primary(d)
+          && tree_primary(d) == t)
+         return;
+   }
+
+   strict_at(tree_loc(t), "missing body for package %pI", tree_ident(t));
+}
+
 static tree_t p_package_declaration(tree_t unit)
 {
    // package identifier is package_declarative_part end [ package ]
@@ -9280,6 +9434,11 @@ static tree_t p_package_declaration(tree_t unit)
    sem_check(pack, nametab);
 
    pop_scope(nametab);
+
+   if (unit == NULL && !is_uninstantiated_package(pack)
+       && package_needs_body(pack))
+      defer_check(nametab, missing_package_body_cb, pack);
+
    return pack;
 }
 
@@ -10581,6 +10740,9 @@ static void p_parameter_specification(tree_t loop, tree_kind_t pkind)
    ident_t id = p_identifier();
    const loc_t id_loc = state.last_loc;
 
+   if (opt_get_int(OPT_STRICT))
+      hide_name(nametab, id);
+
    consume(tIN);
 
    tree_t r = solve_types(nametab, p_discrete_range(NULL), NULL);
@@ -11683,6 +11845,28 @@ static tree_t p_for_generate_statement(ident_t label)
    return g;
 }
 
+static void check_alternative_label(tree_t g, ident_t label)
+{
+   // LRM 08 section 11.9: all the alternative labels must be distinct
+
+   const bool is_if = tree_kind(g) == T_IF_GENERATE;
+   const int nalts = is_if ? tree_conds(g) : tree_stmts(g);
+   for (int i = 0; i < nalts; i++) {
+      tree_t a = is_if ? tree_cond(g, i) : tree_stmt(g, i);
+      if (!tree_has_ident(a) || tree_ident(a) != label
+          || (tree_has_ident(g) && tree_ident(g) == label))
+         continue;
+
+      diag_t *d = rule_diag(&state.last_loc);
+      diag_printf(d, "duplicate alternative label %pI", label);
+      diag_hint(d, tree_loc(a), "already used here");
+      diag_hint(d, &state.last_loc, "duplicate label");
+      diag_lrm(d, STD_08, "11.9");
+      diag_emit(d);
+      return;
+   }
+}
+
 static tree_t p_if_generate_statement(ident_t label)
 {
    // if [ alternative_label : ] condition generate generate_statement_body
@@ -11734,6 +11918,7 @@ static tree_t p_if_generate_statement(ident_t label)
       ident_t alt_label = NULL;
       if (peek() == tID && peek_nth(2) == tCOLON) {
          alt_label = p_identifier();
+         check_alternative_label(g, alt_label);
          consume(tCOLON);
       }
 
@@ -11762,6 +11947,7 @@ static tree_t p_if_generate_statement(ident_t label)
       ident_t alt_label = label;
       if (peek() == tID && peek_nth(2) == tCOLON) {
          alt_label = p_identifier();
+         check_alternative_label(g, alt_label);
          consume(tCOLON);
       }
 
@@ -11795,7 +11981,7 @@ static tree_t p_if_generate_statement(ident_t label)
    return g;
 }
 
-static tree_t p_case_generate_alternative(type_t type)
+static tree_t p_case_generate_alternative(tree_t g, type_t type)
 {
    // when [ alternative_label : ] choices => generate_statement_body
 
@@ -11806,6 +11992,7 @@ static tree_t p_case_generate_alternative(type_t type)
    ident_t alt_label = NULL;
    if (peek() == tID && peek_nth(2) == tCOLON) {
       alt_label = p_identifier();
+      check_alternative_label(g, alt_label);
       consume(tCOLON);
    }
 
@@ -11850,7 +12037,7 @@ static tree_t p_case_generate_statement(ident_t label)
 
    type_t type = get_type_or_null(value) ?: type_new(T_NONE);
    do {
-      tree_add_stmt(g, p_case_generate_alternative(type));
+      tree_add_stmt(g, p_case_generate_alternative(g, type));
    } while (peek() == tWHEN);
 
    consume(tEND);

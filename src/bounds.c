@@ -19,6 +19,7 @@
 #include "array.h"
 #include "common.h"
 #include "diag.h"
+#include "option.h"
 #include "phase.h"
 #include "type.h"
 
@@ -772,6 +773,17 @@ static void bounds_check_aggregate(tree_t t)
 
    const bool unconstrained = type_is_unconstrained(type);
 
+   if (!unconstrained && is_anonymous_subtype(type) && tree_assocs(t) > 0
+       && tree_subkind(tree_assoc(t, 0)) != A_OTHERS) {
+      // The bounds of the index were taken from the choices
+      int64_t ilow, ihigh;
+      if (folded_bounds(range_of(type, 0), &low, &high)
+          && folded_bounds(range_of(index_type, 0), &ilow, &ihigh)
+          && low <= high && (low < ilow || high > ihigh))
+         rule_at(tree_loc(t), "an index of the aggregate is outside of the "
+                 "range of index type %pT", index_type);
+   }
+
    if (unconstrained) {
       // Aggregate of unconstrained array type
       tree_t base_r = range_of(index_type, 0);
@@ -862,10 +874,21 @@ static void bounds_check_aggregate(tree_t t)
                else
                   known_elem_count = false;
 
+               if (ilow > ihigh && nassocs > 1 && rkind != RANGE_EXPR
+                   && tree_kind(left) == T_LITERAL
+                   && tree_kind(right) == T_LITERAL)
+                  strict_at(tree_loc(r), "a null range is only allowed when "
+                            "it is the single choice of the aggregate");
+
                if (count > 1 && known_elem_count && ihigh - ilow + 1 != count)
                   bounds_error(a, "discrete range has %"PRIi64" elements but "
                                "length of expression is %"PRIi64,
                                ihigh - ilow + 1, count);
+               else if (!unconstrained && akind == A_SLICE && count > 1
+                        && rkind != dir)
+                  rule_at(tree_loc(r), "the discrete range of the elements "
+                          "has the opposite direction to the index range of "
+                          "the aggregate");
                else if (unconstrained && akind == A_SLICE && count > 1) {
                   // VHDL-2008 range association determines index
                   // direction for unconstrained aggregate, also made from
@@ -1101,6 +1124,23 @@ static void bounds_check_elem_constraint(tree_t t)
       bounds_check_index_contraints(type);
 }
 
+static void bounds_check_type_bound(tree_t value)
+{
+   // The result of an expression such as -INTEGER'LOW
+
+   type_t type = tree_type(value);
+   if (!type_is_integer(type) || type_is_universal(type)
+       || type_is_generic(type))
+      return;
+
+   int64_t low, high, folded;
+   if (folded_int(value, &folded)
+       && folded_bounds(range_of(type_base_recur(type), 0), &low, &high)
+       && (folded < low || folded > high))
+      rule_at(tree_loc(value), "value %"PRIi64" is outside the range of %pT",
+              folded, type);
+}
+
 static void bounds_check_type_decl(tree_t t)
 {
    type_t type = tree_type(t);
@@ -1122,8 +1162,14 @@ static void bounds_check_type_decl(tree_t t)
    }
    else if (type_is_scalar(type)) {
       int64_t low, high;
-      if (folded_bounds(range_of(type, 0), &low, &high) && low > high)
+      tree_t r = range_of(type, 0);
+      if (folded_bounds(r, &low, &high) && low > high)
          warn_at(tree_loc(t), "type %pT has null range", type);
+
+      if (tree_subkind(r) == RANGE_TO || tree_subkind(r) == RANGE_DOWNTO) {
+         bounds_check_type_bound(tree_left(r));
+         bounds_check_type_bound(tree_right(r));
+      }
    }
 }
 
@@ -1617,6 +1663,26 @@ static void bounds_check_attr_ref(tree_t t)
       }
       break;
 
+   case ATTR_IMAGE:
+   case ATTR_POS:
+   case ATTR_SUCC:
+   case ATTR_PRED:
+   case ATTR_LEFTOF:
+   case ATTR_RIGHTOF:
+      if (tree_params(t) > 0) {
+         // LRM 08 section 16.2: the parameter must belong to the prefix
+         type_t type = get_type_or_null(tree_name(t));
+         tree_t value = tree_value(tree_param(t, 0));
+         int64_t low, high, folded;
+         if (type != NULL && type_is_scalar(type)
+             && tree_kind(value) == T_LITERAL
+             && folded_bounds(range_of(type_base_recur(type), 0), &low, &high)
+             && folded_int(value, &folded) && (folded < low || folded > high))
+            rule_at(tree_loc(value), "value %"PRIi64" is outside the range of "
+                    "%pT", folded, type);
+      }
+      break;
+
    default:
       break;
    }
@@ -1699,14 +1765,15 @@ static void bounds_check_port_range(tree_t formal, tree_t actual)
    if (type_contains(to, from))
       return;
 
-   diag_t *d = diag_new(DIAG_WARN, tree_loc(actual));
+   diag_t *d = rule_diag(tree_loc(actual));
    diag_printf(d, "subtype %pT of %s %pI has values outside the range of "
                "subtype %pT of %s %pI", from,
                to == ftype ? "signal" : "port",
                tree_ident(to == ftype ? ref : port), to,
                to == ftype ? "port" : "signal",
                tree_ident(to == ftype ? port : ref));
-   diag_hint(d, NULL, "these values are not checked during simulation");
+   diag_hint(d, NULL, "a value outside the range is an error during "
+             "simulation");
    diag_emit(d);
 }
 
@@ -1936,8 +2003,8 @@ static void bounds_check_port_parts(tree_t t, tree_t port)
       if (error && type_is_record(type) && relaxed_rules())
          return;   // Reported by the semantic checker
 
-      diag_t *d = diag_new(error ? DIAG_ERROR : DIAG_WARN,
-                           tree_loc(parts.items[0].where));
+      diag_t *d = error ? diag_new(DIAG_ERROR, tree_loc(parts.items[0].where))
+         : rule_diag(tree_loc(parts.items[0].where));
       diag_printf(d, "some elements of formal port %pI have no actual",
                   tree_ident(port));
       diag_lrm(d, STD_08, "6.5.7.1");
@@ -2079,6 +2146,21 @@ static tree_t bounds_visit_fn(tree_t t, void *context)
    }
 
    return t;
+}
+
+void bounds_check_choices(tree_t t)
+{
+   // A case statement which is replaced with the alternative for its
+   // constant selector is not seen by the other checks.  The value of
+   // some choices may not be known yet.
+
+   if (tree_kind(t) != T_CASE)
+      return;
+
+   type_t type = tree_type(tree_value(t));
+   if (type_is_scalar(type)
+       && (!type_is_universal(type) || opt_get_int(OPT_STRICT)))
+      bounds_check_case_generate(t);
 }
 
 void bounds_check(tree_t top)

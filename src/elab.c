@@ -1228,6 +1228,125 @@ static void elab_hint_fn(diag_t *d, void *arg)
    }
 }
 
+static bool elab_ranges_differ(type_t to, type_t from, bool *identical)
+{
+   // True if some values of FROM are known to be outside the range of TO
+
+   *identical = true;
+
+   if (type_is_generic(to) || type_is_generic(from))
+      return false;
+
+   tree_t rt = range_of(to, 0), rf = range_of(from, 0);
+
+   if (type_is_real(to)) {
+      double tlow, thigh, flow, fhigh;
+      if (!folded_bounds_real(rt, &tlow, &thigh)
+          || !folded_bounds_real(rf, &flow, &fhigh))
+         return false;
+
+      *identical = tlow == flow && thigh == fhigh;
+      return flow < tlow || fhigh > thigh;
+   }
+   else {
+      int64_t tlow, thigh, flow, fhigh;
+      if (!folded_bounds(rt, &tlow, &thigh)
+          || !folded_bounds(rf, &flow, &fhigh))
+         return false;
+
+      *identical = tlow == flow && thigh == fhigh;
+      return flow < tlow || fhigh > thigh;
+   }
+}
+
+static tree_t elab_checked_conv(tree_t value, type_t type)
+{
+   tree_t conv = tree_new(T_TYPE_CONV);
+   tree_set_loc(conv, tree_loc(value));
+   tree_set_type(conv, type);
+   tree_set_value(conv, value);
+   tree_set_flag(conv, TREE_F_PORT_CHECK);
+   return conv;
+}
+
+static tree_t elab_check_port_range(tree_t port, tree_t map)
+{
+   // The nets of a scalar port and the signal connected to it are joined:
+   // when their subtypes have different ranges the values are only checked
+   // with a conversion between them.  Returns the association to use.
+
+   type_t ftype = tree_type(port);
+   if (!type_is_scalar(ftype) || tree_class(port) != C_SIGNAL)
+      return map;
+   else if (tree_subkind(map) == P_NAMED && tree_kind(tree_name(map)) != T_REF)
+      return map;
+
+   tree_t value = tree_value(map);
+   switch (tree_kind(value)) {
+   case T_REF:
+   case T_ARRAY_REF:
+   case T_RECORD_REF:
+      break;
+   default:
+      return map;
+   }
+
+   tree_t ref = name_to_ref(value);
+   if (ref == NULL || !tree_has_ref(ref) || class_of(ref) != C_SIGNAL)
+      return map;
+
+   type_t atype = tree_type(value);
+   if (!type_is_scalar(atype))
+      return map;
+
+   const port_mode_t mode = tree_subkind(port);
+   bool identical, in_check = false, out_check = false;
+   switch (mode) {
+   case PORT_IN:
+      in_check = elab_ranges_differ(ftype, atype, &identical);
+      break;
+   case PORT_INOUT:
+      in_check = elab_ranges_differ(ftype, atype, &identical);
+      // Fall-through
+   case PORT_OUT:
+   case PORT_BUFFER:
+      out_check = elab_ranges_differ(atype, ftype, &identical);
+      break;
+   default:
+      return map;
+   }
+
+   if (in_check || out_check || (!identical && standard() < STD_08))
+      strict_at(tree_loc(value), "subtype %pT of signal %pI does not have the "
+                "same range as subtype %pT of port %pI", atype,
+                tree_ident(ref), ftype, tree_ident(port));
+
+   if (!in_check && !out_check)
+      return map;
+
+   tree_t new = tree_new(T_PARAM);
+   tree_set_loc(new, tree_loc(map));
+
+   if (mode == PORT_INOUT || in_check)
+      tree_set_value(new, elab_checked_conv(value, ftype));
+   else
+      tree_set_value(new, value);
+
+   if (mode == PORT_INOUT || out_check) {
+      tree_set_subkind(new, P_NAMED);
+      tree_set_name(new, elab_checked_conv(make_ref(port), atype));
+   }
+   else {
+      tree_set_subkind(new, tree_subkind(map));
+      if (tree_subkind(map) == P_POS)
+         tree_set_pos(new, tree_pos(map));
+      else
+         tree_set_name(new, tree_name(map));
+   }
+
+   return new;
+}
+
 static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
 {
    const int nports = tree_ports(entity);
@@ -1238,13 +1357,25 @@ static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
       tree_t p = tree_port(entity, i), map = NULL;
       ident_t pname = tree_ident(p);
 
-      if (i < nparams && !have_named) {
+      if (i < nparams && tree_subkind(tree_param(bind, i)) == P_POS) {
          tree_t m = tree_param(bind, i);
-         if (tree_subkind(m) == P_POS) {
-            assert(tree_pos(m) == i);
-            tree_add_param(ctx->out, m);
-            map = m;
+         assert(tree_pos(m) == i);
+
+         map = elab_check_port_range(p, m);
+
+         if (have_named && tree_subkind(map) == P_POS) {
+            // Follows a port with a conversion
+            tree_t named = tree_new(T_PARAM);
+            tree_set_loc(named, tree_loc(m));
+            tree_set_value(named, tree_value(map));
+            tree_set_subkind(named, P_NAMED);
+            tree_set_name(named, make_ref(p));
+            map = named;
          }
+         else if (tree_subkind(map) == P_NAMED)
+            have_named = true;
+
+         tree_add_param(ctx->out, map);
       }
 
       if (map == NULL) {
@@ -1272,6 +1403,20 @@ static void elab_ports(tree_t entity, tree_t bind, const elab_ctx_t *ctx)
                map = tree_new(T_PARAM);
                tree_set_loc(map, tree_loc(m));
                tree_set_value(map, tree_value(m));
+
+               if (!is_conv && ref == name) {
+                  tree_set_subkind(map, P_POS);
+                  tree_set_pos(map, i);
+
+                  tree_t check = elab_check_port_range(p, map);
+                  if (tree_subkind(check) == P_NAMED) {
+                     tree_add_param(ctx->out, check);
+                     have_named = true;
+                     break;
+                  }
+
+                  map = check;
+               }
 
                tree_add_param(ctx->out, map);
 
@@ -2320,10 +2465,22 @@ static vlog_node_t elab_imported_name(ident_t name, vlog_node_t body)
    return ambiguous ? NULL : result;
 }
 
-static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
-                                      const elab_ctx_t *ctx)
+static bool elab_declared_before(vlog_node_t d, const loc_t *loc)
 {
-   // Find the object connected to port NAME by a .* connection
+   const loc_t *dl = vlog_loc(d);
+   if (dl->file_ref != loc->file_ref || dl->first_line < loc->first_line)
+      return true;
+
+   return dl->first_line == loc->first_line
+      && dl->first_column <= loc->first_column;
+}
+
+static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
+                                      bool has_default, const elab_ctx_t *ctx)
+{
+   // Find the object connected to port NAME by a .* connection.  The names
+   // declared after it are not visible, see 1800-2023 section 23.3.2.4, but
+   // are only ignored for a port with a default value.
 
    for (const elab_ctx_t *it = ctx->parent; it != NULL; it = it->parent) {
       if (it->out == NULL || tree_decls(it->out) == 0)
@@ -2349,6 +2506,16 @@ static vlog_node_t elab_implicit_port(ident_t name, const loc_t *loc,
          case V_PARAM_DECL:
          case V_LOCALPARAM:
             if (vlog_ident(d) == name) {
+               if (has_default && !elab_declared_before(d, loc)) {
+                  diag_t *diag = diag_new(DIAG_WARN, loc);
+                  diag_printf(diag, "port %pQ keeps its default value as %pQ "
+                              "is declared after this connection", name, name);
+                  diag_hint(diag, vlog_loc(d), "declared here");
+                  diag_hint(diag, loc, "not visible here");
+                  diag_emit(diag);
+                  break;
+               }
+
                vlog_node_t ref = vlog_new(V_REF);
                vlog_set_loc(ref, loc);
                vlog_set_ident(ref, name);
@@ -2687,13 +2854,30 @@ static void elab_find_slice(vlog_node_t ref, const elab_ctx_t *ctx,
    }
 
    if (part.count == high - low + 1) {
-      // Keep the order from left to right in the declaration
-      for (int i = 0; i < all.count; i++) {
-         for (int j = 0; j < part.count; j++) {
-            if (all.items[i] == part.items[j]) {
-               APUSH(*out, all.items[i]);
-               break;
-            }
+      // In the order from left to right as it is written or, with an
+      // indexed range, as in the declaration
+      bool down = first > last;
+      for (int i = 0; vlog_params(ref) > 2 && i < all.count; i++) {
+         if (all.items[i] == part.items[0]) {
+            down = false;
+            break;
+         }
+         else if (all.items[i] == part.items[part.count - 1]) {
+            down = true;
+            break;
+         }
+      }
+
+      for (int i = 0; i < part.count; i++)
+         APUSH(*out, part.items[down ? part.count - 1 - i : i]);
+
+      for (int i = 0; out->count > 1 && i < all.count; i++) {
+         if (all.items[i] == out->items[0])
+            break;
+         else if (all.items[i] == out->items[out->count - 1]) {
+            rule_at(vlog_loc(ref), "the range has the opposite direction to "
+                    "the declaration of %pQ", vlog_ident(ref));
+            break;
          }
       }
    }
@@ -3115,7 +3299,9 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
             conn = NULL;
       }
       else if (star != NULL)
-         value = elab_implicit_port(port_name, vlog_loc(star), ctx);
+         value = elab_implicit_port(port_name, vlog_loc(star),
+                                    vlog_subkind(port) == V_PORT_INPUT
+                                    && vlog_has_value(port), ctx);
 
       if (value == NULL && vlog_subkind(port) == V_PORT_INPUT
           && vlog_has_value(port))
@@ -3159,13 +3345,25 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
       v_port_kind_t kind = vlog_subkind(port);
       if (kind == V_PORT_INOUT && no_dir && !vlog_is_net(value)) {
          // Often meant as an input, see vlog_lower_port_map
-         diag_t *d = diag_new(DIAG_WARN, loc);
+         diag_t *d = rule_diag(loc);
          diag_printf(d, "inout port %pQ is treated as an input port as it is "
                      "not connected to a net", port_name);
          diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
          diag_hint(d, loc, "connection of %pQ", port_name);
          diag_emit(d);
          kind = V_PORT_INPUT;
+      }
+
+      if (kind == V_PORT_INOUT && vlog_kind(value) == V_CONCAT
+          && vlog_has_value(value)) {
+         // See 1800-2023 section 23.3.3.2
+         diag_t *d = diag_new(DIAG_ERROR, loc);
+         diag_printf(d, "a replication cannot be connected to inout port %pQ",
+                     port_name);
+         diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
+         diag_hint(d, loc, "connection of %pQ", port_name);
+         diag_emit(d);
+         continue;
       }
 
       if (kind != V_PORT_INPUT && !vlog_is_net(value)
@@ -3180,6 +3378,9 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
          diag_emit(d);
          continue;
       }
+
+      if (kind != V_PORT_INPUT)
+         vlog_check_enum_port(port, value, loc);
 
       vlog_node_t map = vlog_new(V_PORT_MAP);
       vlog_set_ident(map, port_name);
@@ -5414,6 +5615,20 @@ static int elab_shared_gate_output(vlog_node_t v)
       return 0;
 
    const unsigned ninst = vlog_size(vlog_range(v, 0));
+   if (ninst == 1) {
+      // See 1800-2023 section 28.3.6
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(v, i);
+         if (vlog_kind(p) == V_STRENGTH || vlog_width(p) <= 1)
+            continue;
+
+         rule_at(vlog_loc(p), "the array of gates %pQ has one instance but "
+                 "this terminal has %u bits", vlog_ident(v), vlog_width(p));
+         break;
+      }
+   }
+
    if (ninst == 1 || vlog_width(vlog_target(v)) != 1)
       return 0;
 
@@ -7454,7 +7669,7 @@ static vlog_node_t elab_fold_index_cb(vlog_node_t v, void *arg)
    if (vlog_kind(v) != V_MOD_REF)
       return v;
 
-   int64_t index[2];
+   int64_t index[3];   // The last one marks an indexed range
    bool constant = true;
    const int nparams = vlog_params(v);
    assert(nparams <= ARRAY_LEN(index));

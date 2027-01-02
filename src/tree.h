@@ -436,6 +436,7 @@ typedef enum {
    TREE_F_IMPURE_SHARED   = (1 << 23),
    TREE_F_CALL_NO_ARGS    = (1 << 24),
    TREE_F_VITAL           = (1 << 25),
+   TREE_F_PORT_CHECK      = (1 << 26),
 } tree_flags_t;
 
 typedef enum {

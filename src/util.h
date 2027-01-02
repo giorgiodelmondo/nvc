@@ -246,6 +246,10 @@ void should_not_reach_here(void) __attribute__((noreturn, cold));
 
 void error_at(const loc_t *loc, const char *fmt, ...)
    __attribute__((format(printf, 2, 3)));
+void strict_at(const loc_t *loc, const char *fmt, ...)
+   __attribute__((format(printf, 2, 3)));
+void rule_at(const loc_t *loc, const char *fmt, ...)
+   __attribute__((format(printf, 2, 3)));
 void warn_at(const loc_t *loc, const char *fmt, ...)
    __attribute__((format(printf, 2, 3)));
 void note_at(const loc_t *loc, const char *fmt, ...)

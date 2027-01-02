@@ -557,11 +557,13 @@ exit 1
 entity t is end; architecture a of t is  begin process type a; type b is access a; variable v : b; begin report boolean'image(v.all = v.all); wait; end process; end;
 exit 1
   :1:127: error: no matching operator "=" [A, A return BOOLEAN]
+  :1:56: warning: incomplete type A does not have a full declaration in the same declarative part
 entity t is end; architecture a of t is  begin process type a; type b is access a; type a is record n : b; v : integer; end record; variable v : b := new a'(null, 5); begin v.n := new a'(v, 6); report integer'image(v.n.n.v + v.n.v); wait; end process; end;
 exit 0
   :1:195: note: 0ms+0: 11
 entity t is end; architecture a of t is type a; begin  end;
 exit 0
+  :1:41: warning: incomplete type A does not have a full declaration in the same declarative part
 entity t is end; architecture a of t is component c is port (x : in bit); end component; begin u: c port map (y => '1'); end;
 exit 1
   :1:111: error: C has no port named Y

@@ -302,6 +302,7 @@ module m; typedef logic [3:0] n; n [1:0] w; n a[2]; mailbox #(int) b; int q[$:4]
 exit 0
 module m; initial $display($bits(int), $bits(logic [3:0]), $bits(1.5)); endmodule
 exit 0
+  :1:66: warning: the argument of $bits should not be a real value
 module m; string s = "hello"; initial $display(s[1:2]); endmodule
 exit 1
   :1:48: error: value of type 'string' cannot be indexed

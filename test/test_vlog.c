@@ -3018,6 +3018,7 @@ START_TEST(test_ref1)
    input_from_file(TESTDIR "/vlog/ref1.sv");
 
    const error_t expect[] = {
+      {  1, "net 'n' should have a data type with the values x and z" },
       {  4, "cannot assign to constant 'x'" },
       {  5, "cannot assign to constant 'x'" },
       {  7, "argument 'x' is passed by reference and cannot be the target " },

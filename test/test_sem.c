@@ -920,8 +920,10 @@ START_TEST(test_access)
       {  76, "unconstrained array type INT_PTR_ARRAY not allowed" },
       {  84, "index constraint cannot be used with non-array type INTEGER" },
       {  90, "invalid use of incomplete type FOO" },
+      {  89, "incomplete type FOO does not have a full declaration" },
       {  97, "cannot determine type of allocator expression from the surro" },
       { 105, "invalid use of incomplete type A" },
+      { 101, "incomplete type A does not have a full declaration" },
       { 111, "prefix of a selected name with suffix ALL must have access " },
       { 125, "access type PTP cannot designate protected type" },
       { 127, "access type FTP cannot designate file type" },
@@ -2691,6 +2693,7 @@ START_TEST(test_gentype)
       { 96, "invalid use of incomplete type INCOMPLETE" },
       { 96, "universal_integer does not match type T of formal generic INIT" },
       { 95, "no visible subprogram \"=\" matches signature [T, T return BOO" },
+      { 54, "incomplete type INCOMPLETE does not have a full declaration" },
       { -1, NULL }
    };
    expect_errors(expect);
@@ -3641,6 +3644,7 @@ START_TEST(test_incomplete)
       { 46, "invalid use of incomplete type T1" },
       { 50, "invalid use of incomplete type T1" },
       { 51, "invalid use of incomplete type T1" },
+      {  5, "incomplete type T1 does not have a full declaration" },
       { -1, NULL }
    };
    expect_errors(expect);

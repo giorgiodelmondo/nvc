@@ -990,6 +990,19 @@ static void warn_hidden_decl(scope_t *s, decl_t *outer, tree_t inner)
    diag_emit(d);
 }
 
+static bool is_literal_homograph(tree_t literal, tree_t sub)
+{
+   // LRM 08 section 5.2.2.1: an enumeration literal has the profile of a
+   // function without parameters
+
+   const tree_kind_t kind = tree_kind(sub);
+   if (kind != T_FUNC_DECL && kind != T_FUNC_BODY)
+      return false;
+
+   return tree_ports(sub) == 0
+      && type_eq(type_result(tree_type(sub)), tree_type(literal));
+}
+
 static symbol_t *make_visible(scope_t *s, ident_t name, tree_t decl,
                               visibility_t kind, scope_t *origin)
 {
@@ -1055,6 +1068,20 @@ static symbol_t *make_visible(scope_t *s, ident_t name, tree_t decl,
       }
       else if (!overload && kind == POTENTIAL && dd->visibility == DIRECT)
          kind = HIDDEN;
+      else if (kind == DIRECT && dd->origin == s && type != NULL
+               && ((dd->kind == T_ENUM_LIT
+                    && is_literal_homograph(dd->tree, decl))
+                   || (tkind == T_ENUM_LIT
+                       && is_literal_homograph(decl, dd->tree)))) {
+         diag_t *d = rule_diag(tree_loc(decl));
+         diag_printf(d, "%pI already declared in this region", name);
+         diag_hint(d, tree_loc(dd->tree), "previous declaration was here");
+         diag_hint(d, tree_loc(decl), "duplicate declaration");
+         diag_hint(d, NULL, "an enumeration literal is the same as a function "
+                   "without parameters which returns a value of the type");
+         diag_suppress(d, s->suppress);
+         diag_emit(d);
+      }
       else if (dd->origin == origin && (dd->mask & mask & N_SUBPROGRAM)
                && (dd->mask & N_PREDEF) && type_eq(tree_type(dd->tree), type)) {
          // Allow pre-defined operators be to hidden by user-defined
@@ -1649,6 +1676,9 @@ void hide_name(nametab_t *tab, ident_t name)
       decl_t *dd = get_decl_mutable(sym, i);
 
       if (dd->origin != tab->top_scope && dd->visibility == DIRECT)
+         dd->visibility = HIDDEN;
+      else if (opt_get_int(OPT_STRICT)
+               && (dd->visibility == POTENTIAL || dd->kind == T_ENUM_LIT))
          dd->visibility = HIDDEN;
    }
 }

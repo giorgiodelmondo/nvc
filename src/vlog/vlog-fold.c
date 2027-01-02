@@ -1341,14 +1341,31 @@ static bool is_unknown_number(vlog_node_t v)
    return vlog_kind(v) == V_NUMBER && !number_is_defined(vlog_number(v));
 }
 
+static void check_bound(vlog_node_t v)
+{
+   // An unsigned parameter with value zero in [N-1:0].  The bound is taken
+   // as -1 which is also what an integer parameter gives.
+
+   if (vlog_kind(v) != V_NUMBER)
+      return;
+
+   number_t n = vlog_number(v);
+   if (number_width(n) == 32 && !number_signed(n) && number_is_defined(n)
+       && number_bit(n, 31) == LOGIC_1 && !vlog_seen_before(v))
+      strict_at(vlog_loc(v), "the bound %u of the range is taken as %d",
+                (uint32_t)number_integer(n), (int32_t)number_integer(n));
+}
+
 static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_is_dynamic_dim(v) && !vlog_has_left(v))
       return v;
 
    vlog_node_t left = fold_const_expr(vlog_left(v), ctx);
-   if (left != NULL)
+   if (left != NULL) {
       vlog_set_left(v, left);
+      check_bound(left);
+   }
 
    vlog_node_t right = fold_const_expr(vlog_right(v), ctx);
    if (right != NULL)
@@ -1444,7 +1461,7 @@ static vlog_node_t fold_part_select(vlog_node_t v, fold_ctx_t *ctx)
        && vlog_kind(vlog_right(v)) == V_NUMBER) {
       number_t n = vlog_number(vlog_right(v));
       if (!number_is_defined(n) || number_integer(n) <= 0)
-         warn_at(vlog_loc(vlog_right(v)), "the width of a part select should "
+         rule_at(vlog_loc(vlog_right(v)), "the width of a part select should "
                  "be positive");
    }
 
@@ -2096,7 +2113,7 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    }
 }
 
-static bool seen_before(vlog_node_t v)
+bool vlog_seen_before(vlog_node_t v)
 {
    // The same source is visited in many instances
 
@@ -2182,11 +2199,11 @@ static void check_replication_cb(vlog_node_t v, void *context)
 
    int64_t count;
    if (vlog_has_value(v) && vlog_get_const(vlog_value(v), &count)) {
-      if (count < 0 && !seen_before(v))
-         warn_at(vlog_loc(v), "the replication count %"PRIi64" is negative and "
+      if (count < 0 && !vlog_seen_before(v))
+         rule_at(vlog_loc(v), "the replication count %"PRIi64" is negative and "
                  "gives an empty value", count);
-      else if (count == 0 && !hset_contains(ctx->operands, v) && !seen_before(v))
-         warn_at(vlog_loc(v), "a replication count of zero gives an empty "
+      else if (count == 0 && !hset_contains(ctx->operands, v) && !vlog_seen_before(v))
+         rule_at(vlog_loc(v), "a replication count of zero gives an empty "
                  "value");
       else if (count <= 0)
          return;
@@ -2200,8 +2217,8 @@ static void check_replication_cb(vlog_node_t v, void *context)
          return;
    }
 
-   if (nparams > 0 && !seen_before(v))
-      warn_at(vlog_loc(v), "all operands of the concatenation have a "
+   if (nparams > 0 && !vlog_seen_before(v))
+      rule_at(vlog_loc(v), "all operands of the concatenation have a "
               "replication count of zero");
 }
 
@@ -2214,6 +2231,53 @@ static void check_enum_cb(vlog_node_t v, void *context)
       hset_insert(seen, dt);
       vlog_check_enum_range(dt, true);
    }
+}
+
+static void check_path_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 30.4.5
+
+   if (vlog_subkind(v) != V_PATH_PARALLEL || vlog_params(v) != 1
+       || vlog_stmts(v) != 1)
+      return;
+
+   vlog_node_t in = vlog_param(v, 0);
+   if (vlog_kind(in) == V_EVENT)
+      in = vlog_value(in);
+
+   int64_t left, right;
+   const unsigned from = vlog_path_terminal(in, &left, &right);
+   const unsigned to = vlog_path_terminal(vlog_stmt(v, 0), &left, &right);
+
+   if (from != to && !vlog_seen_before(v))
+      rule_at(vlog_loc(v), "the terminals of a parallel path should have the "
+              "same width but have %u and %u bits", from, to);
+}
+
+static void find_unbound_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   *found |= !vlog_has_ref(v);
+}
+
+static void check_cast_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 11.4.14
+
+   vlog_node_t value = vlog_value(v);
+   if (vlog_kind(value) != V_STREAM || vlog_subkind(v) != V_CAST_TYPE
+       || vlog_is_string(v))
+      return;
+
+   bool found = false;
+   vlog_visit_only(value, find_unbound_cb, &found, V_HIER_REF);
+   if (found)
+      return;
+
+   const unsigned from = vlog_width(value), to = vlog_size(vlog_type(v));
+   if (from < to && !vlog_seen_before(v))
+      rule_at(vlog_loc(v), "the streaming concatenation has %u bits but the "
+              "type of the cast has %u: zeros are added on the right", from, to);
 }
 
 static void check_folded_values(vlog_node_t mod)
@@ -2232,6 +2296,9 @@ static void check_folded_values(vlog_node_t mod)
 
    hset_free(ctx.operands);
    hset_free(ctx.guarded);
+
+   vlog_visit_only(mod, check_path_cb, NULL, V_PATH_DECL);
+   vlog_visit_only(mod, check_cast_cb, NULL, V_CAST);
 
    hset_t *seen = hset_new(16);
    vlog_visit_only(mod, check_enum_cb, seen, V_TYPE_DECL);

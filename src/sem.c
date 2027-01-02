@@ -596,13 +596,76 @@ static bool sem_has_access(type_t t)
    return false;
 }
 
+static void sem_incomplete_type_cb(tree_t t, tree_t parent, nametab_t *tab)
+{
+   // LRM 08 section 5.4.2: the full declaration must be in the same
+   // declarative part
+
+   if (parent == NULL || have_name_errors(tab))
+      return;
+
+   switch (tree_kind(parent)) {
+   case T_ENTITY:
+   case T_ARCH:
+   case T_BLOCK:
+   case T_PACKAGE:
+   case T_PACK_BODY:
+   case T_PROCESS:
+   case T_FUNC_BODY:
+   case T_PROC_BODY:
+   case T_PROT_BODY:
+      break;
+   default:
+      return;
+   }
+
+   tree_t full = NULL;
+   const int ndecls = tree_decls(parent);
+   for (int i = 0; i < ndecls && full == NULL; i++) {
+      tree_t d = tree_decl(parent, i);
+      if (d == t || tree_ident(d) != tree_ident(t))
+         continue;
+      else if (tree_kind(d) == T_TYPE_DECL || tree_kind(d) == T_PROT_DECL)
+         full = d;
+   }
+
+   if (full == NULL) {
+      // The full declaration is sometimes in the package body
+      if (tree_kind(parent) == T_PACKAGE && !opt_get_int(OPT_STRICT))
+         return;
+
+      diag_t *d = rule_diag(tree_loc(t));
+      diag_printf(d, "incomplete type %pI does not have a full declaration "
+                  "in the same declarative part", tree_ident(t));
+      diag_lrm(d, STD_08, "5.4.2");
+      diag_emit(d);
+      return;
+   }
+
+   type_t type = tree_type(full);
+   const bool is_file = type_is_file(type);
+   if (!is_file && (standard() >= STD_19 || !type_is_protected(type)))
+      return;
+
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(parent, i);
+      if (tree_kind(d) != T_TYPE_DECL || !type_is_access(tree_type(d)))
+         continue;
+      else if (type_eq(type_designated(tree_type(d)), type))
+         strict_at(tree_loc(d), "access type %pI cannot designate %s type",
+                   tree_ident(d), is_file ? "file" : "protected");
+   }
+}
+
 static bool sem_check_type_decl(tree_t t, nametab_t *tab)
 {
    type_t type = tree_type(t);
 
    // Nothing more to do for incomplete types
-   if (type_kind(type) == T_INCOMPLETE)
+   if (type_kind(type) == T_INCOMPLETE) {
+      defer_check(tab, sem_incomplete_type_cb, t);
       return true;
+   }
 
    type_kind_t kind = type_kind(type);
 
@@ -1609,6 +1672,9 @@ static void sem_missing_body_cb(tree_t t, tree_t parent, nametab_t *tab)
    } while (body != NULL && !type_eq(tree_type(body), type));
 
    if (body == NULL || !is_body(body)) {
+      if (kind == T_ENTITY && !opt_get_int(OPT_STRICT))
+         return;   // Only needed for a call
+
       diag_t *d = diag_new(DIAG_ERROR, tree_loc(t));
       diag_printf(d, "missing body for ");
       switch (tree_kind(t)) {
@@ -2292,6 +2358,27 @@ static bool sem_check_entity(tree_t t, nametab_t *tab)
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(t, i);
       tree_visit_only(s, sem_passive_cb, s, T_SIGNAL_ASSIGN);
+   }
+
+   const int ndecls = tree_decls(t);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(t, i);
+      switch (tree_kind(d)) {
+      case T_FUNC_DECL:
+      case T_PROC_DECL:
+         if (tree_flags(d) & TREE_F_PREDEFINED)
+            break;
+         // Fall-through
+      case T_PROT_DECL:
+         sem_missing_body_cb(d, t, tab);
+         break;
+      case T_TYPE_DECL:
+         if (type_kind(tree_type(d)) == T_INCOMPLETE)
+            sem_incomplete_type_cb(d, t, tab);
+         break;
+      default:
+         break;
+      }
    }
 
    vital_check(t);
@@ -4587,6 +4674,11 @@ static bool sem_check_attr_ref(tree_t t, bool allow_range, nametab_t *tab)
          return false;
       else if (!sem_check_signal_attr(t))
          return false;
+      else if (tree_kind(name) != T_ATTR_REF
+               && opt_get_int(OPT_STRICT)
+               && !sem_static_name(name, sem_globally_static))
+         strict_at(tree_loc(name), "prefix of attribute %s must be a static "
+                   "signal name", istr(attr));
 
       return true;
 
@@ -4940,6 +5032,11 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
                    "be unconnected", tree_ident(decl), type);
    }
 
+   if (out_conv != NULL && standard() < STD_08
+       && type_is_unconstrained(tree_type(out_conv)))
+      strict_at(tree_loc(out_conv), "result of conversion of formal %pI must "
+                "be a constrained array type", tree_ident(decl));
+
    // Check for type conversions and conversion functions
    // These only apply if the class of the formal is not constant
 
@@ -4959,6 +5056,10 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
          diag_emit(d);
          return false;
       }
+
+      if (standard() < STD_08 && type_is_unconstrained(value_type))
+         strict_at(tree_loc(value), "result of conversion for formal %pI must "
+                   "be a constrained array type", tree_ident(decl));
 
       if (mode == PORT_OUT)
          sem_error(value, "conversion not allowed for formal %pI with "
@@ -6236,6 +6337,11 @@ static bool sem_check_case(tree_t t, nametab_t *tab)
       // revisions
       if (!sem_static_subtype(type, sem_locally_static))
          sem_error(test, "case expression must have locally static subtype");
+      else if (tree_kind(test) == T_ARRAY_SLICE
+               && !sem_static_subtype(tree_type(tree_value(test)),
+                                      sem_locally_static))
+         strict_at(tree_loc(test), "prefix of a slice in a case expression "
+                   "must have a locally static subtype");
    }
 
    static_fn_t static_fn = sem_locally_static;
@@ -6451,6 +6557,19 @@ static bool sem_check_attr_decl(tree_t t)
    return true;
 }
 
+static void sem_generic_ref_cb(tree_t t, void *context)
+{
+   if (tree_has_ref(t) && tree_kind(tree_ref(t)) == T_GENERIC_DECL)
+      *(bool *)context = true;
+}
+
+static bool sem_has_generic(tree_t expr)
+{
+   bool found = false;
+   tree_visit_only(expr, sem_generic_ref_cb, &found, T_REF);
+   return found;
+}
+
 static bool sem_check_attr_spec(tree_t t, nametab_t *tab)
 {
    tree_t value = tree_value(t);
@@ -6471,6 +6590,25 @@ static bool sem_check_attr_spec(tree_t t, nametab_t *tab)
    if (class_of(decl) != class)
       sem_error(t, "class of object %pI is %pC not %s",
                 tree_ident(decl), decl, class_str(class));
+
+   // LRM 08 section 7.2
+   if (opt_get_int(OPT_STRICT)) {
+      const tree_kind_t kind = tree_kind(decl);
+      const bool is_unit = is_design_unit(decl) || kind == T_ARCH;
+      if (is_unit && !sem_globally_static(value))
+         strict_at(tree_loc(value), "the value of an attribute of a design "
+                   "unit must be static");
+      else if (is_unit && sem_has_generic(value))
+         strict_at(tree_loc(value), "the value of an attribute of a design "
+                   "unit must be static and cannot depend on a generic");
+      else if (kind == T_PORT_DECL || kind == T_GENERIC_DECL) {
+         tree_t unit = find_enclosing(tab, S_DESIGN_UNIT);
+         if (unit != NULL && tree_kind(unit) == T_ARCH)
+            strict_at(tree_loc(t), "the attribute specification for %s %pI "
+                      "must be in the declarative part of the entity",
+                      class_str(class), tree_ident(decl));
+      }
+   }
 
    switch (is_well_known(tree_ident(t))) {
    case W_NEVER_WAITS:
@@ -6678,6 +6816,25 @@ static bool sem_check_binding(tree_t t, nametab_t *tab)
 
 static bool sem_check_block_config(tree_t t, nametab_t *tab)
 {
+   // LRM 08 section 3.4.2: an index specification must be static
+
+   tree_t bad = NULL;
+   if (tree_has_value(t) && !sem_globally_static(tree_value(t)))
+      bad = tree_value(t);
+   else if (tree_ranges(t) > 0) {
+      tree_t r = tree_range(t, 0);
+      if (tree_subkind(r) == RANGE_TO || tree_subkind(r) == RANGE_DOWNTO) {
+         if (!sem_locally_static(tree_left(r)))
+            bad = tree_left(r);
+         else if (!sem_locally_static(tree_right(r)))
+            bad = tree_right(r);
+      }
+   }
+
+   if (bad != NULL)
+      strict_at(tree_loc(bad), "the index specification for %pI is not static",
+                tree_ident(t));
+
    return true;
 }
 

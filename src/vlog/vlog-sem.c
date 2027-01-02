@@ -407,7 +407,7 @@ static void vlog_check_net_select(vlog_node_t v)
    }
 
    if (found)
-      warn_at(vlog_loc(v), "the index of a net which is the target of a "
+      rule_at(vlog_loc(v), "the index of a net which is the target of a "
               "continuous assignment should be constant");
 }
 
@@ -464,6 +464,7 @@ static void vlog_check_net_lvalue(vlog_node_t v, vlog_node_t where)
 
 static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
                                    const loc_t *loc);
+static bool vlog_is_two_state(vlog_node_t dt);
 
 static bool only_string(type_mask_t mask)
 {
@@ -578,6 +579,7 @@ static vlog_node_t vlog_enum_type(vlog_node_t v)
    switch (vlog_kind(v)) {
    case V_REF:
    case V_MEMBER_REF:
+   case V_HIER_REF:
    case V_USER_FCALL:
       if (!vlog_has_ref(v))
          return NULL;
@@ -612,6 +614,40 @@ static vlog_node_t vlog_enum_type(vlog_node_t v)
    return vlog_kind(dt) == V_ENUM_DECL ? dt : NULL;
 }
 
+static bool vlog_is_plain_integer(vlog_node_t v)
+{
+   // True if the value certainly has an integer type without a name
+
+   int nindex = 0;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      nindex = vlog_params(v);
+      v = vlog_value(v);
+   }
+
+   if ((vlog_kind(v) != V_REF && vlog_kind(v) != V_MEMBER_REF)
+       || !vlog_has_ref(v))
+      return false;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+   case V_LOCAL_DECL:
+   case V_TF_PORT_DECL:
+      break;
+   default:
+      return false;
+   }
+
+   vlog_node_t dt = vlog_type(d);
+   if (vlog_ranges(d) != nindex || vlog_kind(dt) != V_DATA_TYPE
+       || vlog_has_type(dt) || vlog_has_unpacked_dims(dt))
+      return false;
+
+   return (get_type_mask(dt) & TM_INTEGRAL)
+      && !(get_type_mask(dt) & (TM_STRING | TM_REAL));
+}
+
 static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
 {
    // See 1800-2023 section 6.19.3.  This is only a warning as many
@@ -639,10 +675,14 @@ static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
    case V_BIT_SELECT:
       {
          vlog_node_t vtype = vlog_enum_type(value);
-         if (vtype == NULL || vtype == vlog_enum_type(target))
+         if (vtype == NULL) {
+            if (!vlog_is_plain_integer(value))
+               return;
+         }
+         else if (vtype == vlog_enum_type(target))
             return;
-
-         what = "a value of another enumerated type";
+         else
+            what = "a value of another enumerated type";
       }
       break;
    case V_USER_FCALL:
@@ -672,9 +712,35 @@ static void vlog_check_enum_value(vlog_node_t target, vlog_node_t value)
    while (vlog_kind(target) == V_BIT_SELECT)
       target = vlog_value(target);
 
-   warn_at(vlog_loc(value), "%s should have a cast to be %s %pQ which has an "
+   rule_at(vlog_loc(value), "%s should have a cast to be %s %pQ which has an "
            "enumerated type", what, vlog_kind(target) == V_FUNC_DECL
            ? "the result of" : "assigned to", vlog_ident(target));
+}
+
+void vlog_check_enum_port(vlog_node_t port, vlog_node_t value, const loc_t *loc)
+{
+   // An output port drives a variable with enumerated type, see 1800-2023
+   // section 23.3.3
+
+   vlog_node_t to = vlog_enum_type(value);
+   if (to == NULL)
+      return;
+
+   vlog_node_t dt = vlog_type(port);
+   while (vlog_kind(dt) == V_TYPE_DECL && vlog_ranges(dt) == 0)
+      dt = vlog_type(dt);
+
+   if (vlog_ranges(port) > 0 || vlog_same_declaration(dt, to))
+      return;
+   else if (vlog_kind(dt) != V_ENUM_DECL && vlog_kind(dt) != V_DATA_TYPE)
+      return;
+
+   diag_t *d = rule_diag(loc);
+   diag_printf(d, "output port %pQ does not have the enumerated type of the "
+               "variable which is connected to it", vlog_ident(port));
+   diag_hint(d, vlog_loc(port), "%pQ declared here", vlog_ident(port));
+   diag_hint(d, loc, "connection of %pQ", vlog_ident(port));
+   diag_emit(d);
 }
 
 static void vlog_set_null_type(vlog_node_t v, vlog_node_t target)
@@ -782,7 +848,7 @@ static void vlog_check_virtual_types(vlog_node_t left, vlog_node_t right)
                "%pQ of interface %pQ", rport, lport,
                vlog_ident2(vlog_ref(ltype)));
    else if (rport != NULL && lport == NULL)
-      warn_at(vlog_loc(right), "a virtual interface with modport %pQ is used "
+      rule_at(vlog_loc(right), "a virtual interface with modport %pQ is used "
               "as one without a modport", rport);
 
    if (vlog_has_ref(ltype))
@@ -996,7 +1062,16 @@ static void vlog_check_array_types(vlog_node_t left, vlog_node_t right,
       if (lwidth != 0 && rwidth != 0 && lwidth != rwidth)
          error_at(loc, "array with elements of %u bits is not compatible "
                   "with an array with elements of %u bits", rwidth, lwidth);
+      else if (vlog_is_two_state(ltype) != vlog_is_two_state(rtype))
+         rule_at(loc, "the elements of the arrays should have equivalent types "
+                 "but only one of them can have the values x and z");
    }
+   else if (((lmask | rmask) & ~TM_CONST & ~TM_INTEGRAL) == 0
+            && ((lelem != NULL && vlog_kind(lelem) == V_ENUM_DECL)
+                || (relem != NULL && vlog_kind(relem) == V_ENUM_DECL))
+            && lelem != relem)
+      rule_at(loc, "the elements of the arrays should have the same type as "
+              "one of them is an enumeration");
 }
 
 static void vlog_check_decls(vlog_node_t v)
@@ -1163,7 +1238,7 @@ static void vlog_check_assign_op_target(vlog_node_t v)
       error_at(vlog_loc(target), "a chandle cannot be the target of an "
                "assignment operator");
    else if (vlog_enum_type(target) != NULL)
-      warn_at(vlog_loc(v), "the result of the operation should have a cast to "
+      rule_at(vlog_loc(v), "the result of the operation should have a cast to "
               "be assigned to %pQ which has an enumerated type",
               vlog_ident(target));
 }
@@ -1301,6 +1376,21 @@ static void vlog_check_initial_value(vlog_node_t v)
       vlog_check_same_type(v, get_type_mask(vlog_type(v)), value, rmask);
 }
 
+static bool vlog_is_atom_type(vlog_node_t dt)
+{
+   switch (vlog_subkind(dt)) {
+   case DT_INTEGER:
+   case DT_TIME:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void vlog_check_port_decl(vlog_node_t v)
 {
    // The net of a port declared with a net type has the same location
@@ -1319,7 +1409,7 @@ static void vlog_check_port_decl(vlog_node_t v)
          if (vlog_kind(rtype) == V_DATA_TYPE && vlog_ranges(rtype) > 0
              && (vlog_subkind(rtype) == DT_LOGIC
                  || vlog_subkind(rtype) == DT_BIT)) {
-            diag_t *d = diag_new(DIAG_WARN, vlog_loc(ref));
+            diag_t *d = rule_diag(vlog_loc(ref));
             diag_printf(d, "the declaration of port %pQ does not have the "
                         "range which is given here", vlog_ident(v));
             diag_hint(d, vlog_loc(v), "declared as a scalar");
@@ -1330,6 +1420,13 @@ static void vlog_check_port_decl(vlog_node_t v)
 
          vlog_set_type(v, rtype);
       }
+      else if (is_implicit_data_type(type)
+               && vlog_kind(vlog_type(ref)) == V_DATA_TYPE
+               && vlog_is_atom_type(vlog_type(ref)))
+         // See 1800-2023 section 23.2.2.1
+         rule_at(vlog_loc(ref), "port %pQ which was declared with a range "
+                 "should not be declared again with an integer type",
+                 vlog_ident(v));
 
       vlog_check_consistent(v, ref);
 
@@ -1357,6 +1454,17 @@ static void vlog_check_port_decl(vlog_node_t v)
                vlog_ident(v));
 
    vlog_check_initial_value(v);
+
+   // See 1800-2023 section 23.2.2.4
+   if (vlog_kind(v) == V_PORT_DECL && vlog_has_value(v)) {
+      if (vlog_subkind(v) == V_PORT_INOUT)
+         rule_at(vlog_loc(v), "inout port %pQ should not have a default value",
+                 vlog_ident(v));
+      else if (vlog_subkind(v) == V_PORT_INPUT
+               && vlog_has_variable(vlog_value(v)))
+         error_at(vlog_loc(vlog_value(v)), "the default value of port %pQ must "
+                 "be constant", vlog_ident(v));
+   }
 }
 
 static bool vlog_is_class_type(vlog_node_t type)
@@ -1380,6 +1488,10 @@ static void vlog_check_net_decl(vlog_node_t v)
       error_at(vlog_loc(v), "net %pQ cannot have a class type",
                vlog_ident(v));
 
+   else if (vlog_is_two_state(vlog_type(v)))
+      rule_at(vlog_loc(v), "net %pQ should have a data type with the values x "
+              "and z", vlog_ident(v));   // See 1800-2023 section 6.7.1
+
    vlog_check_ranges(v);
    vlog_check_initial_value(v);
 
@@ -1396,10 +1508,10 @@ static void vlog_check_static_init(vlog_node_t v)
    // An explicit lifetime is required by 1800-2023 section 6.21
 
    if (vlog_is_static_init(v))
-      warn_at(vlog_loc(v), "variable %pQ is only initialised once: declare it "
+      rule_at(vlog_loc(v), "variable %pQ is only initialised once: declare it "
               "as static or automatic", vlog_ident(v));
    else
-      warn_at(vlog_loc(v), "variable %pQ is initialised each time the block "
+      rule_at(vlog_loc(v), "variable %pQ is initialised each time the block "
               "is entered: declare it as static or automatic",
               vlog_ident(v));
 }
@@ -1613,6 +1725,8 @@ void vlog_check_enum_range(vlog_node_t v, bool elaborated)
    const int64_t limit = vlog_flags(base) & VLOG_F_SIGNED
       ? INT64_C(1) << (width - 1) : INT64_C(1) << width;
 
+   ihash_t *values = ihash_new(16);   // Name for each value
+
    bool known = true;
    int64_t next = 0;
    const int ndecls = vlog_decls(v);
@@ -1626,7 +1740,7 @@ void vlog_check_enum_range(vlog_node_t v, bool elaborated)
                error_at(vlog_loc(value), "the value of enum name %pQ does not "
                         "fit in the %u bit%s of the base type", vlog_ident(d),
                         width, width == 1 ? "" : "s");
-               return;
+               break;
             }
             continue;
          }
@@ -1638,22 +1752,38 @@ void vlog_check_enum_range(vlog_node_t v, bool elaborated)
             error_at(vlog_loc(value), "value %"PRIi64" of enum name %pQ does "
                      "not fit in the %u bit%s of the base type", next,
                      vlog_ident(d), width, width == 1 ? "" : "s");
-            return;
+            break;
          }
       }
       else if (known && next == limit) {
          error_at(vlog_loc(d), "enum name %pQ has no value as the value "
                   "before it is the largest of the base type with %u bit%s",
                   vlog_ident(d), width, width == 1 ? "" : "s");
-         return;
+         break;
       }
 
       if (known && next < 0 && !(vlog_flags(base) & VLOG_F_SIGNED))
          next += INT64_C(1) << width;
 
-      if (known)
+      if (known) {
+         vlog_node_t prev = ihash_get(values, next);
+         if (prev != NULL && elaborated && !vlog_seen_before(d)) {
+            diag_t *diag = rule_diag(vlog_loc(d));
+            diag_printf(diag, "enum name %pQ has the same value as %pQ",
+                        vlog_ident(d), vlog_ident(prev));
+            diag_hint(diag, vlog_loc(prev), "%pQ declared here",
+                      vlog_ident(prev));
+            diag_hint(diag, vlog_loc(d), "%pQ has value %"PRIi64,
+                      vlog_ident(d), next);
+            diag_emit(diag);
+         }
+
+         ihash_put(values, next, d);
          next++;
+      }
    }
+
+   ihash_free(values);
 }
 
 static void vlog_check_enum_decl(vlog_node_t v)
@@ -1947,7 +2077,7 @@ static void vlog_check_static_ref(vlog_node_t v)
    for (int i = 0; i < nports; i++) {
       vlog_node_t p = vlog_port(v, i);
       if (vlog_is_ref_port(p)) {
-         diag_t *d = diag_new(DIAG_WARN, vlog_loc(p));
+         diag_t *d = rule_diag(vlog_loc(p));
          diag_printf(d, "%pQ should be declared automatic as argument %pQ is "
                      "passed by reference", vlog_ident(v), vlog_ident(p));
          diag_emit(d);
@@ -1967,6 +2097,58 @@ static void automatic_ref_cb(vlog_node_t v, void *context)
        || (kind == V_LOCAL_DECL && !(vlog_flags(d) & VLOG_F_STATIC)))
       error_at(vlog_loc(v), "automatic variable %pQ cannot be used in %s",
                vlog_ident(v), (const char *)context);
+}
+
+static void automatic_monitor_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   if (!vlog_has_ref(v) || *found)
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   const vlog_kind_t kind = vlog_kind(d);
+   if (kind == V_TF_PORT_DECL
+       || (kind == V_LOCAL_DECL && !(vlog_flags(d) & VLOG_F_STATIC))) {
+      rule_at(vlog_loc(v), "automatic variable %pQ should not be used in the "
+              "arguments of $monitor: later changes are not printed",
+              vlog_ident(v));
+      *found = true;
+   }
+}
+
+static void automatic_strobe_cb(vlog_node_t v, void *context)
+{
+   bool *found = context;
+   if (!vlog_has_ref(v) || *found)
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   const vlog_kind_t kind = vlog_kind(d);
+   if (kind == V_LOCAL_DECL && !(vlog_flags(d) & VLOG_F_STATIC)) {
+      rule_at(vlog_loc(v), "automatic variable %pQ should not be used by a "
+              "system task which prints at the end of the time step",
+              vlog_ident(v));
+      *found = true;
+   }
+}
+
+static void automatic_systf_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 6.21.  The value of a later change is never
+   // printed by $monitor.
+
+   const char *name = istr(vlog_ident(v));
+   const int nparams = vlog_params(v);
+   if (strstr(name, "monitor") != NULL) {
+      bool found = false;
+      for (int i = 0; i < nparams; i++)
+         vlog_visit_only(vlog_param(v, i), automatic_monitor_cb, &found, V_REF);
+   }
+   else if (strstr(name, "strobe") != NULL) {
+      bool found = false;
+      for (int i = 0; i < nparams; i++)
+         vlog_visit_only(vlog_param(v, i), automatic_strobe_cb, &found, V_REF);
+   }
 }
 
 static void automatic_assign_cb(vlog_node_t v, void *context)
@@ -1998,6 +2180,7 @@ static void vlog_check_automatic_refs(vlog_node_t v)
    vlog_visit_only(v, automatic_assign_cb, NULL, V_DEASSIGN);
    vlog_visit_only(v, automatic_assign_cb, NULL, V_FORCE);
    vlog_visit_only(v, automatic_assign_cb, NULL, V_NBASSIGN);
+   vlog_visit_only(v, automatic_systf_cb, NULL, V_SYS_TCALL);
 }
 
 static void vlog_check_func_decl(vlog_node_t v)
@@ -2045,8 +2228,38 @@ static void vlog_check_task_decl(vlog_node_t v)
    }
 }
 
+static void vlog_check_exports(vlog_node_t v)
+{
+   // A name cannot be both declared and exported from another package, see
+   // 1800-2023 section 26.6
+
+   const int ndecls = vlog_decls(v);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t e = vlog_decl(v, i);
+      if (vlog_kind(e) != V_EXPORT_DECL || !vlog_has_ident(e))
+         continue;
+
+      for (int j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(v, j);
+         const vlog_kind_t kind = vlog_kind(d);
+         if (kind == V_EXPORT_DECL || kind == V_IMPORT_DECL
+             || !vlog_has_ident(d) || vlog_ident(d) != vlog_ident(e))
+            continue;
+
+         diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(e));
+         diag_printf(diag, "%pQ cannot be exported from another package as it "
+                     "is also declared in this one", vlog_ident(e));
+         diag_hint(diag, vlog_loc(d), "%pQ declared here", vlog_ident(e));
+         diag_emit(diag);
+         break;
+      }
+   }
+}
+
 static void vlog_check_package(vlog_node_t v)
 {
+   vlog_check_exports(v);
+
    // Subroutines may be called before they are declared so assume all are
    // independent of the variables in the package to begin with
 
@@ -3028,6 +3241,18 @@ static void vlog_check_no_timing(vlog_node_t v, const char *where, bool func)
    vlog_find_timing(v, func, vlog_report_timing_cb, (void *)where);
 }
 
+static void vlog_final_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 9.2.3
+
+   if (vlog_kind(v) == V_NBASSIGN)
+      error_at(vlog_loc(v), "a non-blocking assignment in a final procedure "
+               "never has an effect");
+   else if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_TASK_DECL)
+      rule_at(vlog_loc(v), "task %pQ should not be called in a final "
+              "procedure", vlog_ident(vlog_ref(v)));
+}
+
 static void vlog_check_always_ff(vlog_node_t v)
 {
    // See 1800-2023 section 9.2.2.4.  The simulation is the same as that of
@@ -3043,14 +3268,14 @@ static void vlog_check_always_ff(vlog_node_t v)
          vlog_find_timing(vlog_stmt(s, i), false, vlog_first_timing_cb, &found);
 
       if (found != NULL)
-         warn_at(vlog_loc(found), "an always_ff procedure should not contain "
+         rule_at(vlog_loc(found), "an always_ff procedure should not contain "
                  "timing controls after the event control");
    }
    else {
       vlog_find_timing(s, false, vlog_first_timing_cb, &found);
 
       if (found != NULL)
-         warn_at(vlog_loc(found), "an always_ff procedure should start with "
+         rule_at(vlog_loc(found), "an always_ff procedure should start with "
                  "an event control");
       else
          error_at(vlog_loc(v), "an always_ff procedure must have an event "
@@ -3889,10 +4114,17 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
    }
 
    switch (vlog_subkind(v)) {
-   case V_BINARY_LOG_EQ:
-   case V_BINARY_LOG_NEQ:
    case V_BINARY_CASE_EQ:
    case V_BINARY_CASE_NEQ:
+      // See 1800-2023 section 25.9
+      if (((lmask | rmask) & TM_CLASS)
+          && (vlog_is_virtual_type(vlog_value_type(left))
+              || vlog_is_virtual_type(vlog_value_type(right))))
+         rule_at(vlog_loc(v), "virtual interfaces should be compared with "
+                 "== or !=");
+      // Fall-through
+   case V_BINARY_LOG_EQ:
+   case V_BINARY_LOG_NEQ:
       if ((lmask & TM_CLASS) && lmask != TM_ERROR
           && vlog_bind_unbound(right, vlog_value_type(left)))
          return TM(DT_LOGIC);
@@ -4138,6 +4370,18 @@ static bool vlog_have_common_class(vlog_node_t left, vlog_node_t right)
    return false;
 }
 
+static void vlog_check_zero_replication(vlog_node_t v)
+{
+   // The value which is not selected is discarded before the counts are
+   // checked with the values of parameters
+
+   int64_t count;
+   if (vlog_kind(v) == V_CONCAT && vlog_has_value(v)
+       && vlog_kind(vlog_value(v)) == V_NUMBER
+       && vlog_get_const(vlog_value(v), &count) && count == 0)
+      rule_at(vlog_loc(v), "a replication count of zero gives an empty value");
+}
+
 static type_mask_t vlog_check_cond_expr(vlog_node_t v)
 {
    type_mask_t vmask = vlog_check_condition(vlog_value(v));
@@ -4145,6 +4389,9 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
    vlog_node_t left = vlog_left(v), right = vlog_right(v);
    type_mask_t lmask = vlog_check_expr_or_array(left);
    type_mask_t rmask = vlog_check_expr_or_array(right);
+
+   vlog_check_zero_replication(left);
+   vlog_check_zero_replication(right);
 
    if (!vlog_check_no_stream(left) || !vlog_check_no_stream(right))
       return TM_ERROR;
@@ -4198,6 +4445,9 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
 
    if (mask == TM_ERROR)
       return TM_ERROR;
+
+   if (vlog_subkind(v) == V_SYSTF_BITS && vlog_kind(p) == V_REAL)
+      rule_at(vlog_loc(p), "the argument of $bits should not be a real value");
 
    if (vlog_subkind(v) == V_SYSTF_TYPENAME)
       return TM(DT_LOGIC) | TM_STRING | TM_CONST;
@@ -5197,6 +5447,8 @@ static void vlog_check_tcheck(vlog_node_t v)
    case V_TCHECK_WIDTH:
    case V_TCHECK_PERIOD:
    case V_TCHECK_SKEW:
+   case V_TCHECK_RECOVERY:
+   case V_TCHECK_REMOVAL:
       {
          vlog_check_tcheck_event(vlog_param(v, 0));
          vlog_check_tcheck_event(vlog_param(v, 1));
@@ -5301,6 +5553,8 @@ void vlog_check(vlog_node_t v)
    case V_FINAL:
       vlog_check_stmts(v);
       vlog_check_no_fork(v, "a final procedure");
+      vlog_visit_only(v, vlog_final_cb, NULL, V_USER_TCALL);
+      vlog_visit_only(v, vlog_final_cb, NULL, V_NBASSIGN);
       for (int i = 0; i < vlog_stmts(v); i++)
          vlog_check_no_timing(vlog_stmt(v, i), "final procedures", true);
       break;

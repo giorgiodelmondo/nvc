@@ -212,6 +212,7 @@ exit 1
 entity t is end; architecture a of t is type r; type l is access r; begin q: process variable v : l; begin v.a := 1; wait; end process; end;
 exit 1
   :1:108: error: expression with type R cannot be the prefix of a selected name
+  :1:41: warning: incomplete type R does not have a full declaration in the same declarative part
 entity t is end; architecture a of t is type l is access integer; signal s : l; begin  end;
 exit 1
   :1:74: error: signals may not have access type

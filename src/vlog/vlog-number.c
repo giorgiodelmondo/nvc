@@ -313,6 +313,9 @@ number_t number_new(const char *str, const loc_t *loc)
                assert(*p == '_' || isspace_iso88591(*p));
          }
 
+         if (width == 0)
+            rule_at(loc, "the size of number %s should not be zero", str);
+
          p = tick + 1;
          issigned = false;
       }
@@ -440,7 +443,8 @@ number_t number_new(const char *str, const loc_t *loc)
                }
 
                if (bit >= width) {
-                  warn_at(loc, "excess digits in binary constant %s", str);
+                  if (width > 0)
+                     warn_at(loc, "excess digits in binary constant %s", str);
                   return number_intern(result);
                }
 
@@ -476,7 +480,8 @@ number_t number_new(const char *str, const loc_t *loc)
                }
 
                if (bit >= width) {
-                  warn_at(loc, "excess digits in octal constant %s", str);
+                  if (width > 0)
+                     warn_at(loc, "excess digits in octal constant %s", str);
                   return number_intern(result);
                }
 
@@ -517,7 +522,8 @@ number_t number_new(const char *str, const loc_t *loc)
                }
 
                if (bit >= width) {
-                  warn_at(loc, "excess digits in hex constant %s", str);
+                  if (width > 0)
+                     warn_at(loc, "excess digits in hex constant %s", str);
                   return number_intern(result);
                }
 

@@ -5998,6 +5998,10 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
 
          vcode_reg_t arg_reg = lower_attr_param(lu, value, base, C_CONSTANT);
 
+         type_t prefix_type = type_base_recur(tree_type(name));
+         if (tree_kind(value) == T_LITERAL && type_is_integer(prefix_type))
+            lower_check_scalar_bounds(lu, arg_reg, prefix_type, value, NULL);
+
          vcode_reg_t args[] = { arg_reg };
          return emit_fcall(func, strtype, VCODE_INVALID_STAMP, args,
                            ARRAY_LEN(args));
@@ -12714,7 +12718,27 @@ static void lower_converter_body(lower_unit_t *lu, tree_t conv, bool has_driver,
       }
       break;
    case T_TYPE_CONV:
-      result_reg = lower_conversion(lu, in_reg, conv, src_type, dst_type);
+      if (tree_flags(conv) & TREE_F_PORT_CHECK) {
+         // Added during elaboration for a port and a signal with different
+         // ranges: the default value of a port which has not been assigned
+         // yet is not checked
+         vcode_reg_t init_reg = lower_range_left(lu, range_of(src_type, 0));
+         vcode_reg_t assigned_reg = emit_cmp(VCODE_CMP_NEQ, in_reg, init_reg);
+
+         vcode_block_t check_bb = emit_block();
+         vcode_block_t cont_bb = emit_block();
+         emit_cond(assigned_reg, check_bb, cont_bb);
+
+         vcode_select_block(check_bb);
+         lower_check_scalar_bounds(lu, in_reg, dst_type, conv, NULL);
+         emit_jump(cont_bb);
+
+         vcode_select_block(cont_bb);
+         result_reg = emit_cast(lower_type(dst_type), lower_bounds(src_type),
+                                in_reg);
+      }
+      else
+         result_reg = lower_conversion(lu, in_reg, conv, src_type, dst_type);
       break;
    default:
       should_not_reach_here();

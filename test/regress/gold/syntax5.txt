@@ -359,7 +359,7 @@ S if true then null; end if foo;
 S case 1 is when 1 => null; end case;
   0 
 S case true is when true => null; when true => null; when others => null; end case;
-  0 
+  1 error: duplicate choice for TRUE
 S case true is when others => null; when false => null; end case;
   1 error: others choice must appear last
 S case 1 is when "a" => null; when others => null; end case;
