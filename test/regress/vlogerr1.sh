@@ -76,6 +76,15 @@ check "automatic variable 'l' cannot be used" <<'END'
 module t; reg g; task automatic a(input l); assign g = l; endtask endmodule
 END
 
+check "type parameter 'T' must be a class" <<'END'
+module t #(parameter type class T = int); endmodule
+END
+check "type parameter 'T' must be an enumeration" <<'END'
+typedef enum { A } e_t;
+module s #(parameter type enum T = e_t); endmodule
+module t; s #(.T(int)) u(); endmodule
+END
+
 # The limits of these can be negative and a constructor can return
 cat >ok.sv <<'END'
 module ok #(parameter A = 1, localparam B = 2, int C = 3) ();

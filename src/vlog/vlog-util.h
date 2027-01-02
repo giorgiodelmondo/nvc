@@ -123,6 +123,8 @@ bool vlog_waits_for_objects(vlog_node_t v);
 bool vlog_equal_node(vlog_node_t a, vlog_node_t b);
 uint32_t vlog_hash_node(vlog_node_t v);
 vlog_node_t vlog_get_type(vlog_node_t v);
+bool vlog_check_type_kind(vlog_node_t param, vlog_node_t type,
+                          const loc_t *loc);
 vlog_node_t vlog_scale_delay(vlog_node_t v, uint64_t unit, uint64_t prec);
 vlog_node_t vlog_get_dim(vlog_node_t v, int n);
 tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where);

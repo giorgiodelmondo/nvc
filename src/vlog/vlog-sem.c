@@ -4201,8 +4201,8 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
 
    if (vlog_subkind(v) == V_SYSTF_TYPENAME)
       return TM(DT_LOGIC) | TM_STRING | TM_CONST;
-   else if (vlog_subkind(v) == V_SYSTF_BITS && !is_data_type(p)
-       && vlog_is_string(p))
+   else if (!is_data_type(p) && vlog_kind(p) != V_STRING
+            && vlog_is_string(p) && nparams == 1)
       return TM_INTEGRAL;   // Depends on the value
    else if (max > 1 && vlog_assoc_dim(p) != NULL
             && vlog_subkind(v) != V_SYSTF_SIZE) {
@@ -4214,6 +4214,8 @@ static type_mask_t vlog_check_type_query(vlog_node_t v)
       return TM_INTEGRAL;   // Same for the bounds of a dynamic array
    else if (vlog_is_dynamic(p) && vlog_subkind(v) == V_SYSTF_BITS)
       return TM_INTEGRAL;
+   else if (vlog_is_dynamic(p) && vlog_type_query(v, &(int64_t){0}))
+      return TM_INTEGRAL;   // The elements can have any type
 
    const type_mask_t allow =
       TM_INTEGRAL | TM_REAL | TM_STRUCT | TM_UNION | TM_CONST;

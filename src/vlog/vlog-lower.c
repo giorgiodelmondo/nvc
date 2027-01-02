@@ -6646,6 +6646,15 @@ static void vlog_describe_type(vlog_gen_t *g, vlog_shape_t shape,
       leaf = vlog_type(leaf);
 
    switch (vlog_kind(leaf)) {
+   case V_CLASS_DECL:
+      // Only tells if there is an object, see 1800-2023 section 21.2.1.7
+      tb_printf(tb, "o%s,", istr(vlog_ident(leaf)));
+      return;
+
+   case V_VIRTUAL_TYPE:
+      tb_cat(tb, "ovirtual interface,");
+      return;
+
    case V_STRUCT_DECL:
    case V_UNION_DECL:
       {
@@ -6706,6 +6715,9 @@ static void vlog_describe_type(vlog_gen_t *g, vlog_shape_t shape,
          return;
       case DT_CHANDLE:
          tb_append(tb, 'h');
+         return;
+      case DT_PROCESS:
+         tb_cat(tb, "oprocess,");
          return;
       default:
          break;
@@ -7424,6 +7436,17 @@ static mir_value_t vlog_lower_sys_fcall(vlog_gen_t *g, vlog_node_t v)
                vlog_string_op(g, VSTRING_LEN, t_integer, 1, str);
             return mir_build_binary(g->mu, MIR_VEC_MUL, t_integer, len,
                                     mir_const_vec(g->mu, t_integer, 8, 0));
+         }
+         else if (vlog_params(v) == 1 && !is_data_type(vlog_param(v, 0))
+                  && vlog_is_string(vlog_param(v, 0))) {
+            mir_value_t str = vlog_lower_string(g, vlog_param(v, 0));
+            mir_value_t len =
+               vlog_string_op(g, VSTRING_LEN, t_integer, 1, str);
+            if (subk == V_SYSTF_SIZE)
+               return len;
+            else
+               return mir_build_binary(g->mu, MIR_VEC_SUB, t_integer, len,
+                                       mir_const_vec(g->mu, t_integer, 1, 0));
          }
          else if (vlog_is_dynamic(vlog_param(v, 0))
                   && (vlog_params(v) == 1

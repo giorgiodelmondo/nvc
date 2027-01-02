@@ -2327,3 +2327,4 @@ ferror1         verilog
 elemattr1       normal,2008
 vlogerr1        shell
 aggerr2         shell
+objfmt1         verilog

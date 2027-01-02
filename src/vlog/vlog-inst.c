@@ -1039,8 +1039,10 @@ vlog_node_t vlog_specialise(vlog_node_t mod, vlog_node_t *inst)
       else if (value != NULL && vlog_has_unpacked_dims(value))
          error_at(vlog_loc(*inst), "sorry, unpacked array types are not "
                   "supported for parameters");
-      else if (value != NULL)
+      else if (value != NULL) {
+         vlog_check_type_kind(d, value, vlog_loc(*inst));
          vlog_set_type(d, value);
+      }
       else if (is_implicit_data_type(vlog_type(d))) {
          diag_t *e = diag_new(DIAG_ERROR, vlog_loc(*inst));
          diag_printf(e, "missing value for parameter %pQ", vlog_ident(d));

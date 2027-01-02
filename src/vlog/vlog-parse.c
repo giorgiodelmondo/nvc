@@ -6630,7 +6630,8 @@ static vlog_node_t p_nonbinary_expression(void)
       {
          const token_t token = peek();
          vlog_node_t head = p_primary();
-         if (token == tID && scan(tPLUSPLUS, tMINUSMINUS))
+         if ((token == tID || token == tTHIS || token == tSUPER)
+             && scan(tPLUSPLUS, tMINUSMINUS))
             return p_inc_or_dec_expression(head);
          else
             return head;
@@ -14921,8 +14922,21 @@ static void p_list_of_type_assignments(vlog_node_t parent, bool is_param)
    // type_assignment { , type_assignment }
    //
    // type_assignment ::= type_identifier [ = data_type ]
+   //
+   // The list can start with [ enum | struct | union | class
+   //   | interface class ]
 
    BEGIN("list of type assignments");
+
+   vlog_flags_t only = 0;
+   if (scan(tENUM, tSTRUCT, tUNION, tCLASS) && peek_nth(2) == tID) {
+      switch (one_of(tENUM, tSTRUCT, tUNION, tCLASS)) {
+      case tENUM:   only = VLOG_F_ONLY_ENUM; break;
+      case tSTRUCT: only = VLOG_F_ONLY_STRUCT; break;
+      case tUNION:  only = VLOG_F_ONLY_UNION; break;
+      case tCLASS:  only = VLOG_F_ONLY_CLASS; break;
+      }
+   }
 
    do {
       vlog_node_t v = vlog_new(V_TYPE_DECL);
@@ -14930,6 +14944,8 @@ static void p_list_of_type_assignments(vlog_node_t parent, bool is_param)
 
       if (is_param)
          vlog_set_flags(v, VLOG_F_TYPE_PARAM);
+
+      vlog_set_flags(v, only);
 
       if (optional(tEQ)) {
          if (!is_param && scan_interface_type()) {
@@ -14948,6 +14964,7 @@ static void p_list_of_type_assignments(vlog_node_t parent, bool is_param)
             vlog_node_t dt = p_data_type();
             check_no_unpacked_dims(dt, "parameters");
             vlog_set_type(v, dt);
+            vlog_check_type_kind(v, dt, CURRENT_LOC);
          }
       }
       else {

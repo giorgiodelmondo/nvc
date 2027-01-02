@@ -249,9 +249,13 @@ static fold_state_t get_query_state(vlog_node_t v, fold_ctx_t *ctx)
    case V_SYSTF_UNPACKED_DIMENSIONS:
    case V_SYSTF_TYPENAME:
       ctx->anysize = true;
-      // Fall-through
-   default:
       state = get_size_state(vlog_param(v, 0), ctx);
+      break;
+   default:
+      if (!is_data_type(vlog_param(v, 0)) && vlog_is_string(vlog_param(v, 0)))
+         state = get_fold_state(vlog_param(v, 0), ctx);
+      else
+         state = get_size_state(vlog_param(v, 0), ctx);
       break;
    }
 

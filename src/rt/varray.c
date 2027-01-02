@@ -700,6 +700,20 @@ static const char *format_value(text_buf_t *tb, const char *desc,
       }
       return desc;
 
+   case 'o':
+      {
+         // Name of the class of an object
+         const char *end = strchr(desc, ',');
+         if (src == NULL)
+            ;
+         else if (read_bits(src, 0, pos, 64) == 0)
+            tb_cat(tb, "null");
+         else
+            tb_catn(tb, desc, end - desc);
+
+         return end + 1;
+      }
+
    case 'r':
       if (src != NULL) {
          const jit_scalar_t value = { .integer = read_bits(src, 0, pos, 64) };

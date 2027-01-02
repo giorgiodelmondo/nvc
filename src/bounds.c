@@ -561,9 +561,9 @@ static void bounds_check_record_elements(tree_t t, type_t elem)
          if (length == -1)
             length = this_length;
          else if (length != this_length)
-            bounds_error(fvalue, "length %"PRIi64" of element %pI does not "
-                         "match length %"PRIi64" in the previous elements of "
-                         "the array", this_length, tree_ident(field), length);
+            warn_at(tree_loc(fvalue), "length %"PRIi64" of element %pI does "
+                    "not match length %"PRIi64" in the previous elements of "
+                    "the array", this_length, tree_ident(field), length);
       }
    }
 }

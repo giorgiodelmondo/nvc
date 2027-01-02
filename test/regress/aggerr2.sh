@@ -1,6 +1,7 @@
 set -xe
 
-# All the elements of an array have the same subtype
+# All the elements of an array have the same subtype.  This is a warning as
+# each element keeps its own length.
 cat >a.vhd <<'END'
 package p is
   type rec is record
@@ -15,7 +16,7 @@ package p is
 end package;
 END
 
-! nvc --std=2008 -a a.vhd 2>out.txt
+nvc --std=2008 -a a.vhd 2>out.txt
 grep "length 5 of element DATA does not match length 3" out.txt
 grep "length 1 of element DATA does not match length 2" out.txt
-test $(grep -c "Error:" out.txt) = 2
+test $(grep -c "Warning:" out.txt) = 2

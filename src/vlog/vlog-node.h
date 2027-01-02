@@ -563,6 +563,10 @@ typedef enum {
    VLOG_F_RANDOM = (1 << 23),    // Class has random members or constraints
    VLOG_F_NO_DIR = (1 << 24),    // Header starts without a port direction
    VLOG_F_TEMPLATE = (1 << 25),  // Class with parameters, see p_class_declaration
+   VLOG_F_ONLY_ENUM = (1 << 26),   // Types a type parameter can have
+   VLOG_F_ONLY_STRUCT = (1 << 27),
+   VLOG_F_ONLY_UNION = (1 << 28),
+   VLOG_F_ONLY_CLASS = (1 << 29),
 } vlog_flags_t;
 
 typedef enum {

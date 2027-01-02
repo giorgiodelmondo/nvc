@@ -746,6 +746,8 @@ static bool query_dims(vlog_node_t v, query_dims_t *q)
       {
          switch (vlog_subkind(v)) {
          case DT_STRING:
+            q->total++;   // The bounds depend on the value
+            return true;
          case DT_EVENT:
          case DT_SEMAPHORE:
          case DT_MAILBOX:
@@ -862,6 +864,18 @@ bool vlog_type_query(vlog_node_t v, int64_t *result)
 
    if (subk == V_SYSTF_BITS)
       return (*result = vlog_bits(arg)) > 0;
+   else if (!is_data_type(arg) && vlog_kind(arg) != V_STRING
+            && vlog_is_string(arg) && vlog_params(v) == 1) {
+      // Like a dynamic array of characters except for the dimensions
+      switch (subk) {
+      case V_SYSTF_DIMENSIONS:          *result = 1; return true;
+      case V_SYSTF_UNPACKED_DIMENSIONS: *result = 0; return true;
+      case V_SYSTF_INCREMENT:           *result = -1; return true;
+      case V_SYSTF_LEFT:
+      case V_SYSTF_LOW:                 *result = 0; return true;
+      default:                          return false;
+      }
+   }
 
    int64_t nth = 1;
    if (vlog_params(v) > 1 && !vlog_get_const(vlog_param(v, 1), &nth))
@@ -3194,6 +3208,59 @@ vlog_node_t vlog_scale_delay(vlog_node_t v, uint64_t unit, uint64_t prec)
    }
 
    return v;
+}
+
+bool vlog_check_type_kind(vlog_node_t param, vlog_node_t type,
+                          const loc_t *loc)
+{
+   // See 1800-2023 section 6.20.3
+
+   const vlog_flags_t only = vlog_flags(param)
+      & (VLOG_F_ONLY_ENUM | VLOG_F_ONLY_STRUCT | VLOG_F_ONLY_UNION
+         | VLOG_F_ONLY_CLASS);
+
+   if (only == 0 || is_dependent_type(type))
+      return true;
+
+   vlog_node_t dt = vlog_get_type(type);
+   while (dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_has_type(dt)
+          && vlog_ranges(dt) == 0)
+      dt = vlog_get_type(vlog_type(dt));
+
+   if (dt == NULL)
+      return true;   // Was earlier error
+
+   const char *what;
+   vlog_kind_t want;
+   switch (only) {
+   case VLOG_F_ONLY_ENUM:
+      want = V_ENUM_DECL;
+      what = "an enumeration";
+      break;
+   case VLOG_F_ONLY_STRUCT:
+      want = V_STRUCT_DECL;
+      what = "a structure";
+      break;
+   case VLOG_F_ONLY_UNION:
+      want = V_UNION_DECL;
+      what = "a union";
+      break;
+   default:
+      want = V_CLASS_DECL;
+      what = "a class";
+      break;
+   }
+
+   if (vlog_kind(dt) == want)
+      return true;
+
+   diag_t *d = diag_new(DIAG_ERROR, loc);
+   diag_printf(d, "the value of type parameter %pQ must be %s",
+               vlog_ident(param), what);
+   if (vlog_loc(param) != loc && !loc_invalid_p(vlog_loc(param)))
+      diag_hint(d, vlog_loc(param), "parameter declared here");
+   diag_emit(d);
+   return false;
 }
 
 vlog_node_t vlog_get_type(vlog_node_t v)

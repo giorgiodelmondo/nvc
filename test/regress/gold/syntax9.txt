@@ -446,7 +446,8 @@ module m; typedef union {int a; real b;} u; u x; initial begin x.a = 5; $display
 exit 1
   fatal: (init): sorry, unpacked union types are not supported
 module m; struct packed {real r;} s; endmodule
-exit 0
+exit 1
+  :1:31: error: member 'r' of a packed structure cannot have a real type
 module m; struct packed {string r;} s; endmodule
 exit 1
   :1:33: error: member 'r' of a packed structure cannot have string type
@@ -805,9 +806,8 @@ module m; int a[2]; int i = 1; initial $display($size(a, i)); endmodule
 exit 1
   fatal: (init): sorry, the dimension must be a constant
 module m; string s = "abc"; initial $display($size(s), $left(s), $bits(s)); endmodule
-exit 1
-  :1:46: error: sorry, '$size' is not supported for this type
-  :1:56: error: sorry, '$left' is not supported for this type
+exit 0
+          3          0         24
 module m; initial $display($bits(5), $bits(8'h1), $bits("ab"), $bits(1.5), $bits({4'h1, 3'b0})); endmodule
 exit 0
          32          8         16         64          7
@@ -1265,8 +1265,10 @@ typedef class d; class c; d x; endclass class d; int v = 3; endclass module m; c
 exit 0
           3
 class c; string n = "a"; function string s(); return {n, "!"}; endfunction endclass module m; c a = new; initial begin $display(a.s()); $display("%s", a.s()); $display("%p", a); end endmodule
-exit 1
-  fatal: (init): sorry, the format specifier '%p' is not supported for this type
+exit 0
+a!
+a!
+c
 module m; reg c = 0, a = 0, b = 0; always #5 c = ~c; property p; @(posedge c) a |-> ##1 b; endproperty assert property (p) else $error("p"); initial begin #12 a = 1; #10 a = 0; #30 $finish; end endmodule
 exit 0
   :1:129: error: 25fs+1: p

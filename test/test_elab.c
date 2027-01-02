@@ -1315,6 +1315,8 @@ START_TEST(test_issue539)
    input_from_file(TESTDIR "/elab/issue539.vhd");
 
    const error_t expect[] = {
+      { 20, "length 1 of element STATE does not match length 3 in the "
+        "previous elements of the array" },
       { 23, "value length 2 does not match signal S length 1" },
       { -1, NULL }
    };

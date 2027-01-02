@@ -514,6 +514,10 @@ START_TEST(test_case2)
    input_from_file(TESTDIR "/bounds/case2.vhd");
 
    const error_t expect[] = {
+      { 15, "length 3 of element NAME does not match length 5 in the "
+        "previous elements of the array" },
+      { 16, "length 3 of element NAME does not match length 5 in the "
+        "previous elements of the array" },
       { 29, "expected case choice to have length 5 but is 3" },
       { -1, NULL }
    };
