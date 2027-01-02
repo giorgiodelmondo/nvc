@@ -1,0 +1,16 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (TIMESCALE 1ns)
+  (CELL
+    (CELLTYPE "vsdf4_buf")
+    (INSTANCE u1)
+    (DELAY (ABSOLUTE (IOPATH a y (11:12:13)) (IOPATH a nosuch (1)))))
+  (CELL
+    (CELLTYPE "vsdf4_buf")
+    (INSTANCE +)
+    (DELAY (ABSOLUTE (IOPATH a y (50)))))
+  (CELL
+    (CELLTYPE "vsdf4_buf")
+    (INSTANCE u2)
+    (DELAY (ABSOLUTE (IOPATH a y (::23)))))
+)

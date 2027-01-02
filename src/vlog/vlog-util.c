@@ -3629,6 +3629,199 @@ vlog_node_t vlog_block_body(tree_t where)
    return tree_kind(wrap) == T_VERILOG ? tree_vlog(wrap) : NULL;
 }
 
+unsigned vlog_path_terminal(vlog_node_t v, int64_t *left, int64_t *right)
+{
+   // Number of bits of a terminal of a module path and the indexes of the
+   // first and the last, or VLOG_NO_INDEX if these do not have an index
+
+   *left = *right = VLOG_NO_INDEX;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v) || !vlog_has_type(vlog_ref(v)))
+         return 1;
+      else {
+         vlog_node_t type = vlog_type(vlog_ref(v));
+         if (vlog_kind(type) == V_DATA_TYPE && vlog_ranges(type) == 1
+             && !vlog_bounds(vlog_range(type, 0), left, right))
+            *left = *right = VLOG_NO_INDEX;
+
+         return vlog_size(type);
+      }
+
+   case V_BIT_SELECT:
+      if (vlog_params(v) != 1 || !vlog_get_const(vlog_param(v, 0), left))
+         *left = VLOG_NO_INDEX;
+
+      *right = *left;
+      return 1;
+
+   case V_PART_SELECT:
+      {
+         const unsigned size = vlog_size(v);
+         const bool is_const = vlog_subkind(v) == V_RANGE_CONST;
+
+         if (!vlog_get_const(vlog_left(v), left)
+             || (is_const && !vlog_get_const(vlog_right(v), right)))
+            *left = *right = VLOG_NO_INDEX;
+         else if (!is_const) {
+            // In the same direction as the range of the declaration
+            const int64_t base = *left;
+            const int64_t other = vlog_subkind(v) == V_RANGE_POS
+               ? base + size - 1 : base - size + 1;
+
+            int64_t dleft, dright;
+            vlog_path_terminal(vlog_value(v), &dleft, &dright);
+
+            const bool up = dleft < dright;
+            *left = up ? MIN(base, other) : MAX(base, other);
+            *right = up ? MAX(base, other) : MIN(base, other);
+         }
+
+         return size;
+      }
+
+   default:
+      return 1;
+   }
+}
+
+void vlog_condition_text(vlog_node_t v, text_buf_t *tb)
+{
+   // The text of an expression in the same form as that which is made from
+   // the conditions in an SDF file, see p_expression in sdf-parse.c
+
+   static const char *const binary[] = {
+      [V_BINARY_OR] = "|", [V_BINARY_AND] = "&", [V_BINARY_PLUS] = "+",
+      [V_BINARY_MINUS] = "-", [V_BINARY_TIMES] = "*", [V_BINARY_DIVIDE] = "/",
+      [V_BINARY_MOD] = "%", [V_BINARY_LOG_EQ] = "==",
+      [V_BINARY_LOG_NEQ] = "!=", [V_BINARY_CASE_EQ] = "===",
+      [V_BINARY_CASE_NEQ] = "!==", [V_BINARY_LOG_OR] = "||",
+      [V_BINARY_LOG_AND] = "&&", [V_BINARY_SHIFT_LL] = "<<",
+      [V_BINARY_SHIFT_RL] = ">>", [V_BINARY_LT] = "<", [V_BINARY_GT] = ">",
+      [V_BINARY_LEQ] = "<=", [V_BINARY_GEQ] = ">=", [V_BINARY_XOR] = "^",
+      [V_BINARY_XNOR] = "~^",
+   };
+
+   static const char *const unary[] = {
+      [V_UNARY_BITNEG] = "~", [V_UNARY_NOT] = "!", [V_UNARY_NEG] = "-",
+      [V_UNARY_IDENTITY] = "+", [V_UNARY_AND] = "&", [V_UNARY_OR] = "|",
+      [V_UNARY_XOR] = "^", [V_UNARY_NAND] = "~&", [V_UNARY_NOR] = "~|",
+      [V_UNARY_XNOR] = "~^",
+   };
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      {
+         tb_printf(tb, "\\%s ", istr(vlog_ident(v)));
+
+         // The name of a bus always has a range in an SDF file
+         int64_t left, right;
+         vlog_path_terminal(v, &left, &right);
+
+         if (left != VLOG_NO_INDEX)
+            tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
+      }
+      break;
+
+   case V_NUMBER:
+      {
+         number_t n = vlog_number(v);
+         if (!number_is_defined(n))
+            tb_append(tb, '?');
+         else if (number_width(n) == 1 && !number_signed(n))
+            tb_printf(tb, "1'b%"PRIi64, number_integer(n));
+         else if (number_width(n) == 32)
+            tb_printf(tb, "%"PRIi64, number_integer(n));
+         else
+            tb_append(tb, '?');
+      }
+      break;
+
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      {
+         vlog_node_t value = vlog_value(v);
+         if (vlog_kind(value) == V_REF)
+            tb_printf(tb, "\\%s ", istr(vlog_ident(value)));
+         else
+            tb_append(tb, '?');
+
+         int64_t left, right;
+         vlog_path_terminal(v, &left, &right);
+
+         if (left == VLOG_NO_INDEX)
+            tb_cat(tb, "[?]");
+         else if (vlog_kind(v) == V_BIT_SELECT)
+            tb_printf(tb, "[%"PRIi64"]", left);
+         else
+            tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
+      }
+      break;
+
+   case V_BINARY:
+      {
+         const vlog_binary_t op = vlog_subkind(v);
+         const char *str = op < ARRAY_LEN(binary) ? binary[op] : NULL;
+
+         tb_append(tb, '(');
+         vlog_condition_text(vlog_left(v), tb);
+         tb_cat(tb, str ?: "?");
+         vlog_condition_text(vlog_right(v), tb);
+         tb_append(tb, ')');
+      }
+      break;
+
+   case V_UNARY:
+      {
+         const vlog_unary_t op = vlog_subkind(v);
+         const char *str = op < ARRAY_LEN(unary) ? unary[op] : NULL;
+
+         tb_append(tb, '(');
+         tb_cat(tb, str ?: "?");
+         vlog_condition_text(vlog_value(v), tb);
+         tb_append(tb, ')');
+      }
+      break;
+
+   case V_COND_EXPR:
+      tb_append(tb, '(');
+      vlog_condition_text(vlog_value(v), tb);
+      tb_append(tb, '?');
+      vlog_condition_text(vlog_left(v), tb);
+      tb_append(tb, ':');
+      vlog_condition_text(vlog_right(v), tb);
+      tb_append(tb, ')');
+      break;
+
+   case V_CONCAT:
+      {
+         tb_append(tb, '{');
+
+         if (vlog_has_value(v)) {
+            vlog_condition_text(vlog_value(v), tb);
+            tb_append(tb, '{');
+         }
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_condition_text(vlog_param(v, i), tb);
+            tb_append(tb, ',');
+         }
+
+         if (vlog_has_value(v))
+            tb_cat(tb, "},");
+
+         tb_append(tb, '}');
+      }
+      break;
+
+   default:
+      tb_append(tb, '?');   // Cannot be written in an SDF file
+      break;
+   }
+}
+
 vlog_node_t vlog_find_interface_port(tree_t where, ident_t id, int *nth)
 {
    // Find the interface port with this name such as "b" or "b[1]" and the

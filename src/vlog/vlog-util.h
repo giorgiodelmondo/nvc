@@ -133,6 +133,10 @@ bool vlog_is_upward_call(vlog_node_t v);
 ident_t vlog_mod_ref_name(vlog_node_t v);
 bool vlog_is_interface(vlog_node_t v);
 vlog_node_t vlog_block_body(tree_t where);
+#define VLOG_NO_INDEX INT64_MIN
+
+unsigned vlog_path_terminal(vlog_node_t v, int64_t *left, int64_t *right);
+void vlog_condition_text(vlog_node_t v, text_buf_t *tb);
 vlog_node_t vlog_find_interface_port(tree_t where, ident_t id, int *nth);
 vlog_node_t vlog_body_interface_port(vlog_node_t body, ident_t id, int *nth);
 vlog_node_t vlog_package_of(vlog_node_t d);

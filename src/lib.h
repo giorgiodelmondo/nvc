@@ -33,6 +33,9 @@ typedef struct {
    bool  no_assertions;
    bool  no_unique;
    bool  init_zero;
+   bool  sdf;
+   int   delays;
+   char *sdf_files;
 } unit_meta_t;
 
 lib_t lib_find(ident_t name);

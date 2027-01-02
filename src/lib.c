@@ -1027,6 +1027,14 @@ static void lib_read_meta(fbuf_t *f, unit_meta_t *meta)
    meta->no_assertions = !!(timing & 4);
    meta->no_unique = !!(timing & 8);
    meta->init_zero = !!(timing & 16);
+   meta->sdf = !!(timing & 32);
+   meta->delays = (timing >> 7) & 3;
+
+   if (timing & 64) {
+      const size_t sdflen = fbuf_get_uint(f);
+      meta->sdf_files = xmalloc(sdflen + 1);
+      read_raw(meta->sdf_files, sdflen + 1, f);
+   }
 }
 
 static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
@@ -1342,7 +1350,8 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
 
    if (unit->meta.cover_file != NULL || unit->meta.no_collapse || unit->meta.no_tchecks
        || unit->meta.no_specify || unit->meta.no_assertions
-       || unit->meta.no_unique || unit->meta.init_zero) {
+       || unit->meta.no_unique || unit->meta.init_zero || unit->meta.sdf
+       || unit->meta.delays != 0) {
       write_u8('M', f);
 
       if (unit->meta.cover_file != NULL) {
@@ -1357,7 +1366,16 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
       fbuf_put_uint(f, unit->meta.no_tchecks | unit->meta.no_specify << 1
                     | unit->meta.no_assertions << 2
                     | unit->meta.no_unique << 3
-                    | unit->meta.init_zero << 4);
+                    | unit->meta.init_zero << 4
+                    | unit->meta.sdf << 5
+                    | (unit->meta.sdf_files != NULL) << 6
+                    | unit->meta.delays << 7);
+
+      if (unit->meta.sdf_files != NULL) {
+         const size_t len = strlen(unit->meta.sdf_files);
+         fbuf_put_uint(f, len);
+         write_raw(unit->meta.sdf_files, len + 1, f);
+      }
    }
 
    write_u8('\0', f);

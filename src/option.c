@@ -192,6 +192,9 @@ void set_default_options(void)
    opt_set_int(OPT_LOWER_MIR, get_int_env("NVC_LOWER_MIR", 0));
    opt_set_int(OPT_NO_TCHECKS, 0);
    opt_set_int(OPT_NO_SPECIFY, 0);
+   opt_set_int(OPT_DELAYS, 0);
+   opt_set_int(OPT_SDF_ANNOTATE, 0);
+   opt_set_str(OPT_SDF_FILES, NULL);
    opt_set_int(OPT_NO_ASSERTIONS, 0);
    opt_set_int(OPT_NO_UNIQUE, 0);
    opt_set_int(OPT_INIT_ZERO, 0);

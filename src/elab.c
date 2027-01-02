@@ -141,7 +141,6 @@ typedef struct _elab_ctx {
    unsigned          errors;
    href_list_t      *hrefs;
    const defparam_list_t *defparams;
-   hash_t           *sdfmap;
    vlog_drivers_t   *drivers;
    bool              interfaces;  // Names in interfaces can be resolved early
    elab_binds_t     *binds;
@@ -1763,7 +1762,8 @@ static void elab_sdf_cell(sdf_annotate_t *sa, const sdf_cell_t *cell)
 
       switch (e->kind) {
       case S_DELAY_IOPATH:
-         if (e->cond || e->ports[0].left != -1 || e->ports[1].left != -1)
+         if (e->cond || e->ports[0].left != SDF_NO_INDEX
+             || e->ports[1].left != SDF_NO_INDEX)
             warnf("SDF: conditional or bit-select IOPATH %s %s of %s is "
                   "not supported", istr(e->ports[0].name),
                   istr(e->ports[1].name), istr(sa->path));
@@ -1776,7 +1776,7 @@ static void elab_sdf_cell(sdf_annotate_t *sa, const sdf_cell_t *cell)
          }
          break;
       case S_DELAY_PORT:
-         if (e->ports[0].left != -1)
+         if (e->ports[0].left != SDF_NO_INDEX)
             warnf("SDF: bit-select PORT %s of %s is not supported",
                   istr(e->ports[0].name), istr(sa->path));
          else {
@@ -1899,207 +1899,6 @@ static ident_t elab_sdf_instance_path(const elab_ctx_t *ctx)
 
    tb_trim(tb, tb_len(tb) - 1);
    return sdf_normalise_path(tb_get(tb));
-}
-
-static ident_t elab_sdf_event_name(vlog_node_t v)
-{
-   assert(vlog_kind(v) == V_TCHECK_EVENT);
-
-   vlog_node_t sig = vlog_param(v, 0);
-   if (vlog_kind(sig) == V_EVENT)
-      sig = vlog_value(sig);
-
-   while (vlog_kind(sig) == V_BIT_SELECT || vlog_kind(sig) == V_PART_SELECT)
-      sig = vlog_value(sig);
-
-   if (vlog_kind(sig) != V_REF)
-      return NULL;
-
-   return sdf_normalise_path(istr(vlog_ident(sig)));
-}
-
-static bool elab_sdf_event_matches(vlog_node_t v, const sdf_port_t *port)
-{
-   ident_t name = elab_sdf_event_name(v);
-   if (name == NULL || name != sdf_normalise_path(istr(port->name)))
-      return false;
-   else if (port->edge == S_EDGE_NONE)
-      return true;
-
-   vlog_node_t sig = vlog_param(v, 0);
-   if (vlog_kind(sig) != V_EVENT)
-      return true;
-
-   switch (vlog_subkind(sig)) {
-   case V_EVENT_POSEDGE: return port->edge == S_EDGE_POSEDGE;
-   case V_EVENT_NEGEDGE: return port->edge == S_EDGE_NEGEDGE;
-   default: return true;
-   }
-}
-
-static bool elab_sdf_tcheck_matches(vlog_node_t t, const sdf_entry_t *e)
-{
-   // The two events of the timing check are the two ports in any order
-   vlog_node_t a = vlog_param(t, 0), b = vlog_param(t, 1);
-
-   switch (e->kind) {
-   case S_TCHECK_WIDTH:
-   case S_TCHECK_PERIOD:
-      return elab_sdf_event_matches(a, &(e->ports[0]));   // Only one port
-   default:
-      break;
-   }
-
-   return (elab_sdf_event_matches(a, &(e->ports[0]))
-           && elab_sdf_event_matches(b, &(e->ports[1])))
-      || (elab_sdf_event_matches(a, &(e->ports[1]))
-          && elab_sdf_event_matches(b, &(e->ports[0])));
-}
-
-static vlog_node_t elab_sdf_new_limit(vlog_node_t t, int64_t value)
-{
-   vlog_node_t n = vlog_new(V_NUMBER);
-   vlog_set_number(n, number_from_int(value));
-   vlog_set_loc(n, vlog_loc(t));
-
-   vlog_node_t new = vlog_new(V_TCHECK);
-   vlog_set_subkind(new, vlog_subkind(t));
-   vlog_set_loc(new, vlog_loc(t));
-   vlog_add_param(new, vlog_param(t, 0));
-   vlog_add_param(new, vlog_param(t, 1));
-   vlog_add_param(new, n);
-
-   const int nparams = vlog_params(t);
-   for (int i = 3; i < nparams; i++)
-      vlog_add_param(new, vlog_param(t, i));
-
-   return new;
-}
-
-static hash_t *elab_sdf_verilog(vlog_node_t body, ident_t path,
-                                sdf_cell_t **cells, int ncells)
-{
-   // Replacements with the limits from the SDF files for the timing
-   // checks of a Verilog instance
-   hash_t *map = hash_new(16);
-   const char *where = path ? istr(path) : "the top level";
-
-   for (int i = 0; i < ncells; i++) {
-      const sdf_cell_t *cell = cells[i];
-
-      int niopath = 0;
-      for (int j = 0; j < cell->delays.count; j++) {
-         if (cell->delays.items[j].kind == S_DELAY_IOPATH)
-            niopath++;
-      }
-
-      if (niopath > 0 || cell->delays.count > 0)
-         warnf("SDF: %d delay%s of Verilog instance %s not annotated: module "
-               "path and port delays are not supported", cell->delays.count,
-               cell->delays.count == 1 ? "" : "s", where);
-
-      for (int j = 0; j < cell->tchecks.count; j++) {
-         const sdf_entry_t *e = &(cell->tchecks.items[j]);
-
-         // Kind of Verilog check for each value of the SDF check
-         vlog_tcheck_kind_t kinds[2];
-         int nkinds = 0;
-         switch (e->kind) {
-         case S_TCHECK_SETUP:
-            kinds[nkinds++] = V_TCHECK_SETUP;
-            break;
-         case S_TCHECK_HOLD:
-            kinds[nkinds++] = V_TCHECK_HOLD;
-            break;
-         case S_TCHECK_SETUPHOLD:
-            kinds[nkinds++] = V_TCHECK_SETUP;
-            kinds[nkinds++] = V_TCHECK_HOLD;
-            break;
-         case S_TCHECK_RECOVERY:
-            kinds[nkinds++] = V_TCHECK_RECOVERY;
-            break;
-         case S_TCHECK_REMOVAL:
-            kinds[nkinds++] = V_TCHECK_REMOVAL;
-            break;
-         case S_TCHECK_RECREM:
-            kinds[nkinds++] = V_TCHECK_RECOVERY;
-            kinds[nkinds++] = V_TCHECK_REMOVAL;
-            break;
-         case S_TCHECK_WIDTH:
-            kinds[nkinds++] = V_TCHECK_WIDTH;
-            break;
-         case S_TCHECK_PERIOD:
-            kinds[nkinds++] = V_TCHECK_PERIOD;
-            break;
-         case S_TCHECK_SKEW:
-            kinds[nkinds++] = V_TCHECK_SKEW;
-            break;
-         default:
-            warnf("SDF: timing check kind %d of Verilog instance %s is not "
-                  "supported", e->kind, where);
-            continue;
-         }
-
-         if (e->ports[0].cond || e->ports[1].cond) {
-            warnf("SDF: conditional timing check of Verilog instance %s is "
-                  "not supported", where);
-            continue;
-         }
-
-         bool found = false;
-         const int nstmts = vlog_stmts(body);
-         for (int k = 0; k < nstmts; k++) {
-            vlog_node_t s = vlog_stmt(body, k);
-            if (vlog_kind(s) != V_SPECIFY)
-               continue;
-
-            const int nchecks = vlog_stmts(s);
-            for (int m = 0; m < nchecks; m++) {
-               vlog_node_t t = vlog_stmt(s, m);
-               if (vlog_kind(t) != V_TCHECK)
-                  continue;
-
-               for (int n = 0; n < nkinds; n++) {
-                  if (vlog_subkind(t) != kinds[n]
-                      || !elab_sdf_tcheck_matches(t, e))
-                     continue;
-
-                  found = true;
-
-                  if (e->increment)
-                     warnf("SDF: INCREMENT timing checks are not supported, "
-                           "ignored for Verilog instance %s", where);
-                  else if (e->values[n].present) {
-                     const int64_t value = e->values[n].value;
-                     hash_put(map, t, elab_sdf_new_limit(t, value));
-                  }
-               }
-            }
-         }
-
-         if (!found)
-            warnf("SDF: timing check %s%s%s does not match a timing check of "
-                  "Verilog instance %s", istr(e->ports[0].name),
-                  e->ports[1].name ? " " : "",
-                  e->ports[1].name ? istr(e->ports[1].name) : "", where);
-      }
-   }
-
-   return map;
-}
-
-static void elab_sdf_replace_tchecks(tree_t b, hash_t *map)
-{
-   const int nstmts = tree_stmts(b);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t w = tree_stmt(b, i);
-      if (tree_kind(w) != T_VERILOG)
-         continue;
-
-      vlog_node_t new = hash_get(map, tree_vlog(w));
-      if (new != NULL)
-         tree_set_vlog(w, new);
-   }
 }
 
 static hash_t *elab_sdf_annotations(tree_t entity, ident_t path,
@@ -5028,20 +4827,24 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    if (defparams.count > 0)
       new_ctx.defparams = &defparams;
 
-   // An instance annotated by an SDF file has its own timing checks
-   sdf_cell_t *cells[16];
-   int ncells = 0;
-   if (ctx->sdf != NULL)
-      ncells = elab_sdf_cells(ctx, elab_sdf_instance_path(&new_ctx),
-                              ident_rfrom(vlog_ident(mod), '.'), cells,
-                              ARRAY_LEN(cells));
+   // The delays and timing checks are annotated by the simulation, see
+   // src/rt/annotate.c
+   if (ctx->sdf != NULL) {
+      sdf_cell_t *cells[16];
+      elab_sdf_cells(ctx, elab_sdf_instance_path(&new_ctx),
+                     ident_rfrom(vlog_ident(mod), '.'), cells,
+                     ARRAY_LEN(cells));
+   }
+
+   if (ctx->sdf != NULL || (vlog_global_flags(orig) & VLOG_GF_SDF))
+      opt_set_int(OPT_SDF_ANNOTATE, 1);
 
    // The body is specific to the interface instances it is connected to
    const bool has_ifaces = elab_has_interface_ports(mod);
    // or to the instance above which declares a subroutine it calls
    const bool upward = !!(vlog_global_flags(orig) & VLOG_GF_UPWARD_CALL);
    const bool shared =
-      defparams.count == 0 && !upward && ncells == 0 && !has_ifaces && !nested
+      defparams.count == 0 && !upward && !has_ifaces && !nested
       && !elab_override_params(mod, NULL, list, label, ctx);
 
    // The names in the generate blocks must have the same meaning in all
@@ -5110,13 +4913,6 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       elab_split_gate_arrays(ei->body);
       vlog_trans(ei->body, ei->block);
 
-      if (ncells > 0) {
-         new_ctx.sdfmap = elab_sdf_verilog(ei->body,
-                                           elab_sdf_instance_path(&new_ctx),
-                                           cells, ncells);
-         elab_sdf_replace_tchecks(ei->block, new_ctx.sdfmap);
-      }
-
       vlog_lower_instance(ctx->mir, ei->body, nested ? ctx->cloned : NULL,
                           ei->block);
 
@@ -5167,8 +4963,6 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    elab_pop_scope(&new_ctx);
 
-   if (new_ctx.sdfmap != NULL)
-      hash_free(new_ctx.sdfmap);
 
    if (nested && new_ctx.drivers != NULL)
       vlog_drivers_remove(new_ctx.drivers, ei->body);
@@ -5746,10 +5540,6 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
                   tree_set_loc(wrap, vlog_loc(stmt));
                   tree_set_vlog(wrap, stmt);
                   tree_add_stmt(ctx->out, wrap);
-
-                  vlog_node_t new;
-                  if (ctx->sdfmap && (new = hash_get(ctx->sdfmap, stmt)))
-                     tree_set_vlog(wrap, new);
                }
             }
          }
@@ -8391,6 +8181,8 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 {
    assert(ntop >= 1);
 
+   opt_set_int(OPT_SDF_ANNOTATE, 0);
+
    make_new_arena();
 
    ident_t name = NULL;
@@ -8468,7 +8260,9 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       for (int i = 0; i < s->cells.count; i++) {
          const sdf_cell_t *cell = s->cells.items[i];
          if (cell->uses == 0 && cell->delays.count + cell->tchecks.count > 0
-             && !icmp(cell->instance, "*"))
+             && !icmp(cell->instance, "*")
+             && (cell->instance == NULL
+                 || strstr(istr(cell->instance), "\\.") == NULL))
             warnf("SDF: instance %s%s%s was not found in the design",
                   s->scope ? istr(s->scope) : "",
                   s->scope && cell->instance ? "." : "",

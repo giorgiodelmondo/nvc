@@ -24,8 +24,11 @@
 #include "option.h"
 #include "printf.h"
 #include "rt/model.h"
+#include "rt/structs.h"
 #include "svrand.h"
 #include "thread.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 #include "vpi/vpi-priv.h"
 
@@ -2033,6 +2036,106 @@ static PLI_INT32 dumpvars_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static int mtm_column(const char *str, const char *prefix)
+{
+   const size_t len = strlen(prefix);
+   if (strncmp(str, prefix, len) != 0)
+      return -1;
+   else if (strcmp(str + len, "MINIMUM") == 0)
+      return 0;
+   else if (strcmp(str + len, "TYPICAL") == 0)
+      return 1;
+   else if (strcmp(str + len, "MAXIMUM") == 0)
+      return 2;
+   else
+      return -1;
+}
+
+static PLI_INT32 sdf_annotate_tf(PLI_BYTE8 *userdata)
+{
+   // See 1800-2023 section 32.9
+
+   enum { FILE_NAME, SCOPE, CONFIG, LOG, MTM, FACTORS, TYPE, MAX_ARGS };
+   char *args[MAX_ARGS] = {};
+
+   int nargs = 0;
+   vpiHandle argv = iterate_args(), arg;
+   while (argv != NULL && (arg = vpi_scan(argv)) != NULL) {
+      if (nargs < MAX_ARGS)
+         args[nargs++] = get_string_arg(arg);
+      vpi_release_handle(arg);
+   }
+
+   for (int i = 0; i < nargs; i++) {
+      if (args[i] != NULL && args[i][0] == '\0') {
+         free(args[i]);
+         args[i] = NULL;
+      }
+   }
+
+   if (args[FILE_NAME] == NULL) {
+      jit_msg(NULL, DIAG_ERROR, "missing file name for $sdf_annotate");
+      goto cleanup;
+   }
+
+   rt_scope_t *s = vpi_calling_scope();
+   if (args[SCOPE] != NULL && (s = vpi_find_name(args[SCOPE], NULL)) == NULL) {
+      jit_msg(NULL, DIAG_ERROR, "cannot find instance %s for $sdf_annotate",
+              args[SCOPE]);
+      goto cleanup;
+   }
+
+   // Without an instance the scope is the module with the call
+   vlog_node_t body;
+   while (s != NULL && s->parent != NULL && args[SCOPE] == NULL
+          && ((body = vlog_block_body(s->where)) == NULL
+              || vlog_kind(body) != V_INST_BODY))
+      s = s->parent;
+
+   if (args[CONFIG] != NULL)
+      jit_msg(NULL, DIAG_WARN, "the configuration file of $sdf_annotate is "
+              "not supported and is ignored");
+
+   static const int columns[] = {
+      [DELAYS_TYP] = 1, [DELAYS_MIN] = 0, [DELAYS_MAX] = 2
+   };
+
+   int column = columns[opt_get_int(OPT_DELAYS)];
+   if (args[MTM] != NULL && strcmp(args[MTM], "TOOL_CONTROL") != 0
+       && (column = mtm_column(args[MTM], "")) < 0) {
+      jit_msg(NULL, DIAG_ERROR, "invalid mtm_spec argument \"%s\" for "
+              "$sdf_annotate", args[MTM]);
+      goto cleanup;
+   }
+
+   double factors[3] = { 1.0, 1.0, 1.0 };
+   if (args[FACTORS] != NULL
+       && sscanf(args[FACTORS], "%lf:%lf:%lf", &factors[0], &factors[1],
+                 &factors[2]) != 3) {
+      jit_msg(NULL, DIAG_ERROR, "invalid scale_factors argument \"%s\" for "
+              "$sdf_annotate", args[FACTORS]);
+      goto cleanup;
+   }
+
+   const double scale = factors[column];
+
+   if (args[TYPE] != NULL && strcmp(args[TYPE], "FROM_MTM") != 0
+       && (column = mtm_column(args[TYPE], "FROM_")) < 0) {
+      jit_msg(NULL, DIAG_ERROR, "invalid scale_type argument \"%s\" for "
+              "$sdf_annotate", args[TYPE]);
+      goto cleanup;
+   }
+
+   if (s != NULL)
+      sdf_annotate(get_model(), s, args[FILE_NAME], column, scale);
+
+ cleanup:
+   for (int i = 0; i < nargs; i++)
+      free(args[i]);
+
+   return 0;
+}
+
 static PLI_INT32 dumpctrl_tf(PLI_BYTE8 *userdata)
 {
    switch (*userdata) {
@@ -3674,6 +3777,11 @@ static s_vpi_systf_data builtins[] = {
       .type   = vpiSysTask,
       .tfname = "$dumpvars",
       .calltf = dumpvars_tf
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$sdf_annotate",
+      .calltf = sdf_annotate_tf
    },
    {
       .type      = vpiSysTask,

@@ -20,6 +20,9 @@
 
 #include "prim.h"
 #include "array.h"
+#include "diag.h"
+
+#include <limits.h>
 
 //
 // SDF standard revisions
@@ -137,13 +140,16 @@ typedef enum {
 
 #define SDF_MAX_VALUES 12
 
+#define SDF_NO_INDEX INT_MIN
+
 // Port of a delay or timing check
 typedef struct {
-   ident_t     name;       // Hierarchical name with '.' separators
-   int         left;       // Bit index or left bound, -1 if none
-   int         right;      // Right bound of a bus, -1 if none
+   ident_t     name;       // Hierarchical name with '.' separators and
+                           // the escape characters of the file
+   int         left;       // Bit index or left bound or SDF_NO_INDEX
+   int         right;      // Right bound of a bus or SDF_NO_INDEX
    sdf_edge_t  edge;
-   bool        cond;       // Under a COND condition
+   ident_t     cond;       // Text of a COND condition or NULL
 } sdf_port_t;
 
 // Value selected from a triple, in femtoseconds
@@ -157,6 +163,9 @@ typedef struct {
    unsigned     kind;      // sdf_delay_kind_t or sdf_tcheck_kind_t
    bool         increment;
    bool         cond;      // COND or CONDELSE delay
+   ident_t      expr;      // Text of the condition or NULL for CONDELSE
+   unsigned     seq;       // Position in the file
+   loc_t        loc;
    sdf_port_t   ports[2];
    unsigned     nvalues;
    sdf_value_t  values[SDF_MAX_VALUES];
@@ -206,6 +215,8 @@ struct _sdf_file {
    // Every cell in the order of the file
    A(sdf_cell_t *) cells;
 
+   unsigned    nentries;
+
    // Instance the cell instances are relative to, '.' separators and no
    // top-level name, NULL for the top level
    ident_t     scope;
@@ -218,6 +229,8 @@ sdf_file_t *sdf_file_new(int exp_hier_cells, int exp_wild_cells);
 void sdf_file_free(sdf_file_t *sdf);
 sdf_cell_t *sdf_add_cell(sdf_file_t *sdf, ident_t celltype, ident_t instance);
 ident_t sdf_normalise_path(const char *path);
+const char *sdf_split_path(const char *path, text_buf_t *tb);
+const char *sdf_parse_spec(const char *arg, sdf_flags_t *spec, ident_t *scope);
 sdf_cell_t *sdf_find_cell(sdf_file_t *sdf, ident_t path);
 sdf_cell_t *sdf_find_celltype(sdf_file_t *sdf, ident_t celltype);
 

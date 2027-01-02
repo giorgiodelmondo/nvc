@@ -22,6 +22,7 @@
 #include "jit/jit.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
+#include "option.h"
 #include "rt/vstring.h"
 #include "printf.h"
 #include "vlog/vlog-node.h"
@@ -45,6 +46,7 @@ typedef struct {
    const char    *scope;
    bool           retry;
    bool           anysize;   // Size of a dynamic array is not used
+   bool           analysis;  // Before the design is elaborated
 } fold_ctx_t;
 
 typedef enum {
@@ -371,8 +373,13 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t state = MAX(left, right);
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
-   case V_UNARY:
    case V_MIN_TYP_MAX:
+      if (ctx->analysis) {
+         ctx->later++;
+         return FOLD_LATER;   // Selected by an option of the elaboration
+      }
+      // Fall-through
+   case V_UNARY:
    case V_MEMBER_REF:
       {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
@@ -2037,6 +2044,15 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       if (vlog_is_array(vlog_value(v)))
          return v;   // Evaluated when the parameter is folded
       return fold_const_value(v, context);
+   case V_MIN_TYP_MAX:
+      if (((fold_ctx_t *)context)->analysis)
+         return v;
+
+      switch (opt_get_int(OPT_DELAYS)) {
+      case DELAYS_MIN: return vlog_left(v);
+      case DELAYS_MAX: return vlog_right(v);
+      default: return vlog_value(v);
+      }
    case V_CAST:
       return fold_cast(v, context);
    case V_SYS_FCALL:
@@ -2206,6 +2222,7 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
    fold_ctx_t ctx = {
       .mir = mc,
       .jit = j,
+      .analysis = vlog_kind(mod) != V_INST_BODY,
    };
 
    if (vlog_has_type_params(mod))

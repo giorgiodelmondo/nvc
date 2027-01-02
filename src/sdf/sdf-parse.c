@@ -23,6 +23,7 @@
 #include "sdf/sdf-phase.h"
 #include "sdf/sdf-util.h"
 
+#include <inttypes.h>
 #include <string.h>
 #include <stdlib.h>
 #include <assert.h>
@@ -80,27 +81,49 @@ static sdf_value_t sdf_select_value(const double *values, const bool *present)
    return result;
 }
 
+static ident_t sdf_split_port(ident_t *name)
+{
+   // Removes the instance from the name of a port and returns it, NULL if
+   // there is none.  An escaped separator is a part of the name.
+   const char *str = istr(*name), *last = NULL;
+   for (const char *p = str; *p != '\0'; p++) {
+      if (*p == '\\' && p[1] != '\0')
+         p++;
+      else if (*p == '.')
+         last = p;
+   }
+
+   if (last == NULL)
+      return NULL;
+
+   *name = ident_new(last + 1);
+   return ident_new_n(str, last - str);
+}
+
 static void sdf_add_entry(sdf_entry_t *e, bool tcheck)
 {
    if (sdf_cell == NULL)
       return;
-   else if (tcheck)
+
+   e->seq = sdf_file->nentries++;
+   e->loc = state.last_loc;
+
+   if (tcheck)
       APUSH(sdf_cell->tchecks, *e);
    else if (e->kind == S_DELAY_PORT || e->kind == S_DELAY_INTERCONNECT) {
       // Kept as a delay of the input port in the cell of the instance
       // that has the port
       sdf_port_t port = e->ports[e->kind == S_DELAY_PORT ? 0 : 1];
       ident_t inst = sdf_cell->instance;
-      ident_t prefix = ident_runtil(port.name, '.');
-      if (prefix != port.name) {
+      ident_t prefix = sdf_split_port(&port.name);
+      if (prefix != NULL)
          inst = inst ? ident_prefix(inst, prefix, '.') : prefix;
-         port.name = ident_rfrom(port.name, '.');
-      }
 
       sdf_entry_t pe = *e;
       pe.kind = S_DELAY_PORT;
       pe.ports[0] = port;
-      pe.ports[1] = (sdf_port_t){ .left = -1, .right = -1 };
+      pe.ports[1] = (sdf_port_t){ .left = SDF_NO_INDEX,
+                                   .right = SDF_NO_INDEX };
 
       sdf_cell_t *cell = sdf_cell;
       if (inst != sdf_cell->instance)
@@ -178,16 +201,19 @@ static ident_t p_hierarchical_identifier(void)
    return id;
 }
 
-static int64_t p_integer(void)
+static int p_index(void)
 {
-   // integer ::=
-   //       decimal_digit { decimal_digit }
+   // [ - ] integer
+   //
+   // The sign is an extension as Verilog ranges may have negative bounds
 
-   BEGIN("integer")
+   BEGIN("index")
+
+   const bool minus = optional(tMINUS);
 
    consume(tINT);
 
-   return yylval.i64;
+   return minus ? -yylval.i64 : yylval.i64;
 }
 
 static double p_real_number(void)
@@ -228,7 +254,7 @@ static double p_signed_real_number(void)
    }
 }
 
-static void p_scalar_constant(void)
+static int64_t p_scalar_constant(void)
 {
    // scalar_constant ::=
    //       0     // logical zero
@@ -248,7 +274,7 @@ static void p_scalar_constant(void)
 
    switch (one_of(tINT, tSCALARZERO, tSCALARONE)) {
    case tINT:
-      val = yylval.i64;
+      val = state.last_lval.i64;
       if (val != 1 && val != 0)
          parse_error(&state.last_loc, "scalar_constant shall be one of: "
                                        "1'b0, 1'B0, 'b0, 'B0, 0, "
@@ -261,28 +287,8 @@ static void p_scalar_constant(void)
       val = 0;
       break;
    }
-}
 
-static void p_scalar_node(void)
-{
-   // scalar_node ::=
-   //       scalar_port
-   //     | scalar_net
-   // scalar_port ::=
-   //       hierarchical_identifier
-   //     | hierarchical_identifier [ integer ]
-   // scalar_net ::=
-   //       hierarchical_identifier
-   //     | hierarchical_identifier [ integer ]
-
-   BEGIN("scalar node");
-
-   p_hierarchical_identifier();
-
-   if (optional(tLSQUARE)) {
-      p_integer();
-      consume(tRSQUARE);
-   }
+   return val;
 }
 
 static sdf_port_t p_port_instance(void)
@@ -314,28 +320,20 @@ static sdf_port_t p_port_instance(void)
 
    sdf_port_t port = {
       .name  = p_hierarchical_identifier(),
-      .left  = -1,
-      .right = -1,
+      .left  = SDF_NO_INDEX,
+      .right = SDF_NO_INDEX,
    };
 
    if (optional(tLSQUARE)) {
-      port.left = p_integer();
+      port.left = p_index();
 
       if (optional(tCOLON))
-         port.right = p_integer();
+         port.right = p_index();
 
       consume(tRSQUARE);
    }
 
    return port;
-}
-
-static void p_port_or_scalar_constant(void)
-{
-   if (scan(tINT, tSCALARONE, tSCALARZERO))
-      p_scalar_constant();
-   else
-      (void)p_port_instance();
 }
 
 static sdf_port_t p_port_edge(void)
@@ -373,169 +371,61 @@ static sdf_port_t p_port_spec(void)
    return p_port_instance();
 }
 
-static inline sdf_binary_expr_kind_t p_binary_operator_optional(void)
+static char *p_expression(int prec);
+
+static const char *sdf_binary_operator(token_t tok, int *prec)
 {
    // binary_operator ::=
-   //         +   // arithmetic sum
-   //       | -   // arithmetic difference
-   //       | *   // arithmetic product
-   //       | /   // arithmetic quotient
-   //       | %   // modulus
-   //       | ==  // logical equality
-   //       | !=  // logical inequality
-   //       | === // case equality
-   //       | !== // case inequality
-   //       | &&  // logical AND
-   //       | ||  // logical OR
-   //       | <   // relational
-   //       | <=  // relational
-   //       | >   // relational
-   //       | >=  // relational
-   //       | &   // bit-wise binary AND
-   //       | |   // bit-wise binary inclusive OR
-   //       | ^   // bit-wise binary exclusive OR
-   //       | ^~  // bit-wise binary equivalence
-   //       | ~^  // bit-wise binary equivalence (alternative)
-   //       | >>  // right shift
-   //       | <<  // left shift
+   //         + | - | * | / | % | == | != | === | !== | && | || | < | <= | >
+   //       | >= | & | | | ^ | ^~ | ~^ | >> | <<
 
-   BEGIN("binary operator")
-
-   sdf_binary_expr_kind_t rv = S_BINARY_EXPR_NONE;
-
-   int tok = peek();
    switch (tok) {
-   case tPLUS:
-      rv = S_BINARY_EXPR_PLUS;
-      break;
-   case tMINUS:
-      rv = S_BINARY_EXPR_MINUS;
-      break;
-   case tTIMES:
-      rv = S_BINARY_EXPR_MULT;
-      break;
-   case tOVER:
-      rv = S_BINARY_EXPR_DIV;
-      break;
-   case tLOGEQ:
-      rv = S_BINARY_EXPR_LOGEQ;
-      break;
-   case tLOGNEQ:
-      rv = S_BINARY_EXPR_LOGNEQ;
-      break;
-   case tCASEEQ:
-      rv = S_BINARY_EXPR_CASEEQ;
-      break;
-   case tCASENEQ:
-      rv = S_BINARY_EXPR_CASENEQ;
-      break;
-   case tDBLAMP:
-      rv = S_BINARY_EXPR_LOGAND;
-      break;
-   case tLOGOR:
-      rv = S_BINARY_EXPR_LOGOR;
-      break;
-   case tLT:
-      rv = S_BINARY_EXPR_LT;
-      break;
-   case tGT:
-      rv = S_BINARY_EXPR_GT;
-      break;
-   case tLE:
-      rv = S_BINARY_EXPR_LTEQ;
-      break;
-   case tGE:
-      rv = S_BINARY_EXPR_GTEQ;
-      break;
-   case tAMP:
-      rv = S_BINARY_EXPR_BITAND;
-      break;
-   case tBAR:
-      rv = S_BINARY_EXPR_BITOR;
-      break;
-   case tCARET:
-      rv = S_BINARY_EXPR_BITXOR;
-      break;
-   case tPERCENT:
-      rv = S_BINARY_EXPR_MOD;
-      break;
-   case tTILDECARET:
-      rv = S_BINARY_EXPR_BITXNOR;
-      break;
-   case tLTLT:
-      rv = S_BINARY_EXPR_SHLEFT;
-      break;
-   case tGTGT:
-      rv = S_BINARY_EXPR_SHRIGHT;
-      break;
+   case tLOGOR:      *prec = 1;  return "||";
+   case tDBLAMP:     *prec = 2;  return "&&";
+   case tBAR:        *prec = 3;  return "|";
+   case tCARET:      *prec = 4;  return "^";
+   case tTILDECARET: *prec = 4;  return "~^";
+   case tAMP:        *prec = 5;  return "&";
+   case tLOGEQ:      *prec = 6;  return "==";
+   case tLOGNEQ:     *prec = 6;  return "!=";
+   case tCASEEQ:     *prec = 6;  return "===";
+   case tCASENEQ:    *prec = 6;  return "!==";
+   case tLT:         *prec = 7;  return "<";
+   case tLE:         *prec = 7;  return "<=";
+   case tGT:         *prec = 7;  return ">";
+   case tGE:         *prec = 7;  return ">=";
+   case tLTLT:       *prec = 8;  return "<<";
+   case tGTGT:       *prec = 8;  return ">>";
+   case tPLUS:       *prec = 9;  return "+";
+   case tMINUS:      *prec = 9;  return "-";
+   case tTIMES:      *prec = 10; return "*";
+   case tOVER:       *prec = 10; return "/";
+   case tPERCENT:    *prec = 10; return "%";
+   default:          return NULL;
    }
-
-   if (rv != S_BINARY_EXPR_NONE)
-      consume(tok);
-
-   return rv;
 }
 
-static sdf_unary_expr_kind_t p_unary_operator_optional(void)
+static const char *sdf_unary_operator(token_t tok)
 {
    // unary_operator ::=
-   //          +  // arithmetic identity
-   //        | -  // arithmetic negation
-   //        | !  // logical negation
-   //        | ~  // bit-wise unary negation
-   //        | &  // reduction unary AND
-   //        | ~& // reduction unary NAND
-   //        | |  // reduction unary OR
-   //        | ~| // reduction unary NOR
-   //        | ^  // reduction unary XOR
-   //        | ^~ // reduction unary XNOR
-   //        | ~^ // reduction unary XNOR (alternative)
+   //          + | - | ! | ~ | & | ~& | | | ~| | ^ | ^~ | ~^
 
-   BEGIN("unary operator");
-
-   sdf_unary_expr_kind_t rv = S_UNARY_EXPR_NONE;
-
-   int tok = peek();
    switch (tok) {
-   case tPLUS:
-      rv = S_UNARY_EXPR_PLUS;
-      break;
-   case tMINUS:
-      rv = S_UNARY_EXPR_MINUS;
-      break;
-   case tBANG:
-      rv = S_UNARY_EXPR_LOGNOT;
-      break;
-   case tTILDE:
-      rv = S_UNARY_EXPR_BITNOT;
-      break;
-   case tCARET:
-      rv = S_UNARY_EXPR_XOR;
-      break;
-   case tBAR:
-      rv = S_UNARY_EXPR_OR;
-      break;
-   case tAMP:
-      rv = S_UNARY_EXPR_AND;
-      break;
-   case tTILDEAMP:
-      rv = S_UNARY_EXPR_NAND;
-      break;
-   case tTILDEBAR:
-      rv = S_UNARY_EXPR_NOR;
-      break;
-   case tTILDECARET:
-      rv = S_UNARY_EXPR_XNOR;
-      break;
+   case tPLUS:       return "+";
+   case tMINUS:      return "-";
+   case tBANG:       return "!";
+   case tTILDE:      return "~";
+   case tCARET:      return "^";
+   case tBAR:        return "|";
+   case tAMP:        return "&";
+   case tTILDEAMP:   return "~&";
+   case tTILDEBAR:   return "~|";
+   case tTILDECARET: return "~^";
+   default:          return NULL;
    }
-
-   if (rv != S_UNARY_EXPR_NONE)
-      consume(tok);
-
-   return rv;
 }
 
-static void p_simple_expression(void)
+static char *p_primary(void)
 {
    // simple_expression ::=
    //          ( simple_expression )
@@ -544,121 +434,142 @@ static void p_simple_expression(void)
    //        | unary_operator port
    //        | scalar_constant
    //        | unary_operator scalar_constant
-   //        | simple_expression ? simple_expression : simple_expression
    //        | { simple_expression [ concat_expression ] }
    //        | { simple_expression { simple_expression [ concat_expression ] } }
 
    BEGIN("simple expression");
 
-   if (optional(tLPAREN)) {
-      p_simple_expression();
-      consume(tRPAREN);
-      return;
+   const char *op = sdf_unary_operator(peek());
+   if (op != NULL) {
+      consume(peek());
+
+      char *value LOCAL = p_primary();
+      return xasprintf("(%s%s)", op, value);
    }
 
-   // unary_operator
-   sdf_unary_expr_kind_t unary_kind = S_UNARY_EXPR_NONE;
-   if ((unary_kind = p_unary_operator_optional()) != S_UNARY_EXPR_NONE) {
-      if (optional(tLPAREN)) {
-         p_simple_expression();
+   switch (peek()) {
+   case tLPAREN:
+      {
+         consume(tLPAREN);
+         char *value = p_expression(0);
          consume(tRPAREN);
+         return value;
       }
-      else
-         p_port_or_scalar_constant();
 
-      return;
-   }
+   case tLBRACE:
+      {
+         LOCAL_TEXT_BUF tb = tb_new();
 
-   // simple_expression
-   if (optional(tLBRACE)) {
-      p_simple_expression();
+         consume(tLBRACE);
+         tb_append(tb, '{');
 
-      while (optional(tCOMMA))
-         p_simple_expression();
+         do {
+            char *value LOCAL = p_expression(0);
+            tb_cat(tb, value);
 
-      if (optional(tRBRACE)) {
-         p_simple_expression();
+            if (peek() == tLBRACE) {
+               char *repeat LOCAL = p_primary();
+               tb_cat(tb, repeat);
+            }
 
-         while (optional(tCOMMA))
-            p_simple_expression();
+            tb_append(tb, ',');
+         } while (optional(tCOMMA));
 
          consume(tRBRACE);
+         tb_append(tb, '}');
+
+         return tb_claim(tb);
       }
-      consume(tRBRACE);
+
+   case tINT:
+   case tSCALARONE:
+   case tSCALARZERO:
+      {
+         // An integer is not the same as a constant with one bit
+         const char *fmt = peek() == tINT ? "%"PRIi64 : "1'b%"PRIi64;
+         return xasprintf(fmt, p_scalar_constant());
+      }
+
+   default:
+      {
+         sdf_port_t port = p_port_instance();
+
+         scan_as_sdf_expr();
+
+         LOCAL_TEXT_BUF tb = tb_new();
+         LOCAL_TEXT_BUF name = tb_new();
+         const char *rest = istr(port.name);
+         do {
+            rest = sdf_split_path(rest, name);
+            tb_printf(tb, "\\%s ", tb_get(name));
+         } while (rest != NULL);
+
+         if (port.right != SDF_NO_INDEX)
+            tb_printf(tb, "[%d:%d]", port.left, port.right);
+         else if (port.left != SDF_NO_INDEX)
+            tb_printf(tb, "[%d]", port.left);
+
+         return tb_claim(tb);
+      }
    }
+}
 
-   p_port_or_scalar_constant();
-
-   // simple_expression ? simple_expression : simple_expression
-   if (optional(tQUESTION)) {
-      p_simple_expression();
-      consume(tCOLON);
-      p_simple_expression();
-   }
- }
-
-static void p_conditional_port_expr(void)
+static char *p_expression(int prec)
 {
    // conditional_port_expr ::=
    //          simple_expression
    //      | ( conditional_port_expr )
    //      | unary_operator ( conditional_port_expr )
    //      | conditional_port_expr binary_operator conditional_port_expr
+   //
+   // The text has parentheses around each operator and is the same as
+   // the one which is made from the condition of a Verilog path, see
+   // vlog_condition_text
 
    BEGIN("conditional port expression");
 
-   sdf_unary_expr_kind_t unary_kind = S_UNARY_EXPR_NONE;
+   char *left = p_primary();
 
-   if (optional(tLPAREN)) {
-      p_conditional_port_expr();
-      consume(tRPAREN);
-   }
-   // unary_operator
-   else if ((unary_kind = p_unary_operator_optional()) != S_UNARY_EXPR_NONE) {
-      p_conditional_port_expr();
-   }
-   // When we consume unary expression and open parenthesis, we get only to
-   // "conditional_port_expr" and "simple_expression".
-   // "conditional port_expr" is taken care-of by recursion,
-   // only "simple_expression" remain
-   else
-      p_simple_expression();
+   int next;
+   const char *op;
+   while ((op = sdf_binary_operator(peek(), &next)) != NULL && next > prec) {
+      consume(peek());
 
-   // binary_operator
-   sdf_binary_expr_kind_t binary_kind = S_BINARY_EXPR_NONE;
-   if ((binary_kind = p_binary_operator_optional()) != S_BINARY_EXPR_NONE) {
-      p_conditional_port_expr();
+      char *right LOCAL = p_expression(next);
+      char *text = xasprintf("(%s%s%s)", left, op, right);
+      free(left);
+      left = text;
    }
+
+   if (prec == 0 && optional(tQUESTION)) {
+      char *a LOCAL = p_expression(0);
+      consume(tCOLON);
+      char *b LOCAL = p_expression(0);
+      char *text = xasprintf("(%s?%s:%s)", left, a, b);
+      free(left);
+      left = text;
+   }
+
+   return left;
 }
 
-static void p_timing_check_condition(void)
+static ident_t p_condition(void)
 {
-   // timing_check_condition ::=
-   //          scalar_node
-   //        | inversion_operator scalar_node
-   //        | scalar_node equality_operator scalar_constant
+   // [ qstring ] conditional_port_expr
+   // [ qstring ] timing_check_condition
 
-   BEGIN("timing check condition");
+   BEGIN("condition");
 
-   // inversion_operator
-   if (scan(tBANG, tTILDE)) {
-      int tok = peek();
-      consume(tok);
+   scan_as_sdf_expr();   // A port may have the name of a keyword
 
-      p_scalar_node();
+   if (scan(tSTRING))
+      p_qstring();
 
-      return;
-   }
+   char *text LOCAL = p_expression(0);
 
-   p_scalar_node();
+   scan_as_sdf();
 
-   // equality_operator
-   if (scan(tLOGEQ, tLOGNEQ, tCASEEQ, tCASENEQ)) {
-      int tok = peek();
-      consume(tok);
-
-      p_scalar_constant();
-   }
+   return ident_new(text);
 }
 
 static void p_neg_pair(void)
@@ -739,7 +650,7 @@ static void p_edge_list(void)
    }
 }
 
-static ident_t p_cell_instance(void)
+static ident_t p_cell_instance(bool *valid)
 {
    // cell_instance ::=
    //       ( INSTANCE [ hierarchical_identifier ] )
@@ -758,7 +669,8 @@ static ident_t p_cell_instance(void)
          hier = p_hierarchical_identifier();
    }
 
-   consume(tRPAREN);
+   if (!(*valid = consume(tRPAREN)))
+      drop_tokens_until(&state, tRPAREN);
 
    return hier;
 }
@@ -970,10 +882,11 @@ static void p_exception(void)
    consume(tLPAREN);
    consume(tEXCEPTION);
 
-   p_cell_instance();
+   bool valid;
+   p_cell_instance(&valid);
 
    while (peek_nth(2) == tINSTANCE)
-      p_cell_instance();
+      p_cell_instance(&valid);
 
    consume(tRPAREN);
 }
@@ -1328,12 +1241,9 @@ static sdf_port_t p_port_tchk(void)
       consume(tLPAREN);
       consume(tSDFCOND);
 
-      if (scan(tSTRING))
-         p_qstring();
-
-      p_timing_check_condition();
+      ident_t cond = p_condition();
       sdf_port_t port = p_port_spec();
-      port.cond = true;
+      port.cond = cond;
 
       consume(tRPAREN);
 
@@ -1422,7 +1332,7 @@ static void p_skew_timing_check(void)
 DEFINE_1P1V_TCHK(p_width_timing_check, "width timing check", tWIDTH, S_TCHECK_WIDTH);
 DEFINE_1P1V_TCHK(p_period_timing_check, "period timing check", tPERIOD, S_TCHECK_PERIOD);
 
-static void p_scond_or_ccond(sdf_cond_kind_t kind)
+static ident_t p_scond_or_ccond(sdf_cond_kind_t kind)
 {
    // scond ::=
    //       ( SCOND [ qstring ] timing_check_condition )
@@ -1437,14 +1347,11 @@ static void p_scond_or_ccond(sdf_cond_kind_t kind)
    else
       consume(tSCOND);
 
-   if (scan(tSTRING))
-      p_qstring();
-
-   p_timing_check_condition();
+   ident_t cond = p_condition();
 
    consume(tRPAREN);
 
-   return;
+   return cond;
 }
 
 #define DEFINE_2P2RV_TCHK(func_name, msg, tok, subkind)                       \
@@ -1475,12 +1382,10 @@ static void p_scond_or_ccond(sdf_cond_kind_t kind)
          e.values[1] = p_rvalue();                                            \
                                                                               \
          if (!cond_seen && (peek_nth(2) == tSCOND)) {                         \
-            p_scond_or_ccond(S_COND_SCOND);                                   \
-            e.ports[0].cond = true;                                           \
+            e.ports[0].cond = p_scond_or_ccond(S_COND_SCOND);                 \
          }                                                                    \
          if (!cond_seen && (peek_nth(2) == tCCOND)) {                         \
-            p_scond_or_ccond(S_COND_CCOND);                                   \
-            e.ports[1].cond = true;                                           \
+            e.ports[1].cond = p_scond_or_ccond(S_COND_CCOND);                 \
          }                                                                    \
                                                                               \
          sdf_add_entry(&e, true);                                             \
@@ -1502,6 +1407,8 @@ DEFINE_2P2RV_TCHK(p_recrem_timing_check,    "recrem timing check",    tRECREM,  
          /*          ( RECOVERY port_tchk port_tchk value )  */               \
          /* removal_timing_check ::=                         */               \
          /*          ( REMOVAL port_tchk port_tchk value )   */               \
+         /* A signed value is accepted for one of the limits */               \
+         /* of $setuphold or $recrem                         */               \
                                                                               \
          BEGIN(msg);                                                          \
                                                                               \
@@ -1511,7 +1418,7 @@ DEFINE_2P2RV_TCHK(p_recrem_timing_check,    "recrem timing check",    tRECREM,  
          sdf_entry_t e = { .kind = subkind, .nvalues = 1 };                   \
          e.ports[0] = p_port_tchk();                                          \
          e.ports[1] = p_port_tchk();                                          \
-         e.values[0] = p_value();                                             \
+         e.values[0] = p_rvalue();                                            \
          sdf_add_entry(&e, true);                                             \
                                                                               \
          consume(tRPAREN);                                                    \
@@ -1647,7 +1554,7 @@ static void p_retain_def(void)
    return;
 }
 
-static void p_iopath_def(sdf_flags_t flag, bool cond)
+static void p_iopath_def(sdf_flags_t flag, bool cond, ident_t expr)
 {
    // iopath_def ::=
    //       ( IOPATH port_spec port_instance { retain_def } delval_list )
@@ -1661,6 +1568,7 @@ static void p_iopath_def(sdf_flags_t flag, bool cond)
       .kind      = S_DELAY_IOPATH,
       .increment = (flag == S_F_VALUE_INCREMENT),
       .cond      = cond,
+      .expr      = expr,
    };
 
    e.ports[0] = p_port_spec();
@@ -1685,7 +1593,7 @@ static void p_condelse_def(sdf_flags_t flag)
    consume(tLPAREN);
    consume(tSDFCONDELSE);
 
-   p_iopath_def(flag, true);
+   p_iopath_def(flag, true, NULL);
 
    consume(tRPAREN);
 }
@@ -1700,12 +1608,9 @@ static void p_cond_def(sdf_flags_t flag)
    consume(tLPAREN);
    consume(tSDFCOND);
 
-   if (scan(tSTRING))
-      p_qstring();
+   ident_t expr = p_condition();
 
-   p_conditional_port_expr();
-
-   p_iopath_def(flag, true);
+   p_iopath_def(flag, true, expr);
 
    consume(tRPAREN);
 }
@@ -1817,7 +1722,7 @@ static void p_deldef_list(sdf_flags_t flag)
 
       switch (tok) {
       case tIOPATH:
-         p_iopath_def(flag, false);
+         p_iopath_def(flag, false, NULL);
          break;
       case tSDFCOND:
          p_cond_def(flag);
@@ -1925,14 +1830,22 @@ static void p_cell(void)
    consume(tCELLTYPE);
 
    // Without the quotes
-   consume(tSTRING);
-   ident_t celltype = ident_new(tb_get(state.last_lval.text));
-   tb_free(state.last_lval.text);
+   ident_t celltype;
+   if (consume(tSTRING)) {
+      celltype = ident_new(tb_get(state.last_lval.text));
+      tb_free(state.last_lval.text);
+   }
+   else
+      celltype = error_marker();
 
    consume(tRPAREN);
 
    // cell_instance
-   sdf_cell = sdf_add_cell(sdf_file, celltype, p_cell_instance());
+   bool valid;
+   ident_t instance = p_cell_instance(&valid);
+
+   // The contents are not used if it is not known where these belong
+   sdf_cell = valid ? sdf_add_cell(sdf_file, celltype, instance) : NULL;
 
    // { timing_spec }
    int tok = peek_nth(2);
@@ -2137,7 +2050,9 @@ static void p_sdf_header(void)
 
    BEGIN("sdf header");
 
-   p_sdf_version();
+   // Required by the standard but not written by all tools
+   if (peek_nth(2) == tSDFVERSION)
+      p_sdf_version();
 
    if (peek_nth(2) == tDESIGN)
       p_qstring_header_entry(tDESIGN, S_HEADER_DESIGN, "design_name");

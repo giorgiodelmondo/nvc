@@ -35,9 +35,9 @@ module delayedsig1;
     #85 rst = 0;
     #100;
     // The clock is delayed by the most negative of both checks, the data
-    // of u2 by its negative hold time
-    if (u1.tclk == 120 && u1.trst == 200 && u1.td == 115 && q === 1
-        && u2.tclk == 100 && u2.td == 130)
+    // of u2 by its negative hold time, and both by one time unit more
+    if (u1.tclk == 121 && u1.trst == 200 && u1.td == 115 && q === 1
+        && u2.tclk == 100 && u2.td == 131)
       $display("PASSED");
     else
       $display("FAILED %0d %0d %0d %b %0d %0d", u1.tclk, u1.trst, u1.td, q,

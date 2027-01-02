@@ -321,7 +321,15 @@ typedef struct _rt_signal {
 
 STATIC_ASSERT(sizeof(rt_signal_t) + 8 <= 192);
 
+typedef struct _rt_transfer rt_transfer_t;
+
 typedef struct {
+   int64_t values[12];            // For each transition
+   int64_t due;                   // Time of the pending change
+   uint8_t last;                  // Value when the last change started
+} rt_port_delay_t;
+
+typedef struct _rt_transfer {
    rt_wakeable_t  wakeable;
    rt_proc_t     *proc;
    rt_nexus_t    *target;
@@ -329,6 +337,9 @@ typedef struct {
    int64_t        after;
    int64_t        reject;
    unsigned       count;
+   unsigned       offset;         // Of the first bit in the port
+   rt_transfer_t *chain;          // For another part of the same port
+   rt_port_delay_t *delays;       // For each bit, see model_port_delay
 } rt_transfer_t;
 
 typedef struct _rt_alias {

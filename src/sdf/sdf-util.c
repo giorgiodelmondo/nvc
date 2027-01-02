@@ -22,6 +22,7 @@
 
 #include <ctype.h>
 #include <stdlib.h>
+#include <string.h>
 
 sdf_file_t *sdf_file_new(int exp_hier_cells, int exp_wild_cells)
 {
@@ -55,11 +56,15 @@ void sdf_file_free(sdf_file_t *sdf_file)
 ident_t sdf_normalise_path(const char *path)
 {
    // Instance and port names are compared without regard to case and
-   // with the escape characters removed
+   // with the escape characters removed, except before a separator which
+   // is a part of the name
    LOCAL_TEXT_BUF tb = tb_new();
    for (const char *p = path; *p != '\0'; p++) {
-      if (*p == '\\' && p[1] != '\0')
-         tb_append(tb, toupper_iso88591(*++p));
+      if (*p == '\\' && p[1] != '\0') {
+         if (*++p == '.')
+            tb_append(tb, '\\');
+         tb_append(tb, toupper_iso88591(*p));
+      }
       else if (*p == '/')
          tb_append(tb, '.');
       else
@@ -67,6 +72,62 @@ ident_t sdf_normalise_path(const char *path)
    }
 
    return ident_new(tb_get(tb));
+}
+
+const char *sdf_split_path(const char *path, text_buf_t *tb)
+{
+   // Copies the first name of a hierarchical name without the escape
+   // characters and returns the rest or NULL if this is the last one
+   tb_rewind(tb);
+
+   for (const char *p = path; *p != '\0'; p++) {
+      if (*p == '\\' && p[1] != '\0')
+         tb_append(tb, *++p);
+      else if (*p == '.')
+         return p + 1;
+      else
+         tb_append(tb, *p);
+   }
+
+   return NULL;
+}
+
+const char *sdf_parse_spec(const char *arg, sdf_flags_t *spec, ident_t *scope)
+{
+   // [min=|typ=|max=][INSTANCE=]FILE
+
+   *spec = S_F_TYP_VALUES;
+   *scope = NULL;
+
+   if (strncmp(arg, "min=", 4) == 0) {
+      *spec = S_F_MIN_VALUES;
+      arg += 4;
+   }
+   else if (strncmp(arg, "typ=", 4) == 0)
+      arg += 4;
+   else if (strncmp(arg, "max=", 4) == 0) {
+      *spec = S_F_MAX_VALUES;
+      arg += 4;
+   }
+
+   const char *eq = strchr(arg, '=');
+   if (eq == NULL)
+      return arg;
+
+   // The instance is written with '/' or '.' separators, optionally with a
+   // leading separator and the name of the top level
+   while (*arg == '/' || *arg == '.')
+      arg++;
+
+   if (arg < eq) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (const char *p = arg; p < eq; p++)
+         tb_append(tb, *p == '/' ? '.' : *p);
+
+      *scope = ident_new(tb_get(tb));
+   }
+
+   return eq + 1;
 }
 
 static ident_t sdf_cell_key(ident_t instance)

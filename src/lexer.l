@@ -119,9 +119,9 @@ BAD_ID          ({LOWER}|{UPPER}|_)({LOWER}|{UPPER}|[0-9_])*
 EXID            \\([^\\\n]|\\\\)*\\
 VLOG_ID         [a-zA-Z_]([a-zA-Z0-9_$])*
 VLOG_ESCAPED    \\[\x21-\x7e]+
-/* TODO: Add "escaped_character" handling to SDF ID */
 /* TODO: According to spec, identifier could even start with number*/
-SDF_ID          ([a-zA-Z$_])([a-zA-Z$_0-9])*
+SDF_ESCAPED     \\[\x21-\x7e]
+SDF_ID          ([a-zA-Z$_]|{SDF_ESCAPED})([a-zA-Z$_0-9]|{SDF_ESCAPED})*
 SYSTASK         \$[a-zA-Z_$]([a-zA-Z0-9_$])*
 BITSTR          [0-9]*[usUS]?(?i:[boxd])"\""
 PBITSTR         [0-9]*[usUS]?(?i:[boxd])"%"
@@ -408,7 +408,7 @@ PROTECT           ?i:protect
 <PSTRING>"\n"            { return report_unterminated_string(); }
 <PSTRING>.               { string_append(yytext); }
 
-<VLOG,SDF>"\""           { cstring_begin(); }
+<VLOG,SDF,SDF_EXPR>"\""  { cstring_begin(); }
 
 <CSTRING>"\\x"{HEX}      { cstring_append(yytext); }
 <CSTRING>"\\x"[0-7]+     { cstring_append(yytext); }

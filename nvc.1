@@ -497,15 +497,16 @@ For VHDL the
 and
 .Ql PERIOD
 entries set the timing generics of VITAL models named as in IEEE
-1076.4.  For Verilog the timing check limits of
-.Ql $setup ,
-.Ql $hold ,
-.Ql $setuphold ,
-.Ql $recovery ,
-.Ql $removal
-and
-.Ql $recrem
-are annotated; delays of module paths are not yet annotated.
+1076.4.  For Verilog the timing check limits and the delays of module
+paths are changed, and the delays of wires are added to the input ports.
+.\" --delays
+.It Fl \-delays= Ns Cm min | typ | max
+Select which value of a Verilog
+.Ql min:typ:max
+expression is used.
+This is also the default for the values in the files of
+.Ql $sdf_annotate .
+The typical value is used without this option.
 .\" --init-zero
 .It Fl \-init\-zero
 Verilog variables which have no initial value start at zero in place of X.

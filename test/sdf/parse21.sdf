@@ -11,6 +11,8 @@
             (SETUPHOLD      e f () () (SCOND "AAA" next_bit != 0) (CCOND m.n === 1'b1) )
             (SETUPHOLD      g h () () (CCOND "BBB" m.n !== 1) )
             (SETUPHOLD      i j () () (SCOND !port) (CCOND ~port))
+            (SETUPHOLD      i j () () (SCOND port) (CCOND hold == 1'b1 && setup))
+            (SETUPHOLD      i j () () (SCOND (1'b1 == width)) (CCOND "C" period))
             (RECOVERY       k l ())
             (REMOVAL        m n ())
             (RECREM         x y (1::2) (-5::-6))

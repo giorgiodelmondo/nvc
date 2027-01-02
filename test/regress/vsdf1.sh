@@ -19,6 +19,3 @@ grep "timing check violation: \$setup(10ns, 11ns, 2500ps)" max.txt
 grep "timing check violation: \$hold(20ns, 20500ps, 800ps)" max.txt
 test $(grep -c "timing check violation" max.txt) = 2
 test $(grep -c "instance ':vsdf1:dut:r1'" max.txt) = 2
-
-# Module path delays are not annotated yet
-grep "SDF: 1 delay of Verilog instance DUT.R1 not annotated" max.txt

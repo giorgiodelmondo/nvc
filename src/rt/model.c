@@ -159,6 +159,7 @@ typedef struct _change change_t;
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
+   hash_t            *ports;      // Ports which may have an SDF delay
    rt_scope_t        *root;
    mspace_t          *mspace;
    jit_t             *jit;
@@ -967,6 +968,9 @@ void model_free(rt_model_t *m)
    heap_free(m->driving_heap);
    heap_free(m->eventq_heap);
    hash_free(m->scopes);
+
+   if (m->ports != NULL)
+      hash_free(m->ports);
    ihash_free(m->res_memo);
    ACLEAR(m->eventsigs);
    free(m->triggertab);
@@ -3475,6 +3479,8 @@ void model_reset(rt_model_t *m)
       deferq_do(&m->procq, m->activeq.tasks[i].fn, m->activeq.tasks[i].arg);
    m->activeq.count = 0;
 
+   sdf_annotate_all(m);
+
    run_callbacks(m, END_OF_INITIALISATION);
 
    if (m->finish_reset)
@@ -5313,6 +5319,11 @@ static void copy_to_driver(rt_model_t *m, rt_transfer_t *t)
    const uint8_t strength = t->reject;
    const int count = t->count;
 
+   if (t->after <= TRANSFER_INPUT && strength == 0) {
+      put_driver(m, t->target, count, src, t->proc);   // Same strength
+      return;
+   }
+
    uint8_t small[128], *large LOCAL = NULL, *tmp = small;
    if (count > sizeof(small))
       tmp = large = xmalloc(count);
@@ -5332,6 +5343,52 @@ static void copy_to_driver(rt_model_t *m, rt_transfer_t *t)
    put_driver(m, t->target, count, tmp, t->proc);
 }
 
+static void delay_port(rt_model_t *m, rt_transfer_t *t)
+{
+   // Copy a net to an input port with the delays from an SDF file.  The
+   // pending change is cancelled if the net changes again before the end
+   // of the delay.
+
+   static const int8_t map[4][4] = {
+      // To 0, 1, Z, X
+      { -1,  0,  2,  6 },   // From 0
+      {  1, -1,  4,  8 },   // From 1
+      {  5,  3, -1, 11 },   // From Z
+      {  9,  7, 10, -1 },   // From X
+   };
+
+   const uint8_t *src = nexus_effective(t->source);
+
+   rt_nexus_t *n = t->target;
+   for (int i = 0; i < t->count; i++, n = n->chain) {
+      assert(n->width == 1);
+
+      rt_port_delay_t *d = &(t->delays[i]);
+
+      const uint8_t value =
+         t->reject == 0 ? src[i] : (src[i] & 3) | (uint8_t)t->reject;
+
+      if (value == d->last)
+         continue;
+
+      int64_t after;
+      const int nth = map[d->last & 3][value & 3];
+      if (nth >= 0) {
+         after = d->values[nth];
+         d->due = m->now + after;
+      }
+      else
+         after = d->due - (int64_t)m->now;   // Only the strength is different
+
+      d->last = value;
+
+      if (after <= 0)
+         put_driver(m, n, 1, &value, t->proc);
+      else
+         sched_driver(m, n, after, after, &value, t->proc);
+   }
+}
+
 static void async_transfer_signal(rt_model_t *m, void *arg)
 {
    rt_transfer_t *t = arg;
@@ -5339,7 +5396,11 @@ static void async_transfer_signal(rt_model_t *m, void *arg)
    assert(t->wakeable.pending);
    t->wakeable.pending = false;
 
-   if (t->after < 0) {
+   if (unlikely(t->delays != NULL)) {
+      delay_port(m, t);
+      return;
+   }
+   else if (t->after < 0) {
       copy_to_driver(m, t);
       return;
    }
@@ -7353,6 +7414,19 @@ void x_transfer_signal(sig_shared_t *target_ss, uint32_t toffset,
    t->count  = count;
    t->after  = after;
    t->reject = reject;
+   t->delays = NULL;
+   t->chain  = NULL;
+   t->offset = 0;
+
+   if (after <= TRANSFER_INPUT) {
+      if (m->ports == NULL)
+         m->ports = hash_new(256);
+
+      rt_signal_t *port = after == TRANSFER_INPUT ? target : source;
+      t->offset = after == TRANSFER_INPUT ? toffset : soffset;
+      t->chain  = hash_get(m->ports, port);
+      hash_put(m->ports, port, t);
+   }
 
    t->wakeable.kind      = W_TRANSFER;
    t->wakeable.postponed = false;
@@ -7377,6 +7451,45 @@ void x_transfer_signal(sig_shared_t *target_ss, uint32_t toffset,
       count -= n->width;
       assert(count >= 0);
    }
+}
+
+jit_t *model_get_jit(rt_model_t *m)
+{
+   return m->jit;
+}
+
+int64_t *model_port_delay(rt_model_t *m, rt_signal_t *s, int offset)
+{
+   // The delays for each transition of a bit of a port or NULL if the port
+   // does not have its own signal
+
+   if (m->ports == NULL || offset < 0)
+      return NULL;
+
+   rt_transfer_t *t = hash_get(m->ports, s);
+   while (t != NULL && (offset < t->offset || offset >= t->offset + t->count))
+      t = t->chain;
+
+   if (t == NULL)
+      return NULL;
+
+   if (t->delays == NULL) {
+      rt_signal_t *target = t->target->signal;
+      const int first = t->target->offset / t->target->size;
+      for (int i = 0; i < t->count; i++)
+         split_nexus(m, target, first + i, 1);
+
+      t->delays = static_alloc(m, t->count * sizeof(rt_port_delay_t));
+      memset(t->delays, '\0', t->count * sizeof(rt_port_delay_t));
+
+      rt_nexus_t *n = t->target;
+      for (int i = 0; i < t->count; i++, n = n->chain) {
+         const rt_source_t *d = find_driver(n, t->proc);
+         t->delays[i].last = d->u.driver.waveforms.value.bytes[0];
+      }
+   }
+
+   return t->delays[offset - t->offset].values;
 }
 
 int32_t x_test_net_event(sig_shared_t *ss, uint32_t offset, int32_t count)

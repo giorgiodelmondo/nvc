@@ -62,6 +62,8 @@ typedef enum {
 // Special values for the delay when transferring a signal
 #define TRANSFER_COPY      -1    // Change the driver immediately
 #define TRANSFER_SWITCH    -2    // Set state of a bidirectional switch
+#define TRANSFER_INPUT     -3    // To an input port with an SDF delay
+#define TRANSFER_OUTPUT    -4    // From an output port with an SDF delay
 
 typedef enum {
    SWITCH_OPEN,

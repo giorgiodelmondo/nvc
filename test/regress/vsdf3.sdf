@@ -1,0 +1,21 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (TIMESCALE 1ps)
+  (CELL
+    (CELLTYPE "vsdf3_gate")
+    (INSTANCE u1)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH a y (9:10:11) (19:20:22))
+        (COND s (IOPATH a z (30)))
+        (CONDELSE (IOPATH a z (40))))
+      (INCREMENT
+        (IOPATH b y (100)))))
+  (CELL
+    (CELLTYPE "vsdf3")
+    (INSTANCE)
+    (DELAY (ABSOLUTE (INTERCONNECT u1.y u2.a (7)))))
+  (CELL
+    (CELLTYPE "vsdf3_ff")
+    (INSTANCE f\[0\])
+    (TIMINGCHECK (SETUPHOLD d (posedge clk) (-20) (40)))))

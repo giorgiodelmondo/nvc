@@ -22,6 +22,9 @@
 
 #include <stdbool.h>
 
+// Values of OPT_DELAYS
+enum { DELAYS_TYP, DELAYS_MIN, DELAYS_MAX };
+
 typedef enum {
    OPT_RT_STATS,
    OPT_PLI_TRACE,
@@ -86,6 +89,9 @@ typedef enum {
    OPT_LOWER_MIR,
    OPT_NO_TCHECKS,
    OPT_NO_SPECIFY,
+   OPT_DELAYS,
+   OPT_SDF_ANNOTATE,
+   OPT_SDF_FILES,
    OPT_NO_ASSERTIONS,
    OPT_NO_UNIQUE,
    OPT_INIT_ZERO,

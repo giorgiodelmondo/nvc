@@ -2310,3 +2310,6 @@ class21         verilog
 intf11          verilog
 intf12          verilog
 intf_err1       shell
+vsdf3           shell
+vsdf4           shell
+tcheck1         verilog,fail,gold

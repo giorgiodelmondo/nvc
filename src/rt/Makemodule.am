@@ -1,4 +1,5 @@
 lib_libnvc_a_SOURCES += \
+	src/rt/annotate.c \
 	src/rt/heap.c \
 	src/rt/cover.c \
 	src/rt/wave-live.c \

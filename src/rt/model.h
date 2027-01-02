@@ -128,6 +128,12 @@ void model_release(rt_model_t *m, rt_signal_t *s, int offset, size_t count,
 void model_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
                    int offset, size_t count);
 void model_start_stimulus(rt_model_t *m, rt_stimulus_t *st);
+
+jit_t *model_get_jit(rt_model_t *m);
+int64_t *model_port_delay(rt_model_t *m, rt_signal_t *s, int offset);
+void sdf_annotate(rt_model_t *m, rt_scope_t *s, const char *file, int column,
+                  double scale);
+void sdf_annotate_all(rt_model_t *m);
 void model_stop_stimulus(rt_model_t *m, rt_stimulus_t *st);
 
 void get_forcing_value(rt_signal_t *s, uint8_t *value);

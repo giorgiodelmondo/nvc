@@ -19,8 +19,8 @@ grep "\$period(110ps, 315ps, 300ps)" out.txt
 grep "\$skew(110ps, 215ps, 50ps)" out.txt
 
 # One warning for each entry which cannot be used
-grep "timing check d clk does not match" out.txt
-grep "timing check nosuch clk does not match" out.txt
+grep "timing check d negedge clk does not match" out.txt
+grep "timing check nosuch posedge clk does not match" out.txt
 grep "timing check d does not match" out.txt
-grep "conditional timing check of Verilog instance U is not supported" out.txt
-test $(grep -c "Warning:.*SDF:" out.txt) = 4
+grep "d posedge clk does not match a timing check with this condition" out.txt
+test $(grep -c "Warning:.*does not match" out.txt) = 4

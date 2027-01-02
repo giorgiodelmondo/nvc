@@ -600,27 +600,25 @@ static int parse_optimise_level(const char *str)
    return level;
 }
 
+static int parse_delays_option(const char *str)
+{
+   if (strcasecmp(str, "min") == 0)
+      return DELAYS_MIN;
+   else if (strcasecmp(str, "typ") == 0)
+      return DELAYS_TYP;
+   else if (strcasecmp(str, "max") == 0)
+      return DELAYS_MAX;
+   else
+      fatal("invalid argument '%s' for $bold$--delays$$ option, expected "
+            "'min', 'typ' or 'max'", str);
+}
+
 static sdf_file_t *parse_sdf_option(const char *arg, sdf_file_t *chain)
 {
    // --sdf=[min=|typ=|max=][INSTANCE=]FILE
-   sdf_flags_t spec = S_F_TYP_VALUES;
-   if (strncmp(arg, "min=", 4) == 0) {
-      spec = S_F_MIN_VALUES;
-      arg += 4;
-   }
-   else if (strncmp(arg, "typ=", 4) == 0)
-      arg += 4;
-   else if (strncmp(arg, "max=", 4) == 0) {
-      spec = S_F_MAX_VALUES;
-      arg += 4;
-   }
-
-   const char *file = arg, *eq = strchr(arg, '=');
-   char *scope LOCAL = NULL;
-   if (eq != NULL) {
-      scope = xstrndup(arg, eq - arg);
-      file = eq + 1;
-   }
+   sdf_flags_t spec;
+   ident_t scope;
+   const char *file = sdf_parse_spec(arg, &spec, &scope);
 
    input_from_file(file);
 
@@ -633,17 +631,8 @@ static sdf_file_t *parse_sdf_option(const char *arg, sdf_file_t *chain)
 
    progress("reading SDF file %s", file);
 
-   if (scope != NULL) {
-      // The instance is written with '/' or '.' separators, optionally
-      // with a leading separator and the name of the top level which is
-      // removed later
-      const char *start = scope;
-      while (*start == '/' || *start == '.')
-         start++;
-
-      if (*start != '\0')
-         sdf->scope = sdf_normalise_path(start);
-   }
+   if (scope != NULL)   // The name of the top level is removed later
+      sdf->scope = sdf_normalise_path(istr(scope));
 
    sdf->next = chain;
    return sdf;
@@ -666,6 +655,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "trace",            no_argument,       0, 't' },
       { "no-timing-checks", no_argument,       0, 'n' },
       { "no-specify",       no_argument,       0, 'Y' },
+      { "delays",           required_argument, 0, 'L' },
       { "no-assertions",    no_argument,       0, 'A' },
       { "no-unique-checks", no_argument,       0, 'U' },
       { "init-zero",        no_argument,       0, 'z' },
@@ -729,6 +719,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case 'f':
          sdf = parse_sdf_option(optarg, sdf);
+         if (meta.sdf_files == NULL)
+            meta.sdf_files = xstrdup(optarg);
+         else {
+            char *old LOCAL = meta.sdf_files;
+            meta.sdf_files = xasprintf("%s\n%s", old, optarg);
+         }
          break;
       case 't':
          opt_set_int(OPT_RT_TRACE, 1);
@@ -739,6 +735,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       case 'n':
          opt_set_int(OPT_NO_TCHECKS, 1);
          meta.no_tchecks = true;
+         break;
+      case 'L':
+         meta.delays = parse_delays_option(optarg);
+         opt_set_int(OPT_DELAYS, meta.delays);
          break;
       case 'Y':
          opt_set_int(OPT_NO_TCHECKS, 1);
@@ -846,6 +846,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    if (e == NULL)
       return EXIT_FAILURE;
+
+   // Only used by the simulation if there are Verilog instances
+   if (opt_get_int(OPT_SDF_ANNOTATE))
+      meta.sdf = true;
+   else
+      meta.sdf_files = NULL;
 
    lib_put_meta(state->work, e, &meta);
 
@@ -1366,6 +1372,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
    opt_set_int(OPT_NO_UNIQUE, meta->no_unique);
    opt_set_int(OPT_INIT_ZERO, meta->init_zero);
+   opt_set_int(OPT_DELAYS, meta->delays);
+   opt_set_int(OPT_SDF_ANNOTATE, meta->sdf);
+   opt_set_str(OPT_SDF_FILES, meta->sdf_files);
 
    warn_skipped_assertions(top, meta);
 
@@ -2151,6 +2160,10 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
          fatal("%s not elaborated", istr(state->top_level));
 
       warn_skipped_assertions(top, meta);
+
+      opt_set_int(OPT_DELAYS, meta->delays);
+      opt_set_int(OPT_SDF_ANNOTATE, meta->sdf);
+      opt_set_str(OPT_SDF_FILES, meta->sdf_files);
    }
 
    if (top != NULL)
@@ -2273,6 +2286,10 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
          fatal("%s not elaborated", istr(state->top_level));
 
       warn_skipped_assertions(top, meta);
+
+      opt_set_int(OPT_DELAYS, meta->delays);
+      opt_set_int(OPT_SDF_ANNOTATE, meta->sdf);
+      opt_set_str(OPT_SDF_FILES, meta->sdf_files);
    }
 
    if (top != NULL)
@@ -2929,6 +2946,8 @@ static void usage(void)
              "Fine-grained coverage collection specification, see the manual "
              "for details" },
            { "-g NAME=VALUE", "Set top level generic NAME to VALUE" },
+           { "--delays=min|typ|max",
+             "Select which of the min:typ:max Verilog delays are used" },
            { "--generic-default=NAME=VALUE",
              "Set generic NAME to VALUE where no generic map gives one" },
            { "--init-zero",

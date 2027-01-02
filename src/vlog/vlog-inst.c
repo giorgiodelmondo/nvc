@@ -356,6 +356,7 @@ static void hier_names_cb(vlog_node_t v, void *ctx)
 
    switch (vlog_kind(v)) {
    case V_MOD_REF:
+   case V_MIN_TYP_MAX:
       hset_insert(bc->names, v);
       break;
    case V_NET_DECL:
@@ -429,6 +430,9 @@ static bool copy_instance_pred(vlog_node_t v, void *ctx)
    case V_PATH_DECL:
    case V_PATH_DELAY:
       // The module paths and the nets at the end refer to each other
+      return bc->names == NULL || hset_contains(bc->names, v);
+   case V_MIN_TYP_MAX:
+      // Replaced by one of its values, see vlog_fold
       return bc->names == NULL || hset_contains(bc->names, v);
    case V_ENUM_DECL:
       return is_dependent_enum(v, bc);
