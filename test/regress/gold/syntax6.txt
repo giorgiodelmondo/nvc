@@ -383,13 +383,13 @@ module m; int x; wire [x:0] w; endmodule
 module m; wire [2.5:0] w; endmodule
 0: 
 module m; wire [1'bx:0] w; endmodule
-0: 
+1: :1:17: error: the bounds of a range cannot have unknown bits
 module m; int a[-1]; endmodule
 1: :1:16: error: size of array dimension must be positive but is -1
 module m; int a[0]; endmodule
 1: :1:16: error: size of array dimension must be positive but is 0
 module m; int a[1'bx]; endmodule
-0: 
+1: :1:17: error: the bounds of a range cannot have unknown bits
 module m; int q[$:-1]; endmodule
 0: 
 module m; initial #(-1) ; endmodule
@@ -539,7 +539,7 @@ module m(input a, output b); specify (a => b) = (1, 2, 3, 4); endspecify endmodu
 module m(input a, output b); specify (b => a) = 1; endspecify endmodule
 0: warning: (init): missing port connections for 'a' and 'b'
 module m(input a, output b); specify $setup(a, posedge b, -1); endspecify endmodule
-0: warning: (init): missing port connections for 'a' and 'b'
+1: :1:59: error: this limit of a timing check cannot be negative
 module m(input a, output b); specify $setup(a, posedge b, 1, 5); endspecify endmodule
 1: :1:62: error: unexpected unsigned number while parsing setup/hold timing check, expecting )
 module m(input a, output b); wire n; specify $setup(a, posedge b, 1, n); endspecify endmodule

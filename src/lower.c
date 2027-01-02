@@ -5672,6 +5672,16 @@ static const int lower_get_attr_dimension(tree_t expr)
 
 static vcode_reg_t lower_attr_prefix(lower_unit_t *lu, tree_t prefix)
 {
+   // An element of a type has bounds but there is no object
+   tree_t root = prefix;
+   while (tree_kind(root) == T_RECORD_REF)
+      root = tree_value(root);
+
+   if (root != prefix && tree_kind(root) == T_ATTR_REF
+       && is_type_attribute(tree_subkind(root))
+       && !type_is_unconstrained(tree_type(prefix)))
+      return VCODE_INVALID_REG;
+
    switch (class_of(prefix)) {
    case C_SIGNAL:
       {

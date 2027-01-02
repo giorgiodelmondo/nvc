@@ -75,6 +75,7 @@ static void vlog_check_inside_operand(vlog_node_t v, bool is_string,
 static void vlog_check_inside_items(vlog_node_t v, bool is_string);
 static void vlog_no_virtual_cb(vlog_node_t v, void *context);
 static bool vlog_is_unbound(vlog_node_t v);
+static bool vlog_check_no_stream(vlog_node_t v);
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
 {
@@ -1358,6 +1359,11 @@ static void vlog_check_port_decl(vlog_node_t v)
    vlog_check_initial_value(v);
 }
 
+static bool vlog_is_class_type(vlog_node_t type)
+{
+   return type != NULL && vlog_kind(type) == V_CLASS_DECL;
+}
+
 static void vlog_check_net_decl(vlog_node_t v)
 {
    vlog_check_type(v);
@@ -1368,6 +1374,10 @@ static void vlog_check_net_decl(vlog_node_t v)
       error_at(vlog_loc(v), "net %pQ cannot have a real type", vlog_ident(v));
    else if (get_type_mask(vlog_type(v)) == TM_CHANDLE)
       error_at(vlog_loc(v), "net %pQ cannot have chandle type",
+               vlog_ident(v));
+
+   else if (vlog_is_class_type(vlog_get_type(v)))
+      error_at(vlog_loc(v), "net %pQ cannot have a class type",
                vlog_ident(v));
 
    vlog_check_ranges(v);
@@ -1548,6 +1558,37 @@ static void vlog_find_unknown_cb(vlog_node_t v, void *context)
    *found |= !number_is_defined(vlog_number(v));
 }
 
+static bool vlog_get_enum_value(vlog_node_t v, bool elaborated, int64_t *value)
+{
+   if (elaborated || vlog_kind(v) == V_NUMBER)
+      return vlog_get_const(v, value);
+   else if (vlog_kind(v) == V_UNARY && vlog_subkind(v) == V_UNARY_NEG
+            && vlog_kind(vlog_value(v)) == V_NUMBER
+            && vlog_get_const(vlog_value(v), value)) {
+      *value = -*value;
+      return true;
+   }
+   else
+      return false;
+}
+
+static bool vlog_unknown_bits_fit(vlog_node_t v, unsigned width)
+{
+   // The bits which do not fit must be those of the extension
+
+   if (vlog_kind(v) != V_NUMBER || number_is_defined(vlog_number(v)))
+      return true;
+
+   number_t n = vlog_number(v);
+   const unsigned size = number_width(n);
+   for (unsigned i = width; i < size; i++) {
+      if (number_bit(n, i) != number_bit(n, width - 1))
+         return false;
+   }
+
+   return true;
+}
+
 void vlog_check_enum_range(vlog_node_t v, bool elaborated)
 {
    // Every value must fit in the base type, see 1800-2023 section 6.19.
@@ -1579,10 +1620,16 @@ void vlog_check_enum_range(vlog_node_t v, bool elaborated)
       vlog_node_t d = vlog_decl(v, i);
       if (vlog_has_value(d)) {
          vlog_node_t value = vlog_value(d);
-         known = (elaborated || vlog_kind(value) == V_NUMBER)
-            && vlog_get_const(value, &next);
-         if (!known)
+         known = vlog_get_enum_value(value, elaborated, &next);
+         if (!known) {
+            if (!vlog_unknown_bits_fit(value, width)) {
+               error_at(vlog_loc(value), "the value of enum name %pQ does not "
+                        "fit in the %u bit%s of the base type", vlog_ident(d),
+                        width, width == 1 ? "" : "s");
+               return;
+            }
             continue;
+         }
 
          // A negative number is also used for the bit pattern of an
          // unsigned type
@@ -1622,6 +1669,20 @@ static void vlog_check_enum_decl(vlog_node_t v)
       return;
    }
 
+   vlog_node_t base = vlog_get_type(vlog_type(v));
+   if (base != NULL && !is_dependent_type(base)) {
+      const vlog_kind_t kind = vlog_kind(base);
+      if (kind == V_ENUM_DECL || kind == V_STRUCT_DECL || kind == V_UNION_DECL
+          || kind == V_CLASS_DECL
+          || (kind == V_DATA_TYPE
+              && (vlog_ranges(base) > 1
+                  || !(get_type_mask(base) & TM_INTEGRAL)))) {
+         error_at(vlog_loc(v), "the base type of an enumeration must be an "
+                  "integer type with at most one packed dimension");
+         return;
+      }
+   }
+
    vlog_check_enum_range(v, false);
 
    const bool two_state = vlog_is_two_state(vlog_type(v));
@@ -1657,6 +1718,18 @@ static void vlog_check_enum_decl(vlog_node_t v)
    }
 }
 
+static void vlog_check_packed_member(vlog_node_t d, const char *what)
+{
+   // See 1800-2023 sections 7.2.1 and 7.3.1
+
+   if (vlog_has_dynamic_dims(d) || vlog_has_dynamic_dims(vlog_type(d)))
+      error_at(vlog_loc(d), "member %pQ of a packed %s cannot be a dynamic "
+               "array or queue", vlog_ident(d), what);
+   else if (vlog_is_real(d))
+      error_at(vlog_loc(d), "member %pQ of a packed %s cannot have a real "
+               "type", vlog_ident(d), what);
+}
+
 static void vlog_check_struct_decl(vlog_node_t v)
 {
    if (vlog_flags(v) & VLOG_F_PACKED) {
@@ -1669,6 +1742,8 @@ static void vlog_check_struct_decl(vlog_node_t v)
          else if (get_type_mask(vlog_type(d)) == TM_CHANDLE)
             error_at(vlog_loc(d), "member %pQ of a packed structure cannot "
                      "have chandle type", vlog_ident(d));
+         else
+            vlog_check_packed_member(d, "structure");
          if (vlog_has_value(d))
             error_at(vlog_loc(vlog_value(d)), "member %pQ of a packed "
                      "structure cannot have an initial value", vlog_ident(d));
@@ -1685,6 +1760,8 @@ static void vlog_check_union_decl(vlog_node_t v)
    const int ndecls = vlog_decls(v);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(v, i);
+      if (vlog_flags(v) & VLOG_F_PACKED)
+         vlog_check_packed_member(d, "union");
       if (vlog_is_virtual_type(vlog_get_type(vlog_type(d))))
          error_at(vlog_loc(d), "member %pQ of a union cannot be a virtual "
                   "interface", vlog_ident(d));
@@ -1879,6 +1956,50 @@ static void vlog_check_static_ref(vlog_node_t v)
    }
 }
 
+static void automatic_ref_cb(vlog_node_t v, void *context)
+{
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   const vlog_kind_t kind = vlog_kind(d);
+   if (kind == V_TF_PORT_DECL
+       || (kind == V_LOCAL_DECL && !(vlog_flags(d) & VLOG_F_STATIC)))
+      error_at(vlog_loc(v), "automatic variable %pQ cannot be used in %s",
+               vlog_ident(v), (const char *)context);
+}
+
+static void automatic_assign_cb(vlog_node_t v, void *context)
+{
+   // See 1800-2023 section 6.21
+
+   switch (vlog_kind(v)) {
+   case V_NBASSIGN:
+      if (vlog_has_delay(v)
+          && vlog_kind(vlog_delay(v)) == V_EVENT_CONTROL)
+         vlog_visit_only(vlog_delay(v), automatic_ref_cb, "the event control "
+                         "of a non-blocking assignment", V_REF);
+      break;
+   default:
+      vlog_visit_only(v, automatic_ref_cb, "a procedural continuous "
+                      "assignment", V_REF);
+      break;
+   }
+}
+
+static void vlog_check_automatic_refs(vlog_node_t v)
+{
+   // The value would be needed after the subroutine returns
+
+   if (!(vlog_flags(v) & VLOG_F_AUTOMATIC))
+      return;
+
+   vlog_visit_only(v, automatic_assign_cb, NULL, V_ASSIGN);
+   vlog_visit_only(v, automatic_assign_cb, NULL, V_DEASSIGN);
+   vlog_visit_only(v, automatic_assign_cb, NULL, V_FORCE);
+   vlog_visit_only(v, automatic_assign_cb, NULL, V_NBASSIGN);
+}
+
 static void vlog_check_func_decl(vlog_node_t v)
 {
    if (!vlog_has_ident2(v))
@@ -1896,6 +2017,7 @@ static void vlog_check_func_decl(vlog_node_t v)
    vlog_check_stmts(v);
 
    vlog_check_const_func(v);
+   vlog_check_automatic_refs(v);
    vlog_visit_only(v, vlog_check_func_fork_cb, v, V_FORK);
 
    // See 1800-2023 section 13.4
@@ -1914,6 +2036,8 @@ static void vlog_check_task_decl(vlog_node_t v)
 
    vlog_check_decls(v);
    vlog_check_stmts(v);
+
+   vlog_check_automatic_refs(v);
 
    if (vlog_flags(v) & VLOG_F_PACKAGE) {
       vlog_set_flags(v, VLOG_F_CONST);
@@ -2029,6 +2153,16 @@ static void vlog_check_dimension(vlog_node_t v)
 
    vlog_node_t right = vlog_right(v);
    vlog_check_expr(right);
+
+   vlog_node_t bounds[] = { left, right };
+   for (int i = 0; i < ARRAY_LEN(bounds); i++) {
+      if (vlog_kind(bounds[i]) == V_NUMBER
+          && !number_is_defined(vlog_number(bounds[i]))) {
+         error_at(vlog_loc(bounds[i]), "the bounds of a range cannot have "
+                  "unknown bits");
+         break;
+      }
+   }
 }
 
 static void vlog_check_localparam(vlog_node_t v)
@@ -2359,6 +2493,14 @@ static bool vlog_can_pass_by_ref(vlog_node_t v)
    }
 }
 
+static void vlog_check_not_this(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)
+       && vlog_ident(v) == ident_new("this")
+       && vlog_kind(vlog_ref(v)) == V_TF_PORT_DECL)
+      error_at(vlog_loc(v), "the handle \'this\' cannot be modified");
+}
+
 static void vlog_check_ref_argument(vlog_node_t port, vlog_node_t arg)
 {
    if (!vlog_can_pass_by_ref(arg)) {
@@ -2369,8 +2511,10 @@ static void vlog_check_ref_argument(vlog_node_t port, vlog_node_t arg)
       diag_hint(d, vlog_loc(port), "%pQ declared here", vlog_ident(port));
       diag_emit(d);
    }
-   else if (vlog_subkind(port) == V_PORT_REF)
+   else if (vlog_subkind(port) == V_PORT_REF) {
       vlog_check_variable_lvalue(arg, arg);
+      vlog_check_not_this(arg);
+   }
 }
 
 static bool vlog_check_call_args(vlog_node_t v, vlog_node_t sub)
@@ -2764,6 +2908,19 @@ static void vlog_check_module(vlog_node_t v)
    }
 }
 
+static void vlog_check_inout_terminal(vlog_node_t v)
+{
+   // See 1800-2023 section 28.8
+
+   while (vlog_kind(v) == V_BIT_SELECT || vlog_kind(v) == V_PART_SELECT)
+      v = vlog_value(v);
+
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)
+       && vlog_kind(vlog_ref(v)) == V_VAR_DECL)
+      error_at(vlog_loc(v), "variable %pQ cannot be connected to a "
+               "bidirectional terminal", vlog_ident(v));
+}
+
 static void vlog_check_gate_inst(vlog_node_t v)
 {
    vlog_check_ranges(v);
@@ -2772,8 +2929,25 @@ static void vlog_check_gate_inst(vlog_node_t v)
       vlog_check(vlog_delay(v));
 
    const int nparams = vlog_params(v);
-   for (int i = 0; i < nparams; i++)
-      vlog_check_expr(vlog_param(v, i));
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      vlog_check_expr(p);
+      vlog_check_no_stream(p);
+   }
+
+   switch (vlog_subkind(v)) {
+   case V_GATE_TRAN:
+   case V_GATE_TRANIF0:
+   case V_GATE_TRANIF1:
+   case V_GATE_RTRAN:
+   case V_GATE_RTRANIF0:
+   case V_GATE_RTRANIF1:
+      vlog_check_inout_terminal(vlog_target(v));
+      vlog_check_inout_terminal(vlog_param(v, 0));
+      break;
+   default:
+      break;
+   }
 }
 
 static void vlog_check_inst_list(vlog_node_t v)
@@ -3460,6 +3634,10 @@ static type_mask_t vlog_check_bit_select(vlog_node_t v)
             error_at(vlog_loc(p), "a real value cannot be used as an index");
             return TM_ERROR;
          }
+         else if (mask != TM_ERROR && only_string(mask)) {
+            error_at(vlog_loc(p), "a string cannot be used as an index");
+            return TM_ERROR;
+         }
       }
    }
 
@@ -3601,7 +3779,8 @@ static type_mask_t vlog_check_concat(vlog_node_t v)
       type_mask_t pmask = vlog_check_expr(p);
       is_string |= only_string(pmask);
       if (pmask != TM_ERROR
-          && (pmask & (TM_STRUCT | TM_UNION | TM_REAL | TM_CHANDLE)))
+          && (pmask & (TM_STRUCT | TM_UNION | TM_REAL | TM_CHANDLE
+                       | TM_CLASS)))
          error_at(vlog_loc(p), "value of type '%s' cannot be used in a "
                   "concatenation", type_mask_str(pmask));
       vlog_check_no_stream(p);
@@ -4060,6 +4239,7 @@ static type_mask_t vlog_check_cast_call(vlog_node_t v)
 
    type_mask_t tmask = vlog_check_expr(target);
    vlog_check_variable_lvalue(target, target);
+   vlog_check_not_this(target);
 
    type_mask_t vmask = vlog_check_expr(value);
 
@@ -4124,9 +4304,15 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 
    // See 1800-2023 section 11.2.1 for list of constant system functions
    switch (vlog_subkind(v)) {
-   case V_SYSTF_CLOG2:
    case V_SYSTF_SIGNED:
    case V_SYSTF_UNSIGNED:
+      if (vlog_params(v) == 1 && vlog_is_real(vlog_param(v, 0))) {
+         error_at(vlog_loc(v), "argument of system function %pQ cannot be "
+                  "real", vlog_ident(v));
+         return TM_ERROR;
+      }
+      // Fall-through
+   case V_SYSTF_CLOG2:
    case V_SYSTF_RTOI:
    case V_SYSTF_FLOOR:
       return TM_INTEGRAL | (TM_CONST & mask);

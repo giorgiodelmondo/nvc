@@ -499,6 +499,75 @@ static void bounds_check_array_slice(tree_t t)
    }
 }
 
+static tree_t bounds_get_field_value(tree_t aggregate, tree_t field)
+{
+   const int nassocs = tree_assocs(aggregate);
+   for (int i = 0; i < nassocs; i++) {
+      tree_t a = tree_assoc(aggregate, i);
+      switch (tree_subkind(a)) {
+      case A_POS:
+         if (tree_pos(a) == tree_pos(field))
+            return tree_value(a);
+         break;
+      case A_NAMED:
+         {
+            tree_t name = tree_name(a);
+            if (tree_kind(name) == T_REF && tree_has_ref(name)
+                && tree_ref(name) == field)
+               return tree_value(a);
+         }
+         break;
+      default:
+         break;
+      }
+   }
+
+   return NULL;
+}
+
+static void bounds_check_record_elements(tree_t t, type_t elem)
+{
+   const int nassocs = tree_assocs(t);
+   const int nfields = type_fields(elem);
+
+   for (int i = 0; i < nfields; i++) {
+      tree_t field = type_field(elem, i);
+      type_t ftype = tree_type(field);
+      if (!type_is_array(ftype) || !type_is_unconstrained(ftype))
+         continue;
+
+      int64_t length = -1;
+      for (int j = 0; j < nassocs; j++) {
+         tree_t a = tree_assoc(t, j);
+         if (tree_subkind(a) == A_CONCAT || tree_subkind(a) == A_SLICE)
+            continue;
+
+         tree_t value = tree_value(a);
+         if (tree_kind(value) != T_AGGREGATE)
+            continue;
+
+         tree_t fvalue = bounds_get_field_value(value, field);
+         if (fvalue == NULL)
+            continue;
+
+         type_t value_type = tree_type(fvalue);
+         if (type_is_none(value_type) || type_is_unconstrained(value_type))
+            continue;
+
+         int64_t this_length;
+         if (!folded_length(range_of(value_type, 0), &this_length))
+            continue;
+
+         if (length == -1)
+            length = this_length;
+         else if (length != this_length)
+            bounds_error(fvalue, "length %"PRIi64" of element %pI does not "
+                         "match length %"PRIi64" in the previous elements of "
+                         "the array", this_length, tree_ident(field), length);
+      }
+   }
+}
+
 static void bounds_check_array_element(tree_t value, type_t type)
 {
    assert(!type_is_unconstrained(type));
@@ -877,6 +946,11 @@ static void bounds_check_aggregate(tree_t t)
                          "expected length %"PRIi64, this_length, length);
       }
    }
+
+   // All the elements of an array have the same subtype
+
+   if (type_is_record(elem) && type_is_unconstrained(elem))
+      bounds_check_record_elements(t, elem);
 }
 
 static void bounds_check_index_contraints(type_t type)

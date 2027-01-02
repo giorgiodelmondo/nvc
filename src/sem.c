@@ -4398,8 +4398,18 @@ static bool sem_check_attr_prefix(tree_t t, bool allow_range, nametab_t *tab,
          if (!sem_check_name_prefix(t, tab, "a selected name"))
             return false;
 
-         if (*named_type != NULL)
-            *named_type = tree_type(tree_ref(t));
+         if (*named_type != NULL) {
+            // There is no object to get the bounds from
+            tree_t field = tree_ref(t);
+            type_t ftype = tree_type(field), rtype = tree_type(value);
+            if (type_is_array(ftype) && type_is_unconstrained(ftype)
+                && type_is_record(rtype)
+                && type_constraint_for_field(rtype, field) == NULL)
+               sem_error(t, "element %pI of type %pT is not constrained",
+                         tree_ident(field), rtype);
+
+            *named_type = ftype;
+         }
 
          return true;
       }

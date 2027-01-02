@@ -1323,6 +1323,20 @@ static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
    return v;
 }
 
+static bool is_unknown_number(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if ((vlog_kind(d) != V_LOCALPARAM && vlog_kind(d) != V_PARAM_DECL)
+          || !vlog_has_value(d))
+         return false;
+
+      v = vlog_value(d);
+   }
+
+   return vlog_kind(v) == V_NUMBER && !number_is_defined(vlog_number(v));
+}
+
 static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_is_dynamic_dim(v) && !vlog_has_left(v))
@@ -1335,6 +1349,10 @@ static vlog_node_t fold_dimension(vlog_node_t v, fold_ctx_t *ctx)
    vlog_node_t right = fold_const_expr(vlog_right(v), ctx);
    if (right != NULL)
       vlog_set_right(v, right);
+
+   if ((left != NULL && is_unknown_number(left))
+       || (right != NULL && is_unknown_number(right)))
+      error_at(vlog_loc(v), "the bounds of a range cannot have unknown bits");
 
    int64_t size;
    if (vlog_subkind(v) == V_DIM_SIZE && right != NULL

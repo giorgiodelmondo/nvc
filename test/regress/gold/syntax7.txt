@@ -110,7 +110,7 @@ class c; function new; return; endfunction endclass module m; c o = new; initial
 exit 0
 class c; function new; return 5; endfunction endclass module m; c o = new; endmodule
 exit 1
-  :1:31: error: value of type 'integral' is not compatible with 'class'
+  :1:24: error: return statement in a constructor cannot have an expression
 module m; reg a = 0, c = 0; always #1 c = ~c; assert property (@(posedge c) a ##[*] a); initial #5 $finish; endmodule
 exit 1
   :1:47: error: 1fs+1: assertion failed in instance :m at ../r/1048.sv:1

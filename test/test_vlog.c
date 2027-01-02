@@ -198,7 +198,8 @@ START_TEST(test_ports2)
       {  5, "'o3' cannot be assigned in a procedural block" },
       { 17, "inconsistent dimensions for 'y'" },
       { 21, "missing port declaration for 'zz'" },
-      { 29, "'i0' cannot be driven by continuous assignment" },
+      { 29, "input port 'i0' has a driver inside the module and is treated as "
+        "an inout port" },
       { -1, NULL }
    };
    expect_errors(expect);

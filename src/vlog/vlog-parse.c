@@ -9127,6 +9127,10 @@ static vlog_node_t p_jump_statement(void)
             vlog_set_ref(v, subr);
 
          if (peek() != tSEMI) {
+            if (subr != NULL && is_constructor(subr))
+               parse_error(&state.last_loc, "return statement in a constructor "
+                           "cannot have an expression");
+
             vlog_node_t dt = NULL;
             if (subr != NULL && vlog_kind(subr) == V_FUNC_DECL
                 && vlog_has_type(subr))
@@ -16529,6 +16533,29 @@ static void skip_braces(void)
    }
 }
 
+static void check_member_names(vlog_node_t class, int first)
+{
+   // The other declarations of a class are not in the same scope as its
+   // properties
+
+   const int ndecls = vlog_decls(class);
+   for (int i = first; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(class, i);
+      for (int j = 0; j < first; j++) {
+         vlog_node_t prev = vlog_decl(class, j);
+         if (vlog_ident(prev) == vlog_ident(d)) {
+            diag_t *diag = diag_new(DIAG_ERROR, vlog_loc(d));
+            diag_printf(diag, "duplicate declaration of %pQ", vlog_ident(d));
+            diag_hint(diag, vlog_loc(d), "duplicate declaration");
+            diag_hint(diag, vlog_loc(prev), "%pQ was previously declared here",
+                      vlog_ident(d));
+            diag_emit(diag);
+            break;
+         }
+      }
+   }
+}
+
 static void p_class_item(vlog_node_t class)
 {
    // { attribute_instance } class_property
@@ -16547,6 +16574,7 @@ static void p_class_item(vlog_node_t class)
       return;
 
    const class_qualifier_t qual = p_class_item_qualifiers();
+   const int ndecls = vlog_decls(class);
 
    switch (peek()) {
    case tVIRTUAL:
@@ -16565,16 +16593,20 @@ static void p_class_item(vlog_node_t class)
    case tTYPEDEF:
       {
          vlog_node_t v = p_type_declaration(class);
-         if (v != NULL)
+         if (v != NULL) {
             vlog_add_decl(class, v);
+            check_member_names(class, ndecls);
+         }
       }
       break;
    case tLOCALPARAM:
       p_local_parameter_declaration(class);
+      check_member_names(class, ndecls);
       consume(tSEMI);
       break;
    case tPARAMETER:
       p_parameter_declaration(class);
+      check_member_names(class, ndecls);
       consume(tSEMI);
       break;
    case tIMPORT:
@@ -20522,6 +20554,42 @@ static vlog_node_t limit_to_longint(vlog_node_t v)
    return cast;
 }
 
+static vlog_node_t check_positive_limit(vlog_node_t v)
+{
+   // Only the limits of $setuphold and $recrem can be negative
+
+   vlog_node_t n = v;
+   bool negative = false;
+   for (;;) {
+      switch (vlog_kind(n)) {
+      case V_CAST:
+         n = vlog_value(n);
+         continue;
+      case V_UNARY:
+         if (vlog_subkind(n) == V_UNARY_NEG) {
+            negative = !negative;
+            n = vlog_value(n);
+            continue;
+         }
+         break;
+      case V_BINARY:
+         n = vlog_left(n);   // Scaled to the time unit
+         continue;
+      default:
+         break;
+      }
+      break;
+   }
+
+   int64_t value;
+   if (vlog_kind(n) == V_NUMBER && vlog_get_const(n, &value)
+       && (negative ? value > 0 : value < 0))
+      parse_error(vlog_loc(v), "this limit of a timing check cannot be "
+                  "negative");
+
+   return v;
+}
+
 static vlog_node_t p_timing_check_limit(void)
 {
    // expression
@@ -20583,7 +20651,7 @@ static vlog_node_t p_setup_or_hold_timing_check(void)
    consume(tCOMMA);
    vlog_add_param(v, p_timing_check_event());
    consume(tCOMMA);
-   vlog_add_param(v, p_timing_check_limit());
+   vlog_add_param(v, check_positive_limit(p_timing_check_limit()));
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -20630,7 +20698,7 @@ static vlog_node_t p_recovery_or_removal_timing_check(void)
 
    consume(tCOMMA);
 
-   vlog_add_param(v, p_timing_check_limit());
+   vlog_add_param(v, check_positive_limit(p_timing_check_limit()));
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -20659,13 +20727,14 @@ static vlog_node_t p_width_timing_check(void)
 
    consume(tCOMMA);
 
-   vlog_node_t limit = p_timing_check_limit();
+   vlog_node_t limit = check_positive_limit(p_timing_check_limit());
    vlog_node_t threshold = NULL, notifier = NULL;
 
    // The threshold is often omitted and this is accepted by other
    // simulators
    if (optional(tCOMMA)) {
-      threshold = scale_delay(p_constant_mintypmax_expression());
+      threshold = check_positive_limit(
+         scale_delay(p_constant_mintypmax_expression()));
 
       if (optional(tCOMMA)) {
          if (peek() == tID)
@@ -20929,7 +20998,7 @@ static vlog_node_t p_period_timing_check(void)
 
    consume(tCOMMA);
 
-   vlog_add_param(v, p_timing_check_limit());
+   vlog_add_param(v, check_positive_limit(p_timing_check_limit()));
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -21093,7 +21162,7 @@ static vlog_node_t p_skew_timing_check(void)
    consume(tCOMMA);
    vlog_add_param(v, p_timing_check_event());
    consume(tCOMMA);
-   vlog_add_param(v, p_timing_check_limit());
+   vlog_add_param(v, check_positive_limit(p_timing_check_limit()));
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -21518,11 +21587,18 @@ static void p_list_of_port_connections(vlog_node_t inst)
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   bool ordered = false, named = false, mixed = false;
+   bool ordered = false, named = false, mixed = false, star = false;
    do {
       skip_over_attributes();
 
       if (scan(tDOT, tDOTSTAR)) {
+         if (peek() == tDOTSTAR) {
+            if (star)
+               parse_error(&state.last_loc, "the .* port connection can only "
+                           "appear once");
+            star = true;
+         }
+
          vlog_add_param(inst, p_named_port_connection());
          named = true;
 
@@ -22910,7 +22986,7 @@ static void p_list_of_port_declarations(vlog_node_t mod)
    consume(tRPAREN);
 }
 
-static void p_parameter_port_declaration(vlog_node_t mod)
+static void p_parameter_port_declaration(vlog_node_t mod, vlog_kind_t kind)
 {
    // parameter_declaration
    //    | local_parameter_declaration
@@ -22928,12 +23004,12 @@ static void p_parameter_port_declaration(vlog_node_t mod)
       break;
    case tTYPE:
       consume(tTYPE);
-      p_list_of_type_assignments(mod, true);
+      p_list_of_type_assignments(mod, kind == V_PARAM_DECL);
       break;
    default:
       {
          vlog_node_t datatype = p_data_type();
-         p_list_of_param_assignments(mod, datatype, V_PARAM_DECL);
+         p_list_of_param_assignments(mod, datatype, kind);
       }
       break;
    }
@@ -22951,11 +23027,18 @@ static void p_parameter_port_list(vlog_node_t mod)
    consume(tLPAREN);
 
    if (peek() != tRPAREN) {
+      // The keyword applies until the next one
+      vlog_kind_t kind = V_PARAM_DECL;
       do {
+         if (peek() == tPARAMETER)
+            kind = V_PARAM_DECL;
+         else if (peek() == tLOCALPARAM)
+            kind = V_LOCALPARAM;
+
          if (peek() == tID && !scan_type_identifier())
-            p_list_of_param_assignments(mod, implicit_type(), V_PARAM_DECL);
+            p_list_of_param_assignments(mod, implicit_type(), kind);
          else
-            p_parameter_port_declaration(mod);
+            p_parameter_port_declaration(mod, kind);
       } while(optional(tCOMMA));
    }
 
