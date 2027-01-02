@@ -98,6 +98,13 @@ static jit_t *get_jit(cmd_state_t *state);
 
 static ident_t to_unit_name(const char *str)
 {
+   if (str[0] == '\\' && str[1] > ' ') {
+      // Escaped identifier of a Verilog module: the backslash and the space
+      // at the end are not part of the name
+      ident_t id = ident_new_n(str + 1, strcspn(str + 1, " "));
+      return lib_vlog_name(lib_work(), id);
+   }
+
    char *name LOCAL = xstrdup(str);
 
    char *lparen = strchr(name, '(');
@@ -111,7 +118,8 @@ static ident_t to_unit_name(const char *str)
    }
 
    for (char *p = name; *p; p++) {
-      if (!isalnum_iso88591(*p) && (p == name || (*p != '_' && *p != '-')))
+      if (!isalnum_iso88591(*p) && *p != '_' && *p != '$'
+          && (p == name || *p != '-'))
          fatal("'%s' is not a valid design unit name", str);
 
       *p = toupper_iso88591(*p);

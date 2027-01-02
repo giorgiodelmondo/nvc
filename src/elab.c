@@ -3160,8 +3160,8 @@ static void elab_verilog_ports(vlog_node_t mod, vlog_node_t list,
       if (kind == V_PORT_INOUT && no_dir && !vlog_is_net(value)) {
          // Often meant as an input, see vlog_lower_port_map
          diag_t *d = diag_new(DIAG_WARN, loc);
-         diag_printf(d, "port %pQ without a direction is treated as an input "
-                     "port as it is not connected to a net", port_name);
+         diag_printf(d, "inout port %pQ is treated as an input port as it is "
+                     "not connected to a net", port_name);
          diag_hint(d, vlog_loc(port), "%pQ declared here", port_name);
          diag_hint(d, loc, "connection of %pQ", port_name);
          diag_emit(d);

@@ -1911,6 +1911,17 @@ static vlog_node_t p_enum_base_type(void)
          return v;
       }
 
+   case tLSQUARE:
+      {
+         warn_at(&yylloc, "the base type of an enumeration needs a data type "
+                 "before the range, logic is used");
+
+         vlog_node_t v = logic_type();
+         vlog_add_range(v, p_packed_dimension());
+         vlog_set_loc(v, CURRENT_LOC);
+         return v;
+      }
+
    default:
       return p_packed_array_of(p_type_identifier());
    }
@@ -4851,7 +4862,16 @@ static vlog_node_t p_tf_call(vlog_kind_t kind)
    vlog_node_t v = vlog_new(kind);
 
    ident_t id;
-   if (scoped) {
+   if (scoped && is_unit_prefix(peek_ident(1)) && peek_nth(3) == tID
+       && peek_nth(4) == tLPAREN
+       && vlog_symtab_query_unit(symtab, peek_ident(3)) == NULL) {
+      // May be declared later
+      consume(tID);
+      consume(tSCOPE);
+
+      id = p_identifier();
+   }
+   else if (scoped) {
       vlog_node_t decl = p_package_scoped_identifier();
       if (decl != NULL)
          vlog_set_ref(v, decl);
@@ -7581,6 +7601,46 @@ static vlog_node_t p_net_lvalue(void)
       vlog_set_loc(v, CURRENT_LOC);
       return v;
    }
+}
+
+static vlog_node_t p_driven_net(void)
+{
+   // An input port which has a driver in the module is coerced to an inout
+   // port, see 1800-2023 section 23.3.3.1
+
+   vlog_node_t v = p_net_lvalue();
+
+   vlog_node_t mod = vlog_symtab_module(symtab);
+   if (mod == NULL)
+      return v;
+
+   const int nparams = vlog_kind(v) == V_CONCAT ? vlog_params(v) : 1;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t ref = vlog_kind(v) == V_CONCAT ? vlog_param(v, i) : v;
+      while (vlog_kind(ref) == V_BIT_SELECT || vlog_kind(ref) == V_PART_SELECT
+             || vlog_kind(ref) == V_MEMBER_REF)
+         ref = vlog_value(ref);
+
+      if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+         continue;
+
+      vlog_node_t port = vlog_ref(ref);
+      if (vlog_kind(port) != V_PORT_DECL
+          || vlog_subkind(port) != V_PORT_INPUT
+          || vlog_has_value(port)
+          || !vlog_is_net(port))
+         continue;
+
+      warn_at(vlog_loc(ref), "input port %pQ has a driver inside the module "
+              "and is treated as an inout port", vlog_ident(port));
+
+      vlog_set_subkind(port, V_PORT_INOUT);
+
+      // It is still an input if it is connected to an expression
+      vlog_set_flags(mod, VLOG_F_NO_DIR);
+   }
+
+   return v;
 }
 
 static vlog_node_t p_dynamic_array_new(vlog_node_t dt)
@@ -12988,7 +13048,7 @@ static vlog_node_t p_net_assignment(vlog_node_t delay, vlog_node_t strength)
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
    vlog_node_t v = vlog_new(V_ASSIGN);
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_driven_net());
    vlog_set_ident(v, default_label("assign"));
    vlog_set_delay(v, delay);
    if (strength != NULL)
@@ -15694,7 +15754,7 @@ static vlog_node_t new_class(ident_t id, const loc_t *loc)
 static void declare_forward_class(ident_t id)
 {
    vlog_node_t d = vlog_symtab_query(symtab, id);
-   if (is_class(d))
+   if (is_class(d) && !vlog_symtab_in_outer_scope(symtab, d))
       return;
 
    vlog_node_t v = new_class(id, &state.last_loc);
@@ -19506,7 +19566,7 @@ static vlog_node_t p_pull_gate_instance(vlog_gate_kind_t kind, vlog_node_t st)
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_driven_net());
 
    vlog_symtab_set_implicit(symtab, V_NET_NONE);
 
@@ -19545,7 +19605,7 @@ static vlog_node_t p_n_terminal_gate_instance(vlog_gate_kind_t kind,
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_driven_net());
 
    consume(tCOMMA);
 
@@ -19588,7 +19648,7 @@ static vlog_node_t p_enable_gate_instance(vlog_gate_kind_t kind,
 
    vlog_symtab_set_implicit(symtab, implicit_kind);
 
-   vlog_set_target(v, p_net_lvalue());
+   vlog_set_target(v, p_driven_net());
 
    consume(tCOMMA);
 
@@ -21134,7 +21194,7 @@ static vlog_node_t p_pulse_control_specparam(void)
    vlog_node_t v = vlog_new(V_SPECPARAM);
    vlog_set_ident(v, ident_new("PATHPULSE$"));
 
-   consume(tPATHPULSE);
+   consume(tID);
    consume(tEQ);
 
    if (optional(tLPAREN)) {
@@ -21161,7 +21221,8 @@ static vlog_node_t p_specparam_assignment(vlog_node_t type)
 
    BEGIN("specparam assignment");
 
-   if (peek() == tPATHPULSE)
+   if (peek() == tID
+       && ident_starts_with(peek_ident(1), ident_new("PATHPULSE$")))
       return p_pulse_control_specparam();
    else {
       vlog_node_t v = vlog_new(V_SPECPARAM);
@@ -21184,7 +21245,7 @@ static vlog_node_t p_specparam_assignment(vlog_node_t type)
       vlog_set_value(v, value);
 
       vlog_set_loc(v, CURRENT_LOC);
-      vlog_symtab_put(symtab, v);
+      vlog_symtab_put_specparam(symtab, v);
       return v;
    }
 }

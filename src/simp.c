@@ -1055,7 +1055,8 @@ static tree_t simp_process(tree_t t, simp_ctx_t *ctx)
    }
 
    // Delete processes that contain just a single wait statement
-   if (tree_stmts(t) == 1 && tree_kind(tree_stmt(t, 0)) == T_WAIT)
+   if (tree_stmts(t) == 1 && tree_kind(tree_stmt(t, 0)) == T_WAIT
+       && !(tree_global_flags(t) & TREE_GF_EXTERNAL_NAME))
       return NULL;
    else
       return t;

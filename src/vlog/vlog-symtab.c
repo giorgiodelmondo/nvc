@@ -223,14 +223,33 @@ static void find_block_cb(vlog_node_t v, void *context)
    }
 }
 
-static bool inside_module(vlog_symtab_t *st)
+vlog_node_t vlog_symtab_module(vlog_symtab_t *st)
 {
    for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
       if (s->container != NULL && vlog_kind(s->container) == V_MODULE)
-         return true;
+         return s->container;
+   }
+
+   return NULL;
+}
+
+bool vlog_symtab_in_outer_scope(vlog_symtab_t *st, vlog_node_t v)
+{
+   // True if the name is declared around the current scope rather than in
+   // it or imported
+
+   for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
+      const vlog_symbol_t *sym = scope_find(s, vlog_ident(v));
+      if (sym != NULL && sym->node == v)
+         return s != st->top;
    }
 
    return false;
+}
+
+static bool inside_module(vlog_symtab_t *st)
+{
+   return vlog_symtab_module(st) != NULL;
 }
 
 static int64_t disable_number(vlog_symtab_t *st)
@@ -413,15 +432,62 @@ static bool is_module_call(const vlog_scope_t *s, vlog_node_t v)
    return (kind == V_USER_FCALL || kind == V_USER_TCALL) && !vlog_has_value(v);
 }
 
-static bool can_declare_later(vlog_node_t v)
+static bool is_module_decl(vlog_node_t container, vlog_node_t v)
+{
+   if (vlog_kind(container) != V_MODULE)
+      return false;
+
+   const int ndecls = vlog_decls(container);
+   for (int i = 0; i < ndecls; i++) {
+      if (vlog_decl(container, i) == v)
+         return true;
+   }
+
+   return false;
+}
+
+static bool can_declare_later(vlog_symtab_t *st, vlog_node_t v)
 {
    switch (vlog_kind(v)) {
    case V_NET_DECL:
    case V_VAR_DECL:
       return true;
+   case V_SPECPARAM:
+      // Only the order of those in a specify block is free
+      return !is_module_decl(st->top->container, v);
    default:
       return false;
    }
+}
+
+typedef struct {
+   vlog_node_t ref;
+   bool        found;
+} depends_t;
+
+static void find_ref_cb(vlog_node_t v, void *context)
+{
+   depends_t *d = context;
+
+   if (v == d->ref)
+      d->found = true;
+   else if (!d->found && vlog_has_ref(v)) {
+      vlog_node_t decl = vlog_ref(v);
+      if (vlog_kind(decl) == V_SPECPARAM)
+         vlog_visit_only(vlog_value(decl), find_ref_cb, d, V_REF);
+   }
+}
+
+static bool depends_on_itself(vlog_node_t v, vlog_node_t decl)
+{
+   // True if the value of a specparam uses the reference to it
+
+   if (vlog_kind(decl) != V_SPECPARAM)
+      return false;
+
+   depends_t d = { .ref = v };
+   vlog_visit_only(vlog_value(decl), find_ref_cb, &d, V_REF);
+   return d.found;
 }
 
 static void undeclared_error(vlog_symtab_t *st, vlog_node_t v)
@@ -533,7 +599,7 @@ void vlog_symtab_resolve(vlog_symtab_t *st)
 
       vlog_node_t d = vlog_symtab_query(st, vlog_ident(v));
       if (d != NULL && vlog_kind(v) == V_REF) {
-         if (can_declare_later(d)) {
+         if (can_declare_later(st, d) && !depends_on_itself(v, d)) {
             diag_t *w = diag_new(DIAG_WARN, vlog_loc(v));
             diag_printf(w, "%pQ is used before its declaration", vlog_ident(v));
             diag_hint(w, vlog_loc(v), "used here");
@@ -1225,6 +1291,20 @@ void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v)
          break;
       }
    }
+}
+
+void vlog_symtab_put_specparam(vlog_symtab_t *st, vlog_node_t v)
+{
+   // Those of a specify block are also visible in the module, see 1800-2023
+   // section 6.20.5, unless it has something else with this name
+
+   vlog_scope_t *top = st->top;
+   if (vlog_kind(top->container) == V_SPECIFY
+       && scope_find(top->parent, vlog_ident(v)) == NULL)
+      st->top = top->parent;
+
+   vlog_symtab_put(st, v);
+   st->top = top;
 }
 
 void vlog_symtab_poison(vlog_symtab_t *st, ident_t name)

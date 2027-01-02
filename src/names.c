@@ -5969,7 +5969,9 @@ static bool aggregate_has_own_bounds(tree_t t, type_t type)
    // choices and the value is then converted to the subtype from the
    // context which must have the same length: see LRM 08 section 9.3.3.3
 
-   if (is_anonymous_subtype(type))
+   if (type_is_none(type))
+      return false;   // There was an earlier error
+   else if (is_anonymous_subtype(type))
       return true;
    else if (dimension_of(type) > 1)
       return false;

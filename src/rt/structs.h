@@ -137,6 +137,7 @@ typedef struct {
    rt_waiter_t  *waiter;
    rt_message_t *message;   // Received while the process was suspended
    unsigned      handle;    // Position in the table of handles or zero
+   unsigned      origin;    // Handle of an ancestor which has finished
 } rt_fork_t;
 
 typedef enum {
@@ -149,6 +150,8 @@ typedef struct {
    rt_proc_t       *proc;    // NULL if it has terminated
    rt_queue_t      *queue;   // Processes which wait for this one
    process_state_t  state;
+   rt_proc_t       *root;    // Where to find its descendants once finished
+   unsigned         origin;  // Handle of an ancestor which finished later
 } rt_handle_t;
 
 // A process whose runs have no effect until something it uses changes

@@ -2313,3 +2313,14 @@ intf_err1       shell
 vsdf3           shell
 vsdf4           shell
 tcheck1         verilog,fail,gold
+specparam2      verilog
+specparam_err1  shell
+vportdrv2       verilog
+enum20          verilog
+process16       verilog
+cmdline28       shell
+class_err5      shell
+ename22         shell
+access16        normal
+aggerr1         shell
+ferror1         verilog

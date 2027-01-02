@@ -4085,6 +4085,34 @@ static void end_handle(rt_model_t *m, rt_proc_t *proc, process_state_t state)
       resume_waiter(m, h->queue, h->queue->waiters);
 }
 
+static void finish_handle(rt_model_t *m, rt_proc_t *proc)
+{
+   // The descendants can still be terminated with the handle of a process
+   // that has finished, see 1800-2023 section 9.7
+
+   rt_fork_t *f = proc->fork;
+   const unsigned nth = f->handle ?: f->origin;
+   if (nth == 0)
+      return;
+
+   if (f->handle != 0 && f->children.count > 0) {
+      rt_handle_t *h = AREF(m->handles, nth - 1);
+      h->origin = f->origin;
+      h->root   = proc;
+      while (h->root->fork->parent != NULL)
+         h->root = h->root->fork->parent;
+   }
+
+   for (int i = 0; i < f->children.count; i++) {
+      unsigned *p = &(f->children.items[i]->fork->origin);
+      while (*p != 0 && *p != nth)
+         p = &(AREF(m->handles, *p - 1)->origin);
+      *p = nth;
+   }
+
+   end_handle(m, proc, PROCESS_FINISHED);
+}
+
 static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
 {
    // Called each time a process suspends if it takes part in a fork
@@ -4099,7 +4127,7 @@ static void end_forked_process(rt_model_t *m, rt_proc_t *proc)
 
    TRACE("forked process %s has finished", istr(proc->name));
 
-   end_handle(m, proc, PROCESS_FINISHED);
+   finish_handle(m, proc);
 
    rt_proc_t *parent = f->parent;
    remove_child(proc);
@@ -4206,16 +4234,35 @@ static void kill_static_process(rt_model_t *m, rt_proc_t *p)
    p->wakeable.zombie = true;
 }
 
+static void kill_descendants(rt_model_t *m, rt_proc_t *p, unsigned nth)
+{
+   // Those of a process which has finished have another parent now
+
+   for (int i = p->fork->children.count - 1; i >= 0; i--) {
+      rt_proc_t *child = p->fork->children.items[i];
+      unsigned origin = child->fork->origin;
+      while (origin != 0 && origin != nth)
+         origin = AREF(m->handles, origin - 1)->origin;
+
+      if (origin == nth)
+         kill_process(m, child);
+      else
+         kill_descendants(m, child, nth);
+   }
+}
+
 static bool kill_handle(rt_model_t *m, rt_handle_t *h)
 {
    // Returns true if the active process was terminated too
 
    rt_proc_t *p = h->proc, *active = get_active_proc();
-   if (p == NULL)
+   if (p == NULL && h->root == NULL)
       return false;
 
-   rt_proc_t *parent = p->fork->parent;
-   if (parent == NULL)
+   rt_proc_t *parent = p != NULL ? p->fork->parent : NULL;
+   if (p == NULL)
+      kill_descendants(m, h->root, h - m->handles.items + 1);
+   else if (parent == NULL)
       kill_static_process(m, p);
    else {
       rt_join_t *join = p->fork->join;
@@ -8755,7 +8802,7 @@ int64_t x_fork_control(fork_op_t op, int64_t arg0, int64_t arg1)
 
    case FORK_END:
       {
-         end_handle(m, proc, PROCESS_FINISHED);
+         finish_handle(m, proc);
 
          rt_scope_t *s = program_scope(proc->scope);
          if (s->n_initial == 1)

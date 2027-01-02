@@ -18688,7 +18688,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                ;   // Must be triggered in both modules
             else if (vlog_is_pulled_net(vlog_ref(port)) && !vlog_is_net(value))
                break;   // Pull driver cannot be added to a variable
-            else if (vlog_subkind(port) == V_PORT_INPUT
+            else if ((vlog_subkind(port) == V_PORT_INPUT
+                      || vlog_subkind(port) == V_PORT_INOUT)
                      && !vlog_is_net(value))
                break;   // Port net is separate from the variable
             else if (vlog_is_sdf_port(port)

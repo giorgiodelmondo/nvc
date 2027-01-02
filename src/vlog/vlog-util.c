@@ -1826,6 +1826,9 @@ vlog_shape_t vlog_shape_of(vlog_node_t v)
    case V_DATA_TYPE:
       s.decl = v;
       break;
+   case V_ENUM_NAME:
+      s.decl = vlog_type(v);
+      break;
    case V_REF:
    case V_HIER_REF:
    case V_MEMBER_REF:

@@ -3650,7 +3650,7 @@ static tree_t p_function_call(ident_t id, tree_t prefix)
          // This could be a slice of the result of a call without arguments
          tree_t p0 = tree_param(call, 0), value = tree_value(p0);
          if (tree_subkind(p0) == P_POS
-             && (peek() == tTO || peek() == tDOWNTO
+             && (peek() == tTO || peek() == tDOWNTO || peek() == tRANGE
                  || (tree_kind(value) == T_ATTR_REF
                      && vhdl_is_range_attr(value)))) {
             tree_t new = tree_new(tree_kind(call));

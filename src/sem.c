@@ -2334,6 +2334,26 @@ static tree_t sem_check_lvalue(tree_t t)
    }
 }
 
+static bool sem_designated_object(tree_t t)
+{
+   // True if the name denotes an object created by an allocator, which can
+   // be modified even if the access value itself cannot
+
+   for (;;) {
+      switch (tree_kind(t)) {
+      case T_ALL:
+         return true;
+      case T_ARRAY_SLICE:
+      case T_ARRAY_REF:
+      case T_RECORD_REF:
+         t = tree_value(t);
+         break;
+      default:
+         return false;
+      }
+   }
+}
+
 static bool sem_check_aggregate_target_element(tree_t target, int nth)
 {
    tree_t a = tree_assoc(target, nth);
@@ -2433,7 +2453,8 @@ static bool sem_check_variable_target(tree_t target)
          diag_emit(d);
          return false;
       }
-      else if (kind == T_PARAM_DECL && tree_subkind(decl) == PORT_IN) {
+      else if (kind == T_PARAM_DECL && tree_subkind(decl) == PORT_IN
+               && !sem_designated_object(target)) {
          diag_t *d = diag_new(DIAG_ERROR, tree_loc(target));
          diag_printf(d, "cannot assign to parameter %s with mode IN",
                      istr(tree_ident(decl)));

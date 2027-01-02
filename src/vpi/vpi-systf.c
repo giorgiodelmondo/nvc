@@ -61,6 +61,7 @@
 typedef struct {
    FILE *file;
    bool  writing;    // The last operation was a write
+   int   error;      // From a failed $fseek or $rewind
 } open_file_t;
 
 static open_file_t *fd_files;
@@ -938,6 +939,8 @@ static FILE *get_file_stream(vpiHandle arg)
       return NULL;
    }
 
+   of->error = 0;
+
    if (of->writing) {
       // Required by C between a write and a read
       fseek(of->file, 0, SEEK_CUR);
@@ -971,6 +974,8 @@ static uint32_t write_file(uint32_t fd, const char *buf, size_t len)
             invalid_file(fd);
             return 0;
          }
+
+         of->error = 0;
 
          if (!of->writing) {
             fseek(of->file, 0, SEEK_CUR);
@@ -1164,8 +1169,8 @@ static PLI_INT32 ferror_tf(PLI_BYTE8 *userdata)
       // Any error in opening a file is reported for descriptor zero
       open_file_t *of = find_file(fd);
       if (of != NULL)
-         error = ferror(of->file) ? EIO : 0;
-      else if ((fd & FD_FLAG) && (fd & ~FD_FLAG) >= 3)
+         error = of->error ?: (ferror(of->file) ? EIO : 0);
+      else if (!(fd & FD_FLAG) || (fd & ~FD_FLAG) >= 3)
          error = EBADF;
       else
          error = 0;
@@ -1179,17 +1184,32 @@ static PLI_INT32 ferror_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static PLI_INT32 seek_file(vpiHandle arg, long offset, int whence)
+{
+   FILE *f = get_file_stream(arg);
+   if (f == NULL)
+      return -1;
+
+   errno = EINVAL;
+   if (whence >= 0 && fseek(f, offset, whence) == 0)
+      return 0;
+
+   open_file_t *of = find_file(get_int_arg(arg));
+   if (of != NULL)
+      of->error = errno;
+
+   return -1;
+}
+
 static PLI_INT32 fseek_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle args[3];
    PLI_INT32 result = -1;
    if (scan_args(args, 3)) {
       static const int whence[] = { SEEK_SET, SEEK_CUR, SEEK_END };
-      FILE *f = get_file_stream(args[0]);
       const PLI_INT32 op = get_int_arg(args[2]);
-      if (f != NULL && op >= 0 && op < ARRAY_LEN(whence)
-          && fseek(f, get_int_arg(args[1]), whence[op]) == 0)
-         result = 0;
+      const bool valid = op >= 0 && op < ARRAY_LEN(whence);
+      result = seek_file(args[0], get_int_arg(args[1]), valid ? whence[op] : -1);
    }
 
    release_args(args, 3);
@@ -1202,8 +1222,7 @@ static PLI_INT32 rewind_tf(PLI_BYTE8 *userdata)
    PLI_INT32 result = -1;
    vpiHandle fd_arg;
    if (scan_args(&fd_arg, 1)) {
-      FILE *f = get_file_stream(fd_arg);
-      result = f != NULL && fseek(f, 0, SEEK_SET) == 0 ? 0 : -1;
+      result = seek_file(fd_arg, 0, SEEK_SET);
       vpi_release_handle(fd_arg);
    }
 

@@ -42,6 +42,7 @@ void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind);
 
 void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v);
 void vlog_symtab_put(vlog_symtab_t *st, vlog_node_t v);
+void vlog_symtab_put_specparam(vlog_symtab_t *st, vlog_node_t v);
 ident_t vlog_symtab_block_name(vlog_symtab_t *st, unsigned nth);
 void vlog_symtab_put_block(vlog_symtab_t *st, vlog_node_t b, vlog_node_t group);
 void vlog_symtab_poison(vlog_symtab_t *st, ident_t name);
@@ -71,6 +72,8 @@ bool vlog_symtab_in_package(vlog_symtab_t *st);
 
 vlog_node_t vlog_symtab_subr(vlog_symtab_t *st);
 bool vlog_symtab_inside(vlog_symtab_t *st, vlog_node_t v);
+vlog_node_t vlog_symtab_module(vlog_symtab_t *st);
+bool vlog_symtab_in_outer_scope(vlog_symtab_t *st, vlog_node_t v);
 vlog_node_t vlog_symtab_static_scope(vlog_symtab_t *st);
 vlog_node_t vlog_symtab_declaring_scope(vlog_symtab_t *st, vlog_node_t v);
 ident_t vlog_symtab_qualified(vlog_symtab_t *st);
