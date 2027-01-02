@@ -45,6 +45,16 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j);
 vlog_node_t vlog_simp_readmem(vlog_node_t v);
 bool vlog_fold_value(vlog_node_t v, mir_context_t *mc, jit_t *j,
                      int64_t *value);
+
+typedef enum {
+   VLOG_PARAM_CONST,      // Has a value
+   VLOG_PARAM_DEPENDENT,  // Depends on a parameter of a module
+   VLOG_PARAM_ERROR,
+} vlog_param_state_t;
+
+void vlog_fold_tools(mir_context_t *mc, jit_t *j);
+vlog_param_state_t vlog_fold_param(vlog_node_t v);
+bool vlog_finish_unit(vlog_node_t v);
 bool vlog_fold_message(vlog_node_t call, mir_context_t *mc, jit_t *j,
                        const char *scope, text_buf_t *tb);
 

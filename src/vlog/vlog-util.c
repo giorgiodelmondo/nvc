@@ -5174,8 +5174,11 @@ bool vlog_has_package_vars(vlog_node_t pack)
       vlog_node_t d = vlog_decl(pack, i);
       switch (vlog_kind(d)) {
       case V_VAR_DECL:
-      case V_CLASS_DECL:
          return true;
+      case V_CLASS_DECL:
+         if (!(vlog_flags(d) & VLOG_F_TEMPLATE))
+            return true;
+         break;
       case V_FUNC_DECL:
       case V_TASK_DECL:
          {

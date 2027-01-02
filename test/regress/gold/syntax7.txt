@@ -34,9 +34,7 @@ exit 0
 class c; int x; function new(int a); x = a; endfunction endclass module m; c o = new(5); initial $display(o.x); endmodule
 exit 0
 class c #(int W = 3); static function int f; return W; endfunction endclass module m; initial $display(c#(5)::f()); endmodule
-exit 1
-  :1:9: error: sorry, class 'c' cannot have parameters
-  :1:105: error: unexpected # while parsing system task or function call, expecting one of , or )
+exit 0
 module m; initial $display(c::x); endmodule class c; static int x; endclass
 exit 1
   :1:28: error: no package named 'c' in working library

@@ -1327,7 +1327,8 @@ static void vlog_check_genvar_decl(vlog_node_t v)
 
 static void vlog_check_type_decl(vlog_node_t v)
 {
-   vlog_check(vlog_type(v));
+   if (vlog_kind(vlog_type(v)) != V_CLASS_DECL)
+      vlog_check(vlog_type(v));
    vlog_check_ranges(v);
 }
 
@@ -2111,8 +2112,14 @@ static void vlog_check_argument(vlog_node_t port, vlog_node_t arg,
        || vlog_is_dynamic(port) || vlog_is_dynamic(arg)
        || (pmask & (TM_STRUCT | TM_QUEUE | TM_CLASS))
        || (mask != TM_ERROR && (mask & (TM_STRUCT | TM_QUEUE | TM_CLASS)))
-       || only_string(pmask) || only_string(mask))
-      vlog_check_same_type(port, pmask, arg, mask);
+       || only_string(pmask) || only_string(mask)) {
+      // The value of an output is assigned to the argument
+      if ((pmask & mask & TM_CLASS) && vlog_kind(port) == V_TF_PORT_DECL
+          && vlog_subkind(port) == V_PORT_OUTPUT)
+         vlog_check_same_type(arg, mask, port, pmask);
+      else
+         vlog_check_same_type(port, pmask, arg, mask);
+   }
 }
 
 static bool vlog_can_pass_by_ref(vlog_node_t v)
@@ -2468,6 +2475,9 @@ static bool vlog_same_virtual_type(vlog_node_t a, vlog_node_t b, bool derived)
 
 static void vlog_check_class_decl(vlog_node_t v)
 {
+   if (vlog_flags(v) & VLOG_F_TEMPLATE)
+      return;   // Not parsed yet
+
    // Methods and static members are declared in the enclosing scope
 
    const int ndecls = vlog_decls(v);

@@ -1190,21 +1190,14 @@ class c; rand int x; randc bit [1:0] y; constraint k { x > 5; } endclass module 
 exit 1
   :1:122: error: sorry, method 'randomize' of an object is not supported
 class c #(type T = int); T x; function T get(); return x; endfunction endclass module m; c #(string) a = new; c b = new; initial begin a.x = "q"; b.x = 5; $display(a.get(), b.get()); end endmodule
-exit 1
-  :1:9: error: sorry, class 'c' cannot have parameters
-  :1:104: error: unexpected = while parsing hierarchical instance, expecting (
-  :1:156: error: system task '$display' cannot be called outside of a procedure
-  :1:184: error: unexpected end while parsing non-port module item, expecting one of always, always_comb, always_ff, always_latch, wire, uwire, supply0, supply1, tri, tri0, tri1, triand, trior, trireg, wand, wor, interconnect, reg, struct, union, assign, pulldown, pullup, identifier, (*, and, nand, or, nor, xor, xnor, not, buf, bufif0, bufif1, notif0, notif1, typedef, enum, int, integer, real, shortreal, realtime, time, task, function, localparam, parameter, event, if, case, for, genvar, var, logic, bit, shortint, longint, byte, string, import, defparam, bind, final, assert, assume, cover, restrict, property, sequence, default, clocking, system task, specify, specparam, generate, module, program or interface
+exit 0
+q          5
 class c #(int N = 2); int x[N]; endclass module m; c #(5) a = new; c #(.N(3)) b = new; initial $display($size(a.x), $size(b.x)); endmodule
-exit 1
-  :1:9: error: sorry, class 'c' cannot have parameters
-  :1:61: error: unexpected = while parsing hierarchical instance, expecting (
+exit 0
+          5          3
 class c #(int N = 2); int x; endclass class d #(int M = 3) extends c #(M + 1); function int f(); return N; endfunction endclass module m; d a = new; initial $display(a.f()); endmodule
-exit 1
-  :1:9: error: sorry, class 'c' cannot have parameters
-  :1:47: error: sorry, class 'd' cannot have parameters
-  :1:143: error: unexpected = while parsing hierarchical instance, expecting (
-  :1:158: error: system task '$display' cannot be called outside of a procedure
+exit 0
+          4
 interface class ic; pure virtual function int f(); endclass class c implements ic; virtual function int f(); return 1; endfunction endclass module m; endmodule
 exit 1
   :1:11: error: unexpected class while parsing interface declaration, expecting identifier

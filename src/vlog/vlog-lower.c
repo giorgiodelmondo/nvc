@@ -17775,13 +17775,13 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    // The tables of the classes are used by the initial values
    for (int i = 0; i < vlog_ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
-      if (vlog_kind(d) == V_CLASS_DECL)
+      if (vlog_kind(d) == V_CLASS_DECL && !(vlog_flags(d) & VLOG_F_TEMPLATE))
          vlog_add_class_table(&g, d);
    }
 
    for (int i = 0; i < vlog_ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
-      if (vlog_kind(d) == V_CLASS_DECL)
+      if (vlog_kind(d) == V_CLASS_DECL && !(vlog_flags(d) & VLOG_F_TEMPLATE))
          vlog_init_class_table(&g, d);
    }
 
@@ -17834,6 +17834,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          vlog_lower_static_storage(&g, d);
          break;
       case V_CLASS_DECL:
+         if (vlog_flags(d) & VLOG_F_TEMPLATE)
+            break;
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,
                    MIR_UNIT_PROTECTED, vlog_lower_class_decl,
                    vlog_to_object(d));

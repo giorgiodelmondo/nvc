@@ -21,12 +21,22 @@
 #include "prim.h"
 #include "vlog/vlog-node.h"
 
+typedef struct _vlog_scope vlog_scope_t;
+
 vlog_symtab_t *vlog_symtab_new(void);
 void vlog_symtab_free(vlog_symtab_t *st);
 
 void vlog_symtab_push(vlog_symtab_t *st, vlog_node_t v);
 void vlog_symtab_pop(vlog_symtab_t *st);
 void vlog_symtab_resolve(vlog_symtab_t *st);
+vlog_scope_t *vlog_symtab_scope(vlog_symtab_t *st);
+vlog_scope_t *vlog_symtab_switch(vlog_symtab_t *st, vlog_scope_t *s);
+vlog_scope_t *vlog_symtab_nested(vlog_symtab_t *st, vlog_scope_t *parent);
+vlog_scope_t *vlog_symtab_reopen(vlog_symtab_t *st, vlog_node_t pack);
+void vlog_symtab_store(vlog_scope_t *s, vlog_node_t container, ident_t qual);
+void vlog_symtab_leave(vlog_symtab_t *st, vlog_scope_t *s, bool open);
+void vlog_symtab_bind(vlog_symtab_t *st, ident_t name, vlog_node_t v);
+void vlog_symtab_put_global(vlog_symtab_t *st, ident_t name, vlog_node_t v);
 void vlog_symtab_initial_value(vlog_symtab_t *st, vlog_node_t value);
 void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind);
 

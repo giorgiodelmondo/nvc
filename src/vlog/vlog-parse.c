@@ -180,7 +180,92 @@ typedef struct {
    vlog_node_t scope;
 } class_forward_t;
 
+// Value for a parameter of a class
+typedef struct {
+   ident_t      name;
+   loc_t        loc;
+   token_list_t tokens;
+   bool         used;
+} class_actual_t;
+
+typedef A(class_actual_t) class_actuals_t;
+
+typedef struct _class_template class_template_t;
+
+// Class with the values of its parameters
+typedef struct {
+   vlog_node_t       class;
+   class_template_t *template;
+   vlog_node_t       container;
+   vlog_scope_t     *scope;
+   int               nparams;
+} class_spec_t;
+
+// Class with parameters which is used after its forward declaration only
+typedef struct {
+   vlog_node_t      class;
+   vlog_node_t      outer;
+   vlog_scope_t    *use;
+   class_actuals_t  actuals;
+   loc_t            loc;
+} early_class_t;
+
+// Class with parameters which is parsed again when it is used
+struct _class_template {
+   vlog_node_t       node;
+   vlog_scope_t     *scope;       // Contains the declaration
+   token_list_t      tokens;
+   A(token_list_t)   methods;     // Bodies outside of the class
+   A(class_spec_t *) specs;
+   vlog_node_t       defaults;    // No values given for the parameters
+   vlog_node_t       used_in;
+   A(early_class_t)  early;
+   bool              closed;      // The package is complete
+};
+
+typedef struct {
+   class_template_t *template;
+   class_actuals_t  *actuals;
+   vlog_scope_t     *use;         // Scope of the values
+   vlog_scope_t     *scope;       // Scope around the new class
+   vlog_node_t       early;       // Node which is already in use
+   vlog_node_t       class;
+   vlog_node_t       container;
+   ident_t           qualified;
+   loc_t             loc;
+   int               nparams;
+   vlog_node_t       from;        // Has the values of the parameters
+   bool              package;
+   bool              shared;      // Not stored where it is used
+   bool              create;      // In a new design unit
+   bool              dependent;   // On a parameter of a module
+   bool              failed;
+} class_bind_t;
+
+// Saved while another class is parsed
+typedef struct {
+   vlog_flags_t   lifetime;
+   vlog_kind_t    param_kind;
+   unsigned       loop_depth;
+   unsigned       fork_depth;
+   clocked_t     *clocked;
+   char          *check_reason;
+   with_clause_t *with_clause;
+   vlog_node_t    index_prefix;
+   bool           untyped;
+} class_state_t;
+
+#define MAX_SPEC_DEPTH 50
+
 static A(class_body_t)     class_bodies;
+static A(class_template_t *) class_templates;
+static A(vlog_scope_t *)   class_scopes;     // Saved by push_class_scope
+static hash_t             *class_specs;      // Class to class_spec_t
+static hset_t             *class_spec_names;
+static unsigned            spec_depth;
+static vlog_node_t         spec_unit;        // Design unit for a class
+static A(class_spec_t *)   unit_specs;       // Other classes in this unit
+static unsigned            body_depth;       // Calls of parse_class_bodies
 static A(class_value_t)    class_values;
 static A(class_forward_t)  class_forwards;
 static A(vlog_node_t)      modport_imports;   // Declared after the modport
@@ -306,6 +391,14 @@ static vlog_node_t this_reference(const char *name);
 static vlog_node_t own_constructor(vlog_node_t class);
 static void declare_forward_class(ident_t id);
 static bool is_class(vlog_node_t v);
+static void replace_class_name(void);
+static vlog_node_t default_class(vlog_node_t d);
+static vlog_node_t unadorned_class(vlog_node_t d, ident_t id);
+static vlog_node_t open_container(vlog_scope_t *s);
+static void declare_template(vlog_node_t v);
+static bool p_template_method(void);
+static vlog_node_t p_constant_param_expression(void);
+static vlog_node_t scope_class(vlog_node_t d);
 static bool is_subroutine(vlog_node_t v);
 static bool is_object_property(vlog_node_t v);
 static bool scan_extern_body(void);
@@ -496,7 +589,12 @@ static int peek_scope(void)
    // The number of tokens in the package or class scope prefix if there is
    // one
 
-   if (peek() != tID || peek_nth(2) != tSCOPE)
+   if (peek() != tID)
+      return 0;
+
+   replace_class_name();
+
+   if (peek_nth(2) != tSCOPE)
       return 0;
 
    int n = 2;
@@ -516,7 +614,7 @@ static vlog_node_t scope_class(vlog_node_t d)
 
    switch (vlog_kind(d)) {
    case V_CLASS_DECL:
-      return d;
+      return default_class(d);
    case V_TYPE_DECL:
       if (!is_dependent_type(d) && !vlog_has_unpacked_dims(d)) {
          vlog_node_t type = vlog_get_type(d);
@@ -5000,8 +5098,10 @@ static vlog_node_t p_type_identifier(void)
 {
    // [ package_scope ] type_identifier
 
-   if (peek_scope() == 0)
-      return get_data_type(p_identifier());
+   if (peek_scope() == 0) {
+      ident_t id = p_identifier();
+      return unadorned_class(get_data_type(id), id);
+   }
 
    vlog_node_t v = p_package_scoped_identifier();
    if (v == NULL)
@@ -5015,7 +5115,7 @@ static vlog_node_t p_type_identifier(void)
       return logic_type();
    }
 
-   return v;
+   return default_class(v);
 }
 
 static vlog_node_t array_concatenation(vlog_node_t v, vlog_node_t dt)
@@ -14628,11 +14728,23 @@ static vlog_node_t p_initial_value(vlog_node_t d)
       return p_pattern_or_expression(d);
 }
 
+static class_spec_t *find_class_spec(vlog_node_t v)
+{
+   return class_specs != NULL ? hash_get(class_specs, v) : NULL;
+}
+
 static void push_class_scope(vlog_node_t class)
 {
    vlog_node_t outer = class_outer != NULL ? hash_get(class_outer, class) : NULL;
    if (outer != NULL)
       push_class_scope(outer);
+   else {
+      const class_spec_t *cs = find_class_spec(class);
+      vlog_scope_t *top = vlog_symtab_scope(symtab);
+      if (cs != NULL)
+         vlog_symtab_switch(symtab, cs->scope);
+      APUSH(class_scopes, top);
+   }
 
    vlog_symtab_push(symtab, class);
 }
@@ -14644,6 +14756,14 @@ static void pop_class_scope(vlog_node_t class)
    vlog_node_t outer = class_outer != NULL ? hash_get(class_outer, class) : NULL;
    if (outer != NULL)
       pop_class_scope(outer);
+   else {
+      vlog_symtab_switch(symtab, APOP(class_scopes));
+
+      const class_spec_t *cs = find_class_spec(class);
+      if (cs != NULL)
+         vlog_symtab_leave(symtab, cs->scope,
+                           open_container(cs->template->scope) != NULL);
+   }
 }
 
 static vlog_node_t own_constructor(vlog_node_t class)
@@ -14716,11 +14836,13 @@ static void p_constructor_start(vlog_node_t class, vlog_node_t func)
    vlog_node_t base = vlog_base_class(class);
    vlog_node_t ctor = base != NULL ? own_constructor(base) : NULL;
 
-   token_list_t *args = NULL;
+   token_list_t list = AINIT, *args = NULL;
    for (int i = 0; i < class_values.count; i++) {
       class_value_t *cv = AREF(class_values, i);
-      if (cv->class == class && cv->member == NULL)
-         args = &(cv->tokens);
+      if (cv->class == class && cv->member == NULL) {
+         list = cv->tokens;
+         args = &list;
+      }
    }
 
    vlog_node_t call = vlog_new(V_USER_FCALL);
@@ -14837,10 +14959,13 @@ static void parse_class_body(class_body_t *cb)
 
       if (cb->constructor) {
          // The names of the arguments are not visible in the initial values
+         // and another class may be added to the list
          for (int i = 0; i < class_values.count; i++) {
-            class_value_t *cv = AREF(class_values, i);
-            if (cv->class == cb->class && cv->member != NULL)
-               replay_tokens(&(cv->tokens), replay_member_value, cv);
+            class_value_t cv = AGET(class_values, i);
+            if (cv.class == cb->class && cv.member != NULL) {
+               replay_tokens(&(cv.tokens), replay_member_value, &cv);
+               AREF(class_values, i)->stmt = cv.stmt;
+            }
          }
       }
 
@@ -14875,6 +15000,8 @@ static void parse_class_bodies(void)
 
    vlog_node_t scope = class_container();
 
+   body_depth++;
+
    for (int i = 0; i < class_bodies.count; i++) {
       class_body_t cb = AGET(class_bodies, i);
       if (cb.scope == scope && !cb.done) {
@@ -14883,6 +15010,9 @@ static void parse_class_bodies(void)
          free_tokens(&(cb.tokens), 0);
       }
    }
+
+   if (--body_depth > 0)
+      return;   // The lists are in use by the caller
 
    unsigned wptr = 0;
    for (int i = 0; i < class_bodies.count; i++) {
@@ -15940,23 +16070,6 @@ static void p_class_body(vlog_node_t v)
    }
 }
 
-static void p_class_parameters(ident_t name)
-{
-   // [ # ( ... ) ]
-
-   EXTEND("class parameters");
-
-   consume(tHASH);
-
-   parse_error(&state.last_loc, "sorry, class %pQ cannot have parameters",
-               name);
-
-   token_list_t list = AINIT;
-   if (peek() == tLPAREN)
-      capture_arguments(&list);
-   free_tokens(&list, 0);
-}
-
 static void p_class_declaration(vlog_node_t parent)
 {
    // [ virtual ] class [ lifetime ] class_identifier [ parameter_port_list ]
@@ -15974,22 +16087,6 @@ static void p_class_declaration(vlog_node_t parent)
       (void)p_lifetime();
 
    ident_t name = p_identifier();
-
-   if (peek() == tHASH) {
-      p_class_parameters(name);
-
-      // Avoid further errors for the names of the parameters
-      while (not_at_token(tENDCLASS))
-         skip_token();
-
-      consume(tENDCLASS);
-
-      if (optional(tCOLON))
-         p_identifier();
-
-      vlog_symtab_poison(symtab, name);
-      return;
-   }
 
    vlog_node_t outer = NULL, v = NULL;
    if (vlog_kind(parent) == V_CLASS_DECL)
@@ -16010,7 +16107,8 @@ static void p_class_declaration(vlog_node_t parent)
    }
    else {
       vlog_node_t prev = vlog_symtab_query(symtab, name);
-      if (is_class(prev) && (vlog_flags(prev) & VLOG_F_FORWARD))
+      if (is_class(prev) && (vlog_flags(prev) & VLOG_F_FORWARD)
+          && vlog_is_writable(prev))
          v = prev;
       else {
          v = new_class(name, &state.last_loc);
@@ -16021,14 +16119,20 @@ static void p_class_declaration(vlog_node_t parent)
    }
 
    vlog_set_loc(v, &state.last_loc);
-   vlog_set_flags(v, VLOG_F_FORWARD);   // Until the end
 
    if (is_virtual)
       vlog_set_flags(v, VLOG_F_ABSTRACT);
 
-   p_class_body(v);
-
-   consume(tENDCLASS);
+   const bool has_params = peek() == tHASH;
+   if (has_params) {
+      vlog_clear_flags(v, VLOG_F_FORWARD);
+      declare_template(v);
+   }
+   else {
+      vlog_set_flags(v, VLOG_F_FORWARD);   // Until the end
+      p_class_body(v);
+      consume(tENDCLASS);
+   }
 
    if (optional(tCOLON)) {
       ident_t end_name = p_identifier();
@@ -16041,6 +16145,1602 @@ static void p_class_declaration(vlog_node_t parent)
 
    if (outer == NULL && !have_forward_class())
       parse_class_bodies();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Classes with parameters
+//
+// The source of the class is kept as a list of tokens which is parsed again
+// for each different set of values of the parameters.  The name together with
+// the values is replaced by a single identifier before it is seen by the other
+// functions of the parser.
+
+static bool is_template(vlog_node_t v)
+{
+   return is_class(v) && (vlog_flags(v) & VLOG_F_TEMPLATE);
+}
+
+static void add_class_spec(class_template_t *ct, vlog_node_t class,
+                           vlog_node_t container, vlog_scope_t *scope,
+                           int nparams)
+{
+   class_spec_t *cs = xcalloc(sizeof(class_spec_t));
+   cs->class     = class;
+   cs->template  = ct;
+   cs->container = container;
+   cs->scope     = scope;
+   cs->nparams   = nparams;
+
+   APUSH(ct->specs, cs);
+
+   if (class_specs == NULL)
+      class_specs = hash_new(16);
+   hash_put(class_specs, class, cs);
+}
+
+static void store_tokens(vlog_node_t class, const token_list_t *list)
+{
+   // The source of a class with parameters is part of the package so that it
+   // can be used when the package is loaded from a library
+
+   if (vlog_params(class) == 0) {
+      // The numbers of the tokens may change
+      vlog_node_t v = vlog_new(V_TOKEN);
+      vlog_set_loc(v, vlog_loc(class));
+      vlog_set_ident(v, ident_new(PACKAGE_VERSION));
+      vlog_add_param(class, v);
+   }
+
+   for (int i = 0; i < list->count; i++) {
+      const tokenq_t *tok = &(list->items[i]);
+
+      vlog_node_t v = vlog_new(V_TOKEN);
+      vlog_set_subkind(v, tok->token);
+      vlog_set_loc(v, &(tok->loc));
+
+      switch (tok->token) {
+      case tID:
+      case tSYSTASK:
+         vlog_set_ident(v, tok->lval.ident);
+         break;
+      case tUNSNUM:
+      case tNUMBER:
+      case tTIMELIT:
+         vlog_set_ident(v, ident_new(tok->lval.str));
+         break;
+      case tSTRING:
+         if (tb_len(tok->lval.text) > 0)
+            vlog_set_ident(v, ident_new(tb_get(tok->lval.text)));
+         break;
+      case tREAL:
+         vlog_set_ident(v, ident_sprintf("%.17g", tok->lval.real));
+         break;
+      default:
+         break;
+      }
+
+      vlog_add_param(class, v);
+   }
+
+   vlog_node_t end = vlog_new(V_TOKEN);
+   vlog_set_loc(end, vlog_loc(class));
+   vlog_set_subkind(end, tEOF);
+   vlog_add_param(class, end);
+}
+
+static class_template_t *load_template(vlog_node_t v)
+{
+   // The class was declared in a package from a library
+
+   class_template_t *ct = xcalloc(sizeof(class_template_t));
+   ct->node = v;
+   APUSH(class_templates, ct);
+
+   const int nparams = vlog_params(v);
+   if (nparams == 0 || vlog_ident(vlog_param(v, 0)) != ident_new(PACKAGE_VERSION)) {
+      diag_t *d = diag_new(DIAG_FATAL, &state.last_loc);
+      diag_printf(d, "class %pQ was analysed with another version of "
+                  PACKAGE_NAME, vlog_ident(v));
+      diag_hint(d, vlog_loc(v), "analyse this package again");
+      diag_emit(d);
+      fatal_exit(EXIT_FAILURE);
+   }
+
+   token_list_t list = AINIT;
+   bool first = true;
+   for (int i = 1; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      tokenq_t tok = { .token = vlog_subkind(p), .loc = *vlog_loc(p) };
+      switch (tok.token) {
+      case tEOF:
+         if (first)
+            ct->tokens = list;
+         else
+            APUSH(ct->methods, list);
+         first = false;
+         list = (token_list_t)AINIT;
+         continue;
+      case tID:
+      case tSYSTASK:
+         tok.lval.ident = vlog_ident(p);
+         break;
+      case tUNSNUM:
+      case tNUMBER:
+      case tTIMELIT:
+         tok.lval.str = xstrdup(istr(vlog_ident(p)));
+         break;
+      case tSTRING:
+         tok.lval.text = tb_new();
+         if (vlog_has_ident(p))
+            tb_istr(tok.lval.text, vlog_ident(p));
+         break;
+      case tREAL:
+         tok.lval.real = strtod(istr(vlog_ident(p)), NULL);
+         break;
+      default:
+         break;
+      }
+      APUSH(list, tok);
+   }
+
+   // The package may already contain this class with some parameters
+   vlog_node_t pack = vlog_package_of(v);
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s#(", istr(vlog_ident(v)));
+
+   const int ndecls = vlog_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(pack, i);
+      if (is_class(d) && strncmp(istr(vlog_ident(d)), tb_get(tb),
+                                 tb_len(tb)) == 0)
+         add_class_spec(ct, d, pack, NULL, 0);
+   }
+
+   return ct;
+}
+
+static class_template_t *find_template(vlog_node_t v)
+{
+   class_template_t *ct = NULL;
+   for (int i = 0; ct == NULL && i < class_templates.count; i++) {
+      if (class_templates.items[i]->node == v)
+         ct = class_templates.items[i];
+   }
+
+   if (ct == NULL) {
+      if (!is_template(v) || vlog_is_writable(v))
+         return NULL;
+
+      ct = load_template(v);
+   }
+
+   if (!ct->closed && !vlog_is_writable(v)) {
+      vlog_node_t pack = vlog_package_of(v);
+      if (vlog_kind(pack) == V_PACKAGE)
+         ct->scope = vlog_symtab_reopen(symtab, pack);
+      ct->closed = true;
+   }
+
+   return ct;
+}
+
+static bool canonical_type(vlog_node_t v, text_buf_t *tb)
+{
+   // Text which is the same for matching types in every design unit.
+   // Returns false for a type that can only be used in the current unit.
+
+   while (vlog_kind(v) == V_TYPE_DECL && vlog_ranges(v) == 0
+          && !(vlog_flags(v) & VLOG_F_TYPE_PARAM))
+      v = vlog_type(v);
+
+   switch (vlog_kind(v)) {
+   case V_TYPE_DECL:
+      if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
+         return false;
+      tb_cat(tb, "[");
+      break;
+   case V_DATA_TYPE:
+      tb_printf(tb, "<%d%c", vlog_subkind(v),
+                (vlog_flags(v) & VLOG_F_SIGNED) ? 's' : 'u');
+      if (vlog_has_value(v)) {
+         tb_append(tb, '@');
+         if (!canonical_type(vlog_value(v), tb))
+            return false;
+      }
+      break;
+   default:
+      {
+         if (vlog_is_writable(v))
+            return false;
+
+         ident_t unit;
+         ptrdiff_t offset;
+         object_locus(vlog_to_object(v), &unit, &offset);
+         tb_printf(tb, "{%s+%"PRIiPTR"}", istr(unit), offset);
+      }
+      return true;
+   }
+
+   const int nranges = vlog_ranges(v);
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(v, i);
+      tb_printf(tb, ",%d", vlog_subkind(r));
+
+      if (vlog_has_type(r)) {
+         tb_append(tb, '@');
+         if (!canonical_type(vlog_type(r), tb))
+            return false;
+      }
+
+      int64_t bound;
+      if (vlog_has_left(r)) {
+         if (!vlog_get_const(vlog_left(r), &bound))
+            return false;
+         tb_printf(tb, "%"PRIi64, bound);
+      }
+
+      const vlog_dimension_kind_t kind = vlog_subkind(r);
+      if (kind == V_DIM_PACKED || kind == V_DIM_UNPACKED
+          || kind == V_DIM_SIZE) {
+         if (!vlog_get_const(vlog_right(r), &bound))
+            return false;
+         tb_printf(tb, ":%"PRIi64, bound);
+      }
+   }
+
+   return !vlog_has_type(v) || canonical_type(vlog_type(v), tb);
+}
+
+static ident_t name_spec_unit(class_template_t *ct, vlog_node_t class,
+                              int nparams)
+{
+   // Name of the design unit for a class with these values of the parameters
+   // or NULL if the class cannot be shared with other design units
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   ident_t pack = vlog_ident(vlog_package_of(ct->node));
+   tb_printf(tb, "%s\n%s", istr(pack), istr(vlog_ident(ct->node)));
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t d = vlog_decl(class, i);
+      tb_append(tb, '\n');
+
+      if (vlog_kind(d) == V_TYPE_DECL) {
+         if (!canonical_type(vlog_type(d), tb))
+            return NULL;
+         continue;
+      }
+
+      vlog_node_t value = vlog_value(d);
+      switch (vlog_kind(value)) {
+      case V_NUMBER:
+      case V_STRING:
+         tb_printf(tb, "%d'", number_width(vlog_number(value)));
+         number_print(vlog_number(value), tb);
+         break;
+      case V_REAL:
+         tb_printf(tb, "%.17g", vlog_dval(value));
+         break;
+      default:
+         return NULL;
+      }
+   }
+
+   char hash[SHA_HEX_LEN];
+   get_hex_hash(tb_get(tb), hash);
+
+   return ident_sprintf("%s-%s$%.16s", istr(ident_rfrom(pack, '.')),
+                        istr(vlog_ident(ct->node)), hash);
+}
+
+static bool copy_to_unit_cb(vlog_node_t v, void *context)
+{
+   return true;
+}
+
+static vlog_node_t copy_to_unit(vlog_node_t v)
+{
+   // Use the value of a parameter in another design unit
+
+   while (vlog_kind(v) == V_TYPE_DECL && vlog_ranges(v) == 0)
+      v = vlog_type(v);
+
+   return vlog_is_writable(v) ? vlog_copy(v, copy_to_unit_cb, NULL) : v;
+}
+
+static void depends_cb(vlog_node_t v, void *context)
+{
+   bool *result = context;
+
+   if (*result || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   switch (vlog_kind(d)) {
+   case V_PARAM_DECL:
+   case V_GENVAR_DECL:
+      *result = true;
+      break;
+   case V_LOCALPARAM:
+      if (vlog_has_value(d))
+         vlog_visit_only(vlog_value(d), depends_cb, context, V_REF);
+      break;
+   default:
+      break;
+   }
+}
+
+static bool type_depends(vlog_node_t v)
+{
+   // True if the type depends on a parameter of a module
+
+   bool result = false;
+   while (!result) {
+      switch (vlog_kind(v)) {
+      case V_TYPE_DECL:
+         if (vlog_flags(v) & VLOG_F_TYPE_PARAM)
+            return true;
+         break;
+      case V_DATA_TYPE:
+         break;
+      default:
+         return false;
+      }
+
+      const int nranges = vlog_ranges(v);
+      for (int i = 0; i < nranges; i++)
+         vlog_visit_only(vlog_range(v, i), depends_cb, &result, V_REF);
+
+      if (!vlog_has_type(v))
+         break;
+
+      v = vlog_type(v);
+   }
+
+   return result;
+}
+
+static bool is_same_expr(vlog_node_t a, vlog_node_t b)
+{
+   // False if the values of the expressions may be different
+
+   if (a == b)
+      return true;
+   else if (vlog_kind(a) != vlog_kind(b))
+      return false;
+
+   switch (vlog_kind(a)) {
+   case V_NUMBER:
+   case V_STRING:
+      return number_width(vlog_number(a)) == number_width(vlog_number(b))
+         && number_equal(vlog_number(a), vlog_number(b));
+   case V_REAL:
+      return vlog_dval(a) == vlog_dval(b);
+   case V_REF:
+      return vlog_has_ref(a) && vlog_has_ref(b) && vlog_ref(a) == vlog_ref(b);
+   case V_UNARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && is_same_expr(vlog_value(a), vlog_value(b));
+   case V_BINARY:
+      return vlog_subkind(a) == vlog_subkind(b)
+         && is_same_expr(vlog_left(a), vlog_left(b))
+         && is_same_expr(vlog_right(a), vlog_right(b));
+   default:
+      return false;
+   }
+}
+
+static bool is_same_bound(vlog_node_t a, vlog_node_t b)
+{
+   int64_t ia, ib;
+   if (vlog_get_const(a, &ia) && vlog_get_const(b, &ib))
+      return ia == ib;
+   else
+      return is_same_expr(a, b);
+}
+
+static bool is_matching_type(vlog_node_t a, vlog_node_t b);
+
+static bool is_same_range(vlog_node_t a, vlog_node_t b)
+{
+   if (vlog_subkind(a) != vlog_subkind(b) || vlog_has_left(a) != vlog_has_left(b)
+       || vlog_has_type(a) != vlog_has_type(b))
+      return false;
+   else if (vlog_has_type(a) && !is_matching_type(vlog_type(a), vlog_type(b)))
+      return false;
+
+   switch (vlog_subkind(a)) {
+   case V_DIM_PACKED:
+   case V_DIM_UNPACKED:
+      return is_same_bound(vlog_left(a), vlog_left(b))
+         && is_same_bound(vlog_right(a), vlog_right(b));
+   case V_DIM_SIZE:
+      return is_same_bound(vlog_right(a), vlog_right(b));
+   default:
+      return !vlog_has_left(a) || is_same_bound(vlog_left(a), vlog_left(b));
+   }
+}
+
+static bool is_matching_type(vlog_node_t a, vlog_node_t b)
+{
+   // See 1800-2023 section 6.22.1
+
+   while (vlog_kind(a) == V_TYPE_DECL && vlog_ranges(a) == 0
+          && !(vlog_flags(a) & VLOG_F_TYPE_PARAM))
+      a = vlog_type(a);
+   while (vlog_kind(b) == V_TYPE_DECL && vlog_ranges(b) == 0
+          && !(vlog_flags(b) & VLOG_F_TYPE_PARAM))
+      b = vlog_type(b);
+
+   if (a == b)
+      return true;
+   else if (vlog_kind(a) != vlog_kind(b))
+      return false;
+
+   switch (vlog_kind(a)) {
+   case V_TYPE_DECL:
+      if ((vlog_flags(a) | vlog_flags(b)) & VLOG_F_TYPE_PARAM)
+         return false;
+      break;
+   case V_DATA_TYPE:
+      if (vlog_subkind(a) != vlog_subkind(b)
+          || (vlog_flags(a) & VLOG_F_SIGNED) != (vlog_flags(b) & VLOG_F_SIGNED)
+          || vlog_has_value(a) != vlog_has_value(b)
+          || (vlog_has_value(a)
+              && !is_matching_type(vlog_value(a), vlog_value(b))))
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   const int nranges = vlog_ranges(a);
+   if (nranges != vlog_ranges(b) || vlog_has_type(a) != vlog_has_type(b))
+      return false;
+
+   for (int i = 0; i < nranges; i++) {
+      if (!is_same_range(vlog_range(a, i), vlog_range(b, i)))
+         return false;
+   }
+
+   return !vlog_has_type(a) || is_matching_type(vlog_type(a), vlog_type(b));
+}
+
+static bool is_same_spec(vlog_node_t a, vlog_node_t b, int nparams)
+{
+   // Compare the values of the parameters which are the first declarations
+   // of the class
+
+   if (vlog_decls(a) < nparams || vlog_decls(b) < nparams)
+      return false;
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t da = vlog_decl(a, i), db = vlog_decl(b, i);
+      if (vlog_kind(da) != vlog_kind(db))
+         return false;
+      else if (vlog_kind(da) == V_TYPE_DECL) {
+         if (!is_matching_type(vlog_type(da), vlog_type(db)))
+            return false;
+      }
+      else if (!is_same_expr(vlog_value(da), vlog_value(db)))
+         return false;
+   }
+
+   return true;
+}
+
+static void format_class_parameter(vlog_node_t d, text_buf_t *tb)
+{
+   if (vlog_kind(d) == V_TYPE_DECL) {
+      vlog_node_t type = vlog_type(d);
+      while (vlog_kind(type) == V_TYPE_DECL && vlog_ranges(type) == 0
+             && (vlog_kind(vlog_type(type)) == V_TYPE_DECL
+                 || vlog_kind(vlog_type(type)) == V_DATA_TYPE
+                 || is_class(vlog_type(type))))
+         type = vlog_type(type);
+
+      if (vlog_kind(type) == V_TYPE_DECL || is_class(type))
+         tb_istr(tb, vlog_ident(type));
+      else
+         vlog_type_name(type, tb);
+      return;
+   }
+
+   vlog_node_t value = vlog_value(d);
+   switch (vlog_kind(value)) {
+   case V_NUMBER:
+      {
+         number_t n = vlog_number(value);
+         if (number_is_defined(n) && number_width(n) <= 64)
+            tb_printf(tb, "%"PRIi64, number_integer(n));
+         else
+            number_print(n, tb);
+      }
+      break;
+   case V_STRING:
+      {
+         number_t n = vlog_number(value);
+         for (int i = number_width(n) / 8 - 1; i >= 0; i--) {
+            const uint8_t byte = number_byte(n, i);
+            tb_append(tb, isalnum_iso88591(byte) ? byte : '_');
+         }
+      }
+      break;
+   case V_REAL:
+      tb_printf(tb, "%.17g", vlog_dval(value));
+      break;
+   case V_REF:
+      tb_istr(tb, vlog_ident(value));
+      break;
+   default:
+      tb_cat(tb, "...");
+      break;
+   }
+}
+
+static ident_t name_class_spec(class_template_t *ct, vlog_node_t class,
+                               int nparams)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_istr(tb, vlog_ident(ct->node));
+   tb_cat(tb, "#(");
+
+   for (int i = 0; i < nparams; i++) {
+      if (i > 0)
+         tb_append(tb, ',');
+      format_class_parameter(vlog_decl(class, i), tb);
+   }
+
+   tb_append(tb, ')');
+
+   // This character separates the parts of a hierarchical name
+   tb_replace(tb, '.', '_');
+
+   ident_t base = ident_new(tb_get(tb)), name = base;
+   for (int nth = 2; class_spec_names != NULL
+           && hset_contains(class_spec_names, name); nth++)
+      name = ident_sprintf("%s$%d", istr(base), nth);
+
+   if (class_spec_names == NULL)
+      class_spec_names = hset_new(16);
+   hset_insert(class_spec_names, name);
+
+   return name;
+}
+
+static void capture_class_parameter(token_list_t *list)
+{
+   // Store the tokens up to the next comma or the closing parenthesis
+
+   for (int depth = 0;;) {
+      switch (peek()) {
+      case tEOF:
+         return;
+      case tSEMI:
+      case tCOMMA:
+         if (depth == 0)
+            return;
+         break;
+      case tLPAREN:
+      case tLSQUARE:
+      case tLBRACE:
+         depth++;
+         break;
+      case tRPAREN:
+      case tRSQUARE:
+      case tRBRACE:
+         if (depth-- == 0)
+            return;
+         break;
+      default:
+         break;
+      }
+
+      capture_token(list);
+   }
+}
+
+static void p_class_actuals(class_actuals_t *actuals)
+{
+   // ( [ list_of_parameter_value_assignments ] )
+
+   EXTEND("class parameters");
+
+   consume(tLPAREN);
+
+   if (peek() != tRPAREN) {
+      do {
+         (void)peek();
+         class_actual_t a = { .loc = state.tokenq[state.tokenq_tail].loc };
+         if (optional(tDOT)) {
+            a.name = p_identifier();
+            consume(tLPAREN);
+            capture_class_parameter(&(a.tokens));
+            consume(tRPAREN);
+         }
+         else
+            capture_class_parameter(&(a.tokens));
+
+         APUSH(*actuals, a);
+      } while (optional(tCOMMA));
+   }
+
+   consume(tRPAREN);
+}
+
+static void replay_class_actual(void *arg)
+{
+   // The value for a parameter is parsed in the scope where the class is
+   // used
+
+   vlog_node_t d = arg;
+
+   if (vlog_kind(d) == V_TYPE_DECL)
+      vlog_set_type(d, p_data_type());
+   else if (is_implicit_data_type(vlog_type(d)))
+      vlog_set_value(d, p_constant_param_expression());
+   else
+      vlog_set_value(d, p_mintypmax_expression(vlog_type(d)));
+
+   if (peek() != tEOF)
+      one_of(tCOMMA, tRPAREN);
+}
+
+static class_actual_t *find_class_actual(class_bind_t *cb, ident_t name,
+                                         int nth)
+{
+   for (int i = 0; i < cb->actuals->count; i++) {
+      class_actual_t *a = AREF(*(cb->actuals), i);
+      if (a->name == NULL ? i == nth : a->name == name)
+         return a;
+   }
+
+   return NULL;
+}
+
+static void p_class_parameter(class_bind_t *cb, vlog_node_t d, int nth)
+{
+   // [ = constant_param_expression ] | [ = data_type ]
+
+   EXTEND("class parameters");
+
+   const bool is_type = vlog_kind(d) == V_TYPE_DECL;
+
+   if (peek() == tLSQUARE) {
+      parse_error(&state.last_loc, "sorry, a parameter of a class cannot be "
+                  "an array");
+      while (peek() == tLSQUARE)
+         (void)p_unpacked_dimension();
+   }
+
+   class_actual_t *a =
+      nth < 0 ? NULL : find_class_actual(cb, vlog_ident(d), nth);
+
+   if (cb->from != NULL) {
+      if (a != NULL)
+         a->used = true;
+
+      if (optional(tEQ)) {
+         token_list_t unused = AINIT;
+         capture_class_parameter(&unused);
+         free_tokens(&unused, 0);
+      }
+
+      vlog_node_t d0 = vlog_decl(cb->from, cb->nparams);
+      if (is_type)
+         vlog_set_type(d, copy_to_unit(vlog_type(d0)));
+      else
+         vlog_set_value(d, copy_to_unit(vlog_value(d0)));
+   }
+   else if (a != NULL) {
+      a->used = true;
+
+      if (optional(tEQ)) {
+         token_list_t unused = AINIT;
+         capture_class_parameter(&unused);
+         free_tokens(&unused, 0);
+      }
+
+      vlog_scope_t *save = vlog_symtab_switch(symtab, cb->use);
+      replay_tokens(&(a->tokens), replay_class_actual, d);
+      vlog_symtab_switch(symtab, save);
+   }
+   else if (optional(tEQ)) {
+      if (is_type)
+         vlog_set_type(d, p_data_type());
+      else if (is_implicit_data_type(vlog_type(d)))
+         vlog_set_value(d, p_constant_param_expression());
+      else
+         vlog_set_value(d, p_mintypmax_expression(vlog_type(d)));
+   }
+   else {
+      diag_t *diag = diag_new(DIAG_ERROR, &(cb->loc));
+      diag_printf(diag, "missing value for parameter %pQ of class %pQ which "
+                  "does not have a default", vlog_ident(d),
+                  vlog_ident(cb->template->node));
+      diag_hint(diag, vlog_loc(d), "%pQ declared here", vlog_ident(d));
+      diag_emit(diag);
+      cb->failed = true;
+   }
+
+   vlog_set_loc(d, &state.last_loc);
+
+   if (is_type) {
+      if (!vlog_has_type(d)) {
+         vlog_set_type(d, logic_type());
+         cb->failed = true;
+      }
+      else
+         cb->dependent |= type_depends(vlog_type(d));
+   }
+   else if (!vlog_has_value(d)) {
+      vlog_set_value(d, make_number(0, &state.last_loc));
+      cb->failed = true;
+   }
+   else if (!cb->failed) {
+      switch (vlog_fold_param(d)) {
+      case VLOG_PARAM_CONST:     break;
+      case VLOG_PARAM_DEPENDENT: cb->dependent = true; break;
+      case VLOG_PARAM_ERROR:     cb->failed = true; break;
+      }
+   }
+}
+
+static void p_class_parameter_list(class_bind_t *cb)
+{
+   // # ( [ parameter_port_declaration { , parameter_port_declaration } ] )
+
+   EXTEND("class parameters");
+
+   consume(tHASH);
+   consume(tLPAREN);
+
+   vlog_node_t dt = NULL;
+   bool is_type = false, is_local = false;
+   int nth = 0;
+
+   if (peek() != tRPAREN) {
+      do {
+         if (scan(tPARAMETER, tLOCALPARAM)) {
+            is_local = one_of(tPARAMETER, tLOCALPARAM) == tLOCALPARAM;
+            is_type = false;
+            dt = NULL;
+         }
+
+         bool is_name = false;
+         if (peek() == tID) {
+            const token_t next = peek_nth(2);
+            is_name = next == tEQ || next == tCOMMA || next == tRPAREN;
+         }
+
+         if (peek() == tTYPE && peek_nth(2) != tLPAREN) {
+            consume(tTYPE);
+            is_type = true;
+         }
+         else if (!is_name || (!is_type && dt == NULL)) {
+            is_type = false;
+            dt = p_data_type_or_implicit();
+         }
+
+         vlog_node_t d = vlog_new(is_type ? V_TYPE_DECL : V_LOCALPARAM);
+         vlog_set_ident(d, p_identifier());
+         vlog_set_loc(d, &state.last_loc);
+         if (!is_type)
+            vlog_set_type(d, dt);
+
+         p_class_parameter(cb, d, is_local ? -1 : nth++);
+
+         vlog_add_decl(cb->class, d);
+         cb->nparams++;
+      } while (optional(tCOMMA));
+   }
+
+   consume(tRPAREN);
+
+   for (int i = 0; i < cb->actuals->count; i++) {
+      const class_actual_t *a = AREF(*(cb->actuals), i);
+      if (a->used)
+         continue;
+
+      if (a->name != NULL)
+         error_at(&(a->loc), "class %pQ does not have a parameter named %pQ",
+                  vlog_ident(cb->template->node), a->name);
+      else
+         error_at(&(a->loc), "too many parameters for class %pQ which has %d",
+                  vlog_ident(cb->template->node), nth);
+      cb->failed = true;
+      break;
+   }
+}
+
+static vlog_node_t open_container(vlog_scope_t *s)
+{
+   // Node which stores the declarations in this scope if more can be added
+
+   vlog_scope_t *save = vlog_symtab_switch(symtab, s);
+   vlog_node_t v = vlog_symtab_static_scope(symtab) ?: unit_node;
+   vlog_symtab_switch(symtab, save);
+
+   return v != NULL && vlog_is_writable(v) ? v : NULL;
+}
+
+static void store_class_spec(class_bind_t *cb)
+{
+   // The methods are stored in the scope which contains the declaration of
+   // the class if possible so that the static members are shared
+
+   class_template_t *ct = cb->template;
+
+   vlog_node_t container = cb->dependent ? NULL : open_container(ct->scope);
+
+   if (!cb->dependent && container == NULL && cb->early == NULL) {
+      cb->shared = spec_unit != NULL
+         || name_spec_unit(ct, cb->class, cb->nparams) != NULL;
+      if (cb->shared && spec_unit != NULL) {
+         cb->container = spec_unit;
+         cb->qualified = vlog_ident(spec_unit);
+         cb->package   = true;
+         return;
+      }
+   }
+
+   vlog_scope_t *save =
+      vlog_symtab_switch(symtab, container != NULL ? ct->scope : cb->use);
+
+   cb->container = container ?: class_container();
+   cb->qualified = vlog_symtab_static_name(symtab) ?: unit_scope();
+   cb->package   = vlog_symtab_in_package(symtab);
+
+   vlog_symtab_switch(symtab, save);
+}
+
+static void replay_extern_method(void *arg)
+{
+   const bool is_task = one_of(tFUNCTION, tTASK) == tTASK;
+
+   if (scan(tSTATIC, tAUTOMATIC))
+      (void)p_lifetime();
+
+   (void)peek_scope();   // The name may have parameters
+
+   vlog_node_t dt = NULL;
+   if (!is_task && !scan_extern_body())
+      dt = p_function_data_type_or_implicit();
+
+   (void)peek_scope();
+
+   p_extern_body(is_task, dt);
+}
+
+static void add_extern_method(class_spec_t *cs, token_list_t *tokens)
+{
+   push_class_scope(cs->class);
+   replay_tokens(tokens, replay_extern_method, NULL);
+   pop_class_scope(cs->class);
+}
+
+typedef struct {
+   class_bind_t *bind;
+   ident_t       name;
+   vlog_node_t   pack;
+   vlog_node_t   result;
+} find_spec_t;
+
+static bool find_spec_unit_cb(lib_t lib, void *context)
+{
+   find_spec_t *fs = context;
+   ident_t qual = ident_prefix(lib_name(lib), fs->name, '.');
+
+   if (fs->result != NULL || lib_is_outdated(lib, qual))
+      return fs->result == NULL;
+
+   vlog_node_t unit = vlog_from_object(lib_get_generic(lib, qual, NULL));
+   if (unit == NULL || vlog_kind(unit) != V_PACKAGE || vlog_decls(unit) < 2)
+      return true;
+
+   // The package with the declaration may have been analysed again
+   vlog_node_t import = vlog_decl(unit, vlog_decls(unit) - 1);
+   if (vlog_kind(import) != V_IMPORT_DECL || vlog_ref(import) != fs->pack)
+      return true;
+
+   vlog_node_t class = vlog_decl(unit, 0);
+   if (vlog_kind(class) == V_TYPE_DECL)
+      class = vlog_type(class);
+
+   if (is_class(class)
+       && is_same_spec(class, fs->bind->class, fs->bind->nparams))
+      fs->result = class;
+
+   return fs->result == NULL;
+}
+
+static vlog_node_t find_spec_unit(class_bind_t *cb)
+{
+   // The class may have been used with the same parameters in another unit
+
+   class_template_t *ct = cb->template;
+   ident_t name = name_spec_unit(ct, cb->class, cb->nparams);
+   if (name == NULL)
+      return NULL;
+
+   find_spec_t fs = {
+      .bind = cb,
+      .name = name,
+      .pack = vlog_package_of(ct->node),
+   };
+   if (find_spec_unit_cb(lib_work(), &fs))
+      lib_for_all(find_spec_unit_cb, &fs);
+
+   return fs.result;
+}
+
+static void replay_class(void *arg)
+{
+   class_bind_t *cb = arg;
+   class_template_t *ct = cb->template;
+
+   // The result is only used if there is no class with these values yet
+   vlog_node_t v = cb->early ?: vlog_new(V_CLASS_DECL);
+   vlog_set_ident(v, vlog_ident(ct->node));
+   vlog_set_loc(v, &(cb->loc));
+   cb->class = v;
+
+   vlog_symtab_push(symtab, v);
+   p_class_parameter_list(cb);
+   vlog_symtab_pop(symtab);
+
+   if (cb->failed)
+      return;
+
+   store_class_spec(cb);
+
+   for (int i = 0; i < ct->specs.count; i++) {
+      class_spec_t *cs = ct->specs.items[i];
+      if (((vlog_flags(cs->class) & VLOG_F_PACKAGE)
+           || cs->container == cb->container
+           || vlog_symtab_inside(symtab, cs->container))
+          && is_same_spec(cs->class, v, cb->nparams)) {
+         if (cb->early != NULL)
+            error_at(&(cb->loc), "sorry, class %pQ must be declared before "
+                     "it can be used with different expressions for the same "
+                     "parameters", vlog_ident(ct->node));
+         cb->class = cs->class;
+         return;
+      }
+   }
+
+   if (cb->shared && cb->from == NULL) {
+      vlog_node_t other = find_spec_unit(cb);
+      if (other != NULL) {
+         add_class_spec(ct, other, vlog_package_of(other), NULL, cb->nparams);
+         cb->class = other;
+         return;
+      }
+      else if (spec_unit == NULL) {
+         cb->create = true;
+         return;
+      }
+   }
+
+   vlog_set_ident(v, name_class_spec(ct, v, cb->nparams));
+   vlog_set_ident2(v, cb->qualified);
+   vlog_set_loc(v, vlog_loc(ct->node));
+   vlog_set_flags(v, VLOG_F_FORWARD | (vlog_flags(ct->node) & VLOG_F_ABSTRACT));
+   if (cb->package)
+      vlog_set_flags(v, VLOG_F_PACKAGE);
+
+   vlog_symtab_store(cb->scope, cb->container, cb->qualified);
+
+   add_class_spec(ct, v, cb->container, cb->scope, cb->nparams);
+
+   class_spec_t *cs = find_class_spec(v);
+   if (spec_unit != NULL && cb->from == NULL && cb->container == spec_unit)
+      APUSH(unit_specs, cs);
+
+   // The name without parameters is this class
+   vlog_symtab_bind(symtab, vlog_ident(ct->node), v);
+
+   // The parameters can be used after extends
+   for (int i = 0; i < cb->nparams; i++) {
+      vlog_node_t d = vlog_decl(v, i);
+      vlog_symtab_bind(symtab, vlog_ident(d), d);
+   }
+
+   vlog_add_decl(cb->container, v);
+
+   p_class_body(v);
+
+   consume(tENDCLASS);
+
+   for (int i = 0; i < ct->methods.count; i++)
+      add_extern_method(cs, AREF(ct->methods, i));
+}
+
+static vlog_node_t bind_class(class_template_t *ct, class_actuals_t *actuals,
+                              vlog_scope_t *use, vlog_node_t early,
+                              vlog_node_t from, const loc_t *loc);
+
+static vlog_node_t new_spec_unit(ident_t name)
+{
+   vlog_node_t v = vlog_new(V_PACKAGE);
+   vlog_set_ident(v, ident_prefix(lib_name(lib_work()), name, '.'));
+   vlog_set_loc(v, &state.last_loc);
+
+   // Name of the scope which contains the static members
+   LOCAL_TEXT_BUF tb = tb_new();
+   for (const char *p = istr(name); *p != '\0'; p++)
+      tb_append(tb, isalnum_iso88591(*p) ? *p : '_');
+   vlog_set_ident2(v, ident_new(tb_get(tb)));
+
+   return v;
+}
+
+static void store_spec_unit(vlog_node_t unit, class_template_t *ct)
+{
+   // The package must be elaborated first
+
+   vlog_node_t d = vlog_new(V_IMPORT_DECL);
+   vlog_set_loc(d, vlog_loc(unit));
+   vlog_set_ref(d, vlog_package_of(ct->node));
+   vlog_add_decl(unit, d);
+
+   if (vlog_finish_unit(unit))
+      lib_put_vlog(lib_work(), unit);
+}
+
+static vlog_node_t create_spec_unit(class_bind_t *cb)
+{
+   // A class from a package which is complete is stored in a design unit of
+   // its own so that it is the same class with the same static members
+   // everywhere.  Other classes with parameters that it needs are stored
+   // there too as they may refer to each other.
+
+   class_template_t *ct = cb->template;
+   ident_t name = name_spec_unit(ct, cb->class, cb->nparams);
+
+   object_arena_t *save_arena = begin_nested_arena();
+
+   vlog_node_t save_atoms[ARRAY_LEN(atom_types)];
+   memcpy(save_atoms, atom_types, sizeof(atom_types));
+   memset(atom_types, '\0', sizeof(atom_types));
+
+   typeof(class_bodies) save_bodies = class_bodies;
+   typeof(class_values) save_values = class_values;
+   typeof(class_forwards) save_forwards = class_forwards;
+   const unsigned save_body_depth = body_depth;
+   vlog_node_t save_unit_node = unit_node;
+
+   memset(&class_bodies, '\0', sizeof(class_bodies));
+   memset(&class_values, '\0', sizeof(class_values));
+   memset(&class_forwards, '\0', sizeof(class_forwards));
+   body_depth = 0;
+   unit_node = NULL;
+
+   spec_unit = new_spec_unit(name);
+
+   vlog_node_t class = bind_class(ct, cb->actuals, cb->use, NULL, cb->class,
+                                  &(cb->loc));
+
+   store_spec_unit(spec_unit, ct);
+
+   ACLEAR(class_bodies);
+   ACLEAR(class_values);
+   ACLEAR(class_forwards);
+
+   freeze_global_arena();
+
+   spec_unit = NULL;
+
+   // The other classes in this unit can be found with their own names
+   for (int i = 0; i < unit_specs.count; i++) {
+      const class_spec_t *cs = AGET(unit_specs, i);
+      ident_t alias = name_spec_unit(cs->template, cs->class, cs->nparams);
+      if (alias == NULL)
+         continue;
+
+      (void)begin_nested_arena();
+
+      vlog_node_t unit = new_spec_unit(alias);
+
+      vlog_node_t d = vlog_new(V_TYPE_DECL);
+      vlog_set_loc(d, vlog_loc(cs->class));
+      vlog_set_ident(d, vlog_ident(cs->class));
+      vlog_set_type(d, cs->class);
+      vlog_add_decl(unit, d);
+
+      store_spec_unit(unit, cs->template);
+
+      freeze_global_arena();
+   }
+   ACLEAR(unit_specs);
+
+   set_global_arena(save_arena);
+
+   class_bodies = save_bodies;
+   class_values = save_values;
+   class_forwards = save_forwards;
+   body_depth = save_body_depth;
+   unit_node = save_unit_node;
+   memcpy(atom_types, save_atoms, sizeof(atom_types));
+
+   return class;
+}
+
+static vlog_node_t bind_class(class_template_t *ct, class_actuals_t *actuals,
+                              vlog_scope_t *use, vlog_node_t early,
+                              vlog_node_t from, const loc_t *loc)
+{
+   if (spec_depth == MAX_SPEC_DEPTH) {
+      error_at(loc, "the declaration of class %pQ with these parameters needs "
+               "an unlimited number of other classes", vlog_ident(ct->node));
+      return ct->node;
+   }
+
+   const class_state_t save = {
+      .lifetime     = lifetime,
+      .param_kind   = param_kind,
+      .loop_depth   = loop_depth,
+      .fork_depth   = fork_depth,
+      .clocked      = clocked,
+      .check_reason = check_reason,
+      .with_clause  = with_clause,
+      .index_prefix = index_prefix,
+      .untyped      = untyped_pattern,
+   };
+
+   lifetime = 0;
+   param_kind = V_LOCALPARAM;
+   loop_depth = fork_depth = 0;
+   clocked = NULL;
+   check_reason = NULL;
+   with_clause = NULL;
+   index_prefix = NULL;
+   untyped_pattern = false;
+   spec_depth++;
+
+   vlog_scope_t *save_scope = vlog_symtab_switch(symtab, use);
+
+   // Another class is not complete yet so its members are not all known
+   vlog_node_t in = vlog_symtab_class(symtab, 0);
+   const bool later =
+      from == NULL && in != NULL && (vlog_flags(in) & VLOG_F_FORWARD);
+
+   class_bind_t cb = {
+      .template = ct,
+      .actuals  = actuals,
+      .use      = use,
+      .early    = early,
+      .from     = from,
+      .loc      = *loc,
+      .scope    = vlog_symtab_nested(symtab, ct->scope),
+   };
+
+   // Until the values of the parameters are known
+   vlog_symtab_store(cb.scope, class_container(),
+                     vlog_symtab_static_name(symtab) ?: unit_scope());
+
+   vlog_symtab_switch(symtab, cb.scope);
+
+   replay_tokens(&(ct->tokens), replay_class, &cb);
+
+   if (!cb.failed && !cb.create && !later && cb.container != NULL
+       && !have_forward_class())
+      parse_class_bodies();
+
+   vlog_symtab_switch(symtab, save_scope);
+   vlog_symtab_leave(symtab, cb.scope, open_container(ct->scope) != NULL);
+
+   spec_depth--;
+   lifetime = save.lifetime;
+   param_kind = save.param_kind;
+   loop_depth = save.loop_depth;
+   fork_depth = save.fork_depth;
+   clocked = save.clocked;
+   check_reason = save.check_reason;
+   with_clause = save.with_clause;
+   index_prefix = save.index_prefix;
+   untyped_pattern = save.untyped;
+
+   if (cb.create)
+      return create_spec_unit(&cb);
+
+   return cb.class;
+}
+
+static bool is_same_token_list(const token_list_t *a, const token_list_t *b)
+{
+   if (a->count != b->count)
+      return false;
+
+   for (int i = 0; i < a->count; i++) {
+      const tokenq_t *ta = &(a->items[i]), *tb = &(b->items[i]);
+      if (ta->token != tb->token)
+         return false;
+
+      switch (ta->token) {
+      case tID:
+      case tSYSTASK:
+         if (ta->lval.ident != tb->lval.ident)
+            return false;
+         break;
+      case tUNSNUM:
+      case tNUMBER:
+      case tTIMELIT:
+         if (strcmp(ta->lval.str, tb->lval.str) != 0)
+            return false;
+         break;
+      case tSTRING:
+         if (strcmp(tb_get(ta->lval.text), tb_get(tb->lval.text)) != 0)
+            return false;
+         break;
+      case tREAL:
+         if (ta->lval.real != tb->lval.real)
+            return false;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return true;
+}
+
+static void free_actuals(class_actuals_t *actuals)
+{
+   for (int i = 0; i < actuals->count; i++)
+      free_tokens(&(AREF(*actuals, i)->tokens), 0);
+   ACLEAR(*actuals);
+}
+
+static vlog_node_t early_class(vlog_node_t d, class_actuals_t *actuals,
+                               const loc_t *loc)
+{
+   // Only the name is known yet: the node is completed by declare_template.
+   // Takes the contents of ACTUALS.
+
+   class_template_t *ct = find_template(d);
+   if (ct == NULL) {
+      ct = xcalloc(sizeof(class_template_t));
+      ct->node = d;
+      APUSH(class_templates, ct);
+   }
+
+   vlog_node_t outer =
+      vlog_symtab_class(symtab, 0) ?: vlog_symtab_static_scope(symtab);
+
+   for (int i = 0; i < ct->early.count; i++) {
+      const early_class_t *ec = AREF(ct->early, i);
+      if (ec->outer != outer || ec->actuals.count != actuals->count)
+         continue;
+
+      bool same = true;
+      for (int j = 0; same && j < actuals->count; j++) {
+         const class_actual_t *a = &(ec->actuals.items[j]);
+         const class_actual_t *b = &(actuals->items[j]);
+         same = a->name == b->name
+            && is_same_token_list(&(a->tokens), &(b->tokens));
+      }
+
+      if (same) {
+         free_actuals(actuals);
+         return ec->class;
+      }
+   }
+
+   vlog_node_t v = vlog_new(V_CLASS_DECL);
+   vlog_set_ident(v, ident_sprintf("%s#(...)", istr(vlog_ident(d))));
+   vlog_set_ident2(v, vlog_ident2(d));
+   vlog_set_loc(v, loc);
+   vlog_set_flags(v, VLOG_F_FORWARD | (vlog_flags(d) & VLOG_F_PACKAGE));
+
+   early_class_t ec = {
+      .class = v,
+      .outer = outer,
+      .use   = vlog_symtab_scope(symtab),
+      .loc   = *loc,
+   };
+
+   for (int i = 0; i < actuals->count; i++)
+      APUSH(ec.actuals, AGET(*actuals, i));
+   ACLEAR(*actuals);
+
+   APUSH(ct->early, ec);
+   return v;
+}
+
+static vlog_node_t specialise_class(vlog_node_t d, class_actuals_t *actuals,
+                                    const loc_t *loc)
+{
+   const class_spec_t *cs = find_class_spec(d);
+   class_template_t *ct = cs != NULL ? cs->template : find_template(d);
+   assert(ct != NULL);
+
+   return bind_class(ct, actuals, vlog_symtab_scope(symtab), NULL, NULL,
+                     loc);
+}
+
+static vlog_node_t default_class(vlog_node_t d)
+{
+   // The name of a class with parameters without any value uses the defaults
+
+   if (!is_template(d))
+      return d;
+
+   class_template_t *ct = find_template(d);
+   vlog_node_t scope = vlog_symtab_static_scope(symtab);
+   if (ct->defaults == NULL || ct->used_in != scope) {
+      class_actuals_t none = AINIT;
+      ct->defaults = specialise_class(d, &none, &state.last_loc);
+      ct->used_in  = scope;
+   }
+
+   return ct->defaults;
+}
+
+static vlog_node_t unadorned_class(vlog_node_t d, ident_t id)
+{
+   // The name of the enclosing class without parameters is that of the class
+   // with the default values when it is not the prefix of ::, see 1800-2023
+   // section 8.25
+
+   const class_spec_t *cs = is_class(d) ? find_class_spec(d) : NULL;
+   if (cs == NULL || vlog_ident(cs->template->node) != id)
+      return default_class(d);
+
+   const int base_errors = error_count();
+   vlog_node_t v = default_class(cs->template->node);
+   if (v == d || error_count() != base_errors)
+      return d;
+
+   diag_t *diag = diag_new(DIAG_WARN, &state.last_loc);
+   diag_printf(diag, "the name %pQ without parameters is the class with the "
+               "default values of the parameters and not the enclosing class",
+               id);
+   diag_hint(diag, &state.last_loc, "this is class %pQ", vlog_ident(v));
+   diag_emit(diag);
+
+   return v;
+}
+
+static void replace_class_name(void)
+{
+   // Replace [ class_scope | package_scope ] class_identifier # ( ... ) by
+   // the name of the class which has these parameters
+
+   while (peek() == tID) {
+      int ntokens = 1;
+      while (ntokens + 5 < TOKENQ_SIZE && peek_nth(ntokens + 1) == tSCOPE
+             && peek_nth(ntokens + 2) == tID)
+         ntokens += 2;
+
+      if (peek_nth(ntokens + 1) != tHASH || peek_nth(ntokens + 2) != tLPAREN)
+         return;
+
+      int pos = 1;
+      ident_t prefix = peek_ident(1);
+      vlog_node_t d;
+      if (ntokens > 1 && is_unit_prefix(prefix)) {
+         d = vlog_symtab_query_unit(symtab, peek_ident(3));
+         pos = 3;
+      }
+      else {
+         d = vlog_symtab_query(symtab, prefix);
+         if (ntokens > 1 && scope_class(d) == NULL) {
+            vlog_node_t pack = find_package(prefix);
+            d = pack == NULL ? NULL
+               : vlog_symtab_query_package(symtab, pack, peek_ident(3));
+            pos = 3;
+         }
+      }
+
+      for (; d != NULL && pos < ntokens; pos += 2) {
+         vlog_node_t class = scope_class(d), owner;
+         d = class == NULL ? NULL
+            : vlog_class_member(class, peek_ident(pos + 2), &owner);
+      }
+
+      if (!is_class(d))
+         return;
+
+      const bool early = (vlog_flags(d) & VLOG_F_FORWARD)
+         && find_class_spec(d) == NULL && !vlog_symtab_inside(symtab, d);
+      const bool empty = peek_nth(ntokens + 3) == tRPAREN;
+      const bool plain = !is_template(d) && find_class_spec(d) == NULL;
+      if (plain && !early && !empty)
+         return;
+
+      const loc_t start_loc = state.start_loc, last_loc = state.last_loc;
+      const yylval_t last_lval = state.last_lval;
+      const loc_t loc = state.tokenq[state.tokenq_tail].loc;
+
+      for (int i = 0; i < ntokens + 1; i++)
+         drop_token(&state);
+
+      class_actuals_t actuals = AINIT;
+      p_class_actuals(&actuals);
+
+      vlog_node_t class = d;
+      if (early)
+         class = early_class(d, &actuals, &loc);
+      else if (!plain)
+         class = specialise_class(d, &actuals, &loc);
+
+      free_actuals(&actuals);
+
+      // This is not the name of anything in the source
+      ident_t name = ident_sprintf("%s#%p", istr(vlog_ident(class)), class);
+      vlog_symtab_put_global(symtab, name, class);
+
+      state.start_loc = start_loc;
+      state.last_loc  = last_loc;
+      state.last_lval = last_lval;
+
+      state.tokenq_tail = (state.tokenq_tail - 1) & (TOKENQ_SIZE - 1);
+      assert(state.tokenq_tail != state.tokenq_head);
+
+      state.tokenq[state.tokenq_tail] =
+         (tokenq_t){ .token = tID, .lval = { .ident = name }, .loc = loc };
+   }
+}
+
+static void capture_class(token_list_t *list)
+{
+   // Store the tokens up to and including the end of the class
+
+   for (int depth = 1; depth > 0 && peek() != tEOF; ) {
+      const token_t tok = peek();
+      if (tok == tTYPEDEF && peek_nth(2) == tCLASS)
+         capture_token(list);
+      else if (tok == tCLASS)
+         depth++;
+      else if (tok == tENDCLASS)
+         depth--;
+
+      capture_token(list);
+   }
+}
+
+static void declare_template(vlog_node_t v)
+{
+   class_template_t *ct = find_template(v);
+   if (ct == NULL) {
+      ct = xcalloc(sizeof(class_template_t));
+      APUSH(class_templates, ct);
+   }
+
+   ct->node  = v;
+   ct->scope = vlog_symtab_scope(symtab);
+
+   capture_class(&(ct->tokens));
+
+   vlog_set_flags(v, VLOG_F_TEMPLATE);
+
+   if (unit_node == NULL && vlog_symtab_in_package(symtab))
+      store_tokens(v, &(ct->tokens));
+
+   for (int i = 0; i < ct->early.count; i++) {
+      early_class_t ec = AGET(ct->early, i);
+      bind_class(ct, &(ec.actuals), ec.use, ec.class, NULL,
+                 &(ec.loc));
+      free_actuals(&(ec.actuals));
+   }
+   ACLEAR(ct->early);
+}
+
+static bool p_template_method(void)
+{
+   // The body of a method outside of a class with parameters
+
+   if (class_templates.count == 0)
+      return false;
+
+   vlog_node_t d = NULL;
+   int depth = 0;
+   bool has_values = false;
+   for (int n = 2; n < TOKENQ_SIZE - 4; n++) {
+      const token_t tok = peek_nth(n);
+      if (tok == tEOF || tok == tSEMI)
+         return false;
+      else if (tok == tHASH && peek_nth(n + 1) == tLPAREN) {
+         n++;
+         depth = 1;
+      }
+      else if (tok == tLPAREN) {
+         if (depth == 0)
+            return false;
+         depth++;
+      }
+      else if (tok == tRPAREN)
+         depth--;
+      else if (tok == tID && depth == 0
+               && (peek_nth(n + 1) == tSCOPE || peek_nth(n + 1) == tHASH)) {
+         d = vlog_symtab_query(symtab, peek_ident(n));
+
+         // The name of a type may have a similar prefix
+         int m = n + 1;
+         has_values = peek_nth(m) == tHASH;
+         if (has_values) {
+            int nested = 0;
+            do {
+               m++;
+               nested += (peek_nth(m) == tLPAREN) - (peek_nth(m) == tRPAREN);
+            } while (nested > 0 && m < TOKENQ_SIZE - 4);
+            m++;
+         }
+
+         if (is_template(d) && peek_nth(m) == tSCOPE
+             && (peek_nth(m + 1) == tNEW
+                 || (peek_nth(m + 1) == tID
+                     && (peek_nth(m + 2) == tLPAREN
+                         || peek_nth(m + 2) == tSEMI))))
+            break;
+         d = NULL;
+      }
+   }
+
+   if (d == NULL)
+      return false;
+
+   class_template_t *ct = find_template(d);
+   assert(ct != NULL);
+
+   if (has_values)
+      error_at(&(state.tokenq[state.tokenq_tail].loc), "the body of a method "
+               "of class %pQ must have the name of the class without "
+               "parameters", vlog_ident(d));
+
+   const token_t end = peek() == tTASK ? tENDTASK : tENDFUNCTION;
+
+   token_list_t tokens = AINIT;
+   while (not_at_token(end))
+      capture_token(&tokens);
+   capture_token(&tokens);
+
+   if (optional(tCOLON) && !optional(tNEW))
+      p_identifier();
+
+   APUSH(ct->methods, tokens);
+
+   if (vlog_params(d) > 0 && vlog_is_writable(d))
+      store_tokens(d, &tokens);
+
+   for (int i = 0; i < ct->specs.count; i++)
+      add_extern_method(ct->specs.items[i], &tokens);
+
+   return true;
+}
+
+static void free_templates(void)
+{
+   for (int i = 0; i < class_templates.count; i++) {
+      class_template_t *ct = class_templates.items[i];
+      free_tokens(&(ct->tokens), 0);
+
+      for (int j = 0; j < ct->methods.count; j++)
+         free_tokens(AREF(ct->methods, j), 0);
+      ACLEAR(ct->methods);
+
+      for (int j = 0; j < ct->early.count; j++)
+         free_actuals(&(AREF(ct->early, j)->actuals));
+      ACLEAR(ct->early);
+
+      for (int j = 0; j < ct->specs.count; j++)
+         free(ct->specs.items[j]);
+      ACLEAR(ct->specs);
+
+      free(ct);
+   }
+   ACLEAR(class_templates);
+
+   if (class_specs != NULL) {
+      hash_free(class_specs);
+      class_specs = NULL;
+   }
+
+   if (class_spec_names != NULL) {
+      hset_free(class_spec_names);
+      class_spec_names = NULL;
+   }
 }
 
 static void p_block_item_declaration(vlog_node_t parent)
@@ -16167,14 +17867,14 @@ static void p_package_or_generate_item_declaration(vlog_node_t parent)
       p_property_declaration();
       break;
    case tTASK:
-      {
+      if (!p_template_method()) {
          vlog_node_t d = p_task_declaration();
          if (d != NULL)
             vlog_add_decl(parent, d);
       }
       break;
    case tFUNCTION:
-      {
+      if (!p_template_method()) {
          vlog_node_t d = p_function_declaration();
          if (d != NULL)
             vlog_add_decl(parent, d);
@@ -22434,6 +24134,7 @@ static vlog_node_t end_of_file(void)
    ACLEAR(namespaces);
    ACLEAR(port_exprs);
 
+   free_templates();
    vlog_symtab_pop(symtab);
    vlog_symtab_free(symtab);
    symtab = NULL;
@@ -22541,6 +24242,8 @@ void reset_verilog_parser(void)
    time_scale = 1;
    time_precision = 0;
    have_timescale = false;
+
+   free_templates();
 
    if (symtab != NULL) {
       vlog_symtab_free(symtab);

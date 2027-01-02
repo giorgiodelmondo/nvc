@@ -4506,6 +4506,19 @@ static ident_t elab_package_name(vlog_node_t pack, const elab_ctx_t *ctx)
 
    if (used) {
       // Package with the same name in another library
+      if (vlog_kind(pack) == V_PACKAGE
+          && strchr(istr(vlog_ident(pack)), '-') != NULL
+          && vlog_kind(vlog_decl(pack, 0)) == V_CLASS_DECL) {
+         // See create_spec_unit in the parser
+         vlog_node_t class = vlog_decl(pack, 0);
+         diag_t *d = diag_new(DIAG_WARN, vlog_loc(class));
+         diag_printf(d, "class %pQ was stored in more than one library",
+                     vlog_ident(class));
+         diag_hint(d, vlog_loc(class), "each of them has its own static "
+                   "members");
+         diag_emit(d);
+      }
+
       ident_t lib = ident_until(vlog_ident(pack), '.');
       name = ident_uniq("%s_%s", istr(name), istr(lib));
    }

@@ -33,7 +33,6 @@
 
 #define POISON_NODE (vlog_node_t)-1
 
-typedef struct _vlog_scope vlog_scope_t;
 typedef A(vlog_node_t) node_list_t;
 typedef A(vlog_scope_t *) scope_list_t;
 
@@ -65,6 +64,7 @@ typedef struct _vlog_symtab {
 typedef struct _vlog_scope {
    vlog_scope_t  *parent;
    vlog_node_t    container;
+   ident_t        qualified;  // Name of the container if not from the parents
    size_t         max_symbols;
    size_t         num_symbols;
    vlog_symbol_t *symbols;
@@ -635,6 +635,84 @@ void vlog_symtab_pop(vlog_symtab_t *st)
    ACLEAR(s->nested);
 
    st->top = s->parent;
+}
+
+vlog_scope_t *vlog_symtab_scope(vlog_symtab_t *st)
+{
+   return st->top;
+}
+
+vlog_scope_t *vlog_symtab_switch(vlog_symtab_t *st, vlog_scope_t *s)
+{
+   // Continue in another scope, which may be closed, and return the current
+   // one.  The scopes are not freed before the symbol table.
+
+   vlog_scope_t *old = st->top;
+   st->top = s;
+   return old;
+}
+
+vlog_scope_t *vlog_symtab_nested(vlog_symtab_t *st, vlog_scope_t *parent)
+{
+   // Scope where the names in PARENT are visible but the declarations are
+   // stored elsewhere, see vlog_symtab_store
+
+   vlog_scope_t *s = pool_calloc(st->pool, sizeof(vlog_scope_t));
+   s->parent = parent;
+   return s;
+}
+
+void vlog_symtab_store(vlog_scope_t *s, vlog_node_t container, ident_t qual)
+{
+   s->container = container;
+   s->qualified = qual;
+}
+
+void vlog_symtab_bind(vlog_symtab_t *st, ident_t name, vlog_node_t v)
+{
+   // Use the name for V in this scope even if V has another name
+
+   fresh_symbol_for(st, name)->node = v;
+}
+
+void vlog_symtab_put_global(vlog_symtab_t *st, ident_t name, vlog_node_t v)
+{
+   vlog_scope_t *save = st->top;
+   while (st->top->parent != NULL)
+      st->top = st->top->parent;
+
+   fresh_symbol_for(st, name)->node = v;
+
+   st->top = save;
+}
+
+void vlog_symtab_leave(vlog_symtab_t *st, vlog_scope_t *s, bool open)
+{
+   // Names in a scope from vlog_symtab_nested which were not found may still
+   // be declared later if the parent is open
+
+   vlog_scope_t *save = st->top;
+   st->top = s;
+
+   for (int i = 0; i < s->deferred.count; i++) {
+      vlog_node_t v = s->deferred.items[i];
+      if (vlog_kind(v) == V_DISABLE)
+         error_at(vlog_loc(v), "no visible label %pQ", vlog_ident(v));
+      else if (vlog_has_ref(v))
+         continue;
+      else if (open)
+         APUSH(s->parent->deferred, v);
+      else {
+         vlog_node_t d = vlog_symtab_query(st, vlog_ident(v));
+         if (d != NULL)
+            vlog_set_ref(v, d);
+         else
+            undeclared_error(st, v);
+      }
+   }
+   ACLEAR(s->deferred);
+
+   st->top = save;
 }
 
 void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind)
@@ -1317,7 +1395,9 @@ ident_t vlog_symtab_qualified(vlog_symtab_t *st)
 {
    ident_t qual = NULL;
    for (vlog_scope_t *s = st->top; s != NULL; s = s->parent) {
-      if (s->container != NULL)
+      if (s->qualified != NULL)
+         return ident_prefix(s->qualified, qual, '.');
+      else if (s->container != NULL)
          qual = ident_prefix(vlog_ident(s->container), qual, '.');
    }
 
@@ -1513,6 +1593,35 @@ vlog_node_t vlog_symtab_own_package(vlog_symtab_t *st, ident_t name)
    }
 
    return NULL;
+}
+
+vlog_scope_t *vlog_symtab_reopen(vlog_symtab_t *st, vlog_node_t pack)
+{
+   // Scope with the names which are visible at the end of a package
+
+   vlog_scope_t *save = st->top;
+   while (st->top->parent != NULL)
+      st->top = st->top->parent;
+
+   vlog_symtab_push(st, pack);
+
+   const vlog_scope_t *from = scope_for_package(st, pack);
+   for (int i = 0; i < from->max_symbols; i++) {
+      if (from->symbols[i].name != NULL)
+         fresh_symbol_for(st, from->symbols[i].name)->node =
+            from->symbols[i].node;
+   }
+
+   const int ndecls = vlog_decls(pack);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(pack, i);
+      if (vlog_kind(d) == V_IMPORT_DECL)
+         vlog_symtab_import(st, d);
+   }
+
+   vlog_scope_t *s = st->top;
+   st->top = save;
+   return s;
 }
 
 void vlog_symtab_import(vlog_symtab_t *st, vlog_node_t v)

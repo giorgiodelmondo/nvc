@@ -281,6 +281,8 @@ object_t *object_from_locus(ident_t module, ptrdiff_t offset,
 
 void make_new_arena(void);
 void freeze_global_arena(void);
+object_arena_t *begin_nested_arena(void);
+void set_global_arena(object_arena_t *arena);
 void discard_global_arena(void);
 
 #endif   // _OBJECT_H

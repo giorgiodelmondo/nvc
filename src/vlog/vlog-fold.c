@@ -2255,6 +2255,148 @@ bool vlog_fold_value(vlog_node_t v, mir_context_t *mc, jit_t *j,
    return result != NULL && vlog_get_const(result, value);
 }
 
+static mir_context_t *parse_mir;
+static jit_t         *parse_jit;
+
+void vlog_fold_tools(mir_context_t *mc, jit_t *j)
+{
+   // Used for the constants which the parser must evaluate
+
+   parse_mir = mc;
+   parse_jit = j;
+}
+
+bool vlog_finish_unit(vlog_node_t v)
+{
+   // Check and simplify a design unit which is created by the parser
+
+   if (error_count() > 0 || parse_mir == NULL)
+      return false;
+
+   vlog_check(v);
+
+   if (error_count() > 0)
+      return false;
+
+   vlog_simp(v);
+   vlog_fold(v, parse_mir, parse_jit);
+
+   return error_count() == 0;
+}
+
+static void fold_with_retry(vlog_node_t v, fold_ctx_t *ctx)
+{
+   const int base_errors = error_count();
+   do {
+      ctx->funcdeps = hset_new(4);
+      ctx->prefixes = hset_new(4);
+      ctx->retry = false;
+      ctx->later = 0;
+      vlog_rewrite(v, vlog_fold_pre_cb, vlog_fold_post_cb, ctx);
+      hset_free(ctx->funcdeps);
+      hset_free(ctx->prefixes);
+   } while (ctx->retry && error_count() == base_errors);
+
+   ctx->funcdeps = ctx->prefixes = NULL;
+}
+
+static void prepare_function_cb(vlog_node_t v, void *context)
+{
+   // A function in the design unit which is being parsed
+
+   if (vlog_has_value(v) || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) != V_FUNC_DECL || (vlog_flags(d) & VLOG_F_FOLDED)
+       || !vlog_is_writable(d) || vlog_stmts(d) == 0
+       || hset_contains(context, d))
+      return;
+
+   hset_insert(context, d);
+
+   vlog_visit_only(d, prepare_function_cb, context, V_USER_FCALL);
+
+   const int base_errors = error_count();
+   vlog_check(d);
+
+   if (error_count() != base_errors)
+      return;
+
+   vlog_simp(d);
+
+   fold_ctx_t ctx = {
+      .mir = parse_mir,
+      .jit = parse_jit,
+   };
+   fold_with_retry(d, &ctx);
+}
+
+vlog_param_state_t vlog_fold_param(vlog_node_t v)
+{
+   // Evaluate a local parameter while the source is being parsed
+
+   assert(vlog_kind(v) == V_LOCALPARAM);
+
+   const int base_errors = error_count();
+
+   if (parse_mir == NULL)
+      return VLOG_PARAM_ERROR;
+
+   mir_forget_names(parse_mir);
+
+   hset_t *seen = hset_new(4);
+   vlog_visit_only(v, prepare_function_cb, seen, V_USER_FCALL);
+   hset_free(seen);
+
+   vlog_check(v);
+
+   if (error_count() != base_errors)
+      return VLOG_PARAM_ERROR;
+
+   vlog_simp(v);
+
+   fold_ctx_t ctx = {
+      .mir = parse_mir,
+      .jit = parse_jit,
+   };
+   fold_with_retry(v, &ctx);
+
+   if (error_count() != base_errors)
+      return VLOG_PARAM_ERROR;
+
+   ctx.funcdeps = hset_new(4);
+
+   fold_state_t state = get_fold_state(vlog_value(v), &ctx);
+   if (state != FOLD_NON_CONST)
+      state = MAX(state, get_type_state(vlog_type(v), &ctx));
+
+   hset_free(ctx.funcdeps);
+
+   if (state == FOLD_LATER)
+      return VLOG_PARAM_DEPENDENT;
+
+   vlog_node_t value = vlog_value(v);
+   while (vlog_kind(value) == V_REF
+          && vlog_kind(vlog_ref(value)) == V_LOCALPARAM)
+      value = vlog_value(vlog_ref(value));
+
+   if (value != vlog_value(v))
+      vlog_set_value(v, value);
+
+   switch (vlog_kind(value)) {
+   case V_REF:    // Name of an enumeration
+   case V_NUMBER:
+   case V_STRING:
+   case V_REAL:
+      return VLOG_PARAM_CONST;
+   default:
+      error_at(vlog_loc(v), "sorry, the value of parameter %pQ cannot be "
+               "evaluated here", vlog_ident(v));
+      return VLOG_PARAM_ERROR;
+   }
+}
+
 static vlog_node_t fold_message_arg(vlog_node_t v, fold_ctx_t *ctx)
 {
    if (vlog_kind(v) == V_REF && vlog_kind(vlog_ref(v)) == V_LOCALPARAM) {

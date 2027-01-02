@@ -218,6 +218,8 @@ static void analyse_file(const char *file, cmd_state_t *state)
          if (state->vpi == NULL)
             state->vpi = vpi_context_new();
 
+         vlog_fold_tools(state->mir, state->jit);
+
          lib_t work = lib_work();
          vlog_node_t module;
          while ((module = vlog_parse())) {
@@ -1784,6 +1786,8 @@ static int syntax_cmd(int argc, char **argv, cmd_state_t *state)
 
          file_ref_t file_ref = loc_file_ref(argv[i], NULL);
          input_from_buffer(tb_get(tb), tb_len(tb), file_ref, SOURCE_VERILOG);
+
+         vlog_fold_tools(state->mir, state->jit);
 
          // Later units need the earlier ones, the library is not saved
          vlog_node_t module;

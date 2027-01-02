@@ -1474,6 +1474,20 @@ void make_new_arena(void)
    std_fixed = true;
 }
 
+object_arena_t *begin_nested_arena(void)
+{
+   // Start another design unit while one is being created
+
+   object_arena_t *save = global_arena;
+   global_arena = object_arena_new(object_arena_default_size(), standard());
+   return save;
+}
+
+void set_global_arena(object_arena_t *arena)
+{
+   global_arena = arena;
+}
+
 void discard_global_arena(void)
 {
    if (global_arena == NULL)

@@ -289,7 +289,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
    (I_IDENT | I_STMTS | I_DECLS | I_IDENT2),
 
    // V_CLASS_DECL
-   (I_IDENT | I_IDENT2 | I_DECLS | I_TYPE | I_FLAGS),
+   (I_IDENT | I_IDENT2 | I_DECLS | I_TYPE | I_FLAGS | I_PARAMS),
 
    // V_NULL
    (I_TYPE),
@@ -410,6 +410,9 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_SAMPLE
    (I_TARGET | I_VALUE | I_PARAMS),
+
+   // V_TOKEN
+   (I_IDENT | I_SUBKIND),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -445,7 +448,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_STREAM",        "V_INTERFACE_PORT", "V_MODPORT",       "V_BIND",
    "V_NESTED",        "V_PATH_DECL",    "V_PATH_DELAY",    "V_ARRAY_METHOD",
    "V_DPI_CALL",
-   "V_PROPERTY",      "V_CHECK",        "V_SAMPLE",
+   "V_PROPERTY",      "V_CHECK",        "V_SAMPLE",        "V_TOKEN",
 };
 
 static const change_allowed_t change_allowed[] = {
@@ -958,6 +961,13 @@ vlog_node_t vlog_copy_partial(vlog_node_t v, vlog_copy_pred_t pred,
 object_t *vlog_to_object(vlog_node_t v)
 {
    return v != NULL ? &(v->object) : NULL;
+}
+
+bool vlog_is_writable(vlog_node_t v)
+{
+   // False if the design unit which contains V is complete
+
+   return !arena_frozen(object_arena(&(v->object)));
 }
 
 vlog_node_t vlog_from_object(object_t *obj)

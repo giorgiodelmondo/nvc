@@ -234,6 +234,7 @@ typedef enum {
    V_PROPERTY,
    V_CHECK,
    V_SAMPLE,
+   V_TOKEN,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
@@ -560,6 +561,7 @@ typedef enum {
    VLOG_F_PULL1 = (1 << 22),
    VLOG_F_RANDOM = (1 << 23),    // Class has random members or constraints
    VLOG_F_NO_DIR = (1 << 24),    // Header starts without a port direction
+   VLOG_F_TEMPLATE = (1 << 25),  // Class with parameters, see p_class_declaration
 } vlog_flags_t;
 
 typedef enum {
@@ -686,6 +688,7 @@ vlog_node_t vlog_copy_partial(vlog_node_t v, vlog_copy_pred_t pred,
                               vlog_copy_pred_t stop, void *ctx);
 
 object_t *vlog_to_object(vlog_node_t v);
+bool vlog_is_writable(vlog_node_t v);
 vlog_node_t vlog_from_object(object_t *obj);
 
 vlog_global_flags_t vlog_global_flags(vlog_node_t v);

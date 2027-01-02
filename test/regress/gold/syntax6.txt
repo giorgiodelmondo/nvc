@@ -501,7 +501,7 @@ module m; initial $display(null + 1); endmodule
 interface class c; endclass module m; endmodule
 1: :1:11: error: unexpected class while parsing interface declaration, expecting identifier
 class c #(int p = 1); endclass module m; endmodule
-1: :1:9: error: sorry, class 'c' cannot have parameters
+0: 
 class c; function int f; endfunction : g endclass module m; endmodule
 1: :1:40: error: 'g' does not match function name 'f'
 class c; endclass : d module m; endmodule
