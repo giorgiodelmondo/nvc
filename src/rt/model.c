@@ -3281,13 +3281,33 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
    }
 }
 
+static bool is_vlog_signal(rt_signal_t *s)
+{
+   // True for a signal declared in a Verilog module including its ports
+   switch (tree_kind(s->where)) {
+   case T_VERILOG:
+      return true;
+   case T_PORT_DECL:
+      {
+         if (s->parent->kind != SCOPE_INSTANCE
+             || tree_kind(s->parent->where) != T_BLOCK)
+            return false;
+
+         tree_t hier = tree_decl(s->parent->where, 0);
+         return tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG;
+      }
+   default:
+      return false;
+   }
+}
+
 static bool is_driven_vlog_net(rt_nexus_t *n)
 {
    // True for a Verilog net that has a known bit or is driven to Z after
    // initialisation: a net is X before its drivers are evaluated
    if (n->size != 1 || n->signal->resolution == NULL)
       return false;
-   else if (tree_kind(n->signal->where) != T_VERILOG)
+   else if (!is_vlog_signal(n->signal))
       return false;
 
    const uint8_t *value = nexus_effective(n);
@@ -3307,7 +3327,7 @@ static bool is_driven_vlog_var(rt_nexus_t *n)
       return false;
    else if (!(n->flags & NET_F_HAS_INITIAL))
       return false;   // Default value is not preserved
-   else if (tree_kind(n->signal->where) != T_VERILOG)
+   else if (!is_vlog_signal(n->signal))
       return false;
 
    return memcmp(nexus_initial(n), nexus_effective(n),

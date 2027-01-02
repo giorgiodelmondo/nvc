@@ -2333,3 +2333,4 @@ rule2           shell
 vlogerr2        shell
 ifslice2        verilog
 portrng1        fail,gold
+mixed_zero1     mixed,2008
